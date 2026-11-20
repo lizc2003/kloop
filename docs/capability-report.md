@@ -50,6 +50,7 @@ Plan 91 的 Plan 87–90 先行验收只增加 conformance evidence，不新增�
 | 差距项 | 收敛 | 补齐路径 | 触发条件 |
 |---|---|---|---|
 | 压缩后重注入最近读过的 ≤5 文件 | cc + chord | **✅ plan 203(2026-09-24,`97884e4`)**:压缩时经真实 `read_file` 重读折叠段里最近读过的 ≤5 个文件(单文件 12000 字符 / 总 40000 / ≤ 剩余窗口 1/4),作为 `RestoredFiles` 写进替换结果并持久化——与 chord 每次请求临时注入相反,为的是不击穿 prompt cache;过时由 plan 197 的变更提醒接手。同一 plan 还让用户原话由运行时逐字跨代继承(`UserAnchors`),不经摘要模型 | 已完成 |
+| 压缩后补回调用过的 skill 正文 | cc 单家 | **plan 305 已立(2026-11-20)**:文件补回已由 plan 203 覆盖;inline skill 的正文随工具结果被折叠,补回当时展开好的正文、不重新展开 | 先量频率 |
 | 工具结果分档预算(200k/50k) | cc 单家 | **✅ Plan 154(2026-09-16)**:`ROUND_OFFLOAD_CAP_CHARS` = 4 × 单条 cap = 128000,一轮结果超预算按大小降序贪心 spill,落盘失败回退内联(cc 同款取舍) | 已完成 |
 | microcompaction | cc 单家 | ✅ **plan 200(2026-09-24,`6762a6b`)做了请求级版本**:历史不动,只在发出的请求里把旧工具结果换成有形状的 stub,且**只在缓存已凉时落新 stub、已发的逐字节冻结**——用户定「不要破坏cache率」,所以没抄 chord 的摊销门。下为立项前的调研记录。**取值已经有第二家**:ZCode 保留最近 5 条 tool result、阈值 ratio 0.9 + buffer 2000 token、闲置 60 分钟也触发、预计省不到 256 token 就不做、可压缩工具白名单、清掉的结果换成固定占位串(2026-09-21 调研,出处见 `refs/README.md` 同日节)。ZCode 大量对标 cc,不算独立双家。**真正独立的第二家是 chord**(2026-09-23):不是按条数清,而是每次请求按 工具类型×批龄×字节 换结构化 stub,配 cache 摊销门(`saved×30 ≥ 9×tail` 才动已发送前缀)、仍有效的 read 不裁、有损先落盘、召回反馈,阈值与出处见 `refs/README.md` 同日节 | 超长工具输出场景痛感 |
 | autocompact 警告带(剩 20k 提醒) | cc 单家 | 未立,小件 | 顺手做 |
@@ -365,7 +366,8 @@ codex 拉取式增量观察。
 
 | 差距项 | 收敛 | 补齐路径 | 触发条件 |
 |---|---|---|---|
-| 子目录懒加载(conditionalRules + paths glob) | cc 单家(codex/claw 均无) | plan 32 片 3 挂账,弱收敛 | 大 monorepo 痛感 |
+| 子目录懒加载(conditionalRules + paths glob) | cc 单家(codex/claw 均无) | **plan 306 已立(2026-11-20)**:接 plan 32 片 3;说明附在文件工具结果末尾并持久化,不动缓存前缀 | 本机已有多个项目使用子目录 `AGENTS.md` |
+| 跨会话记忆 | cc(模型显式写) + codex(后台抽取) | **plan 307 已立(2026-11-20)**:先定形态、作用域与写入门槛 | 用户 2026-11-20 选做 |
 | deferred tool capability receipt 绑定 | CodeWhale 局部实现 + kloop 原生安全边界 | **✅ Plan 87（2026-08-14）**：unlock receipt 绑定 source owner/generation、WorkspaceId/effective workspace、worktree epoch、permission/policy epoch 与 agent authority；Program callable manifest 同 provider request 冻结 owner/generation/readonly；跨 scope、refresh、owner hop、child/isolated worktree reuse fail closed；provider tool array 保持稳定 | 已完成 |
 | claudeMdExcludes / enterprise 层 | cc 单家 | 不立 | 定位外 |
 
@@ -395,6 +397,7 @@ codex 拉取式增量观察。
 
 | 差距项 | 收敛 | 补齐路径 | 触发条件 |
 |---|---|---|---|
+| 任务结束或等审批时的终端通知(BEL / OSC 9 / OSC 777) | 两家皆有 | **plan 304 已立(2026-11-20)** | 用户 2026-11-20 选做 |
 | intraline 词级 diff | cc 单家 | 未立，代码块语法高亮已由 Plan 38 完成 | dogfood 体感 |
 | slash / `@file` / 历史补全 | 两家皆有 | **✅ Plan 38 切片 4** | 已完成 |
 | `--image`、TUI 图片路径/剪贴板附件 | — | **✅ Plan 29 + Plan 38** | 已完成 |
@@ -449,7 +452,7 @@ repo 性能、并发边角、UI 体感只有用出来。**收敛路径 = dogfood
 - **T0 架构与 correctness**：Plan 61–66 已完成；Plan 63 已把 durable permission 收到 ProjectId、session cache 收到 WorkspaceId，Plan 66 已把后台资源名与 ID 域分开。后续只按 dogfood 证据继续细化 Config façade，不把类型拆分本身当独立能力缺口。
 - **T0 parity 余线**：Plan 59 已完成（2026-08-03）；后续内部重构不得外推或改写固定版本、平台和已执行条件下的受限行为兼容结论。
 - **T1 有明确外部触发**：Linux 沙箱（需要一台 Linux 机器；CI 那条已于 2026-09-22 判停）；Responses 回放契约销账 + `/compact` 真 key 验收（拿到官方 key 时）。
-- **T2 痛感驱动**：hooks JSON 协议、provider/model 价格与跨 transcript/child 全局金额归因、压缩后重注入、TUI 打磨件、HeadTailBuffer、send_message、MCP resource templates/prompts/双向 request、子目录懒加载、会话性能工程。
+- **T2 痛感驱动**：hooks JSON 协议、provider/model 价格与跨 transcript/child 全局金额归因、TUI 打磨件、HeadTailBuffer、send_message、MCP resource templates/prompts/双向 request、会话性能工程。（2026-11-20：「压缩后重注入」早已由 plan 203 完成，本行此前漏删；剩下的 skill 正文、子目录懒加载、通知与跨会话记忆已立 plan 304–307，见 HANDOFF「〇⁶」节。）
 - **⛔ 已判不做(别再议,除非前提变)**:write_stdin(plan 30)、token budget(教训
   24)、并发 pacing、V8 引擎、旧版 SSE 传输、worktree 自动合回、bedrock/vertex、
   vim/主题。
