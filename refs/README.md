@@ -826,6 +826,45 @@ Rust 没有对应物;kloop 已有的 code mode(QuickJS + 内存硬限)是运行�
    逻辑是按 `compacted` 行清零、(name, sort_keys 后的 input) 计数;若将来语料换了负载再量一次。
    **顺带记一笔**:crush 的检测触发时静默结束这一轮,不告诉模型也不告诉用户——就算要做,也不该学这个。
 
+## 参考库近期提交复查(2026-11-20)
+
+用户问「参考项目的最近提交里,kloop 还有什么值得做的」。对全部参考库做了 `git fetch`(没有 pull,本地 HEAD
+不动),只读上游提交;产出 plan 289–303,批次表见 HANDOFF「〇⁶」节。导读表里各库固定的调研提交**不改**:那些
+结论仍以原提交为准,本节只记录这次看到哪里。
+
+| 库 | 看到的上游 HEAD | 看了哪段 |
+|---|---|---|
+| codex | `c0cc9fc820f62e4dbdde68214dd6d792d6c8a7ee`(11-12) | 上次固定的 09-11 到 HEAD 全部,约 2800 个提交;按沙箱/权限、provider/压缩、shell/hooks/MCP、会话/工具分桶筛标题,候选读提交说明或 diff |
+| pi | `562da75f9f209444529c236d2a3e3f75c5ad03a9`(11-20) | 上次固定的 `d5629e2`(09-24)到 HEAD,约 1600 个;重点看 `ai`、`mcp`、`coding-agent` 的修复 |
+| opencode | `56dc95bff5f002321a12de5bbbe2783cd0c87e2a`(11-19) | 只看 11-06 以后,约 660 个(10-20 前后已由 plan 272 对照过审查链路) |
+| grok-build | `2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8`(09-29) | 固定提交之后的 7 次整包同步(提交信息为空),按目录看新增的按命令沙箱 |
+| codewhale | `db1e3037797f97f25d6b67b7054ed442c3270c07`(11-11) | 07-26 到 HEAD 约 1.1 万个,只按沙箱/权限/git/provider/MCP 关键词筛 fix 类 |
+| deepseek-harness | `e8f7b93a344964de3dca1ace9e72b6e4d6de87cb`(11-11) | 09-15 到 HEAD 约 6500 个,同上只按关键词筛 |
+
+**两家以上都修过的点**(最强的候选信号):MCP OAuth 刷新的取消安全与多进程协调(codex、pi → plan 291)、OAuth
+地址只许 http/https(codex、pi → plan 292)、粘贴路径遇到 FIFO 不阻塞(codex、opencode → plan 295)、后台压缩
+(codex、opencode → plan 301)、Responses 回放 reasoning 被丢弃的诊断(codex、pi → plan 302)。
+
+**核对后 kloop 已有、不立 plan**:恢复会话时未答复的工具调用补错误结果;压缩的摘要请求自身超长时缩短重试;凭据
+目录是符号链接时按两种路径都屏蔽;搜索用 ripgrep 的库而不是 `rg` 命令,不受用户 rg 配置影响;`rg --pre` 不算只读;
+headless 遇到截断回复非零退出;TUI 工具行与粘贴过滤控制字符;溢出错误文本表已含 LiteLLM 写法;权限文件读不进来时
+追加授权失败而不覆盖;glob 匹配用 globset 加 DP,没有回溯爆炸;Chat 轨 instructions 用 `system` 角色。
+
+**看过但不做**:
+- codex:Guardian 审查、app-server 与远程面、Code Mode 增量工具声明(OpenAI 专用)、网络代理 MITM、Linux/Windows
+  沙箱、企业版 MCP 认证、侧聊、rollout 压缩存储;非交互运行要求显式信任(kloop 有意让 headless 免问)。
+- opencode:full Code Mode、Console、视频生成;补丁只改文件名大小写时会删文件(kloop 没有带移动的补丁工具)。
+- pi:p3/chord/durable 文档、pi-schema、env 守护进程、扩展 UI;kloop 不对接的 provider 的重试文本。
+- codewhale:插件、ACP、Fleet、官网、安装器。**DeepSeek 把工具调用标记(DSML)漏进正文**的检测也不做:触发条件是
+  请求不带工具,与 kloop 审查复核的请求形状相同,但本机 657 个会话记录里一次都没出现过。
+- deepseek-harness:CUA、PTC、审查面板、DeepSeek Search/Fetch API。
+- grok-build:授权按调用/会话/项目/全局分级并可过期,是设计差异;"只对命令自己碰过的路径提议授权"值得在 kloop 的
+  拒绝文本兜底那里对照一次,没有核实,未立 plan。
+
+**风险提示(未实测)**:kloop 的 Chat 轨有意不回放 reasoning。DeepSeek 思考模式在工具调用过程中要求回传 reasoning,
+codewhale 在 Responses 路由上撞到过这个 400。kloop 现在经 Responses 网关接 DeepSeek,不受影响;将来若改走 DeepSeek
+官方 Chat 接口的思考模式,要先处理这一点。
+
 ## 调研结论(三轮调研的浓缩)
 
 1. **codex**:地基最硬——分层循环(任务→主循环→provider 故障转移→请求重试→流消费,各一层)、append-only 历史硬规则、多模型工具画像(model_info 按模型切工具形态)、unified exec 持久 shell 会话。弱在:上下文耐力(门控全部基于已测量用量,无 predictive)、恢复语义少、工具默认不并行、shell 万能导致权限粒度粗。

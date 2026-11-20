@@ -1,0 +1,75 @@
+# Plan 289 — 沙箱里改得动的 git 指针，会让沙箱外的 git 执行代码
+
+> 2026-11-20 立。来源：参考库近期提交复查（HANDOFF「〇⁶」节；grok-build 2026-09 的按命令沙箱、
+> codex a92ccbde53）。
+> 状态：待实现。行号是 2026-11-20 的读数，开工按函数定位。
+
+## 问题
+
+kloop 的沙箱把 `.git/hooks`、`.git/config`、`.kloop` 设为只读并固定不可改名
+（`core/src/sandbox/mod.rs:530` `protected_subpaths`，DESIGN「OS sandbox」节），`.git` 里其余位置
+可写。与此同时，kloop 自己在**沙箱外**、带着完整仓库配置跑 git：
+
+- `cli/src/context.rs:326` `git_info`：每次开会话跑 `git status --short` 与 `git log`；
+- `core/src/worktree.rs:864` `inspect_changes`：worktree 检查跑 `git status --porcelain=v1 … --ignored=matching`；
+- 两者都经 `core/src/git.rs` 的 `command()`，按设计继承用户与仓库配置。
+
+于是沙箱里的命令只要改写一个 git 会读的**指针或子仓库配置**，就能让下一次沙箱外的 git 执行任意命令：
+
+1. **`.git/commondir`**（已实测）：git 读到 `$GIT_DIR/commondir` 就改从它指向的目录取 config、hooks、
+   refs。写一个指向攻击者目录的 `commondir`，那份目录里的 config 带 `core.fsmonitor = <命令>`，
+   `git status` 就执行它；原来那份只读的 `.git/config` 不再被读。
+2. **子模块的 `.git/modules/<sub>/config`**（已实测）：父仓库 `git status` 会进子模块刷新索引，读子模块
+   自己的 config，其中的 `core.fsmonitor` 被执行。`.git/modules/<sub>/hooks` 同样可写，用户在终端里的
+   `git submodule update`、子模块内提交会跑它们。
+3. **linked worktree 的 `.git` 文件**（读代码推断，待实测）：linked worktree 的 `.git` 是一个写着
+   `gitdir: …` 的文件。kloop 托管的 worktree 在 `<repo>/.kloop/worktrees/<name>`
+   （`core/src/worktree.rs:43`），子 agent 在其中运行时这个文件位于可写根内；现有保护只防改名和删除，
+   **原地改写内容**不在其中。改写后，`inspect_changes` 在沙箱外跑 `git status` 时会改用攻击者指定的
+   gitdir 和 config。
+4. **主仓库 `.git/worktrees/<name>/{commondir,gitdir}`**（待实测）：与第 1 条同理，影响在对应 worktree
+   里运行的 git。
+
+实测环境：本机 git 2.50.1，一次性仓库，fsmonitor 命令只 `touch` 一个标记文件；两条（第 1、2 条）都成立。
+kloop 这一侧（沙箱确实允许这些写入、之后确实在沙箱外触发）是读代码得出的，**没有起 kloop 端到端跑过**。
+
+后果：被提示注入的沙箱命令可以埋下代码，在下次开会话、worktree 检查，或用户自己在终端跑 git 时于沙箱外执行。
+这些文件都不在 `git status`/`git diff` 的显示范围里，用户看不见。
+
+上游对照：grok-build 2026-09 的按命令沙箱把 `.git` 文件本身、`gitdir`/`commondir` 指针、子模块的 git 目录、
+`core.hooksPath` 指向的目录和全局 gitconfig 的各种拼写都列入不可写清单，并按解析后的物理路径判断；
+codex a92ccbde53 把经 `.git` 指针解析出的 git 目录加入只读排除。
+
+## 开工先问用户
+
+1. **修法**（推荐 A+B）：
+   - **A 沙箱侧补清单**：可写根里的 `.git` 是文件时保护这个文件本身；`.git/commondir`；
+     `.git/modules/**` 下的 `config`、`hooks/`、`commondir`；`.git/worktrees/*/` 下的 `commondir`、`gitdir`、
+     `config.worktree`；`.git/config.worktree`。这是根本修法，同时保护用户在终端里的 git。代价：沙箱里
+     `git submodule add/init` 写子模块 config 会被拒、走升级。
+   - **B kloop 自己的 git 读操作纵深**：有 seatbelt 时把 `git_info`、`inspect_changes` 这类只读 git 调用
+     放进只读沙箱；没有沙箱的平台加 `-c core.fsmonitor=false`、`--ignore-submodules=all` 等。只能挡住
+     kloop 自己触发的那一次，挡不住用户的终端，也挡不住经 `commondir` 换掉整份 config 后的 filter
+     驱动之类，所以单独用不够。
+2. `core.hooksPath` 指向工作区里被跟踪的目录（husky 的 `.husky/` 等）时要不要保护？那些文件在 diff 里
+   看得见，保护会让沙箱里 `npx husky` 一类安装走升级。推荐不保护，在 DESIGN 里写明理由。
+
+## 做法
+
+1. **先写复现用例，确认是红的**：真实 seatbelt 用例在沙箱内分别写 `.git/commondir`、
+   `.git/modules/<sub>/config`、linked worktree 的 `.git` 文件，断言写入成功（当前行为），再在沙箱外跑
+   `git status` 断言 fsmonitor 标记文件出现。第 3、4 条若复现不出来，在本文件里划掉并写明原因。
+2. **A**：在 `protected_subpaths` 与 `rename_guards` 一侧按开工结论扩充清单。子模块与 worktree 条目的
+   个数不固定，用 SBPL regex 或按策略构建时枚举（枚举会漏掉之后才新建的子模块，倾向 regex）。路径按物理
+   落点写（沿用 plan 287 的 `OsStr` 精确比对与 `/private` 别名处理）。
+3. **B**：给 `core/src/git.rs` 加一个只读调用入口（沙箱可用时经只读 profile 启动，否则加硬化参数），
+   `git_info` 与 `inspect_changes` 改用它；其余会改仓库的 git 调用不变。
+4. DESIGN「OS sandbox」节重写受保护清单那一段，写明 kloop 自己的 git 读操作如何执行、哪些情形不保护及理由。
+
+## 验收
+
+- 第 1 步的复现用例转绿：沙箱内写这些文件被拒；沙箱内普通 git 操作（`commit`、`branch`、`fetch`
+  写 `.git/objects` 与 refs）照常。
+- B 的回归：在子模块 config 里埋 fsmonitor 后调用 `git_info`，标记文件不出现。
+- 真实 seatbelt 用例要在外部执行器沙箱之外跑（AGENTS.md「测试运行环境」）；其余用 kloop-core 的
+  sandbox、worktree 局部测试。
