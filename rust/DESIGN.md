@@ -4046,15 +4046,40 @@ deny-by-default SBPL profile — the shape cc and codex converged on):
   **replaces** the derived root rather than appending to the old policy; tmp and
   cache roots and explicit extras survive, and the old main checkout remains
   writable only when the user explicitly listed it as an extra. Inside a
-  writable root, `.git/hooks`, `.git/config` and `.kloop` stay read-only (they
-  are privilege-escalation surfaces — hooks and git config run code, and project
-  `.kloop` contains agent instructions/state; the rest of `.git` stays writable
-  so `git commit` works sandboxed). 这些只读子路径在可写根内的祖先（关键是
+  writable root, `.git/hooks`, `.git/config`, `.git/commondir`,
+  `.git/config.worktree` and `.kloop` stay read-only (they are
+  privilege-escalation surfaces — hooks and git config run code, `commondir`
+  swaps the whole config directory, and project `.kloop` contains agent
+  instructions/state; the rest of `.git` stays writable so `git commit` works
+  sandboxed). 这些只读子路径在可写根内的祖先（关键是
   `<root>/.git`）同时被固定为不可 rename/unlink：否则先把 `.git` 改名，再往
   新名字下写 hooks，`require-not subpath .git/hooks` 就不再生效。权限门和沙箱
   共用同一个“最近存在的祖先 + 缺失后缀”解析函数：`..` 先经过符号链接再回退，
   断链或解析失败返回无可信落点，不能退到父目录；没有落点时 allow 规则不生成
-  也不匹配，deny/ask 仍按原拼写和最近祖先的保守别名命中。The user-private
+  也不匹配，deny/ask 仍按原拼写和最近祖先的保守别名命中。
+  `.git/modules/**` 与 `.git/worktrees/**` 的个数不固定、还可能在会话里新建，
+  所以按 SBPL regex 匹配而不是建策略时枚举（SBPL 不支持给分组加 `*`，嵌套深度
+  用 `.*` 表示）：子模块的 `config`、`config.worktree`、`commondir` 与 `hooks`
+  子树，linked worktree 的 `commondir`、`gitdir`、`config.worktree` 都只读；
+  modules/worktrees 目录本身及它们的直接子项也不能新建、改名或删除，否则把
+  模块目录换成指向工作区的符号链接后，seatbelt 按物理落点匹配，上面那些文件名
+  就落到别处了。已有模块目录内的 index/objects 仍可写，所以在子模块里 `git add`、
+  `git commit` 照常；`git submodule add/init`、`git worktree add/remove` 在沙箱
+  里会走升级。`<root>/.git` 是文件时（linked worktree、`--separate-git-dir`）
+  连这个文件本身也只读：它的 `gitdir:` 行一改，整份 git 目录就换了。
+  保护只认 `<root>/.git` 这个名字：`.git` 是符号链接、或 `--separate-git-dir`
+  指到工作区里另一个目录时，目标目录不按 git 目录识别（那是用户自己的布局；
+  指针文件本身在本会话里改不了）。
+  `core.hooksPath` 指向工作区里被跟踪的目录（husky 的 `.husky/`）**不**保护：
+  那些文件在 diff 里看得见，保护只会让每次 `npx husky` 走升级。
+  kloop 自己的只读 git（开会话的 `git status`/`git log`、worktree 检查的
+  `status`/`rev-list`/`check-ignore`、分支显示）走 `git::read_command`：固定加
+  `--no-optional-locks`、`-c core.fsmonitor=false`、`-c log.showSignature=false`，
+  能用 seatbelt 时整条放进只读 profile（没有可写根；可写根为空时不生成
+  `(allow file-write*)`，空过滤器会放行一切写入）。外层已有沙箱（kloop 里的
+  kloop、执行器沙箱）时 seatbelt 不能嵌套，只保留硬化参数；这只挡 kloop 自己
+  触发的那一次，用户终端里的 git 仍靠上面的只读清单。
+  The user-private
   `~/.kloop` state tree is a
   separate recursive deny-read/deny-write boundary. 当前 home 下 `.ssh`、`.aws`、`.gnupg`
   同样递归拒读与拒写；它们不享受 offload 的读取例外。

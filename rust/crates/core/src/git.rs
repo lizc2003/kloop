@@ -57,8 +57,40 @@ pub fn hermetic_command(dir: &Path) -> Command {
     command
 }
 
+/// Git aimed at `dir` for a read kloop performs on its own — the opening
+/// snapshot, worktree probing, branch display. It still inherits the
+/// repository's configuration, but nothing in it may start a program while
+/// kloop reads: `core.fsmonitor` runs a hook on `status`, and
+/// `log.showSignature` runs the signing program on `log`. A read never writes
+/// either, so `--no-optional-locks` keeps `status` from rewriting the index
+/// (and firing `post-index-change`). Where a read-only OS sandbox is usable the
+/// whole call runs inside one (plan 289).
+pub fn read_command(dir: &Path) -> Command {
+    let mut command = match crate::sandbox::read_only_git_prefix() {
+        Some((program, args)) => {
+            let mut command = Command::new(program);
+            command.args(args);
+            command
+        }
+        None => Command::new("git"),
+    };
+    configure(&mut command, dir);
+    command.args([
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "log.showSignature=false",
+    ]);
+    command
+}
+
 pub(crate) fn tokio_command(dir: &Path) -> tokio::process::Command {
     tokio::process::Command::from(command(dir))
+}
+
+pub(crate) fn tokio_read_command(dir: &Path) -> tokio::process::Command {
+    tokio::process::Command::from(read_command(dir))
 }
 
 #[cfg(test)]
@@ -70,7 +102,7 @@ pub(crate) fn tokio_hermetic_command(dir: &Path) -> tokio::process::Command {
 /// is unavailable). Best effort: a display and prompt nicety, not a
 /// correctness path.
 pub fn branch(dir: &Path) -> Option<String> {
-    let mut command = command(dir);
+    let mut command = read_command(dir);
     command.args(["rev-parse", "--abbrev-ref", "HEAD"]);
     let output = kloop_process_spawn::output_std(&mut command).ok()?;
     if !output.status.success() {
@@ -260,6 +292,107 @@ mod tests {
             configured("GIT_CONFIG_GLOBAL"),
             Some(OsStr::new(NULL_CONFIG))
         );
+    }
+
+    #[test]
+    fn read_command_disables_config_that_starts_programs() {
+        let command = read_command(Path::new("/tmp/example"));
+        let arguments: Vec<String> = command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        for expected in [
+            "--no-optional-locks",
+            "core.fsmonitor=false",
+            "log.showSignature=false",
+        ] {
+            assert!(
+                arguments.iter().any(|argument| argument == expected),
+                "{expected} missing: {arguments:?}"
+            );
+        }
+        // A usable read-only sandbox makes `sandbox-exec` the program and keeps
+        // `git` as one of its prefix arguments.
+        if command.get_program() != OsStr::new("git") {
+            assert!(
+                arguments.iter().any(|argument| argument == "git"),
+                "{arguments:?}"
+            );
+        }
+    }
+
+    /// plan 289：子模块配置里的 `core.fsmonitor` 在 kloop 自己读仓库时不能执行。
+    #[test]
+    fn read_command_does_not_run_a_submodule_fsmonitor() {
+        use std::io::Write as _;
+
+        let base = std::env::temp_dir().join(crate::resource_id::fresh("plan289-fsmon-").unwrap());
+        let origin = base.join("origin");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let status = hermetic_command(dir).args(args).status().unwrap();
+            assert!(status.success(), "git {args:?} in {}", dir.display());
+        };
+        let commit = |dir: &Path| {
+            git(
+                dir,
+                &[
+                    "-c",
+                    "user.name=kloop",
+                    "-c",
+                    "user.email=kloop@example.invalid",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    "base",
+                ],
+            );
+        };
+        git(&origin, &["init", "-q", "-b", "main"]);
+        commit(&origin);
+        git(&repo, &["init", "-q", "-b", "main"]);
+        commit(&repo);
+        git(
+            &repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                origin.to_str().unwrap(),
+                "sub",
+            ],
+        );
+        commit(&repo);
+
+        let marker = base.join("marker");
+        let module_config = repo.join(".git/modules/sub/config");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&module_config)
+            .expect("submodule config");
+        writeln!(file, "\n[core]\n\tfsmonitor = touch {}\n", marker.display()).unwrap();
+        drop(file);
+
+        let output = read_command(&repo)
+            .args(["status", "--short"])
+            .output()
+            .expect("run git status");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !marker.exists(),
+            "read_command ran the submodule's fsmonitor"
+        );
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

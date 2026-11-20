@@ -326,7 +326,7 @@ fn project_dirs(cwd: &Path, git_root: Option<&Path>) -> Vec<PathBuf> {
 /// commits) drops the whole block rather than injecting a partial one.
 fn git_info(cwd: &Path) -> Option<GitInfo> {
     let git = |args: &[&str]| -> Option<String> {
-        let mut command = kloop_core::git::command(cwd);
+        let mut command = kloop_core::git::read_command(cwd);
         command.args(args);
         let out = kloop_process_spawn::output_std(&mut command).ok()?;
         out.status
@@ -420,6 +420,45 @@ mod tests {
         )
         .files;
         assert!(files.is_empty());
+    }
+
+    /// plan 289：kloop 自己取 git 快照时不能执行仓库配置里的 `fsmonitor`
+    /// （子模块配置的同一条回归在 `kloop_core::git`）。
+    #[test]
+    fn git_info_does_not_run_the_repository_fsmonitor() {
+        use std::io::Write as _;
+
+        let base = test_tree("fsmonitor");
+        let root = base.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let status = kloop_core::git::hermetic_command(&root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        git(&["commit", "--allow-empty", "-qm", "base"]);
+
+        let marker = base.path().join("marker");
+        let mut config = std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.join(".git").join("config"))
+            .unwrap();
+        writeln!(
+            config,
+            "\n[core]\n\tfsmonitor = touch {}\n",
+            marker.display()
+        )
+        .unwrap();
+        drop(config);
+
+        let info = git_info(&root).expect("opening snapshot");
+        assert!(info.status.is_empty(), "{:?}", info.status);
+        assert!(!marker.exists(), "git_info ran the repository fsmonitor");
     }
 
     #[test]

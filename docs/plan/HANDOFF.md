@@ -5,6 +5,19 @@
 完整检查只在明确要求或有具体覆盖缺口时执行，详见根 `AGENTS.md`。历史条目中的全量
 验证记录保留为当时事实，不代表当前提交要求。配置文件注释使用英文。教训 351。
 
+**Plan 289 ✅：沙箱里写不动的 git 指针（2026-11-20）**：A+B 都做（用户定「尽量不打扰用户」：B 不新增询问，
+`core.hooksPath` 指向被跟踪目录不保护）。A 把 `.git/commondir`、`.git/config.worktree`、文件形态的 `.git`
+加入只读清单；子模块与 linked worktree 按 SBPL regex 匹配 `config`/`config.worktree`/`commondir`/`hooks`、
+worktree 的 `commondir`/`gitdir`/`config.worktree`，并额外固定 modules/worktrees 目录及其直接子项——否则
+换成符号链接后 seatbelt 按物理落点匹配，文件名保护落到别处。已有模块目录内仍可写，子模块里 `git add`/`commit`
+照常；`git submodule add/init`、`git worktree add/remove` 在沙箱里走升级。B：`git::read_command` 固定
+`--no-optional-locks`、`-c core.fsmonitor=false`、`-c log.showSignature=false`，可用时整条放进无写根的
+只读 profile（空可写根不再生成 `(allow file-write*)`），`git_info`/`inspect_changes`/`branch` 改用它；外层
+已有沙箱时退回硬化参数。四个向量都在一次性仓库实测成立；真实 seatbelt 用例在沙箱外通过（四个指针写入被拒、
+worktree `.git` 内容不变、commit/branch 照常），B 的子模块 fsmonitor 回归也在真实只读 profile 下通过。
+kloop-core sandbox 27、git 5、worktree 23、tools::bash 85、permissions 233 项过；fmt、clippy、workspace
+check 干净；未跑全量 `make check`、parity、真实 API。教训 425。
+
 **参考库复查与功能缺口立项：plan 289–307（2026-11-20，待实现）**：用户要求查参考库的最近提交，看 kloop 还有什么值得做。
 fetch 了全部参考库（没有 pull，本地 HEAD 不动），看了 codex 09-11 到 11-12、pi 09-24 到 11-20、opencode 近两周、
 grok-build 09-15 之后的同步，codewhale 与 deepseek-harness 从上次固定的提交起按关键词过了一遍（plan 289–303）。
@@ -5701,3 +5714,9 @@ plan 289–303 立项时，第一轮只看了各库 11-06 以后的提交，grok
 上游的修复在 kloop 里有没有对应的毛病，用本机数据判断（DSML 泄漏在 657 个会话记录里一次都没出现，所以不做）。
 判据：开始复查前先查 `refs/README.md` 里每个库上次固定的提交，按"固定提交到当前 HEAD"划窗口；量太大就按 kloop
 当前关心的主题分桶筛选，而不是缩短时间窗口。
+425. **SBPL regex 不认分组上的 `*`；按文件名保护 git 指针时，目录项本身也要固定。** plan 289 第一版把嵌套子模块
+写成 `(/[^/]+/modules)*`，`sandbox-exec` 直接报 `unsupported syntax: kleene star`；改成 `(.*/)?` 才过。另外，
+seatbelt 按物理落点匹配，只保护 `.git/modules/**/config` 这类名字不够：把模块目录换成指向工作区的符号链接，
+写配置时路径就解析到工作区、不再匹配。判据：写 SBPL regex 先用真实 `sandbox-exec` 跑一次语法（参数未定义时
+也会先报语法错，可用来提前验证）；保护一个“目录下的固定文件名”时，同时禁掉该目录项本身和直接子项的
+新建/改名/删除，别假设它会一直是普通目录。

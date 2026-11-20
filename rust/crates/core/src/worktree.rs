@@ -862,7 +862,7 @@ fn describe_ignored_dirs(ignored_dirs: &[String]) -> String {
 }
 
 async fn inspect_changes(worktree: &Worktree) -> Result<WorktreeChanges> {
-    let status = git_text(
+    let status = git_read_text(
         &worktree.path,
         &[
             "status",
@@ -900,7 +900,7 @@ async fn inspect_changes(worktree: &Worktree) -> Result<WorktreeChanges> {
     let (ignored_dirs, retained_dirs) = classify_ignored_dirs(worktree, &ignored_dirs).await;
     changed_files += retained_dirs;
     let range = format!("{}..HEAD", worktree.base);
-    let commits = git_text(&worktree.path, &["rev-list", "--count", &range])
+    let commits = git_read_text(&worktree.path, &["rev-list", "--count", &range])
         .await
         .context("probing worktree commits")?
         .trim()
@@ -932,7 +932,7 @@ async fn classify_ignored_dirs(worktree: &Worktree, dirs: &[String]) -> (Vec<Str
         input.push_str(dir);
         input.push_str("/\0");
     }
-    let output = match git_text_with_stdin(
+    let output = match git_read_text_with_stdin(
         &worktree.path,
         &["check-ignore", "-v", "-z", "--stdin"],
         &input,
@@ -1044,8 +1044,8 @@ fn skip_bracket(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
     false
 }
 
-async fn git_text_with_stdin(dir: &Path, args: &[&str], input: &str) -> Result<String> {
-    let mut command = git_command(dir, args);
+async fn git_read_text_with_stdin(dir: &Path, args: &[&str], input: &str) -> Result<String> {
+    let mut command = git_read_command(dir, args);
     command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -1263,6 +1263,14 @@ fn git_command(dir: &Path, args: &[&str]) -> Command {
     command
 }
 
+/// A Git read kloop performs on its own (plan 289): hardened configuration and,
+/// where usable, a read-only OS sandbox.
+fn git_read_command(dir: &Path, args: &[&str]) -> Command {
+    let mut command = crate::git::tokio_read_command(dir);
+    command.args(args);
+    command
+}
+
 async fn git_success(dir: &Path, args: &[&str]) -> Result<bool> {
     let mut command = git_command(dir, args);
     let output = kloop_process_spawn::output(&mut command)
@@ -1273,6 +1281,21 @@ async fn git_success(dir: &Path, args: &[&str]) -> Result<bool> {
 
 async fn git_text(dir: &Path, args: &[&str]) -> Result<String> {
     let mut command = git_command(dir, args);
+    let output = kloop_process_spawn::output(&mut command)
+        .await
+        .context("spawning git")?;
+    if !output.status.success() {
+        bail!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+async fn git_read_text(dir: &Path, args: &[&str]) -> Result<String> {
+    let mut command = git_read_command(dir, args);
     let output = kloop_process_spawn::output(&mut command)
         .await
         .context("spawning git")?;

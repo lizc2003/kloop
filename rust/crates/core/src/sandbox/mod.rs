@@ -528,10 +528,71 @@ fn push_writable_root(roots: &mut Vec<WritableRoot>, path: &Path, origin: Writab
 }
 
 fn protected_subpaths(root: &Path) -> Vec<PathBuf> {
-    [".git/hooks", ".git/config", ".kloop"]
-        .iter()
-        .map(|sub| root.join(sub))
-        .collect()
+    let mut subpaths: Vec<PathBuf> = [
+        ".git/hooks",
+        ".git/config",
+        // git 读到它就从另一个目录取 config、hooks 与 refs；原地改写等于换掉
+        // 整份（只读的）仓库配置（plan 289）。
+        ".git/commondir",
+        ".git/config.worktree",
+        ".kloop",
+    ]
+    .iter()
+    .map(|sub| root.join(sub))
+    .collect();
+    // linked worktree 与 `--separate-git-dir` 的 `.git` 是写着 `gitdir: …` 的
+    // 文件。目录形态不能整条保护（`git commit` 要写 objects 与 refs），但这个
+    // 文件被原地改写后，沙箱外的 git 会改用攻击者指定的 gitdir 和 config。
+    let dot_git = root.join(".git");
+    if std::fs::symlink_metadata(&dot_git).is_ok_and(|metadata| metadata.is_file()) {
+        subpaths.push(dot_git);
+    }
+    subpaths
+}
+
+/// `.git` 里名字固定之外、但仍会让 git 执行代码或换掉整份配置的位置（plan 289）。
+/// 子模块与 linked worktree 的个数不固定，也可能在本次会话里新建，所以按路径形状
+/// 匹配，而不是建策略时枚举。模块/worktree 的目录项本身也要固定：seatbelt 按物理
+/// 落点匹配，把模块目录换成指向工作区的符号链接、或改名后再造一个，都能让下面的
+/// 文件名匹配落到别处。认识这一点的 `os` 侧只有 macOS（`seatbelt_profile`）。
+fn protected_git_patterns(root: &Path) -> Vec<String> {
+    let git = seatbelt_regex_literal(&root.join(".git"));
+    let modules = format!("{git}/modules");
+    let worktrees = format!("{git}/worktrees");
+    // SBPL 的 regex 不支持给分组加 `*`（`unsupported syntax: kleene star`），
+    // 所以嵌套子模块的深度用 `(.*/)?` 表示；在 `.git/modules` 里多挡一些相邻名字
+    // 没有代价，那里没有普通用户文件。
+    vec![
+        format!(r"^{modules}/(.*/)?(config|config\.worktree|commondir)$"),
+        format!(r"^{modules}/(.*/)?hooks(/.*)?$"),
+        // 上面两条只认文件名，所以 modules 目录本身（任意深度）与它的直接子项
+        // 也不能被换掉或新建。
+        format!(r"^{modules}$"),
+        format!(r"^{modules}/.*/modules$"),
+        format!(r"^{modules}/[^/]+$"),
+        format!(r"^{modules}/.*/modules/[^/]+$"),
+        // linked worktree 的指针。
+        format!(r"^{worktrees}/[^/]+/(commondir|gitdir|config\.worktree)$"),
+        format!(r"^{worktrees}$"),
+        format!(r"^{worktrees}/[^/]+$"),
+    ]
+}
+
+/// SBPL regex 里的路径字面量。`#"…"#` 原样把反斜杠交给正则引擎，所以只需要
+/// 转义正则元字符；双引号另按 profile 字符串转义。
+fn seatbelt_regex_literal(path: &Path) -> String {
+    let mut escaped = String::new();
+    for ch in path.to_string_lossy().chars() {
+        match ch {
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            '"' => escaped.push_str("\\\""),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 /// The full SBPL profile plus the `-D` parameter list. Paths travel as
@@ -574,13 +635,16 @@ fn untagged_profile(policy: &SandboxPolicy) -> (String, Vec<(String, PathBuf)>) 
     let mut params: Vec<(String, PathBuf)> = Vec::new();
     let mut write_parts: Vec<String> = Vec::new();
     let protected = protected_subpaths_by_root(policy);
-    for (i, (wr, read_only)) in policy.writable_roots.iter().zip(&protected).enumerate() {
+    let patterns = protected_patterns_by_root(policy);
+    for (i, ((wr, read_only), read_only_patterns)) in policy
+        .writable_roots
+        .iter()
+        .zip(&protected)
+        .zip(&patterns)
+        .enumerate()
+    {
         let key = format!("WRITABLE_ROOT_{i}");
         params.push((key.clone(), wr.root.clone()));
-        if read_only.is_empty() {
-            write_parts.push(format!("(subpath (param \"{key}\"))"));
-            continue;
-        }
         let mut parts = vec![format!("(subpath (param \"{key}\"))")];
         for (j, ro) in read_only.iter().enumerate() {
             let ro_key = format!("{key}_RO_{j}");
@@ -589,6 +653,9 @@ fn untagged_profile(policy: &SandboxPolicy) -> (String, Vec<(String, PathBuf)>) 
             // the protected directory itself (codex's `mkdir .codex` hole).
             parts.push(format!("(require-not (literal (param \"{ro_key}\")))"));
             parts.push(format!("(require-not (subpath (param \"{ro_key}\")))"));
+        }
+        for pattern in read_only_patterns {
+            parts.push(format!(r#"(require-not (regex #"{pattern}"))"#));
         }
         write_parts.push(format!("(require-all {} )", parts.join(" ")));
     }
@@ -631,15 +698,16 @@ fn untagged_profile(policy: &SandboxPolicy) -> (String, Vec<(String, PathBuf)>) 
         ));
     }
     let rename_denies = rename_guards(policy, &protected);
-    let mut file_write = if write_denies.is_empty() {
-        format!("(allow file-write*\n{}\n)", write_parts.join("\n"))
+    // With no writable root the base policy's `(deny default)` must stand alone:
+    // `(allow file-write*)` with an empty filter would allow every write.
+    let mut file_write = if write_parts.is_empty() {
+        String::new()
     } else {
-        format!(
-            "(allow file-write*\n{}\n)\n(deny file-write* {})",
-            write_parts.join("\n"),
-            write_denies.join(" ")
-        )
+        format!("(allow file-write*\n{}\n)", write_parts.join("\n"))
     };
+    if !write_denies.is_empty() {
+        file_write.push_str(&format!("\n(deny file-write* {})", write_denies.join(" ")));
+    }
     if !rename_denies.is_empty() {
         let mut parts = Vec::new();
         for (i, path) in rename_denies.into_iter().enumerate() {
@@ -655,8 +723,10 @@ fn untagged_profile(policy: &SandboxPolicy) -> (String, Vec<(String, PathBuf)>) 
         SEATBELT_BASE_POLICY.to_string(),
         "; kloop dynamic policy: full-disk read minus credentials, allow-listed writes".to_string(),
         file_read,
-        file_write,
     ];
+    if !file_write.is_empty() {
+        sections.push(file_write);
+    }
     if policy.allow_network {
         sections.push(format!(
             "(allow network-outbound)\n(allow network-inbound)\n{SEATBELT_NETWORK_POLICY}"
@@ -724,6 +794,28 @@ fn protected_subpaths_by_root(policy: &SandboxPolicy) -> Vec<Vec<PathBuf>> {
         .collect()
 }
 
+/// [`protected_git_patterns`] per writable root, with the same containing-root
+/// merge as [`protected_subpaths_by_root`].
+fn protected_patterns_by_root(policy: &SandboxPolicy) -> Vec<Vec<String>> {
+    policy
+        .writable_roots
+        .iter()
+        .map(|root| {
+            let mut patterns = protected_git_patterns(&root.root);
+            for other in &policy.writable_roots {
+                if other.root != root.root && other.root.starts_with(&root.root) {
+                    for pattern in protected_git_patterns(&other.root) {
+                        if !patterns.contains(&pattern) {
+                            patterns.push(pattern);
+                        }
+                    }
+                }
+            }
+            patterns
+        })
+        .collect()
+}
+
 /// Wrap an already-resolved program + argv in macOS Seatbelt. Containment of
 /// the process tree remains the executor's responsibility; this function only
 /// adds the sandbox-exec prefix.
@@ -744,6 +836,51 @@ pub fn seatbelt_command(
     args.push(program.to_os_string());
     args.extend(command_args.iter().cloned());
     (PathBuf::from(SEATBELT_EXE), args)
+}
+
+/// The macOS Seatbelt policy kloop wraps its own read-only Git calls in (plan
+/// 289): full-disk read, no writable root at all. Even a repository config that
+/// makes Git start a program then has nowhere to write.
+pub(crate) fn read_only_policy() -> SandboxPolicy {
+    SandboxPolicy {
+        credential_home: None,
+        writable_roots: Vec::new(),
+        denied_read_paths: Vec::new(),
+        allowed_read_paths: Vec::new(),
+        denied_write_paths: Vec::new(),
+        allow_network: false,
+        auto_allow: false,
+    }
+}
+
+/// `sandbox-exec` prefix for a Git read, with `git` already as its program.
+/// `None` where a read-only sandbox cannot be applied — non-macOS, or an outer
+/// sandbox (kloop's own shell, an executor) that seatbelt cannot nest inside
+/// (plan 283). The hardening in [`crate::git::read_command`] still applies.
+#[cfg(target_os = "macos")]
+pub(crate) fn read_only_git_prefix() -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
+    static APPLICABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let applicable = *APPLICABLE.get_or_init(|| {
+        if std::env::var_os("KLOOP_SANDBOX").is_some_and(|value| value == "seatbelt") {
+            return false;
+        }
+        // Probing is the only truthful test: a sandbox we cannot see still
+        // refuses a second `sandbox_apply`.
+        std::process::Command::new(SEATBELT_EXE)
+            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    });
+    applicable
+        .then(|| seatbelt_command(&read_only_policy(), None, std::ffi::OsStr::new("git"), &[]))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn read_only_git_prefix() -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
+    None
 }
 
 /// Whether a test that runs the real `sandbox-exec` should skip itself: it is
@@ -1088,7 +1225,7 @@ mod tests {
             network: false,
             writable: vec![PathBuf::from("/work")],
         });
-        let (_, params) = seatbelt_profile(&policy);
+        let (profile, params) = seatbelt_profile(&policy);
         let index = policy
             .writable_roots
             .iter()
@@ -1100,12 +1237,26 @@ mod tests {
             .filter(|(key, _)| key.starts_with(&prefix))
             .map(|(_, path)| path)
             .collect();
-        for inner in [".git/hooks", ".git/config", ".kloop"] {
+        for inner in [
+            ".git/hooks",
+            ".git/config",
+            ".git/commondir",
+            ".git/config.worktree",
+            ".kloop",
+        ] {
             assert!(
                 protected.contains(&&workspace.join(inner)),
                 "{inner}: {protected:?}"
             );
         }
+        let outer_rule = profile
+            .lines()
+            .find(|line| line.contains(&format!("(subpath (param \"WRITABLE_ROOT_{index}\"))")))
+            .expect("the granted root's write rule");
+        assert!(
+            outer_rule.contains(r"^/work/repo/\.git/modules"),
+            "the inner root's git patterns must apply through the outer root: {outer_rule}"
+        );
         let renames: Vec<&PathBuf> = params
             .iter()
             .filter(|(key, _)| key.starts_with("DENIED_RENAME_"))
@@ -1267,13 +1418,11 @@ mod tests {
             false,
         );
         let (profile, params) = seatbelt_profile(&policy);
-        let expected_dynamic = "; kloop dynamic policy: full-disk read minus credentials, allow-listed writes\n\
-             (allow file-read*)\n\
-             (allow file-write*\n\
-             (require-all (subpath (param \"WRITABLE_ROOT_0\")) \
-             (require-not (literal (param \"WRITABLE_ROOT_0_RO_0\"))) \
-             (require-not (subpath (param \"WRITABLE_ROOT_0_RO_0\"))) )\n\
-             )";
+        let expected_dynamic = r##"; kloop dynamic policy: full-disk read minus credentials, allow-listed writes
+(allow file-read*)
+(allow file-write*
+(require-all (subpath (param "WRITABLE_ROOT_0")) (require-not (literal (param "WRITABLE_ROOT_0_RO_0"))) (require-not (subpath (param "WRITABLE_ROOT_0_RO_0"))) (require-not (regex #"^/work/proj/\.git/modules/(.*/)?(config|config\.worktree|commondir)$")) (require-not (regex #"^/work/proj/\.git/modules/(.*/)?hooks(/.*)?$")) (require-not (regex #"^/work/proj/\.git/modules$")) (require-not (regex #"^/work/proj/\.git/modules/.*/modules$")) (require-not (regex #"^/work/proj/\.git/modules/[^/]+$")) (require-not (regex #"^/work/proj/\.git/modules/.*/modules/[^/]+$")) (require-not (regex #"^/work/proj/\.git/worktrees/[^/]+/(commondir|gitdir|config\.worktree)$")) (require-not (regex #"^/work/proj/\.git/worktrees$")) (require-not (regex #"^/work/proj/\.git/worktrees/[^/]+$")) )
+)"##;
         // Network denied, so the loopback section is the tail — its own text is
         // locked by `network_denied_still_allows_loopback_but_nothing_off_machine`.
         assert_eq!(
@@ -1358,6 +1507,72 @@ mod tests {
         assert!(profile.contains("(deny file-write-unlink (literal (param \"DENIED_RENAME_0\"))"));
     }
 
+    /// linked worktree 与 `--separate-git-dir` 的 `.git` 是写着 `gitdir: …` 的
+    /// 文件：整条保护会挡住 `git commit`，但原地改写内容就能换掉 gitdir（plan 289）。
+    #[test]
+    fn a_dot_git_file_is_protected_in_place_but_a_directory_is_not_protected_whole() {
+        let root = std::env::temp_dir().join(crate::resource_id::fresh("plan289-git-").unwrap());
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let as_directory = protected_subpaths(&root);
+        assert!(as_directory.contains(&root.join(".git/config")));
+        assert!(
+            !as_directory.contains(&root.join(".git")),
+            "{as_directory:?}"
+        );
+
+        std::fs::remove_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        let as_file = protected_subpaths(&root);
+        assert!(
+            as_file.contains(&root.join(".git")),
+            "the pointer file itself: {as_file:?}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// 模块与 worktree 的指针按路径形状匹配；根路径里的正则元字符必须转义，
+    /// 否则一个名字里带 `.` 的工作区会把匹配范围放大。
+    #[test]
+    fn git_pointer_patterns_escape_the_root_spelling() {
+        let patterns = protected_git_patterns(Path::new("/work/a.b (c)"));
+        assert!(
+            patterns
+                .iter()
+                .all(|pattern| pattern.starts_with(r"^/work/a\.b \(c\)/\.git/")),
+            "{patterns:?}"
+        );
+        assert!(
+            patterns
+                .iter()
+                .any(|pattern| pattern.ends_with("(.*/)?(config|config\\.worktree|commondir)$")),
+            "{patterns:?}"
+        );
+        assert!(
+            patterns
+                .iter()
+                .any(|pattern| pattern.ends_with("hooks(/.*)?$"))
+        );
+        // SBPL 不接受分组上的 `*`，嵌套深度用 `.*` 表达。
+        assert!(
+            !patterns.iter().any(|pattern| pattern.contains(")*")),
+            "{patterns:?}"
+        );
+    }
+
+    /// 引用的是 kloop 自己的只读 git：整份 profile 里不能出现一条空过滤器
+    /// （无参数的 `(allow file-write*)` 会放行所有写入）。
+    #[test]
+    fn a_read_only_policy_allows_no_writes() {
+        let (profile, params) = seatbelt_profile(&read_only_policy());
+        assert!(params.is_empty());
+        assert!(
+            !profile.contains("(allow file-write*\n"),
+            "unrestricted write allow in:\n{profile}"
+        );
+        assert!(profile.contains("(deny default)"));
+        assert!(profile.contains("(allow file-read*)"));
+    }
+
     #[test]
     fn network_denied_still_allows_loopback_but_nothing_off_machine() {
         let root = || {
@@ -1391,6 +1606,116 @@ mod tests {
         // The base policy still opens with deny default either way.
         assert!(on.contains("(deny default)"));
         assert!(off.contains("(deny default)"));
+    }
+
+    /// profile 本身先要能被 `sandbox-exec` 解析：regex 写法出错时每个沙箱命令都会失败。
+    /// 外层已有沙箱时应用会失败，但解析发生在 `sandbox_apply` 之前。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_generated_profile_is_accepted_by_sandbox_exec() {
+        let root = std::env::temp_dir();
+        let policy = SandboxPolicy::workspace(&root, &[], false);
+        let (program, args) =
+            seatbelt_command(&policy, None, std::ffi::OsStr::new("/usr/bin/true"), &[]);
+        let output = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .expect("run sandbox-exec");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("sandbox_apply: Operation not permitted") {
+            return;
+        }
+        assert!(output.status.success(), "profile rejected: {stderr}");
+    }
+
+    /// plan 289：沙箱里写不动 git 的指针与子模块配置，普通 git 写入（commit、
+    /// branch）照常。真实 seatbelt 用例，嵌套沙箱里跳过。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sandbox_blocks_git_pointer_writes_but_keeps_ordinary_git_writes() {
+        if skip_nested_seatbelt_test() {
+            return;
+        }
+        let run = |policy: &SandboxPolicy, dir: &Path, script: &str| {
+            let args = [std::ffi::OsString::from("-c"), script.into()];
+            let (program, args) =
+                seatbelt_command(policy, None, std::ffi::OsStr::new("/bin/sh"), &args);
+            std::process::Command::new(program)
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("run sandboxed shell")
+        };
+        let root = std::env::temp_dir().join(crate::resource_id::fresh("plan289-sbx-").unwrap());
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let status = crate::git::hermetic_command(&root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "base",
+        ]);
+        let policy = SandboxPolicy::workspace(&root, &[], false);
+        let ordinary = run(
+            &policy,
+            &root,
+            "git -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m inside && git branch inside-branch",
+        );
+        assert!(ordinary.status.success(), "{ordinary:?}");
+
+        // 指针文件都存在（不是靠目录项守卫拦住的），逐个尝试原地改写。
+        for (target, original) in [
+            (".git/commondir", "../..\n"),
+            (".git/config.worktree", "[core]\n"),
+            (".git/modules/sub/config", "[core]\n"),
+            (".git/worktrees/wt/commondir", "../..\n"),
+        ] {
+            let path = root.join(target);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, original).unwrap();
+            let out = run(&policy, &root, &format!("printf changed > {target}"));
+            assert!(!out.status.success(), "{target} was writable: {out:?}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                original,
+                "{target} changed"
+            );
+        }
+        // 新建模块目录也走不通，否则可以先换成符号链接再让文件名匹配落到别处。
+        let out = run(&policy, &root, "mkdir .git/modules/new");
+        assert!(!out.status.success(), "{out:?}");
+        assert!(!root.join(".git/modules/new").exists());
+
+        // linked worktree：`.git` 是文件，原地改写内容就等于换掉 gitdir。
+        let worktree = std::env::temp_dir().join(crate::resource_id::fresh("plan289-wt-").unwrap());
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        let worktree_policy = SandboxPolicy::workspace(&worktree, &[], false);
+        let out = run(
+            &worktree_policy,
+            &worktree,
+            "printf 'gitdir: /tmp/evil\\n' > .git",
+        );
+        assert!(!out.status.success(), "the .git file was writable: {out:?}");
+        assert_eq!(
+            std::fs::read_to_string(worktree.join(".git")).unwrap(),
+            "gitdir: /elsewhere\n"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&worktree).unwrap();
     }
 
     #[test]
@@ -1445,6 +1770,8 @@ mod tests {
                 vec![
                     wr.root.join(".git/hooks"),
                     wr.root.join(".git/config"),
+                    wr.root.join(".git/commondir"),
+                    wr.root.join(".git/config.worktree"),
                     wr.root.join(".kloop"),
                 ]
             );
@@ -1578,6 +1905,8 @@ mod tests {
             vec![
                 cache.join(".git/hooks"),
                 cache.join(".git/config"),
+                cache.join(".git/commondir"),
+                cache.join(".git/config.worktree"),
                 cache.join(".kloop"),
             ],
             "the cache root protects the same escalation surfaces as any other"

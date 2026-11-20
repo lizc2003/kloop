@@ -1,8 +1,8 @@
-# Plan 289 — 沙箱里改得动的 git 指针，会让沙箱外的 git 执行代码
+# Plan 289 — 沙箱里改得动的 git 指针，会让沙箱外的 git 执行代码 ✅
 
 > 2026-11-20 立。来源：参考库近期提交复查（HANDOFF「〇⁶」节；grok-build 2026-09 的按命令沙箱、
 > codex a92ccbde53）。
-> 状态：待实现。行号是 2026-11-20 的读数，开工按函数定位。
+> 状态：已实现（2026-11-20）。行号是 2026-11-20 的读数，开工按函数定位。
 
 ## 问题
 
@@ -73,3 +73,36 @@ codex a92ccbde53 把经 `.git` 指针解析出的 git 目录加入只读排除�
 - B 的回归：在子模块 config 里埋 fsmonitor 后调用 `git_info`，标记文件不出现。
 - 真实 seatbelt 用例要在外部执行器沙箱之外跑（AGENTS.md「测试运行环境」）；其余用 kloop-core 的
   sandbox、worktree 局部测试。
+
+## 实现（2026-11-20）
+
+开工问题按「尽量不打扰用户」定：A+B 都做（A 是根因，用户终端里的 git 也受保护；B 不新增询问），
+`core.hooksPath` 指向工作区里被跟踪的目录**不**保护（保护会让每次 `npx husky` 走升级，且那些文件
+在 diff 里看得见）。
+
+- **复现**：四个向量都用一次性仓库实测过（本机 git 2.50.1）：`.git/commondir`、子模块
+  `.git/modules/<sub>/config`、linked worktree 的 `.git` 文件原地改写、主仓库
+  `.git/worktrees/<name>/commondir`；沙箱外 `git status` 都执行了 fsmonitor 的 `touch`。第 3、4 条
+  成立，未划掉。
+- **A**：`protected_subpaths` 增加 `.git/commondir`、`.git/config.worktree`；`.git` 是文件时把文件
+  本身加入（literal + subpath 都会拦住内容改写）。子模块与 worktree 的动态位置按 SBPL regex 匹配
+  （`protected_git_patterns`）：`config`/`config.worktree`/`commondir`/`hooks` 子树，worktree 的
+  `commondir`/`gitdir`/`config.worktree`；modules 目录本身及它们的直接子项另有一条 create/unlink
+  守卫，防止把模块目录换成符号链接后匹配落到别处（seatbelt 按物理落点匹配）。已有模块目录内的
+  index/objects 仍可写，所以子模块里 `git add`/`git commit` 照常；`git submodule add/init`、
+  `git worktree add/remove` 在沙箱里走升级。SBPL 不支持给分组加 `*`（`unsupported syntax: kleene
+  star`），嵌套深度用 `(.*/)?`。
+- **B**：`git::read_command` 固定 `--no-optional-locks`、`-c core.fsmonitor=false`、
+  `-c log.showSignature=false`，能用 seatbelt 时整条放进只读 profile（无可写根）；外层已有沙箱时
+  探测会失败，退回硬化参数。`git_info`、`inspect_changes`（status/rev-list/check-ignore）与
+  `branch` 改用它。可写根为空时 profile 不再生成 `(allow file-write*)`——空过滤器会放行一切。
+- 未做：`.git` 是符号链接、或 `--separate-git-dir` 指到工作区另一个目录时，目标目录不按 git 目录
+  识别（用户自己的布局；指针文件本身已受保护）。
+
+验证：`sandbox_blocks_git_pointer_writes_but_keeps_ordinary_git_writes` 在沙箱外通过（沙箱内写四个
+指针位置被拒、worktree `.git` 文件内容不变，`git commit`/`git branch` 照常）；
+`read_command_does_not_run_a_submodule_fsmonitor` 在沙箱外通过（真实只读 profile 下），
+`git_info_does_not_run_the_repository_fsmonitor`（CLI）通过；profile 语法由
+`the_generated_profile_is_accepted_by_sandbox_exec` 钉住；kloop-core 的 sandbox 27 项、git 5 项、
+worktree 23 项、tools::bash 85 项、permissions 233 项通过，fmt、clippy（core all-targets）、
+`cargo check --workspace --all-targets` 干净。未跑全量 `make check`、parity、真实 API。
