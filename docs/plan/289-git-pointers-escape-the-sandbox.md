@@ -203,3 +203,23 @@ admin 目录也不在 `<root>/.git/worktrees` 下。
 可写）；临时去掉修复时两者都失败（经 `.kloop/…` 的写入也被放行），恢复后 kloop-core `sandbox::`、`git::tests`
 38 项在沙箱外（`KLOOP_REQUIRE_SEATBELT_TESTS=1`）通过；fmt、`cargo clippy -p kloop-core --all-targets -D warnings`
 干净。未跑全量 `make check`、parity、真实 API。
+
+## 第五次复审修正（2026-11-23）
+
+复审指出（P3）：第四次修正只把 `.kloop` 解析后的**最终落点**列为只读，解析链上可改道的分量没管——`.kloop -> state/wt`
+而 `state` 缺失时，沙箱里 `ln -s evil state` 是一次创建，`rename_guards` 只挡祖先的 rename/unlink，挡不住，之后
+`.kloop/...` 解析到 `evil/wt/...`；`.kloop -> state-link -> state` 时，中间链接条目 `state-link` 不在清单里，
+`ln -sfn evil state-link` 直接改道。原测试只覆盖落点存在和只缺一层，都不经过可写的中间分量。
+
+修正：新增 `kloop_link_chain`，从规范化后的根开始逐分量解析 `.kloop`（自己展开每个链接，`..` 按物理父目录，
+最多 40 跳），记下一改就会改道的位置——每个符号链接条目、第一个缺失或打不开的分量（整棵保护）、最终落点——
+全部是物理路径；链上已存在的普通目录是它们的祖先，由 `rename_guards` 固定。和根相同或是根祖先的位置去掉，
+免得整个根变成只读。经过 `/tmp` 这类系统链接时那个条目也会被记下，但它只在字面写法上生效，seatbelt 从不按
+字面匹配，无副作用。
+
+验证：`a_symlinked_project_state_dir_is_protected_along_its_link_chain` 整对象断言四种布局（落点存在、悬空一层、
+悬空多级、中间链接）；真实 seatbelt 用例补两种复审场景（悬空多级时 `ln -s evil state`、`mkdir -p state/wt/skills`、
+经 `.kloop` 建 skills 被拒；中间链接时 `ln -sfn evil state-link` 被拒）。换回上一版实现时两者都失败（`ln -s evil
+state` 被放行），恢复后 kloop-core `sandbox::`、`git::tests` 38 项与 permissions 237 项在沙箱外
+（`KLOOP_REQUIRE_SEATBELT_TESTS=1`）通过；fmt、`cargo clippy -p kloop-core --all-targets -D warnings` 干净。未跑全量
+`make check`、parity、真实 API。

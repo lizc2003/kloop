@@ -548,17 +548,90 @@ fn protected_subpaths(root: &Path) -> Vec<PathBuf> {
         subpaths.push(dot_git);
     }
     // seatbelt 按物理落点匹配：`.kloop` 是符号链接时，只排除字面写法挡不住
-    // 经链接写进去的 skills/commands 与托管 worktree 的 `.git` 指针，落点也列为
-    // 只读（落在另一个可写根里时由 `protected_subpaths_by_root` 带过去）。悬空
-    // 链接同样算：沙箱里建出目标目录、写进内容，下次会话就会加载。
-    let state = root.join(".kloop");
-    if let Ok(link) = std::fs::read_link(&state) {
-        let target = resolve_nearest_existing(&root.join(link));
-        if let Some(target) = target.filter(|target| !subpaths.contains(target)) {
-            subpaths.push(target);
+    // 经链接写进去的 skills/commands 与托管 worktree 的 `.git` 指针，整条解析链
+    // 都要列为只读（落在另一个可写根里时由 `protected_subpaths_by_root` 带过去）。
+    if std::fs::symlink_metadata(root.join(".kloop")).is_ok_and(|metadata| metadata.is_symlink()) {
+        for entry in kloop_link_chain(root) {
+            if !subpaths.contains(&entry) {
+                subpaths.push(entry);
+            }
         }
     }
     subpaths
+}
+
+/// `<root>/.kloop` 的解析链上一改就会改道的位置，都是物理路径：每个符号链接
+/// 条目（换个目标就指到别处）、第一个缺失或打不开的分量（悬空链接：沙箱里把它
+/// 建成目录写进内容，下次会话就会加载；建成链接则改道），以及最终落点。链上已
+/// 存在的普通目录是这些位置的祖先，由 `rename_guards` 固定。和根相同或是根祖先
+/// 的位置不算——那会把整个根变成只读，只可能来自本就不成立的布局。
+fn kloop_link_chain(root: &Path) -> Vec<PathBuf> {
+    const MAX_HOPS: usize = 40;
+    enum Step {
+        Root,
+        Parent,
+        Name(std::ffi::OsString),
+    }
+    let Ok(base) = std::fs::canonicalize(root) else {
+        return Vec::new();
+    };
+    let mut chain = Vec::new();
+    let mut resolved = base.clone();
+    let mut pending = std::collections::VecDeque::from([Step::Name(".kloop".into())]);
+    let mut hops = 0;
+    let complete = loop {
+        let Some(step) = pending.pop_front() else {
+            break true;
+        };
+        let name = match step {
+            Step::Root => {
+                resolved = PathBuf::from("/");
+                continue;
+            }
+            Step::Parent => {
+                resolved.pop();
+                continue;
+            }
+            Step::Name(name) => name,
+        };
+        let candidate = resolved.join(name);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(metadata) if metadata.is_symlink() => {
+                chain.push(candidate.clone());
+                hops += 1;
+                let Some(target) = std::fs::read_link(&candidate)
+                    .ok()
+                    .filter(|_| hops <= MAX_HOPS)
+                else {
+                    break false;
+                };
+                let steps: Vec<Step> = target
+                    .components()
+                    .filter_map(|component| match component {
+                        std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                            Some(Step::Root)
+                        }
+                        std::path::Component::CurDir => None,
+                        std::path::Component::ParentDir => Some(Step::Parent),
+                        std::path::Component::Normal(name) => Some(Step::Name(name.into())),
+                    })
+                    .collect();
+                for step in steps.into_iter().rev() {
+                    pending.push_front(step);
+                }
+            }
+            Ok(_) => resolved = candidate,
+            Err(_) => {
+                chain.push(candidate);
+                break false;
+            }
+        }
+    };
+    if complete {
+        chain.push(resolved);
+    }
+    chain.retain(|entry| !base.starts_with(entry));
+    chain
 }
 
 /// Git 的配置/指针来源里名字不固定的位置（plan 289）。子模块与 linked worktree
@@ -1605,65 +1678,88 @@ mod tests {
     }
 
     /// `.kloop` 是符号链接时 seatbelt 按落点匹配，只排除字面写法挡不住经链接的
-    /// 写入：落点也列为只读，悬空链接按将来的落点算（plan 289 第四次复审）。
+    /// 写入：解析链上一改就会改道的位置都列为只读——链接条目、第一个缺失分量、
+    /// 最终落点（plan 289 第四、五次复审）。
     #[cfg(unix)]
     #[test]
-    fn a_symlinked_project_state_dir_is_protected_at_its_target() {
+    fn a_symlinked_project_state_dir_is_protected_along_its_link_chain() {
         let base = std::env::temp_dir().join(crate::resource_id::fresh("plan289-state-").unwrap());
         let root = base.join("repo");
         std::fs::create_dir_all(root.join("state")).unwrap();
         let canonical = std::fs::canonicalize(&root).unwrap();
-        let expected = |target: &str| {
-            vec![
+        let expected = |chain: &[&str]| {
+            let mut subpaths = vec![
                 root.join(".git/hooks"),
                 root.join(".git/config"),
                 root.join(".git/commondir"),
                 root.join(".git/config.worktree"),
                 root.join(".kloop"),
-                canonical.join(target),
-            ]
+            ];
+            subpaths.extend(chain.iter().map(|entry| canonical.join(entry)));
+            subpaths
         };
-        std::os::unix::fs::symlink("state", root.join(".kloop")).unwrap();
-        assert_eq!(protected_subpaths(&root), expected("state"));
-
-        std::fs::remove_file(root.join(".kloop")).unwrap();
-        std::os::unix::fs::symlink("not-yet", root.join(".kloop")).unwrap();
-        assert_eq!(protected_subpaths(&root), expected("not-yet"));
+        let relink = |target: &str| {
+            let _ = std::fs::remove_file(root.join(".kloop"));
+            std::os::unix::fs::symlink(target, root.join(".kloop")).unwrap();
+        };
+        // 落点存在。
+        relink("state");
+        assert_eq!(protected_subpaths(&root), expected(&[".kloop", "state"]));
+        // 悬空，只缺一层。
+        relink("not-yet");
+        assert_eq!(protected_subpaths(&root), expected(&[".kloop", "not-yet"]));
+        // 悬空多级：缺失的是父目录，保护它（建成链接就改道），不是只保护最终落点。
+        relink("missing/wt");
+        assert_eq!(protected_subpaths(&root), expected(&[".kloop", "missing"]));
+        // 中间链接条目：换个目标就改道，它本身也要只读。
+        std::os::unix::fs::symlink("state", root.join("state-link")).unwrap();
+        relink("state-link");
+        assert_eq!(
+            protected_subpaths(&root),
+            expected(&[".kloop", "state-link", "state"])
+        );
         std::fs::remove_dir_all(&base).unwrap();
     }
 
-    /// 同上，真实 seatbelt：经链接和经落点都写不进托管 worktree 的指针与
-    /// skills，工作区其余位置照常可写。
+    /// 同上，真实 seatbelt：经链接、经落点、或先把链上的中间分量换成链接，都写不进
+    /// 托管 worktree 的指针与 skills，工作区其余位置照常可写。
     #[cfg(target_os = "macos")]
     #[test]
     fn a_symlinked_project_state_dir_stays_read_only() {
         if skip_nested_seatbelt_test() {
             return;
         }
-        let root =
-            std::env::temp_dir().join(crate::resource_id::fresh("plan289-statesbx-").unwrap());
+        let run = |policy: &SandboxPolicy, root: &Path, script: &str| {
+            let args = [std::ffi::OsString::from("-c"), script.into()];
+            let (program, args) =
+                seatbelt_command(policy, None, std::ffi::OsStr::new("/bin/sh"), &args);
+            std::process::Command::new(program)
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("run sandboxed shell")
+        };
+        let fresh_root = || {
+            let root =
+                std::env::temp_dir().join(crate::resource_id::fresh("plan289-statesbx-").unwrap());
+            std::fs::create_dir_all(root.join("evil")).unwrap();
+            root
+        };
+
+        // 落点存在：经链接、经落点都写不进。
+        let root = fresh_root();
         let pointer = root.join("state/worktrees/wt/.git");
         std::fs::create_dir_all(pointer.parent().unwrap()).unwrap();
         std::fs::write(&pointer, "gitdir: /elsewhere\n").unwrap();
         std::os::unix::fs::symlink("state", root.join(".kloop")).unwrap();
         let policy = SandboxPolicy::workspace(&root, &[], false);
-        let run = |script: &str| {
-            let args = [std::ffi::OsString::from("-c"), script.into()];
-            let (program, args) =
-                seatbelt_command(&policy, None, std::ffi::OsStr::new("/bin/sh"), &args);
-            std::process::Command::new(program)
-                .args(args)
-                .current_dir(&root)
-                .output()
-                .expect("run sandboxed shell")
-        };
         for script in [
             "printf 'gitdir: /tmp/evil\\n' > .kloop/worktrees/wt/.git",
             "printf 'gitdir: /tmp/evil\\n' > state/worktrees/wt/.git",
             "mkdir -p .kloop/skills/evil",
             "mkdir -p state/skills/evil",
         ] {
-            let out = run(script);
+            let out = run(&policy, &root, script);
             assert!(!out.status.success(), "{script} was allowed: {out:?}");
         }
         assert_eq!(
@@ -1671,9 +1767,40 @@ mod tests {
             "gitdir: /elsewhere\n"
         );
         assert!(!root.join("state/skills").exists());
-        let out = run("printf x > ordinary");
+        let out = run(&policy, &root, "printf x > ordinary");
         assert!(out.status.success(), "{out:?}");
+        std::fs::remove_dir_all(&root).unwrap();
 
+        // 悬空多级：缺失的父目录不能被建成链接，也不能建成目录。
+        let root = fresh_root();
+        std::os::unix::fs::symlink("state/wt", root.join(".kloop")).unwrap();
+        let policy = SandboxPolicy::workspace(&root, &[], false);
+        for script in [
+            "ln -s evil state",
+            "mkdir -p state/wt/skills",
+            "mkdir -p .kloop/skills",
+        ] {
+            let out = run(&policy, &root, script);
+            assert!(!out.status.success(), "{script} was allowed: {out:?}");
+        }
+        assert!(std::fs::symlink_metadata(root.join("state")).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // 中间链接条目：不能改道到别处。
+        let root = fresh_root();
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        std::os::unix::fs::symlink("state", root.join("state-link")).unwrap();
+        std::os::unix::fs::symlink("state-link", root.join(".kloop")).unwrap();
+        let policy = SandboxPolicy::workspace(&root, &[], false);
+        for script in ["ln -sfn evil state-link", "mkdir -p .kloop/skills"] {
+            let out = run(&policy, &root, script);
+            assert!(!out.status.success(), "{script} was allowed: {out:?}");
+        }
+        assert_eq!(
+            std::fs::read_link(root.join("state-link")).unwrap(),
+            Path::new("state")
+        );
+        assert!(!root.join("evil/skills").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

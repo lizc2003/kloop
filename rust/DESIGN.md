@@ -4051,10 +4051,13 @@ deny-by-default SBPL profile — the shape cc and codex converged on):
   privilege-escalation surfaces — hooks and git config run code, `commondir`
   swaps the whole config directory, and project `.kloop` contains agent
   instructions/state; the rest of `.git` stays writable so `git commit` works
-  sandboxed). `.kloop` 是符号链接时还要加上它的落点（悬空链接按将来的落点算）：
-  seatbelt 按物理落点匹配，只排除字面写法时，经链接就能写进 skills/commands 与
-  托管 worktree 的 `.git` 指针；落点在另一个可写根里时，由“外层根带上内层根的
-  只读子路径”那一步带过去。这些只读子路径在可写根内的祖先（关键是
+  sandboxed). `.kloop` 是符号链接时，它的整条解析链也只读：每个符号链接条目（换个
+  目标就改道）、第一个缺失分量（悬空链接——建成链接改道，建成目录写进内容下次会话
+  就会加载）和最终落点，都按物理路径列入；链上已存在的普通目录作为它们的祖先，由
+  下面的 rename/unlink 固定挡住替换。seatbelt 按物理落点匹配，只排除字面写法时，
+  经链接就能写进 skills/commands 与托管 worktree 的 `.git` 指针；落点在另一个可写根
+  里时，由“外层根带上内层根的只读子路径”那一步带过去。
+  这些只读子路径在可写根内的祖先（关键是
   `<root>/.git`）同时被固定为不可 rename/unlink：否则先把 `.git` 改名，再往
   新名字下写 hooks，`require-not subpath .git/hooks` 就不再生效。权限门和沙箱
   共用同一个“最近存在的祖先 + 缺失后缀”解析函数：`..` 先经过符号链接再回退，
