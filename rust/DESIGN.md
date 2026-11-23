@@ -4062,16 +4062,19 @@ deny-by-default SBPL profile — the shape cc and codex converged on):
   用 `.*` 表示）：子模块的 `config`、`config.worktree`、`commondir` 与 `hooks`
   子树，linked worktree 的 `commondir`、`gitdir`、`config.worktree` 都只读。
   这些是 **profile 级 deny**，不受“另一个可写根盖住这里”的影响（一个显式可写根
-  落在 `.git/modules` 里也一样）；目录项另外两条规则挡住目录替换，否则
-  seatbelt 按物理落点匹配、改名目录又不检查后代，文件名的保护会落到别处：
-  modules 下任何深度的目录都不能 rename/unlink（多级子模块名 `vendor/lib` 的实际
-  模块目录在其中），符号链接也不能新建。Git 自己建了又删的状态目录（`objects`、
-  `refs`、`logs`、`lfs`、`rr-cache`、`rebase-merge`、`rebase-apply`、`sequencer`、
-  `NOTES_MERGE_WORKTREE`）除外——否则子模块里 rebase/cherry-pick 收尾删不掉状态
-  目录，命令失败并留下“进行中”状态，批准脱沙箱重跑也救不回来；代价是模块名里
-  恰好有一段叫这些名字（`vendor/refs/lib`）时，那个模块目录能被挪走。已有模块
-  目录内的 index/objects 仍可写，所以在子模块里 `git add`、`git commit`、rebase
-  照常；`git submodule add/init`、`git worktree add/remove` 在沙箱里会走升级。
+  落在 `.git/modules` 里也一样）。两组的分量不同。**linked worktree 的 admin
+  目录是边界**：`.git/worktrees` 及其直接子项也不能新建、改名或删除——seatbelt
+  按物理落点匹配、改名目录又不检查后代，否则把 admin 目录挪出去改完再挪回来，
+  文件名的保护就落空；kloop 托管的 worktree 指针在只读的 `.kloop` 里换不掉，而
+  kloop 清理它时那次不带 `--force` 的 `git worktree remove` 会在 worktree 里跑
+  `status`、读这里的 `commondir` 与 `config.worktree`（后者 `verify_provenance`
+  发现不了）。**子模块的 gitdir 不是边界**：子模块工作目录的 `.git` 指针可写（见
+  下），一个命令能把整个 gitdir 换成自带 config 的目录；modules 下的规则只让
+  “原地改 config/hooks”这种直白写法失败，所以不固定 modules 的目录项——固定了
+  也只多出副作用（子模块里 rebase 收尾删不掉 `rebase-merge`），挡不住换条路。
+  已有模块目录内的 index/objects 仍可写，所以在子模块里 `git add`、`git commit`、
+  rebase 照常；`git submodule add/init`（写 `.git/config`）、`git worktree
+  add/remove` 在沙箱里会走升级。
   `<root>/.git` 是文件时（linked worktree、`--separate-git-dir`）连文件本身也只读：
   它的 `gitdir:` 行一改，整份 git 目录就换了。
   保护**只认每个可写根自己的 `<root>/.git`**。`.git` 是符号链接、

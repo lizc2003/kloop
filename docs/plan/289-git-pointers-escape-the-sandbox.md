@@ -158,3 +158,22 @@ fmt、clippy（core all-targets）、`cargo check --workspace --all-targets` 干
 `KLOOP_REQUIRE_SEATBELT_TESTS=1`）通过，真实 seatbelt 用例新增断言：子模块 `rebase-merge` 可删、带子模块的
 嵌套检出可 `rm -rf`、只读 profile 能写 `$TMPDIR`；fmt、`cargo clippy -p kloop-core --all-targets -D warnings`
 干净。未跑全量 `make check`、parity、真实 API。
+
+## 第三次复审修正（2026-11-23）
+
+复审指出（P3）：第二次修正给 modules 目录守卫加的状态目录豁免按“任意深度出现该名字”匹配，模块目录自身
+（子模块 `vendor/objects` 的 `.git/modules/vendor/objects`）也被放行——挪走后换成自带 config 的目录，config 随
+目录搬入，`modules/**/config` 的 deny 看不到，与注释“挡住挪出去改完再挪回来”矛盾；复审方用真实 `sandbox-exec`
+复现了替换。更短的路其实已经存在：第二次修正撤掉了子模块工作目录 `.git` 指针的保护，沙箱里直接把 `sub/.git`
+改成 `gitdir: ../crafted` 即可，不需要特定模块名。所以 modules 下的目录守卫已挡不住任何换条路能做到的事。
+
+用户同意：撤掉 `.git/modules` 下全部目录守卫（`modules` 本身、直接子项、嵌套 `modules` 及其直接子项、任意深度
+目录 unlink、符号链接 create）连同 `GIT_STATE_DIRS` 豁免，只留文件名规则（`config`/`config.worktree`/
+`commondir`/`hooks`），DESIGN 定位为“挡直白的原地改写，不是边界”。`.git/worktrees` 的目录项固定保留：kloop 托管
+worktree 的指针在只读 `.kloop` 里没有捷径，kloop 清理时不带 `--force` 的 `git worktree remove` 会跑 `status`、读
+admin 目录里的 `commondir`/`config.worktree`（实测改向后会执行；`config.worktree` 改动 `verify_provenance` 发现不了）。
+
+验证：`git_pointer_denies_escape_the_root_spelling` 改为整份规则断言；真实 seatbelt 用例去掉模块目录被固定的断言，
+新增 `.git/worktrees/wt` 改名被拒，子模块 `rebase-merge` 可删、嵌套检出可 `rm -rf` 仍过；kloop-core `sandbox::`、
+`git::tests` 36 项在沙箱外（`KLOOP_REQUIRE_SEATBELT_TESTS=1`）通过，fmt、`cargo clippy -p kloop-core --all-targets
+-D warnings` 干净。未跑全量 `make check`、parity、真实 API。

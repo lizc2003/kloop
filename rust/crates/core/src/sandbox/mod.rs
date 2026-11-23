@@ -550,12 +550,6 @@ fn protected_subpaths(root: &Path) -> Vec<PathBuf> {
     subpaths
 }
 
-/// Git 自己会建了又删的状态目录。modules 下的目录守卫放过它们，否则子模块里
-/// rebase/cherry-pick/am 收尾删不掉状态目录，命令失败并留下“进行中”状态，
-/// 批准脱沙箱重跑也救不回来（plan 289 第二次复审）。
-const GIT_STATE_DIRS: &str =
-    "objects|refs|logs|lfs|rr-cache|rebase-merge|rebase-apply|sequencer|NOTES_MERGE_WORKTREE";
-
 /// Git 的配置/指针来源里名字不固定的位置（plan 289）。子模块与 linked worktree
 /// 的个数不固定，也可能在本次会话里新建，所以按路径形状匹配，而不是建策略时
 /// 枚举。这些是 profile 级的 deny：写允许是并集，只有 deny 不受“另一个可写根
@@ -565,6 +559,13 @@ const GIT_STATE_DIRS: &str =
 /// 目录、经 index 里一条 gitlink 被父仓库 `status` 进入的）不保护：工作区里
 /// 能 `git init`，它们的 `.git/config` 就可写，挡住指针文件或 modules 换不来
 /// 安全，只会让递归 clone、清理检出走升级（plan 289 第二次复审）。
+///
+/// 两组规则分量不同。worktree 的 admin 目录连目录项一起固定：kloop 托管的
+/// worktree 指针在只读的 `.kloop` 里，换不掉，kloop 清理时那次 `git worktree
+/// remove` 读的就是这里。子模块只挡文件名：子模块工作目录的 `.git` 指针可写，
+/// 一个命令能把整个 gitdir 换掉，modules 下的规则只让“原地改 config/hooks”
+/// 这种直白写法失败，不是边界，所以不再固定 modules 的目录项（plan 289 第三次
+/// 复审）。
 fn git_pointer_denies(policy: &SandboxPolicy) -> Vec<String> {
     let mut denies = Vec::new();
     for root in &policy.writable_roots {
@@ -577,27 +578,12 @@ fn git_pointer_denies(policy: &SandboxPolicy) -> Vec<String> {
         for pattern in [
             format!(r"^{modules}/(.*/)?(config|config\.worktree|commondir)$"),
             format!(r"^{modules}/(.*/)?hooks(/.*)?$"),
-            format!(r"^{modules}$"),
-            format!(r"^{modules}/.*/modules$"),
-            format!(r"^{modules}/[^/]+$"),
-            format!(r"^{modules}/.*/modules/[^/]+$"),
             format!(r"^{worktrees}/[^/]+/(commondir|gitdir|config\.worktree)$"),
             format!(r"^{worktrees}$"),
             format!(r"^{worktrees}/[^/]+$"),
         ] {
             denies.push(format!(r#"(deny file-write* (regex #"{pattern}"))"#));
         }
-        // 多级子模块名（`vendor/lib`）的模块目录不在“直接子项”范围内：任何
-        // 深度下的目录都不能改名/删除，符号链接也不能新建，否则把模块目录挪出去
-        // 改完 config 再挪回来、或换成链接，上面的文件名匹配就落到别处（seatbelt
-        // 按物理落点匹配，改名目录不检查后代）。只挡 unlink 与 symlink 的 create，
-        // 新建普通目录（新模块、objects）不受影响；Git 的状态目录放过（复审项 3）。
-        denies.push(format!(
-            r#"(deny file-write-unlink (require-all (vnode-type DIRECTORY) (regex #"^{modules}(/.*)?$") (require-not (regex #"^{modules}/(.*/)?({GIT_STATE_DIRS})(/.*)?$"))))"#
-        ));
-        denies.push(format!(
-            r#"(deny file-write-create (require-all (vnode-type SYMLINK) (regex #"^{modules}(/.*)?$")))"#
-        ));
     }
     denies.sort();
     denies.dedup();
@@ -1606,7 +1592,10 @@ mod tests {
     }
 
     /// 模块与 worktree 的指针按路径形状匹配；根路径里的正则元字符必须转义，
-    /// 否则一个名字里带 `.` 的工作区会把匹配范围放大。
+    /// 否则一个名字里带 `.` 的工作区会把匹配范围放大。整份规则只锚在这个根
+    /// 自己的 `.git` 下（更深的仓库不按 git 目录识别），子模块只挡文件名、不固定
+    /// 目录项，worktree 的 admin 目录连目录项一起固定（plan 289 第三次复审）。
+    /// SBPL 不接受分组上的 `*`，嵌套深度用 `.*` 表达。
     #[test]
     fn git_pointer_denies_escape_the_root_spelling() {
         let policy = policy_with(
@@ -1617,44 +1606,18 @@ mod tests {
             }],
             false,
         );
-        let denies = git_pointer_denies(&policy);
-        // 每条 regex 都锚在这个根自己的 `.git` 下：更深的仓库不按 git 目录识别
-        // （plan 289 第二次复审），根路径里的元字符也都转义了。
-        for deny in &denies {
-            let regexes: Vec<&str> = deny.split("#\"").skip(1).collect();
-            assert!(!regexes.is_empty(), "{deny}");
-            assert!(
-                regexes
-                    .iter()
-                    .all(|regex| regex.starts_with(r"^/work/a\.b \(c\)/\.git/")),
-                "{deny}"
-            );
-        }
-        assert!(
-            denies
-                .iter()
-                .any(|deny| deny.contains(r#"/modules/(.*/)?(config|config\.worktree|commondir)$"#)),
-            "{denies:?}"
-        );
-        assert!(denies.iter().any(|deny| deny.contains("hooks(/.*)?$")));
-        // 多级模块名：目录不能改名/删除（Git 的状态目录除外），符号链接不能新建。
-        let state_dirs = format!(
-            r#"(require-not (regex #"^/work/a\.b \(c\)/\.git/modules/(.*/)?({GIT_STATE_DIRS})(/.*)?$"))"#
-        );
-        assert!(
-            denies.iter().any(|deny| deny.contains("file-write-unlink")
-                && deny.contains("vnode-type DIRECTORY")
-                && deny.contains(&state_dirs)),
-            "{denies:?}"
-        );
-        assert!(
-            denies
-                .iter()
-                .any(|deny| deny.contains("file-write-create")
-                    && deny.contains("vnode-type SYMLINK"))
-        );
-        // SBPL 不接受分组上的 `*`，嵌套深度用 `.*` 表达。
-        assert!(!denies.iter().any(|deny| deny.contains(")*")), "{denies:?}");
+        let mut expected: Vec<String> = [
+            r"^/work/a\.b \(c\)/\.git/modules/(.*/)?(config|config\.worktree|commondir)$",
+            r"^/work/a\.b \(c\)/\.git/modules/(.*/)?hooks(/.*)?$",
+            r"^/work/a\.b \(c\)/\.git/worktrees/[^/]+/(commondir|gitdir|config\.worktree)$",
+            r"^/work/a\.b \(c\)/\.git/worktrees$",
+            r"^/work/a\.b \(c\)/\.git/worktrees/[^/]+$",
+        ]
+        .iter()
+        .map(|pattern| format!(r#"(deny file-write* (regex #"{pattern}"))"#))
+        .collect();
+        expected.sort();
+        assert_eq!(git_pointer_denies(&policy), expected);
     }
 
     /// 引用的是 kloop 自己的只读 git：没有空过滤器（无参数的
@@ -1857,19 +1820,13 @@ mod tests {
                 "{target} changed"
             );
         }
-        // 新建模块目录也走不通，否则可以先换成符号链接再让文件名匹配落到别处。
-        let out = run(&policy, &root, "mkdir .git/modules/new");
+        // worktree 的 admin 目录连目录项一起固定：挪出去改完再挪回来就绕过了
+        // 上面的文件名规则，而 kloop 清理托管 worktree 时读的就是这里。
+        let out = run(&policy, &root, "mv .git/worktrees/wt .git/worktrees/other");
         assert!(!out.status.success(), "{out:?}");
-        assert!(!root.join(".git/modules/new").exists());
-        // 多级模块目录也不能改名（换成符号链接同样发生在改名/删除之后）。
-        let out = run(
-            &policy,
-            &root,
-            "mv .git/modules/vendor/lib .git/modules/vendor/other",
-        );
-        assert!(!out.status.success(), "{out:?}");
-        assert!(root.join(".git/modules/vendor/lib").is_dir());
-        // 但 Git 自己的状态目录能删：子模块里 rebase 收尾要删 `rebase-merge`。
+        assert!(root.join(".git/worktrees/wt").is_dir());
+        // 子模块不固定目录项（指针可写，不是边界）：子模块里 rebase 收尾要删
+        // `rebase-merge`，不能被拦。
         std::fs::create_dir_all(root.join(".git/modules/vendor/lib/rebase-merge")).unwrap();
         std::fs::write(root.join(".git/modules/vendor/lib/rebase-merge/done"), "").unwrap();
         let out = run(&policy, &root, "rm -r .git/modules/vendor/lib/rebase-merge");
