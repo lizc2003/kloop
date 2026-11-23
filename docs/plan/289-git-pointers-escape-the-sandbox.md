@@ -106,3 +106,30 @@ codex a92ccbde53 把经 `.git` 指针解析出的 git 目录加入只读排除�
 `the_generated_profile_is_accepted_by_sandbox_exec` 钉住；kloop-core 的 sandbox 27 项、git 5 项、
 worktree 23 项、tools::bash 85 项、permissions 233 项通过，fmt、clippy（core all-targets）、
 `cargo check --workspace --all-targets` 干净。未跑全量 `make check`、parity、真实 API。
+
+## 复审修正（2026-11-20）
+
+1. **子模块工作目录的 `.git` 指针**（P1）：父仓库 `git status` 会进子模块、读它自己的工作目录
+   `.git` 文件；只保护 `<root>/.git` 漏了这里。工作区与显式 extra 根里**任意深度**的 `.git`
+   现在也拒绝写入，限定 `(vnode-type REGULAR-FILE SYMLINK)`：目录不挡，`git clone`/`git init`
+   照常；目录形态的 `.git`（clone 出来的仓库、旧式子模块）不按 git 目录识别，已写进 DESIGN。
+2. **只读 git 的凭据读取**（P1）：`read_only_policy` 沿用 Bash 沙箱对 `SECRET_DIRS` 与
+   `~/.kloop` 的读拒绝。`status` 会运行 `.gitattributes` 选中的 clean/process 过滤器，进程
+   现在读不到凭据。没有 Seatbelt 的平台仍会运行过滤器，但那里 Bash 本来就没有 OS 沙箱
+   （模型命令已有用户全部权限），不额外提权；DESIGN 写明。
+3. **多级子模块名与可写根合并**（P2）：`.git/modules/vendor/lib` 的模块目录不再漏配——
+   modules 下任何深度的目录不能 rename/unlink、符号链接不能新建；动态 Git 规则改成
+   **profile 级 deny**（排在所有写允许之后），显式可写根落在 `.git/modules` 里也盖不住。
+4. **Git LFS**（P2）：只读 profile 允许写 `$TMPDIR` 和仓库的 `lfs` 目录（按 `.git` /
+   `commondir` 解析，链接 worktree 用主仓库的 `lfs`）。`required` 过滤器能建临时文件，
+   `status`、启动快照与 worktree 清理不再因写拒绝失败。
+5. **fsmonitor 回归的有效性**（P3）：标记文件在 `$TMPDIR`（现在可写），钩子若执行就能写出；
+   “标记不存在”从此是“没执行”的证据，而不是被写拒绝盖住。
+6. **非 macOS 的 dead_code**（P3）：`read_only_policy` 只在 macOS 或测试目标编译。
+
+验证：扩展后的真实 seatbelt 用例在沙箱外通过（子模块 `.git` 指针、`.git/modules/vendor/lib/config`、
+模块目录改名被拒，`git init` 子目录照常）；`read_command_allows_a_required_filter_to_use_lfs_scratch`
+在真实只读 profile 下通过（probe 文件写出），子模块 fsmonitor 回归在真实 profile 下通过；
+kloop-core sandbox 29、git 7、worktree 23、tools::bash 85、permissions 233、CLI context 17 项过；
+fmt、clippy（core all-targets）、`cargo check --workspace --all-targets` 干净。未跑全量
+`make check`、parity、真实 API。

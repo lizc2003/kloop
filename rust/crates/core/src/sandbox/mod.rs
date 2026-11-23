@@ -550,32 +550,67 @@ fn protected_subpaths(root: &Path) -> Vec<PathBuf> {
     subpaths
 }
 
-/// `.git` 里名字固定之外、但仍会让 git 执行代码或换掉整份配置的位置（plan 289）。
-/// 子模块与 linked worktree 的个数不固定，也可能在本次会话里新建，所以按路径形状
-/// 匹配，而不是建策略时枚举。模块/worktree 的目录项本身也要固定：seatbelt 按物理
-/// 落点匹配，把模块目录换成指向工作区的符号链接、或改名后再造一个，都能让下面的
-/// 文件名匹配落到别处。认识这一点的 `os` 侧只有 macOS（`seatbelt_profile`）。
-fn protected_git_patterns(root: &Path) -> Vec<String> {
-    let git = seatbelt_regex_literal(&root.join(".git"));
-    let modules = format!("{git}/modules");
-    let worktrees = format!("{git}/worktrees");
-    // SBPL 的 regex 不支持给分组加 `*`（`unsupported syntax: kleene star`），
-    // 所以嵌套子模块的深度用 `(.*/)?` 表示；在 `.git/modules` 里多挡一些相邻名字
-    // 没有代价，那里没有普通用户文件。
-    vec![
-        format!(r"^{modules}/(.*/)?(config|config\.worktree|commondir)$"),
-        format!(r"^{modules}/(.*/)?hooks(/.*)?$"),
-        // 上面两条只认文件名，所以 modules 目录本身（任意深度）与它的直接子项
-        // 也不能被换掉或新建。
-        format!(r"^{modules}$"),
-        format!(r"^{modules}/.*/modules$"),
-        format!(r"^{modules}/[^/]+$"),
-        format!(r"^{modules}/.*/modules/[^/]+$"),
-        // linked worktree 的指针。
-        format!(r"^{worktrees}/[^/]+/(commondir|gitdir|config\.worktree)$"),
-        format!(r"^{worktrees}$"),
-        format!(r"^{worktrees}/[^/]+$"),
-    ]
+/// Git 的配置/指针来源里名字不固定的位置（plan 289）。子模块与 linked worktree
+/// 的个数不固定，也可能在本次会话里新建，所以按路径形状匹配，而不是建策略时
+/// 枚举。这些是 profile 级的 deny：写允许是并集，只有 deny 不受“另一个可写根
+/// 盖住这里”的影响（plan 289 复审）。
+///
+/// 子模块工作目录里的 `.git` 指针也在内：父仓库 `git status` 会进子模块，读到它
+/// 就改用攻击者指定的 gitdir。只挡普通文件与符号链接——`git clone`/`git init`
+/// 建的是目录，不能一起挡掉（复审项 1）。
+fn git_pointer_denies(policy: &SandboxPolicy) -> Vec<String> {
+    let mut denies = Vec::new();
+    for root in &policy.writable_roots {
+        let base = seatbelt_regex_literal(&root.root);
+        let nested = root.origins.iter().any(|origin| {
+            matches!(
+                origin,
+                WritableRootOrigin::Workspace | WritableRootOrigin::Extra
+            )
+        });
+        let git = if nested {
+            format!(r"{base}/(.*/)?\.git")
+        } else {
+            format!(r"{base}/\.git")
+        };
+        let modules = format!("{git}/modules");
+        let worktrees = format!("{git}/worktrees");
+        // SBPL 的 regex 不支持给分组加 `*`（`unsupported syntax: kleene star`），
+        // 所以嵌套子模块的深度用 `(.*/)?` 表示；在 `.git/modules` 里多挡一些
+        // 相邻名字没有代价，那里没有普通用户文件。
+        for pattern in [
+            format!(r"^{modules}/(.*/)?(config|config\.worktree|commondir)$"),
+            format!(r"^{modules}/(.*/)?hooks(/.*)?$"),
+            format!(r"^{modules}$"),
+            format!(r"^{modules}/.*/modules$"),
+            format!(r"^{modules}/[^/]+$"),
+            format!(r"^{modules}/.*/modules/[^/]+$"),
+            format!(r"^{worktrees}/[^/]+/(commondir|gitdir|config\.worktree)$"),
+            format!(r"^{worktrees}$"),
+            format!(r"^{worktrees}/[^/]+$"),
+        ] {
+            denies.push(format!(r#"(deny file-write* (regex #"{pattern}"))"#));
+        }
+        // 多级子模块名（`vendor/lib`）的模块目录不在“直接子项”范围内：任何
+        // 深度下的目录都不能改名/删除，符号链接也不能新建，否则换个链接就能让
+        // 上面的文件名匹配落到别处（seatbelt 按物理落点匹配）。只挡 unlink 与
+        // symlink 的 create，新建普通目录（新模块、objects）不受影响（复审项 3）。
+        denies.push(format!(
+            r#"(deny file-write-unlink (require-all (vnode-type DIRECTORY) (regex #"^{modules}(/.*)?$")))"#
+        ));
+        denies.push(format!(
+            r#"(deny file-write-create (require-all (vnode-type SYMLINK) (regex #"^{modules}(/.*)?$")))"#
+        ));
+        if nested {
+            // 子模块工作目录的 `.git` 指针；目录形态（clone 出来的仓库）不挡。
+            denies.push(format!(
+                r#"(deny file-write* (require-all (vnode-type REGULAR-FILE SYMLINK) (regex #"^{git}$")))"#
+            ));
+        }
+    }
+    denies.sort();
+    denies.dedup();
+    denies
 }
 
 /// SBPL regex 里的路径字面量。`#"…"#` 原样把反斜杠交给正则引擎，所以只需要
@@ -635,14 +670,7 @@ fn untagged_profile(policy: &SandboxPolicy) -> (String, Vec<(String, PathBuf)>) 
     let mut params: Vec<(String, PathBuf)> = Vec::new();
     let mut write_parts: Vec<String> = Vec::new();
     let protected = protected_subpaths_by_root(policy);
-    let patterns = protected_patterns_by_root(policy);
-    for (i, ((wr, read_only), read_only_patterns)) in policy
-        .writable_roots
-        .iter()
-        .zip(&protected)
-        .zip(&patterns)
-        .enumerate()
-    {
+    for (i, (wr, read_only)) in policy.writable_roots.iter().zip(&protected).enumerate() {
         let key = format!("WRITABLE_ROOT_{i}");
         params.push((key.clone(), wr.root.clone()));
         let mut parts = vec![format!("(subpath (param \"{key}\"))")];
@@ -653,9 +681,6 @@ fn untagged_profile(policy: &SandboxPolicy) -> (String, Vec<(String, PathBuf)>) 
             // the protected directory itself (codex's `mkdir .codex` hole).
             parts.push(format!("(require-not (literal (param \"{ro_key}\")))"));
             parts.push(format!("(require-not (subpath (param \"{ro_key}\")))"));
-        }
-        for pattern in read_only_patterns {
-            parts.push(format!(r#"(require-not (regex #"{pattern}"))"#));
         }
         write_parts.push(format!("(require-all {} )", parts.join(" ")));
     }
@@ -716,6 +741,12 @@ fn untagged_profile(policy: &SandboxPolicy) -> (String, Vec<(String, PathBuf)>) 
             parts.push(format!("(literal (param \"{key}\"))"));
         }
         file_write.push_str(&format!("\n(deny file-write-unlink {})", parts.join(" ")));
+    }
+    // Dynamic Git denies are profile-wide: a granted parent (or an explicit root
+    // inside `.git/modules`) must not reopen a path through its own write allow.
+    for deny in git_pointer_denies(policy) {
+        file_write.push('\n');
+        file_write.push_str(&deny);
     }
     // Reads are full-disk except explicit credential files; network is denied
     // by the base policy's (deny default) unless allow rules are appended.
@@ -794,28 +825,6 @@ fn protected_subpaths_by_root(policy: &SandboxPolicy) -> Vec<Vec<PathBuf>> {
         .collect()
 }
 
-/// [`protected_git_patterns`] per writable root, with the same containing-root
-/// merge as [`protected_subpaths_by_root`].
-fn protected_patterns_by_root(policy: &SandboxPolicy) -> Vec<Vec<String>> {
-    policy
-        .writable_roots
-        .iter()
-        .map(|root| {
-            let mut patterns = protected_git_patterns(&root.root);
-            for other in &policy.writable_roots {
-                if other.root != root.root && other.root.starts_with(&root.root) {
-                    for pattern in protected_git_patterns(&other.root) {
-                        if !patterns.contains(&pattern) {
-                            patterns.push(pattern);
-                        }
-                    }
-                }
-            }
-            patterns
-        })
-        .collect()
-}
-
 /// Wrap an already-resolved program + argv in macOS Seatbelt. Containment of
 /// the process tree remains the executor's responsibility; this function only
 /// adds the sandbox-exec prefix.
@@ -839,10 +848,16 @@ pub fn seatbelt_command(
 }
 
 /// The macOS Seatbelt policy kloop wraps its own read-only Git calls in (plan
-/// 289): full-disk read, no writable root at all. Even a repository config that
-/// makes Git start a program then has nowhere to write.
-pub(crate) fn read_only_policy() -> SandboxPolicy {
-    SandboxPolicy {
+/// 289): full-disk read, and writes only to scratch. A repository config that
+/// makes Git start a filter has the same credential/state read denies as the
+/// Bash sandbox, and cannot write the checkout or kloop's state.
+///
+/// Scratch is `$TMPDIR` plus `scratch` (Git LFS's temporary files under the
+/// repository's `lfs` directory); a required filter such as LFS fails the whole
+/// `status` when it cannot create one of those.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn read_only_policy(scratch: Option<&Path>) -> SandboxPolicy {
+    let mut policy = SandboxPolicy {
         credential_home: None,
         writable_roots: Vec::new(),
         denied_read_paths: Vec::new(),
@@ -850,7 +865,30 @@ pub(crate) fn read_only_policy() -> SandboxPolicy {
         denied_write_paths: Vec::new(),
         allow_network: false,
         auto_allow: false,
+    };
+    if let Some(home) = std::env::home_dir() {
+        policy = policy.with_credential_roots(&home);
+        let private_state = home.join(".kloop");
+        policy = policy
+            .with_denied_read_path(&private_state)
+            .with_denied_write_path(&private_state);
     }
+    let temporary = std::env::temp_dir();
+    if temporary.is_absolute() {
+        policy.writable_roots.push(WritableRoot {
+            root: temporary,
+            origins: vec![WritableRootOrigin::Temporary],
+            read_only_subpaths: Vec::new(),
+        });
+    }
+    if let Some(scratch) = scratch {
+        policy.writable_roots.push(WritableRoot {
+            root: scratch.to_path_buf(),
+            origins: vec![WritableRootOrigin::Temporary],
+            read_only_subpaths: Vec::new(),
+        });
+    }
+    policy
 }
 
 /// `sandbox-exec` prefix for a Git read, with `git` already as its program.
@@ -858,7 +896,9 @@ pub(crate) fn read_only_policy() -> SandboxPolicy {
 /// sandbox (kloop's own shell, an executor) that seatbelt cannot nest inside
 /// (plan 283). The hardening in [`crate::git::read_command`] still applies.
 #[cfg(target_os = "macos")]
-pub(crate) fn read_only_git_prefix() -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
+pub(crate) fn read_only_git_prefix(
+    scratch: Option<&Path>,
+) -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
     static APPLICABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let applicable = *APPLICABLE.get_or_init(|| {
         if std::env::var_os("KLOOP_SANDBOX").is_some_and(|value| value == "seatbelt") {
@@ -874,12 +914,20 @@ pub(crate) fn read_only_git_prefix() -> Option<(PathBuf, Vec<std::ffi::OsString>
             .status()
             .is_ok_and(|status| status.success())
     });
-    applicable
-        .then(|| seatbelt_command(&read_only_policy(), None, std::ffi::OsStr::new("git"), &[]))
+    applicable.then(|| {
+        seatbelt_command(
+            &read_only_policy(scratch),
+            None,
+            std::ffi::OsStr::new("git"),
+            &[],
+        )
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn read_only_git_prefix() -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
+pub(crate) fn read_only_git_prefix(
+    _scratch: Option<&Path>,
+) -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
     None
 }
 
@@ -1249,13 +1297,9 @@ mod tests {
                 "{inner}: {protected:?}"
             );
         }
-        let outer_rule = profile
-            .lines()
-            .find(|line| line.contains(&format!("(subpath (param \"WRITABLE_ROOT_{index}\"))")))
-            .expect("the granted root's write rule");
         assert!(
-            outer_rule.contains(r"^/work/repo/\.git/modules"),
-            "the inner root's git patterns must apply through the outer root: {outer_rule}"
+            profile.contains(r#"(deny file-write* (regex #"^/work/repo/(.*/)?\.git/modules"#),
+            "dynamic Git denies must stay profile-wide through the granted root:\n{profile}"
         );
         let renames: Vec<&PathBuf> = params
             .iter()
@@ -1263,6 +1307,40 @@ mod tests {
             .map(|(_, path)| path)
             .collect();
         assert!(renames.contains(&&workspace.join(".git")), "{renames:?}");
+    }
+
+    /// 显式可写根落在父仓库的 `.git/modules` 里时，它的写允许不能盖掉父仓库的
+    /// Git 保护：动态 Git 规则是 profile 级 deny，排在 allow 之后（plan 289
+    /// 复审项 3）。
+    #[test]
+    fn an_explicit_root_inside_modules_does_not_reopen_the_parents_git_denies() {
+        let workspace = PathBuf::from("/work/repo");
+        let inside = workspace.join(".git/modules/vendor/lib");
+        let policy = policy_with(
+            vec![
+                WritableRoot {
+                    root: workspace.clone(),
+                    origins: vec![WritableRootOrigin::Workspace],
+                    read_only_subpaths: protected_subpaths(&workspace),
+                },
+                WritableRoot {
+                    root: inside.clone(),
+                    origins: vec![WritableRootOrigin::Extra],
+                    read_only_subpaths: vec![],
+                },
+            ],
+            false,
+        );
+        let (profile, _) = seatbelt_profile(&policy);
+        let allow = profile.find("(allow file-write*").expect("write allow");
+        let deny = profile
+            .find(r#"(deny file-write* (regex #"^/work/repo/(.*/)?\.git/modules"#)
+            .expect("the parent's module deny");
+        assert!(
+            allow < deny,
+            "the module deny must come after every write allow:\n{profile}"
+        );
+        assert!(policy.writable_roots.iter().any(|root| root.root == inside));
     }
 
     /// Every deny rule — the base policy's `(deny default)` and the generated
@@ -1418,11 +1496,15 @@ mod tests {
             false,
         );
         let (profile, params) = seatbelt_profile(&policy);
-        let expected_dynamic = r##"; kloop dynamic policy: full-disk read minus credentials, allow-listed writes
-(allow file-read*)
-(allow file-write*
-(require-all (subpath (param "WRITABLE_ROOT_0")) (require-not (literal (param "WRITABLE_ROOT_0_RO_0"))) (require-not (subpath (param "WRITABLE_ROOT_0_RO_0"))) (require-not (regex #"^/work/proj/\.git/modules/(.*/)?(config|config\.worktree|commondir)$")) (require-not (regex #"^/work/proj/\.git/modules/(.*/)?hooks(/.*)?$")) (require-not (regex #"^/work/proj/\.git/modules$")) (require-not (regex #"^/work/proj/\.git/modules/.*/modules$")) (require-not (regex #"^/work/proj/\.git/modules/[^/]+$")) (require-not (regex #"^/work/proj/\.git/modules/.*/modules/[^/]+$")) (require-not (regex #"^/work/proj/\.git/worktrees/[^/]+/(commondir|gitdir|config\.worktree)$")) (require-not (regex #"^/work/proj/\.git/worktrees$")) (require-not (regex #"^/work/proj/\.git/worktrees/[^/]+$")) )
-)"##;
+        let denies = git_pointer_denies(&policy);
+        let expected_dynamic = format!(
+            "; kloop dynamic policy: full-disk read minus credentials, allow-listed writes\n\
+(allow file-read*)\n\
+(allow file-write*\n\
+(require-all (subpath (param \"WRITABLE_ROOT_0\")) (require-not (literal (param \"WRITABLE_ROOT_0_RO_0\"))) (require-not (subpath (param \"WRITABLE_ROOT_0_RO_0\"))) )\n\
+)\n{}",
+            denies.join("\n")
+        );
         // Network denied, so the loopback section is the tail — its own text is
         // locked by `network_denied_still_allows_loopback_but_nothing_off_machine`.
         assert_eq!(
@@ -1533,44 +1615,112 @@ mod tests {
     /// 模块与 worktree 的指针按路径形状匹配；根路径里的正则元字符必须转义，
     /// 否则一个名字里带 `.` 的工作区会把匹配范围放大。
     #[test]
-    fn git_pointer_patterns_escape_the_root_spelling() {
-        let patterns = protected_git_patterns(Path::new("/work/a.b (c)"));
+    fn git_pointer_denies_escape_the_root_spelling() {
+        let policy = policy_with(
+            vec![WritableRoot {
+                root: PathBuf::from("/work/a.b (c)"),
+                origins: vec![WritableRootOrigin::Workspace],
+                read_only_subpaths: vec![],
+            }],
+            false,
+        );
+        let denies = git_pointer_denies(&policy);
         assert!(
-            patterns
+            denies
                 .iter()
-                .all(|pattern| pattern.starts_with(r"^/work/a\.b \(c\)/\.git/")),
-            "{patterns:?}"
+                .filter(|deny| deny.contains("modules/"))
+                .all(|deny| deny.contains(r#"(.*/)?\.git/modules"#)),
+            "{denies:?}"
         );
         assert!(
-            patterns
+            denies
                 .iter()
-                .any(|pattern| pattern.ends_with("(.*/)?(config|config\\.worktree|commondir)$")),
-            "{patterns:?}"
+                .any(|deny| deny.contains(r#"/modules/(.*/)?(config|config\.worktree|commondir)$"#)),
+            "{denies:?}"
         );
+        assert!(denies.iter().any(|deny| deny.contains("hooks(/.*)?$")));
+        // 子模块工作目录的 `.git` 指针：普通文件与符号链接，目录不挡。
         assert!(
-            patterns
+            denies.iter().any(|deny| {
+                deny.contains("vnode-type REGULAR-FILE SYMLINK")
+                    && deny.contains(r#"^/work/a\.b \(c\)/(.*/)?\.git$"#)
+            }),
+            "{denies:?}"
+        );
+        // 多级模块名：目录不能改名/删除，符号链接不能新建。
+        assert!(denies.iter().any(
+            |deny| deny.contains("file-write-unlink") && deny.contains("vnode-type DIRECTORY")
+        ));
+        assert!(
+            denies
                 .iter()
-                .any(|pattern| pattern.ends_with("hooks(/.*)?$"))
+                .any(|deny| deny.contains("file-write-create")
+                    && deny.contains("vnode-type SYMLINK"))
         );
         // SBPL 不接受分组上的 `*`，嵌套深度用 `.*` 表达。
+        assert!(!denies.iter().any(|deny| deny.contains(")*")), "{denies:?}");
+    }
+
+    /// 临时/缓存根里的 fixture 仓库照旧可以 `git init`：嵌套 `.git` 指针保护
+    /// 只给工作区与显式 extra 根。
+    #[test]
+    fn only_workspace_and_extra_roots_get_nested_git_pointer_denies() {
+        let temporary = policy_with(
+            vec![WritableRoot {
+                root: PathBuf::from("/tmp/scratch"),
+                origins: vec![WritableRootOrigin::Temporary],
+                read_only_subpaths: vec![],
+            }],
+            false,
+        );
         assert!(
-            !patterns.iter().any(|pattern| pattern.contains(")*")),
-            "{patterns:?}"
+            !git_pointer_denies(&temporary)
+                .iter()
+                .any(|deny| deny.contains("REGULAR-FILE SYMLINK")),
+            "{:?}",
+            git_pointer_denies(&temporary)
         );
     }
 
-    /// 引用的是 kloop 自己的只读 git：整份 profile 里不能出现一条空过滤器
-    /// （无参数的 `(allow file-write*)` 会放行所有写入）。
+    /// 引用的是 kloop 自己的只读 git：没有空过滤器（无参数的
+    /// `(allow file-write*)` 会放行所有写入），只开 scratch 根；仓库与
+    /// 私有状态都不可写，凭据目录不可读。
     #[test]
-    fn a_read_only_policy_allows_no_writes() {
-        let (profile, params) = seatbelt_profile(&read_only_policy());
-        assert!(params.is_empty());
+    fn a_read_only_policy_only_allows_scratch_writes() {
+        let scratch = std::env::temp_dir().join("kloop-read-only-lfs");
+        let policy = read_only_policy(Some(&scratch));
+        let (profile, params) = seatbelt_profile(&policy);
         assert!(
-            !profile.contains("(allow file-write*\n"),
+            !profile.contains("(allow file-write*)\n")
+                && !profile.contains("(allow file-write*\n\n"),
             "unrestricted write allow in:\n{profile}"
         );
         assert!(profile.contains("(deny default)"));
         assert!(profile.contains("(allow file-read*)"));
+        assert!(
+            params.iter().any(|(_, path)| path == &scratch),
+            "the LFS scratch root: {params:?}"
+        );
+        assert!(
+            params.iter().any(|(_, path)| path == &std::env::temp_dir()),
+            "the temporary root: {params:?}"
+        );
+        if let Some(home) = std::env::home_dir() {
+            assert!(
+                params.iter().any(|(_, path)| path == &home.join(".ssh")),
+                "credential roots: {params:?}"
+            );
+            assert!(
+                params.iter().any(|(_, path)| path == &home.join(".kloop")),
+                "private state: {params:?}"
+            );
+            assert!(
+                profile.contains("(deny file-read*") && profile.contains("(deny file-write*"),
+                "credential/state denies in:\n{profile}"
+            );
+        }
+        // 只读 git 从不写工作区，所以没有嵌套 `.git` 指针规则。
+        assert!(!profile.contains("REGULAR-FILE SYMLINK"), "{profile}");
     }
 
     #[test]
@@ -1680,7 +1830,11 @@ mod tests {
             (".git/commondir", "../..\n"),
             (".git/config.worktree", "[core]\n"),
             (".git/modules/sub/config", "[core]\n"),
+            // 多级子模块名：实际的模块目录是 `vendor/lib`，不是 `vendor`。
+            (".git/modules/vendor/lib/config", "[core]\n"),
             (".git/worktrees/wt/commondir", "../..\n"),
+            // 已检出子模块工作目录里的 `.git` 指针：父仓库 status 会读它。
+            ("sub/.git", "gitdir: ../.git/modules/sub\n"),
         ] {
             let path = root.join(target);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1697,6 +1851,17 @@ mod tests {
         let out = run(&policy, &root, "mkdir .git/modules/new");
         assert!(!out.status.success(), "{out:?}");
         assert!(!root.join(".git/modules/new").exists());
+        // 多级模块目录也不能改名（换成符号链接同样发生在改名/删除之后）。
+        let out = run(
+            &policy,
+            &root,
+            "mv .git/modules/vendor/lib .git/modules/vendor/other",
+        );
+        assert!(!out.status.success(), "{out:?}");
+        assert!(root.join(".git/modules/vendor/lib").is_dir());
+        // 但工作区里新建仓库仍是普通目录：`git clone`/`git init` 不能一起挡掉。
+        let out = run(&policy, &root, "git init -q nested && test -d nested/.git");
+        assert!(out.status.success(), "git init was blocked: {out:?}");
 
         // linked worktree：`.git` 是文件，原地改写内容就等于换掉 gitdir。
         let worktree = std::env::temp_dir().join(crate::resource_id::fresh("plan289-wt-").unwrap());

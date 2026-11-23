@@ -17,6 +17,12 @@ worktree 的 `commondir`/`gitdir`/`config.worktree`，并额外固定 modules/wo
 worktree `.git` 内容不变、commit/branch 照常），B 的子模块 fsmonitor 回归也在真实只读 profile 下通过。
 kloop-core sandbox 27、git 5、worktree 23、tools::bash 85、permissions 233 项过；fmt、clippy、workspace
 check 干净；未跑全量 `make check`、parity、真实 API。教训 425。
+**当晚复审修正**：子模块工作目录里的 `.git` 指针（父仓库 `status` 会读）也保护，限定普通文件/符号链接，
+目录留着让 `clone`/`init` 能用；只读 git 的 profile 补上 Bash 的凭据/私有状态读拒绝，并允许写 `$TMPDIR` 与
+仓库 `lfs` 目录（LFS 的 required 过滤器要临时文件）；多级子模块名 `vendor/lib` 与“显式可写根落在 `.git/modules`
+里”两个漏配改为 profile 级 deny（modules 下目录不能 rename/unlink、符号链接不能新建）；fsmonitor 标记改到可写的
+`$TMPDIR`，缺席才真的说明钩子没跑；`read_only_policy` 只在 macOS/测试编译。真实 seatbelt 用例与 LFS 回归在沙箱外
+通过；sandbox 29、git 7 项过。教训 426。
 
 **参考库复查与功能缺口立项：plan 289–307（2026-11-20，待实现）**：用户要求查参考库的最近提交，看 kloop 还有什么值得做。
 fetch 了全部参考库（没有 pull，本地 HEAD 不动），看了 codex 09-11 到 11-12、pi 09-24 到 11-20、opencode 近两周、
@@ -5720,3 +5726,12 @@ seatbelt 按物理落点匹配，只保护 `.git/modules/**/config` 这类名字
 写配置时路径就解析到工作区、不再匹配。判据：写 SBPL regex 先用真实 `sandbox-exec` 跑一次语法（参数未定义时
 也会先报语法错，可用来提前验证）；保护一个“目录下的固定文件名”时，同时禁掉该目录项本身和直接子项的
 新建/改名/删除，别假设它会一直是普通目录。
+426. **“只读沙箱”要为被调用程序的正常临时写留口子；按路径保护 Git 时，要覆盖父仓库替子仓库读的那一层。**
+plan 289 的只读 profile 一开始一个可写根都没有，结果 Git LFS 的 required 过滤器建不了临时文件，`status` 整体
+失败；补上 `$TMPDIR` 与仓库 `lfs` 目录才正常。另一方面，只保护 `<repo>/.git` 漏了已检出子模块工作目录里的
+`.git` 指针——父仓库 `git status` 会进去读它，改掉就等于换 gitdir。还有两个形状：显式可写根落在
+`.git/modules` 里时，写允许的并集会把父仓库的 require-not 盖掉（动态规则要写成 profile 级 deny）；多级
+子模块名（`vendor/lib`）的实际模块目录不在“直接子项”里，目录项的保护要按“任意深度的目录”写，并只挡
+rename/unlink 与符号链接 create，别挡普通目录创建。判据：给只读沙箱列可写根之前，先想清楚被调用的程序
+（git、过滤器、编辑器）正常路径要写哪里；保护一个“仓库会替子目录读的状态文件”时，按任意深度匹配并明确
+哪些 vnode 类型要挡、哪些要留（这里留目录，`clone`/`init` 才能用）。

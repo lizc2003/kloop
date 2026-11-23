@@ -57,6 +57,72 @@ pub fn hermetic_command(dir: &Path) -> Command {
     command
 }
 
+/// Where Git LFS keeps the temporary files its required filter creates while
+/// `git status` compares content. The read-only sandbox allows writes there;
+/// without it an LFS repository either loses its opening snapshot or fails a
+/// worktree cleanup (plan 289 review). Resolution mirrors Git: walk up to the
+/// nearest `.git` (directory, or a `gitdir:` pointer) and use its `commondir`,
+/// where `lfs` lives for linked worktrees.
+#[cfg(target_os = "macos")]
+fn lfs_scratch_dir(dir: &Path) -> Option<PathBuf> {
+    let mut current = Some(dir);
+    while let Some(candidate) = current {
+        let dot_git = candidate.join(".git");
+        let metadata = match std::fs::symlink_metadata(&dot_git) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                current = candidate.parent();
+                continue;
+            }
+        };
+        let git_dir = if metadata.is_dir() {
+            dot_git
+        } else if metadata.is_file() {
+            let contents = read_small_metadata_file(&dot_git)?;
+            let target = contents.trim().strip_prefix("gitdir:")?.trim();
+            if target.is_empty() {
+                return None;
+            }
+            candidate.join(target)
+        } else if metadata.file_type().is_symlink() {
+            std::fs::canonicalize(&dot_git).ok()?
+        } else {
+            return None;
+        };
+        let git_dir = std::fs::canonicalize(git_dir).ok()?;
+        let common = read_small_metadata_file(&git_dir.join("commondir"))
+            .map(|contents| {
+                let target = contents.trim();
+                if target.is_empty() {
+                    git_dir.clone()
+                } else {
+                    git_dir.join(target)
+                }
+            })
+            .and_then(|common| std::fs::canonicalize(common).ok())
+            .unwrap_or_else(|| git_dir.clone());
+        // A real (common) git dir always has `objects`; requiring it keeps a
+        // planted pointer from turning an arbitrary directory into scratch.
+        if !common.join("objects").is_dir() {
+            return None;
+        }
+        return Some(common.join("lfs"));
+    }
+    None
+}
+
+/// Small regular files only: a `.git` replaced by a FIFO or a huge file while
+/// kloop reads it must not block or pull the whole thing in.
+#[cfg(target_os = "macos")]
+fn read_small_metadata_file(path: &Path) -> Option<String> {
+    const MAX: u64 = 64 * 1024;
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
 /// Git aimed at `dir` for a read kloop performs on its own — the opening
 /// snapshot, worktree probing, branch display. It still inherits the
 /// repository's configuration, but nothing in it may start a program while
@@ -64,9 +130,14 @@ pub fn hermetic_command(dir: &Path) -> Command {
 /// `log.showSignature` runs the signing program on `log`. A read never writes
 /// either, so `--no-optional-locks` keeps `status` from rewriting the index
 /// (and firing `post-index-change`). Where a read-only OS sandbox is usable the
-/// whole call runs inside one (plan 289).
+/// whole call runs inside one, with the same credential/state read denies as
+/// the Bash sandbox (plan 289).
 pub fn read_command(dir: &Path) -> Command {
-    let mut command = match crate::sandbox::read_only_git_prefix() {
+    #[cfg(target_os = "macos")]
+    let scratch = lfs_scratch_dir(dir);
+    #[cfg(not(target_os = "macos"))]
+    let scratch: Option<PathBuf> = None;
+    let mut command = match crate::sandbox::read_only_git_prefix(scratch.as_deref()) {
         Some((program, args)) => {
             let mut command = Command::new(program);
             command.args(args);
@@ -321,6 +392,107 @@ mod tests {
         }
     }
 
+    /// plan 289 复审：只读 profile 仍要允许 Git LFS 这类必需过滤器创建临时
+    /// 文件，否则 `status` 整体失败（启动快照消失、worktree 清理/移除中断）。
+    #[test]
+    fn read_command_allows_a_required_filter_to_use_lfs_scratch() {
+        use std::io::Write as _;
+
+        let base = std::env::temp_dir().join(crate::resource_id::fresh("plan289-lfs-").unwrap());
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let status = hermetic_command(&repo).args(args).status().unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "kloop@example.invalid"]);
+        git(&["config", "user.name", "kloop"]);
+        std::fs::write(repo.join(".gitattributes"), "*.dat filter=scratch\n").unwrap();
+        std::fs::write(repo.join("data.dat"), "one\n").unwrap();
+        git(&["add", ".gitattributes", "data.dat"]);
+        git(&["commit", "-qm", "base"]);
+
+        let scratch = repo.join(".git/lfs/tmp");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let probe = scratch.join("probe");
+        let mut config = std::fs::OpenOptions::new()
+            .append(true)
+            .open(repo.join(".git/config"))
+            .unwrap();
+        writeln!(
+            config,
+            "\n[filter \"scratch\"]\n\tclean = \"sh -c 'printf x >> {}; cat'\"\n\trequired = true\n",
+            probe.display()
+        )
+        .unwrap();
+        drop(config);
+
+        std::fs::write(repo.join("data.dat"), "two\n").unwrap();
+        let output = read_command(&repo)
+            .args(["status", "--short"])
+            .output()
+            .expect("run git status");
+        assert!(
+            output.status.success(),
+            "status failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            probe.is_file(),
+            "the required filter never ran or could not write its scratch file"
+        );
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// 链接 worktree 的 LFS 临时目录在主仓库的 `.git/lfs`（`commondir` 指向那里）。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn lfs_scratch_follows_the_common_git_dir() {
+        let base = std::env::temp_dir().join(crate::resource_id::fresh("plan289-lfsdir-").unwrap());
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let status = hermetic_command(dir).args(args).status().unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=kloop",
+                "-c",
+                "user.email=kloop@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        );
+        let canonical = std::fs::canonicalize(repo.join(".git")).unwrap();
+        assert_eq!(
+            lfs_scratch_dir(&repo).unwrap(),
+            canonical.join("lfs"),
+            "a plain repository keeps lfs in its own git dir"
+        );
+
+        let worktree = base.join("wt");
+        git(
+            &repo,
+            &["worktree", "add", "-q", worktree.to_str().unwrap()],
+        );
+        assert_eq!(
+            lfs_scratch_dir(&worktree).unwrap(),
+            canonical.join("lfs"),
+            "a linked worktree uses the common dir's lfs"
+        );
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     /// plan 289：子模块配置里的 `core.fsmonitor` 在 kloop 自己读仓库时不能执行。
     #[test]
     fn read_command_does_not_run_a_submodule_fsmonitor() {
@@ -369,6 +541,9 @@ mod tests {
         );
         commit(&repo);
 
+        // The marker lives under `$TMPDIR`, which the read-only sandbox allows
+        // as scratch: if the hook ran, the write would land. Its absence is
+        // therefore evidence the hook never ran, not that it was denied.
         let marker = base.join("marker");
         let module_config = repo.join(".git/modules/sub/config");
         let mut file = std::fs::OpenOptions::new()
