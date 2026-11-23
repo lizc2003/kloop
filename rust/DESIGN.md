@@ -4051,7 +4051,10 @@ deny-by-default SBPL profile — the shape cc and codex converged on):
   privilege-escalation surfaces — hooks and git config run code, `commondir`
   swaps the whole config directory, and project `.kloop` contains agent
   instructions/state; the rest of `.git` stays writable so `git commit` works
-  sandboxed). 这些只读子路径在可写根内的祖先（关键是
+  sandboxed). `.kloop` 是符号链接时还要加上它的落点（悬空链接按将来的落点算）：
+  seatbelt 按物理落点匹配，只排除字面写法时，经链接就能写进 skills/commands 与
+  托管 worktree 的 `.git` 指针；落点在另一个可写根里时，由“外层根带上内层根的
+  只读子路径”那一步带过去。这些只读子路径在可写根内的祖先（关键是
   `<root>/.git`）同时被固定为不可 rename/unlink：否则先把 `.git` 改名，再往
   新名字下写 hooks，`require-not subpath .git/hooks` 就不再生效。权限门和沙箱
   共用同一个“最近存在的祖先 + 缺失后缀”解析函数：`..` 先经过符号链接再回退，
@@ -4065,11 +4068,17 @@ deny-by-default SBPL profile — the shape cc and codex converged on):
   落在 `.git/modules` 里也一样）。两组的分量不同。**linked worktree 的 admin
   目录是边界**：`.git/worktrees` 及其直接子项也不能新建、改名或删除——seatbelt
   按物理落点匹配、改名目录又不检查后代，否则把 admin 目录挪出去改完再挪回来，
-  文件名的保护就落空；kloop 托管的 worktree 指针在只读的 `.kloop` 里换不掉，而
-  kloop 清理它时那次不带 `--force` 的 `git worktree remove` 会在 worktree 里跑
-  `status`、读这里的 `commondir` 与 `config.worktree`（后者 `verify_provenance`
-  发现不了）。**子模块的 gitdir 不是边界**：子模块工作目录的 `.git` 指针可写（见
-  下），一个命令能把整个 gitdir 换成自带 config 的目录；modules 下的规则只让
+  文件名的保护就落空。kloop 清理托管 worktree 时那次不带 `--force` 的
+  `git worktree remove` 先核对 worktree 的 `.git` 指回 admin 目录（指针被换掉时
+  git 拒绝删除，实测），再在 worktree 里跑 `status`、读 admin 目录的 `commondir`
+  与 `config.worktree`（后者 `verify_provenance` 发现不了），所以对 kloop 自己
+  要挡的只有 admin 目录。这条边界的前提是 `<root>/.git` 本身就是真正的 git 目录：
+  `.git` 是符号链接或 `--separate-git-dir` 指到可写根里别处时，admin 目录不在
+  `<root>/.git/worktrees` 下，这些规则落不到那里（见下）。用户在终端里对托管
+  worktree 跑 git 时读的是它的 `.git` 指针，那个文件在只读的 `.kloop` 里
+  （`.kloop` 是符号链接时连落点一起只读，见上）。**子模块的 gitdir 不是边界**：
+  子模块工作目录的 `.git` 指针可写（见下），一个命令能把整个 gitdir 换成自带
+  config 的目录；modules 下的规则只让
   “原地改 config/hooks”这种直白写法失败，所以不固定 modules 的目录项——固定了
   也只多出副作用（子模块里 rebase 收尾删不掉 `rebase-merge`），挡不住换条路。
   已有模块目录内的 index/objects 仍可写，所以在子模块里 `git add`、`git commit`、

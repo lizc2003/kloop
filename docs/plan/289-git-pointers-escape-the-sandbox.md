@@ -177,3 +177,29 @@ admin 目录里的 `commondir`/`config.worktree`（实测改向后会执行；`c
 新增 `.git/worktrees/wt` 改名被拒，子模块 `rebase-merge` 可删、嵌套检出可 `rm -rf` 仍过；kloop-core `sandbox::`、
 `git::tests` 36 项在沙箱外（`KLOOP_REQUIRE_SEATBELT_TESTS=1`）通过，fmt、`cargo clippy -p kloop-core --all-targets
 -D warnings` 干净。未跑全量 `make check`、parity、真实 API。
+
+## 第四次复审修正（2026-11-23）
+
+复审指出（P3）：第三次修正把 `.git/worktrees` 定为边界的理由是“托管 worktree 的指针在只读的 `.kloop` 里换不掉”，
+但 `protected_subpaths` 只排除 `<root>/.kloop` 这个拼写，seatbelt 按物理落点匹配——`.kloop` 是指向可写根里别处的
+符号链接时，经链接（或直接经落点）就能改写托管 worktree 的 `.git` 指针；`--separate-git-dir`/`.git` 符号链接时
+admin 目录也不在 `<root>/.git/worktrees` 下。
+
+实测（一次性目录，`.kloop -> state`，伪造 admin 目录、`commondir` 指回真仓库、`config.worktree` 带 fsmonitor、
+改写 worktree 的 `.git` 指针）：common dir 不变，`verify_provenance` 会放行；但 kloop 那次不带 `--force` 的
+`git worktree remove` 被 git 自己的校验拒绝（`.git` “does not point back”），没有执行；用户终端在该 worktree 里
+`git status` 会执行。所以对 kloop 自己，admin 目录固定仍是边界，只是理由写错了；暴露的是用户终端，以及更大的
+一块——`.kloop` 是符号链接时 skills/commands 同样可经链接写入，下次会话加载。
+
+修正：
+1. `protected_subpaths`：`<root>/.kloop` 是符号链接时把落点（`read_link` 后按“最近存在的祖先 + 缺失后缀”解析，
+   悬空链接按将来的落点算）也列为只读；落点在另一个可写根里时由 `protected_subpaths_by_root` 带过去。不新增询问。
+2. DESIGN 与注释：worktree 边界的理由改为 git 的指回校验 + admin 目录固定，写明前提是 `<root>/.git` 本身就是
+   真正的 git 目录（符号链接、`--separate-git-dir` 指到可写根里别处时规则落不到 admin 目录），并补上 `.kloop`
+   落点。`.git` 符号链接/`--separate-git-dir` 仍按已写明的“不按 git 目录识别”处理，未改代码。
+
+验证：新增 `a_symlinked_project_state_dir_is_protected_at_its_target`（真实文件系统，含悬空链接）与真实 seatbelt
+用例 `a_symlinked_project_state_dir_stays_read_only`（经链接、经落点改写指针与建 skills 都被拒，工作区其余位置
+可写）；临时去掉修复时两者都失败（经 `.kloop/…` 的写入也被放行），恢复后 kloop-core `sandbox::`、`git::tests`
+38 项在沙箱外（`KLOOP_REQUIRE_SEATBELT_TESTS=1`）通过；fmt、`cargo clippy -p kloop-core --all-targets -D warnings`
+干净。未跑全量 `make check`、parity、真实 API。
