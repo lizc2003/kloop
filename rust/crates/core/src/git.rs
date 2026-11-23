@@ -542,7 +542,8 @@ mod tests {
         commit(&repo);
 
         // The marker lives under `$TMPDIR`, which the read-only sandbox allows
-        // as scratch: if the hook ran, the write would land. Its absence is
+        // as scratch (`a_read_only_profile_can_write_its_temporary_dir` pins
+        // that): if the hook ran, the write would land. Its absence is
         // therefore evidence the hook never ran, not that it was denied.
         let marker = base.join("marker");
         let module_config = repo.join(".git/modules/sub/config");

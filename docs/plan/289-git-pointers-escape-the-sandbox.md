@@ -133,3 +133,28 @@ worktree 23 项、tools::bash 85 项、permissions 233 项通过，fmt、clippy�
 kloop-core sandbox 29、git 7、worktree 23、tools::bash 85、permissions 233、CLI context 17 项过；
 fmt、clippy（core all-targets）、`cargo check --workspace --all-targets` 干净。未跑全量
 `make check`、parity、真实 API。
+
+## 第二次复审修正（2026-11-23）
+
+用户定：仍按「尽量不打扰用户」取舍。
+
+1. **撤掉任意深度的 `.git` 指针规则与嵌套前缀**（上一节第 1 项作废）：实测（git 2.54）在沙箱允许的操作内可以绕过——
+   `git init` 一个子目录、改它的 `.git/config`（嵌套仓库的 config 不受保护）、往可写的 index 加一条 gitlink，
+   父仓库 `git status` 就进去执行它的 `core.fsmonitor`。要堵住只能连工作区里的 `git init`/`clone` 一起拒。
+   原规则换不来安全，却让 `git clone --recurse-submodules`、嵌套 clone 里的 `submodule update --init`、
+   `git rm <子模块>`、`rm -rf` 带子模块的检出都走升级。现在动态 Git 规则只认每个可写根自己的 `<root>/.git`；
+   DESIGN 写明这一不覆盖范围。kloop 自己的读不受影响：`-c core.fsmonitor=false` 会传给子模块（同一实测里
+   加上它就不再执行），另有只读 profile。
+2. **modules 下目录的 unlink 守卫放过 Git 状态目录**（`objects`、`refs`、`logs`、`lfs`、`rr-cache`、
+   `rebase-merge`、`rebase-apply`、`sequencer`、`NOTES_MERGE_WORKTREE`）：原先子模块里 rebase/cherry-pick/am
+   收尾删不掉状态目录，命令失败并残留“进行中”状态，批准脱沙箱重跑也会因残留目录失败。剩余缺口：模块名里恰好
+   有一段叫这些名字（`vendor/refs/lib`）时那个模块目录可被挪走，DESIGN 写明。
+3. **只读 profile 的 `$TMPDIR` 补上规范写法**：只放字面写法 `/var/folders/…` 时 seatbelt 按 `/private/var/…`
+   匹配，写入照样被拒（`sandbox-exec` 实测）；上一节第 4 项的 `$TMPDIR` 部分与第 5 项因此都没生效。改用
+   `push_root_aliases`，新增真实 seatbelt 用例 `a_read_only_profile_can_write_its_temporary_dir`。
+
+验证：上述绕过与两处拒绝（`rebase-merge` 删不掉、嵌套检出的 `.git/modules`/`.git` 文件建不了）先用一次性目录
+和真实 `sandbox-exec` 复现；修改后 kloop-core 的 `sandbox::`、`git::tests` 共 36 项在沙箱外（
+`KLOOP_REQUIRE_SEATBELT_TESTS=1`）通过，真实 seatbelt 用例新增断言：子模块 `rebase-merge` 可删、带子模块的
+嵌套检出可 `rm -rf`、只读 profile 能写 `$TMPDIR`；fmt、`cargo clippy -p kloop-core --all-targets -D warnings`
+干净。未跑全量 `make check`、parity、真实 API。

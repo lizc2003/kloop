@@ -550,29 +550,25 @@ fn protected_subpaths(root: &Path) -> Vec<PathBuf> {
     subpaths
 }
 
+/// Git 自己会建了又删的状态目录。modules 下的目录守卫放过它们，否则子模块里
+/// rebase/cherry-pick/am 收尾删不掉状态目录，命令失败并留下“进行中”状态，
+/// 批准脱沙箱重跑也救不回来（plan 289 第二次复审）。
+const GIT_STATE_DIRS: &str =
+    "objects|refs|logs|lfs|rr-cache|rebase-merge|rebase-apply|sequencer|NOTES_MERGE_WORKTREE";
+
 /// Git 的配置/指针来源里名字不固定的位置（plan 289）。子模块与 linked worktree
 /// 的个数不固定，也可能在本次会话里新建，所以按路径形状匹配，而不是建策略时
 /// 枚举。这些是 profile 级的 deny：写允许是并集，只有 deny 不受“另一个可写根
 /// 盖住这里”的影响（plan 289 复审）。
 ///
-/// 子模块工作目录里的 `.git` 指针也在内：父仓库 `git status` 会进子模块，读到它
-/// 就改用攻击者指定的 gitdir。只挡普通文件与符号链接——`git clone`/`git init`
-/// 建的是目录，不能一起挡掉（复审项 1）。
+/// 只认每个可写根自己的 `<root>/.git`。更深的仓库（clone 出来的、子模块工作
+/// 目录、经 index 里一条 gitlink 被父仓库 `status` 进入的）不保护：工作区里
+/// 能 `git init`，它们的 `.git/config` 就可写，挡住指针文件或 modules 换不来
+/// 安全，只会让递归 clone、清理检出走升级（plan 289 第二次复审）。
 fn git_pointer_denies(policy: &SandboxPolicy) -> Vec<String> {
     let mut denies = Vec::new();
     for root in &policy.writable_roots {
-        let base = seatbelt_regex_literal(&root.root);
-        let nested = root.origins.iter().any(|origin| {
-            matches!(
-                origin,
-                WritableRootOrigin::Workspace | WritableRootOrigin::Extra
-            )
-        });
-        let git = if nested {
-            format!(r"{base}/(.*/)?\.git")
-        } else {
-            format!(r"{base}/\.git")
-        };
+        let git = format!(r"{}/\.git", seatbelt_regex_literal(&root.root));
         let modules = format!("{git}/modules");
         let worktrees = format!("{git}/worktrees");
         // SBPL 的 regex 不支持给分组加 `*`（`unsupported syntax: kleene star`），
@@ -592,21 +588,16 @@ fn git_pointer_denies(policy: &SandboxPolicy) -> Vec<String> {
             denies.push(format!(r#"(deny file-write* (regex #"{pattern}"))"#));
         }
         // 多级子模块名（`vendor/lib`）的模块目录不在“直接子项”范围内：任何
-        // 深度下的目录都不能改名/删除，符号链接也不能新建，否则换个链接就能让
-        // 上面的文件名匹配落到别处（seatbelt 按物理落点匹配）。只挡 unlink 与
-        // symlink 的 create，新建普通目录（新模块、objects）不受影响（复审项 3）。
+        // 深度下的目录都不能改名/删除，符号链接也不能新建，否则把模块目录挪出去
+        // 改完 config 再挪回来、或换成链接，上面的文件名匹配就落到别处（seatbelt
+        // 按物理落点匹配，改名目录不检查后代）。只挡 unlink 与 symlink 的 create，
+        // 新建普通目录（新模块、objects）不受影响；Git 的状态目录放过（复审项 3）。
         denies.push(format!(
-            r#"(deny file-write-unlink (require-all (vnode-type DIRECTORY) (regex #"^{modules}(/.*)?$")))"#
+            r#"(deny file-write-unlink (require-all (vnode-type DIRECTORY) (regex #"^{modules}(/.*)?$") (require-not (regex #"^{modules}/(.*/)?({GIT_STATE_DIRS})(/.*)?$"))))"#
         ));
         denies.push(format!(
             r#"(deny file-write-create (require-all (vnode-type SYMLINK) (regex #"^{modules}(/.*)?$")))"#
         ));
-        if nested {
-            // 子模块工作目录的 `.git` 指针；目录形态（clone 出来的仓库）不挡。
-            denies.push(format!(
-                r#"(deny file-write* (require-all (vnode-type REGULAR-FILE SYMLINK) (regex #"^{git}$")))"#
-            ));
-        }
     }
     denies.sort();
     denies.dedup();
@@ -875,11 +866,13 @@ pub(crate) fn read_only_policy(scratch: Option<&Path>) -> SandboxPolicy {
     }
     let temporary = std::env::temp_dir();
     if temporary.is_absolute() {
-        policy.writable_roots.push(WritableRoot {
-            root: temporary,
-            origins: vec![WritableRootOrigin::Temporary],
-            read_only_subpaths: Vec::new(),
-        });
+        // 两种写法都要：`$TMPDIR` 在 `/var` 下，seatbelt 按物理落点
+        // `/private/var/…` 匹配，只放字面写法等于没放。
+        push_root_aliases(
+            &mut policy.writable_roots,
+            &temporary,
+            WritableRootOrigin::Temporary,
+        );
     }
     if let Some(scratch) = scratch {
         policy.writable_roots.push(WritableRoot {
@@ -1298,7 +1291,7 @@ mod tests {
             );
         }
         assert!(
-            profile.contains(r#"(deny file-write* (regex #"^/work/repo/(.*/)?\.git/modules"#),
+            profile.contains(r#"(deny file-write* (regex #"^/work/repo/\.git/modules"#),
             "dynamic Git denies must stay profile-wide through the granted root:\n{profile}"
         );
         let renames: Vec<&PathBuf> = params
@@ -1334,7 +1327,7 @@ mod tests {
         let (profile, _) = seatbelt_profile(&policy);
         let allow = profile.find("(allow file-write*").expect("write allow");
         let deny = profile
-            .find(r#"(deny file-write* (regex #"^/work/repo/(.*/)?\.git/modules"#)
+            .find(r#"(deny file-write* (regex #"^/work/repo/\.git/modules"#)
             .expect("the parent's module deny");
         assert!(
             allow < deny,
@@ -1625,13 +1618,18 @@ mod tests {
             false,
         );
         let denies = git_pointer_denies(&policy);
-        assert!(
-            denies
-                .iter()
-                .filter(|deny| deny.contains("modules/"))
-                .all(|deny| deny.contains(r#"(.*/)?\.git/modules"#)),
-            "{denies:?}"
-        );
+        // 每条 regex 都锚在这个根自己的 `.git` 下：更深的仓库不按 git 目录识别
+        // （plan 289 第二次复审），根路径里的元字符也都转义了。
+        for deny in &denies {
+            let regexes: Vec<&str> = deny.split("#\"").skip(1).collect();
+            assert!(!regexes.is_empty(), "{deny}");
+            assert!(
+                regexes
+                    .iter()
+                    .all(|regex| regex.starts_with(r"^/work/a\.b \(c\)/\.git/")),
+                "{deny}"
+            );
+        }
         assert!(
             denies
                 .iter()
@@ -1639,18 +1637,16 @@ mod tests {
             "{denies:?}"
         );
         assert!(denies.iter().any(|deny| deny.contains("hooks(/.*)?$")));
-        // 子模块工作目录的 `.git` 指针：普通文件与符号链接，目录不挡。
+        // 多级模块名：目录不能改名/删除（Git 的状态目录除外），符号链接不能新建。
+        let state_dirs = format!(
+            r#"(require-not (regex #"^/work/a\.b \(c\)/\.git/modules/(.*/)?({GIT_STATE_DIRS})(/.*)?$"))"#
+        );
         assert!(
-            denies.iter().any(|deny| {
-                deny.contains("vnode-type REGULAR-FILE SYMLINK")
-                    && deny.contains(r#"^/work/a\.b \(c\)/(.*/)?\.git$"#)
-            }),
+            denies.iter().any(|deny| deny.contains("file-write-unlink")
+                && deny.contains("vnode-type DIRECTORY")
+                && deny.contains(&state_dirs)),
             "{denies:?}"
         );
-        // 多级模块名：目录不能改名/删除，符号链接不能新建。
-        assert!(denies.iter().any(
-            |deny| deny.contains("file-write-unlink") && deny.contains("vnode-type DIRECTORY")
-        ));
         assert!(
             denies
                 .iter()
@@ -1659,27 +1655,6 @@ mod tests {
         );
         // SBPL 不接受分组上的 `*`，嵌套深度用 `.*` 表达。
         assert!(!denies.iter().any(|deny| deny.contains(")*")), "{denies:?}");
-    }
-
-    /// 临时/缓存根里的 fixture 仓库照旧可以 `git init`：嵌套 `.git` 指针保护
-    /// 只给工作区与显式 extra 根。
-    #[test]
-    fn only_workspace_and_extra_roots_get_nested_git_pointer_denies() {
-        let temporary = policy_with(
-            vec![WritableRoot {
-                root: PathBuf::from("/tmp/scratch"),
-                origins: vec![WritableRootOrigin::Temporary],
-                read_only_subpaths: vec![],
-            }],
-            false,
-        );
-        assert!(
-            !git_pointer_denies(&temporary)
-                .iter()
-                .any(|deny| deny.contains("REGULAR-FILE SYMLINK")),
-            "{:?}",
-            git_pointer_denies(&temporary)
-        );
     }
 
     /// 引用的是 kloop 自己的只读 git：没有空过滤器（无参数的
@@ -1701,10 +1676,18 @@ mod tests {
             params.iter().any(|(_, path)| path == &scratch),
             "the LFS scratch root: {params:?}"
         );
-        assert!(
-            params.iter().any(|(_, path)| path == &std::env::temp_dir()),
-            "the temporary root: {params:?}"
-        );
+        // seatbelt 按物理落点匹配：`$TMPDIR` 的字面与规范写法都要在。
+        let temporary = std::env::temp_dir();
+        let canonical = std::fs::canonicalize(&temporary).unwrap();
+        for spelling in [&temporary, &canonical] {
+            assert!(
+                params
+                    .iter()
+                    .any(|(key, path)| key.starts_with("WRITABLE_ROOT_") && path == spelling),
+                "the temporary root {}: {params:?}",
+                spelling.display()
+            );
+        }
         if let Some(home) = std::env::home_dir() {
             assert!(
                 params.iter().any(|(_, path)| path == &home.join(".ssh")),
@@ -1719,8 +1702,37 @@ mod tests {
                 "credential/state denies in:\n{profile}"
             );
         }
-        // 只读 git 从不写工作区，所以没有嵌套 `.git` 指针规则。
-        assert!(!profile.contains("REGULAR-FILE SYMLINK"), "{profile}");
+    }
+
+    /// 只读 profile 的 `$TMPDIR` 必须真的可写：过滤器要建临时文件，子模块
+    /// fsmonitor 回归也靠“标记写得出来”才有证明力。真实 seatbelt 用例。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_read_only_profile_can_write_its_temporary_dir() {
+        if skip_nested_seatbelt_test() {
+            return;
+        }
+        let target =
+            std::env::temp_dir().join(crate::resource_id::fresh("plan289-ro-tmp-").unwrap());
+        let args = [
+            std::ffi::OsString::from("-c"),
+            "printf x > \"$1\"".into(),
+            "sh".into(),
+            target.clone().into(),
+        ];
+        let (program, args) = seatbelt_command(
+            &read_only_policy(None),
+            None,
+            std::ffi::OsStr::new("/bin/sh"),
+            &args,
+        );
+        let output = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .expect("run sandboxed shell");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "x");
+        std::fs::remove_file(&target).unwrap();
     }
 
     #[test]
@@ -1833,8 +1845,6 @@ mod tests {
             // 多级子模块名：实际的模块目录是 `vendor/lib`，不是 `vendor`。
             (".git/modules/vendor/lib/config", "[core]\n"),
             (".git/worktrees/wt/commondir", "../..\n"),
-            // 已检出子模块工作目录里的 `.git` 指针：父仓库 status 会读它。
-            ("sub/.git", "gitdir: ../.git/modules/sub\n"),
         ] {
             let path = root.join(target);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1859,9 +1869,29 @@ mod tests {
         );
         assert!(!out.status.success(), "{out:?}");
         assert!(root.join(".git/modules/vendor/lib").is_dir());
-        // 但工作区里新建仓库仍是普通目录：`git clone`/`git init` 不能一起挡掉。
+        // 但 Git 自己的状态目录能删：子模块里 rebase 收尾要删 `rebase-merge`。
+        std::fs::create_dir_all(root.join(".git/modules/vendor/lib/rebase-merge")).unwrap();
+        std::fs::write(root.join(".git/modules/vendor/lib/rebase-merge/done"), "").unwrap();
+        let out = run(&policy, &root, "rm -r .git/modules/vendor/lib/rebase-merge");
+        assert!(out.status.success(), "rebase state was pinned: {out:?}");
+        // 工作区里更深的仓库不按 git 目录识别：`git init` 照常，带子模块的嵌套
+        // 检出（`.git` 指针文件、它自己的 `.git/modules`）也能整个删掉。
         let out = run(&policy, &root, "git init -q nested && test -d nested/.git");
         assert!(out.status.success(), "git init was blocked: {out:?}");
+        for (target, contents) in [
+            ("deps/foo/.git/modules/bar/config", "[core]\n"),
+            ("deps/foo/bar/.git", "gitdir: ../.git/modules/bar\n"),
+        ] {
+            let path = root.join(target);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, contents).unwrap();
+        }
+        let out = run(&policy, &root, "rm -rf deps/foo");
+        assert!(
+            out.status.success(),
+            "a nested checkout was pinned: {out:?}"
+        );
+        assert!(!root.join("deps/foo").exists());
 
         // linked worktree：`.git` 是文件，原地改写内容就等于换掉 gitdir。
         let worktree = std::env::temp_dir().join(crate::resource_id::fresh("plan289-wt-").unwrap());

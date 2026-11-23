@@ -4062,19 +4062,29 @@ deny-by-default SBPL profile — the shape cc and codex converged on):
   用 `.*` 表示）：子模块的 `config`、`config.worktree`、`commondir` 与 `hooks`
   子树，linked worktree 的 `commondir`、`gitdir`、`config.worktree` 都只读。
   这些是 **profile 级 deny**，不受“另一个可写根盖住这里”的影响（一个显式可写根
-  落在 `.git/modules` 里也一样）；目录项另外两条规则挡住符号链接替换，否则
-  seatbelt 按物理落点匹配，文件名的保护会落到别处：modules 下任何深度的目录都
-  不能 rename/unlink（多级子模块名 `vendor/lib` 的实际模块目录在其中），符号链接
-  也不能新建。已有模块目录内的 index/objects 仍可写，所以在子模块里 `git add`、
-  `git commit` 照常；`git submodule add/init`、`git worktree add/remove` 在沙箱
-  里会走升级。工作区与显式 extra 根里**任何深度**的 `.git` 指针文件（子模块工作
-  目录的 `gitdir:` 行）也只读，且不能新建普通文件或符号链接——但**不**挡目录，
-  否则 `git clone`/`git init` 建 `.git` 目录会被拒。`<root>/.git` 是文件时
-  （linked worktree、`--separate-git-dir`）同样连文件本身也只读。
-  保护只认名为 `.git` 的位置：`.git` 是符号链接、`--separate-git-dir` 指到工作区
-  另一个目录、或工作区里新建的 `.git` **目录**（clone、旧式子模块），目标不按
-  git 目录识别——那是用户自己的布局或工作区内容，kloop 只保证自己不替它执行代码
-  （见下），用户在终端里对它跑 git 时按普通仓库对待。
+  落在 `.git/modules` 里也一样）；目录项另外两条规则挡住目录替换，否则
+  seatbelt 按物理落点匹配、改名目录又不检查后代，文件名的保护会落到别处：
+  modules 下任何深度的目录都不能 rename/unlink（多级子模块名 `vendor/lib` 的实际
+  模块目录在其中），符号链接也不能新建。Git 自己建了又删的状态目录（`objects`、
+  `refs`、`logs`、`lfs`、`rr-cache`、`rebase-merge`、`rebase-apply`、`sequencer`、
+  `NOTES_MERGE_WORKTREE`）除外——否则子模块里 rebase/cherry-pick 收尾删不掉状态
+  目录，命令失败并留下“进行中”状态，批准脱沙箱重跑也救不回来；代价是模块名里
+  恰好有一段叫这些名字（`vendor/refs/lib`）时，那个模块目录能被挪走。已有模块
+  目录内的 index/objects 仍可写，所以在子模块里 `git add`、`git commit`、rebase
+  照常；`git submodule add/init`、`git worktree add/remove` 在沙箱里会走升级。
+  `<root>/.git` 是文件时（linked worktree、`--separate-git-dir`）连文件本身也只读：
+  它的 `gitdir:` 行一改，整份 git 目录就换了。
+  保护**只认每个可写根自己的 `<root>/.git`**。`.git` 是符号链接、
+  `--separate-git-dir` 指到工作区另一个目录、以及工作区里更深的仓库（clone 出来
+  的、子模块工作目录的 `.git` 指针、旧式子模块）都不按 git 目录识别。这一点
+  **挡不住**父仓库替它们执行代码：沙箱里可以 `git init` 一个子目录、改它的
+  `.git/config`，再往（可写的）index 里加一条指向它的 gitlink，用户在终端里对
+  父仓库跑 `git status` 就会进去执行它的 `core.fsmonitor`。要堵住只能连工作区里的
+  `git init`/`clone` 一起拒，每次都走升级；按“尽量不打扰用户”取舍，不挡，也就
+  不再给更深的 `.git` 指针或嵌套仓库的 modules 单独加规则——那只会让递归 clone、
+  删除带子模块的检出走升级，换不来安全。kloop 自己触发的 git 读仍然安全（见下：
+  `-c core.fsmonitor=false` 会随 `GIT_CONFIG_PARAMETERS` 传给子模块，外加只读
+  profile）。
   `core.hooksPath` 指向工作区里被跟踪的目录（husky 的 `.husky/`）**不**保护：
   那些文件在 diff 里看得见，保护只会让每次 `npx husky` 走升级。
   kloop 自己的只读 git（开会话的 `git status`/`git log`、worktree 检查的
@@ -4082,12 +4092,14 @@ deny-by-default SBPL profile — the shape cc and codex converged on):
   `--no-optional-locks`、`-c core.fsmonitor=false`、`-c log.showSignature=false`，
   能用 seatbelt 时整条放进只读 profile。这个 profile 沿用 Bash 沙箱对凭据目录
   （`.ssh` 等）与 kloop 私有状态的读拒绝：`status` 比较内容时会运行仓库属性选中的
-  过滤器（clean/process），进程本身不能读凭据；写只开 `$TMPDIR` 与仓库
+  过滤器（clean/process），进程本身不能读凭据；写只开 `$TMPDIR`（字面与规范两种
+  写法都放进去：它在 `/var` 下，seatbelt 按 `/private/var/…` 匹配）与仓库
   `lfs` 目录——Git LFS 这类 `required` 过滤器要建临时文件，全禁写会让 `status`
   失败、启动快照消失并中断 worktree 清理。外层已有沙箱（kloop 里的 kloop、执行器
   沙箱）时 seatbelt 不能嵌套，只保留硬化参数。没有 Seatbelt 的平台也仍会运行
   过滤器，但那里 Bash 本来就没有 OS 沙箱：模型命令已经拥有用户的全部权限，过滤器
-  不额外提权。这只挡 kloop 自己触发的那一次，用户终端里的 git 仍靠上面的只读清单。
+  不额外提权。这只挡 kloop 自己触发的那一次，用户终端里的 git 仍靠上面的只读清单
+  （及其写明的不覆盖范围）。
   The user-private
   `~/.kloop` state tree is a
   separate recursive deny-read/deny-write boundary. 当前 home 下 `.ssh`、`.aws`、`.gnupg`
