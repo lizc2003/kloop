@@ -1687,6 +1687,8 @@ mod tests {
         let root = base.join("repo");
         std::fs::create_dir_all(root.join("state")).unwrap();
         let canonical = std::fs::canonicalize(&root).unwrap();
+        // 根没有符号链接别名时（Linux 的 /tmp、TMPDIR=/private/tmp），链上的
+        // `.kloop` 与静态列表里的是同一路径，实现只留一个。
         let expected = |chain: &[&str]| {
             let mut subpaths = vec![
                 root.join(".git/hooks"),
@@ -1695,7 +1697,11 @@ mod tests {
                 root.join(".git/config.worktree"),
                 root.join(".kloop"),
             ];
-            subpaths.extend(chain.iter().map(|entry| canonical.join(entry)));
+            for entry in chain.iter().map(|entry| canonical.join(entry)) {
+                if !subpaths.contains(&entry) {
+                    subpaths.push(entry);
+                }
+            }
             subpaths
         };
         let relink = |target: &str| {

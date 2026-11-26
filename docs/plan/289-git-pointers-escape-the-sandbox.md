@@ -223,3 +223,7 @@ admin 目录也不在 `<root>/.git/worktrees` 下。
 state` 被放行），恢复后 kloop-core `sandbox::`、`git::tests` 38 项与 permissions 237 项在沙箱外
 （`KLOOP_REQUIRE_SEATBELT_TESTS=1`）通过；fmt、`cargo clippy -p kloop-core --all-targets -D warnings` 干净。未跑全量
 `make check`、parity、真实 API。
+
+补（2026-11-26，复审 P3）：上面的单元测试在根没有符号链接别名时失败（Linux 的 `/tmp`、`TMPDIR=/private/tmp`）——
+链上的 `.kloop` 与静态列表里的是同一路径，实现去重，预期没去重。预期改为按实现同样的规则构造；默认 `TMPDIR`
+与 `TMPDIR=/private/tmp` 下 `sandbox::`、`git::tests` 38 项都通过，修前在后者下复现失败。
