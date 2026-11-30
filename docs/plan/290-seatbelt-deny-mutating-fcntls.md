@@ -62,11 +62,13 @@ kloop 的 `core/src/sandbox/seatbelt_base.sbpl` 里没有任何 fcntl 规则（g
   所以 receiver 在 workspace 那轮其实可写；canary 虽在 `.git/hooks`，也没有断言普通写会被拒。现在 canary 与
   receiver 两个写目标都在 `workspace/.git/hooks`（donor 仍在 `workspace/donor`，由可写的 donor 向受保护的
   receiver 搬运 extent），子进程先断言 canary 与 receiver 的 `write(true).open` 返回 `EPERM`，再跑 fcntl。
-- **EPERM 归因**：新增 `mutating_fcntls_are_available_without_a_sandbox`，做两组阳性对照：读写描述符（即使
-  OS 日后自己禁掉只读描述符上的改动也仍可用）与**只读描述符**（和拒绝用例完全一致的打开方式）。本机实测两组
-  都返回 0（含 110），所以沙箱下的 `EPERM` 归因给规则，而不是 OS 拒绝只读改动或参数不成立。阳性对照的子进程
-  继承外层沙箱，新版 kloop 的 profile 本身就拒绝这两个命令，因此该用例走与其他真实 seatbelt 用例相同的
-  `skip_nested_seatbelt_test` 门禁（复审前一版曾漏掉，会在自举开发时把普通 `cargo test` 弄红并触发升级提示）。
+- **EPERM 归因**：拒绝用例开头先做两组阳性对照：读写描述符（即使 OS 日后自己禁掉只读描述符上的改动也仍
+  可用）与**只读描述符**（和拒绝用例完全一致的打开方式）。对照放在同一个用例里而不是独立 `#[test]`，这样
+  按完整测试名单独重跑拒绝用例时也会先验证归因。只读一组断言的是“不得返回 `EPERM`”，不限定成功或某个具体
+  errno：未来内核若改成 `EBADF`/`EACCES` 也不会误红，而 seatbelt 的 `EPERM` 仍然只可能来自规则。本机实测
+  两组都返回 0（含 110）。阳性对照的子进程继承外层沙箱，新版 kloop 的 profile 本身就拒绝这两个命令，因此
+  整条用例走与其他真实 seatbelt 用例相同的 `skip_nested_seatbelt_test` 门禁（复审前一版曾漏掉，会在自举开发
+  时把普通 `cargo test` 弄红并触发升级提示）。
 - **tag**：真实用例与 `the_generated_profile_is_accepted_by_sandbox_exec` 都改成带 tag 的 profile（生产
   Bash 的形态，`(with message …)` 会重写每条 deny）。tag 形态的 `sandbox-exec` 解析此前已核对过；行为复跑
   见下。
@@ -76,8 +78,8 @@ kloop 的 `core/src/sandbox/seatbelt_base.sbpl` 里没有任何 fcntl 规则（g
   `Operation not permitted` 打出来，kloop 也可能先请求一个对 system-fcntl 无效的授权；只有既没有已分类的
   日志拒绝、输出里也看不出拒绝时，才完全看不到。
 
-验证（复审修正）：`mutating_fcntls_are_available_without_a_sandbox`（用 `KLOOP_SANDBOX=` 临时绕过测试门禁、
-在尚未带新规则的 kloop 沙箱内实测）与 `sandbox::` 单元用例通过，`cargo clippy -p kloop-core --all-targets
--D warnings` 干净。带 tag 的真实用例本轮未能在沙箱外复跑（审批等待三次超时）；修复前的无 tag 版本曾在沙箱外
-红→绿。复跑命令：
-`cd rust && KLOOP_REQUIRE_SEATBELT_TESTS=1 cargo test -p kloop-core --lib mutating_fcntl`。
+验证（复审修正）：两组阳性对照在并入拒绝用例之前，用 `KLOOP_SANDBOX=` 临时绕过测试门禁、在尚未带新规则的
+kloop 沙箱内实测，均返回 0；`sandbox::` 单元用例通过，`cargo clippy -p kloop-core --all-targets -D warnings`
+干净。合并后，带 tag 的完整用例（含两组阳性对照与两种策略）已在 kloop 沙箱外实跑通过：
+`cd rust && KLOOP_REQUIRE_SEATBELT_TESTS=1 cargo test -p kloop-core --lib mutating_fcntl`。修复前的无 tag
+版本也曾红→绿。

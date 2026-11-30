@@ -23,12 +23,13 @@ Seatbelt 探针不可应用时直接 fail-closed 拒绝，仅无工作区沙箱�
 `mv` 只在 Xsan 用 `F_PREALLOCATE`，日常命令不会因此变成审批提示。教训 433。
 **同日复审修正**：`child_args` 重复传了测试二进制路径（`seatbelt_prefix` 已放 program），libtest 把多余位置
 参数当过滤器才碰巧通过；canary 与 receiver 移到 `workspace/.git/hooks`（donor 仍在 `workspace/donor`，由可写的
-donor 向受保护的 receiver 搬运），子进程断言两者普通写 `EPERM`；阳性对照改为走与其他真实 seatbelt 用例相同的
-门禁（子进程继承外层沙箱，新版 kloop 自己就会拒绝这两个命令，不加门禁会让自举时的普通 `cargo test` 变红并触发
-升级提示），并增加只读描述符一组，本机实测两组都返回 0，EPERM 才能归因给规则；真实用例与 profile 解析用例改用
-带 tag 的 profile。带 tag 的沙箱内用例尚未在沙箱外复跑（审批等待超时），修复前无 tag 版本曾红→绿；
-`classify_logged` 不识别 `system-fcntl`，留作已知限制：归成 write 会弹一个解除不了这条拒绝的目录授权，而同一次
-运行里有已分类的目录写/网络/读拒绝时，日志分类优先于输出文本，仍可能先请求一个无效授权。
+donor 向受保护的 receiver 搬运），子进程断言两者普通写 `EPERM`；阳性对照并在拒绝用例里（不是独立 `#[test]`，
+单独重跑也会先验归因）并走与其他真实 seatbelt 用例相同的门禁（子进程继承外层沙箱，新版 kloop 自己就会拒绝
+这两个命令，不加门禁会让自举时的普通 `cargo test` 变红并触发升级提示）。只读描述符一组本机实测返回 0，且只
+断言“不是 `EPERM`”（未来内核改成 `EBADF`/`EACCES` 不会误红），EPERM 才能归因给规则；真实用例与 profile 解析
+用例改用带 tag 的 profile。带 tag 的沙箱内用例已在沙箱外实跑通过（含合并后的两组阳性对照）；修复前无 tag
+版本曾红→绿；`classify_logged` 不识别 `system-fcntl`，留作已知限制：归成 write 会弹一个解除不了这条拒绝的
+目录授权，而同一次运行里有已分类的目录写/网络/读拒绝时，日志分类优先于输出文本，仍可能先请求一个无效授权。
 
 **Plan 289 ✅：沙箱里写不动的 git 指针（2026-11-20）**：A+B 都做（用户定「尽量不打扰用户」：B 不新增询问，
 `core.hooksPath` 指向被跟踪目录不保护）。A 把 `.git/commondir`、`.git/config.worktree`、文件形态的 `.git`

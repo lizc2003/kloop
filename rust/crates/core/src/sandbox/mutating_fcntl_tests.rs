@@ -180,18 +180,19 @@ fn run_sandboxed(policy: &SandboxPolicy, fixture: &Fixture, expectation: &str) -
         .expect("run the probe inside the sandbox")
 }
 
-/// Attribution baseline for the sandboxed test below: without a profile the
-/// commands must not be refused with EPERM, so the sandboxed EPERM comes from
-/// kloop's deny rather than from the OS rejecting the fixture or the
-/// descriptor mode. The child inherits whatever sandbox this test runs in, and
-/// a kloop that ships this rule denies the commands even to a child launched
-/// without `sandbox-exec`; hence the same gate as the other real-seatbelt
-/// tests.
 #[test]
-fn mutating_fcntls_are_available_without_a_sandbox() {
+fn restricted_profiles_deny_mutating_fcntls_through_read_only_descriptors() {
     if crate::sandbox::skip_nested_seatbelt_test() {
         return;
     }
+
+    // Positive controls before the profile runs: the child must not be refused
+    // with EPERM without a profile, or the sandboxed assertions below would also
+    // pass with the rule removed. They live in this test rather than a separate
+    // one so re-running just this regression still checks the attribution. The
+    // child inherits this test's sandbox, and a kloop that ships the rule denies
+    // the commands even to a child launched without `sandbox-exec`, hence the
+    // gate above.
     for (expectation, marker) in [
         ("allow", "fcntl positive control completed"),
         ("readonly-allow", "read-only positive control completed"),
@@ -204,16 +205,6 @@ fn mutating_fcntls_are_available_without_a_sandbox() {
         if stdout.contains("F_TRANSFEREXTENTS unsupported") {
             eprintln!("{expectation}: F_TRANSFEREXTENTS unsupported on this filesystem");
         }
-        if expectation == "readonly-allow" {
-            eprintln!("{stdout}");
-        }
-    }
-}
-
-#[test]
-fn restricted_profiles_deny_mutating_fcntls_through_read_only_descriptors() {
-    if crate::sandbox::skip_nested_seatbelt_test() {
-        return;
     }
 
     let fixture = Fixture::new();
@@ -301,7 +292,9 @@ fn allow_probes(directory: &Path) {
 
 /// The exact descriptor mode the sandboxed probes use. Outside a profile this
 /// must not be refused with EPERM, or the sandboxed assertion would also pass
-/// with the rule removed.
+/// with the rule removed. Any other outcome (success, or a descriptor/argument
+/// error such as EBADF, EINVAL or ENOTSUP) still separates the cases: seatbelt
+/// refuses before it looks at the descriptor or the argument.
 fn readonly_control_probes(directory: &Path) {
     let files = open_all(directory, /*writable*/ false);
     let generation = generation_count(files[0].as_raw_fd());
@@ -315,11 +308,14 @@ fn readonly_control_probes(directory: &Path) {
     ] {
         // SAFETY: both selectors take numeric arguments and every descriptor is live.
         let result = unsafe { libc::fcntl(descriptor, selector, argument) };
-        let error = io::Error::last_os_error().raw_os_error();
-        println!("read-only control fcntl {selector}: {result} {error:?}");
-        assert!(
-            result == 0 || matches!(error, Some(libc::EINVAL) | Some(libc::ENOTSUP)),
-            "fcntl {selector} over a read-only descriptor must not fail with EPERM outside the sandbox: {error:?}"
+        if result != -1 {
+            continue;
+        }
+        // Only read errno after a failure: a successful fcntl does not clear it.
+        assert_ne!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM),
+            "fcntl {selector} over a read-only descriptor must not fail with EPERM outside the sandbox"
         );
     }
     println!("read-only positive control completed");
