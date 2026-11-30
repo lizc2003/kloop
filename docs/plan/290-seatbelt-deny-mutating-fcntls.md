@@ -53,7 +53,7 @@ kloop 的 `core/src/sandbox/seatbelt_base.sbpl` 里没有任何 fcntl 规则（g
 ## 复审修正（2026-11-30）
 
 审查先后指出六处问题，均成立：argv 重复、夹具不在写保护里、阳性对照缺门禁、只读描述符归因不足、
-日志分类的影响写窄、donor 位置写错。修正如下，唯一仍未闭环的是带 tag 的真实用例沙箱外复跑：
+日志分类的影响写窄、donor 位置写错。修正如下；带 tag 的真实用例随后已在沙箱外复跑通过：
 
 - **重复的 argv**：`child_args` 又放了一次测试二进制路径，而 `seatbelt_prefix` 已经把 program 放在 `--` 后，
   实际 argv 是 `<exe> <exe> --exact …`。libtest 把多余的位置参数当作过滤器（与另一个过滤器取或），碰巧

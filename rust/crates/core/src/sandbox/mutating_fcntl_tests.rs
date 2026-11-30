@@ -292,9 +292,11 @@ fn allow_probes(directory: &Path) {
 
 /// The exact descriptor mode the sandboxed probes use. Outside a profile this
 /// must not be refused with EPERM, or the sandboxed assertion would also pass
-/// with the rule removed. Any other outcome (success, or a descriptor/argument
-/// error such as EBADF, EINVAL or ENOTSUP) still separates the cases: seatbelt
-/// refuses before it looks at the descriptor or the argument.
+/// with the rule removed. Any other outcome (success, or a command-level error
+/// such as EBADF, EINVAL or ENOTSUP) still separates the cases: XNU resolves the
+/// descriptor first, but the MAC check runs before the command-specific
+/// handling, and these descriptors are valid, so an EPERM cannot come from the
+/// descriptor and is distinguishable from a command-level error.
 fn readonly_control_probes(directory: &Path) {
     let files = open_all(directory, /*writable*/ false);
     let generation = generation_count(files[0].as_raw_fd());
