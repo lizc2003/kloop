@@ -6,8 +6,10 @@
 //! side-effect, so reqwest never enters the CLI.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -20,6 +22,9 @@ use sha2::Sha256;
 use kloop_mcp::oauth::LoginOutcome;
 use kloop_mcp::oauth::OAuthSession;
 use kloop_mcp::oauth::OAuthToken;
+use kloop_mcp::oauth::RefreshLock;
+use kloop_mcp::oauth::StoreResult;
+use kloop_mcp::oauth::TokenStore;
 use kloop_mcp::oauth::login;
 
 use crate::mcp::McpTransport;
@@ -49,16 +54,46 @@ struct StoreFile {
     credentials: BTreeMap<String, StoredCredential>,
 }
 
+/// Where a background OAuth warning goes. The TUI installs its transcript
+/// channel (stderr would fight the viewport); every other front-end keeps
+/// [`crate::eprint_note`].
+#[derive(Clone, Default)]
+pub struct NoteSink {
+    sink: Arc<Mutex<Option<kloop_tui::NoteFn>>>,
+}
+
+impl NoteSink {
+    pub fn install(&self, note: kloop_tui::NoteFn) {
+        *self.sink.lock().unwrap() = Some(note);
+    }
+
+    fn emit(&self, message: &str) {
+        let sink = self.sink.lock().unwrap().clone();
+        match sink {
+            Some(note) => note(message),
+            None => crate::eprint_note(message),
+        }
+    }
+}
+
 /// Read/modify/write access to the token file. Cheap (just holds the path); each
 /// operation locks and re-reads the shared store before replacing it.
 #[derive(Clone)]
 pub struct CredentialStore {
     path: PathBuf,
+    notes: NoteSink,
 }
 
 impl CredentialStore {
     pub fn new(path: PathBuf) -> Self {
-        CredentialStore { path }
+        CredentialStore {
+            path,
+            notes: NoteSink::default(),
+        }
+    }
+
+    pub(crate) fn with_notes(path: PathBuf, notes: NoteSink) -> Self {
+        CredentialStore { path, notes }
     }
 
     pub fn default_path() -> Result<Self> {
@@ -77,17 +112,38 @@ impl CredentialStore {
         crate::private_store::write_private_atomic(&self.path, OAUTH_STORE_LABEL, json.as_bytes())
     }
 
-    fn lock(&self) -> Result<crate::private_store::ExclusiveFileLock> {
+    fn open_lock(&self, name: &OsStr) -> Result<crate::private_store::ExclusiveFileLock> {
         let parent = self
             .path
             .parent()
             .context("OAuth store has no parent directory")?;
+        let dir = crate::private_store::PrivateDir::ensure(parent, &[], OAUTH_STORE_LABEL)?;
+        dir.open_lock(name, OAUTH_STORE_LABEL)
+    }
+
+    /// The short-lived lock that serializes read-modify-write on the whole
+    /// file. A login and a refresh both take it, but neither holds it across
+    /// the token-endpoint request ([`CredentialStore::refresh_lock`] does).
+    fn lock(&self) -> Result<crate::private_store::ExclusiveFileLock> {
         let lock_path = self.path.with_extension("lock");
         let name = lock_path
             .file_name()
             .context("OAuth store has no lock file name")?;
-        let dir = crate::private_store::PrivateDir::ensure(parent, &[], OAUTH_STORE_LABEL)?;
-        dir.open_lock(name, OAUTH_STORE_LABEL)
+        self.open_lock(name)
+    }
+
+    /// The per-credential lock held for a whole refresh transaction, so two
+    /// processes never replay the same rotating refresh token.
+    fn refresh_lock(&self, key: &str) -> Result<crate::private_store::ExclusiveFileLock> {
+        let digest = Sha256::digest(key.as_bytes());
+        let head: [u8; 8] = digest[..8]
+            .try_into()
+            .expect("SHA-256 has at least 8 bytes");
+        let name = format!(
+            "mcp-oauth-refresh-{}.lock",
+            kloop_protocol::hex_lower(&head)
+        );
+        self.open_lock(OsStr::new(&name))
     }
 
     /// Persist a fresh login, replacing any prior credential for this server.
@@ -111,21 +167,9 @@ impl CredentialStore {
         Ok(self.read()?.credentials.remove(&credential_key(name, url)))
     }
 
-    /// Write back a refreshed token (the [`OAuthSession`] callback). Missing key
-    /// = the file changed under us; nothing to update.
-    fn update_token(&self, name: &str, url: &str, token: &OAuthToken) -> Result<()> {
-        let _lock = self.lock()?;
-        let mut file = self.read()?;
-        if let Some(cred) = file.credentials.get_mut(&credential_key(name, url)) {
-            cred.token = token.clone();
-            self.write(&file)?;
-        }
-        Ok(())
-    }
-
     /// Build a request-time [`OAuthSession`] for a logged-in server, or `None`
-    /// if there's no stored token. The session's refresh callback writes the
-    /// rotated token back here.
+    /// if there's no stored token. Refreshes take the per-credential lock and
+    /// write through [`RefreshStore`].
     pub fn session_for(
         self: &Arc<Self>,
         name: &str,
@@ -134,23 +178,69 @@ impl CredentialStore {
         let Some(cred) = self.get(name, url)? else {
             return Ok(None);
         };
-        let store = Arc::clone(self);
-        let name = name.to_string();
-        let url = url.to_string();
-        let on_update = Box::new(move |token: &OAuthToken| {
-            if let Err(e) = store.update_token(&name, &url, token) {
-                eprintln!(
-                    "\x1b[2m[warning: could not persist refreshed OAuth token: {e:#}]\x1b[0m"
-                );
-            }
+        let store = Arc::new(RefreshStore {
+            store: (**self).clone(),
+            key: credential_key(name, url),
+        });
+        let notes = self.notes.clone();
+        let warn = Box::new(move |message: &str| {
+            notes.emit(&kloop_core::event::warning_note(message));
         });
         Ok(Some(Arc::new(OAuthSession::new(
             cred.token_endpoint,
             cred.client_id,
             cred.resource,
             cred.token,
-            on_update,
+            Some(store),
+            warn,
         ))))
+    }
+}
+
+/// One credential's refresh lock plus conditional reads/writes of its token.
+struct RefreshStore {
+    store: CredentialStore,
+    key: String,
+}
+
+impl TokenStore for RefreshStore {
+    fn lock_for_refresh(&self) -> Result<Box<dyn RefreshLock>> {
+        Ok(Box::new(StoreRefreshLock {
+            store: self.store.clone(),
+            key: self.key.clone(),
+            _lock: self.store.refresh_lock(&self.key)?,
+        }))
+    }
+}
+
+struct StoreRefreshLock {
+    store: CredentialStore,
+    key: String,
+    _lock: crate::private_store::ExclusiveFileLock,
+}
+
+impl RefreshLock for StoreRefreshLock {
+    fn load(&self) -> Result<Option<OAuthToken>> {
+        Ok(self
+            .store
+            .read()?
+            .credentials
+            .remove(&self.key)
+            .map(|credential| credential.token))
+    }
+
+    fn store(&self, expected: &OAuthToken, new: &OAuthToken) -> Result<StoreResult> {
+        let _lock = self.store.lock()?;
+        let mut file = self.store.read()?;
+        let Some(credential) = file.credentials.get_mut(&self.key) else {
+            return Ok(StoreResult::Removed);
+        };
+        if credential.token != *expected {
+            return Ok(StoreResult::Replaced(credential.token.clone()));
+        }
+        credential.token = new.clone();
+        self.store.write(&file)?;
+        Ok(StoreResult::Stored)
     }
 }
 
@@ -314,6 +404,27 @@ mod tests {
         }
     }
 
+    fn expired_outcome(access: &str, refresh: &str) -> LoginOutcome {
+        let mut outcome = outcome(access, refresh);
+        outcome.token.expires_at = Some(0);
+        outcome
+    }
+
+    fn expired_outcome_at(endpoint: &str, access: &str, refresh: &str) -> LoginOutcome {
+        let mut outcome = expired_outcome(access, refresh);
+        outcome.token_endpoint = endpoint.to_string();
+        outcome
+    }
+
+    fn refresh_lock(store: &CredentialStore, name: &str, url: &str) -> Box<dyn RefreshLock> {
+        RefreshStore {
+            store: store.clone(),
+            key: credential_key(name, url),
+        }
+        .lock_for_refresh()
+        .unwrap()
+    }
+
     #[test]
     fn key_depends_on_both_name_and_url() {
         let a = credential_key("gh", "https://a/mcp");
@@ -405,18 +516,25 @@ mod tests {
     }
 
     #[test]
-    fn update_token_rewrites_only_the_token_fields() {
-        let (store, path) = store_in("update");
+    fn refresh_store_writes_only_when_the_stored_token_is_expected() {
+        let (store, path) = store_in("refresh-cas");
         store.save("gh", outcome("at-1", "rt-1")).unwrap();
+        let expected = store
+            .get("gh", "https://mcp.example.com/mcp")
+            .unwrap()
+            .unwrap()
+            .token;
         let refreshed = OAuthToken {
             access_token: "at-2".into(),
-            refresh_token: Some("rt-1".into()),
+            refresh_token: Some("rt-2".into()),
             expires_at: Some(12345),
             scope: Some("s".into()),
         };
-        store
-            .update_token("gh", "https://mcp.example.com/mcp", &refreshed)
-            .unwrap();
+        let lock = refresh_lock(&store, "gh", "https://mcp.example.com/mcp");
+        assert_eq!(
+            lock.store(&expected, &refreshed).unwrap(),
+            StoreResult::Stored
+        );
         let got = store
             .get("gh", "https://mcp.example.com/mcp")
             .unwrap()
@@ -424,6 +542,183 @@ mod tests {
         assert_eq!(got.token, refreshed);
         assert_eq!(got.client_id, "client-1"); // untouched
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn refresh_store_does_not_overwrite_a_newer_login() {
+        let (store, path) = store_in("refresh-replaced");
+        store.save("gh", outcome("at-old", "rt-old")).unwrap();
+        let expected = store
+            .get("gh", "https://mcp.example.com/mcp")
+            .unwrap()
+            .unwrap()
+            .token;
+        store.save("gh", outcome("at-login", "rt-login")).unwrap();
+        let refreshed = OAuthToken {
+            access_token: "at-refreshed".into(),
+            refresh_token: Some("rt-refreshed".into()),
+            expires_at: Some(12345),
+            scope: None,
+        };
+        let lock = refresh_lock(&store, "gh", "https://mcp.example.com/mcp");
+        let result = lock.store(&expected, &refreshed).unwrap();
+        let StoreResult::Replaced(winner) = result else {
+            panic!("expected a replacement, got {result:?}");
+        };
+        assert_eq!(winner.access_token, "at-login");
+        let got = store
+            .get("gh", "https://mcp.example.com/mcp")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.token, winner);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn refresh_store_does_not_revive_a_removed_entry() {
+        let (store, path) = store_in("refresh-removed");
+        store.save("gh", outcome("at-1", "rt-1")).unwrap();
+        let expected = store
+            .get("gh", "https://mcp.example.com/mcp")
+            .unwrap()
+            .unwrap()
+            .token;
+        std::fs::remove_file(&path).unwrap();
+        let refreshed = OAuthToken {
+            access_token: "at-2".into(),
+            refresh_token: Some("rt-2".into()),
+            expires_at: Some(12345),
+            scope: None,
+        };
+        let lock = refresh_lock(&store, "gh", "https://mcp.example.com/mcp");
+        assert_eq!(
+            lock.store(&expected, &refreshed).unwrap(),
+            StoreResult::Removed
+        );
+        assert!(
+            store
+                .get("gh", "https://mcp.example.com/mcp")
+                .unwrap()
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_caller_still_writes_the_rotated_token() {
+        use serde_json::json;
+        use wiremock::Mock;
+        use wiremock::MockServer;
+        use wiremock::ResponseTemplate;
+        use wiremock::matchers::method;
+        use wiremock::matchers::path;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(300))
+                    .set_body_json(json!({
+                        "access_token": "at-new",
+                        "refresh_token": "rt-new",
+                        "expires_in": 3600,
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (store, path) = store_in("cancel-refresh");
+        store
+            .save(
+                "gh",
+                expired_outcome_at(&format!("{}/token", server.uri()), "at-old", "rt-old"),
+            )
+            .unwrap();
+        let store = Arc::new(store);
+        let session = store
+            .session_for("gh", "https://mcp.example.com/mcp")
+            .unwrap()
+            .unwrap();
+        let caller = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.bearer().await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        caller.abort();
+        let _ = caller.await;
+
+        session
+            .wait_for_refreshes(std::time::Duration::from_secs(2))
+            .await;
+
+        let credential = store
+            .get("gh", "https://mcp.example.com/mcp")
+            .unwrap()
+            .expect("rotated token must reach the store");
+        assert_eq!(credential.token.access_token, "at-new");
+        assert_eq!(credential.token.refresh_token.as_deref(), Some("rt-new"));
+        server.verify().await;
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn two_sessions_over_one_store_refresh_only_once() {
+        use serde_json::json;
+        use wiremock::Mock;
+        use wiremock::MockServer;
+        use wiremock::ResponseTemplate;
+        use wiremock::matchers::method;
+        use wiremock::matchers::path;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"access_token": "at-new", "expires_in": 3600})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (store, path) = store_in("shared-refresh");
+        store
+            .save(
+                "gh",
+                expired_outcome_at(&format!("{}/token", server.uri()), "at-old", "rt-old"),
+            )
+            .unwrap();
+        let store = Arc::new(store);
+        let first = store
+            .session_for("gh", "https://mcp.example.com/mcp")
+            .unwrap()
+            .unwrap();
+        let second = store
+            .session_for("gh", "https://mcp.example.com/mcp")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(first.bearer().await.unwrap(), "at-new");
+        assert_eq!(second.bearer().await.unwrap(), "at-new");
+        server.verify().await;
+        let credential = store
+            .get("gh", "https://mcp.example.com/mcp")
+            .unwrap()
+            .unwrap();
+        assert_eq!(credential.token.access_token, "at-new");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn note_sink_uses_the_installed_frontend_channel() {
+        let sink = NoteSink::default();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        sink.install(Arc::new(move |message: &str| {
+            recorder.lock().unwrap().push(message.to_string());
+        }));
+        sink.emit("warning text");
+        assert_eq!(*seen.lock().unwrap(), vec!["warning text".to_string()]);
     }
 
     #[test]

@@ -13,6 +13,16 @@ Seatbelt 探针不可应用时直接 fail-closed 拒绝，仅无工作区沙箱�
 错误，空结果提供限量的忽略规则诊断（含根最多 4096 项）。沙箱外相关回归 422 过，1 个本地会话语料
 用例按原标记忽略（全部真实 Seatbelt 用例实跑通过）。教训 431、432。
 
+**Plan 291 ✅：MCP OAuth 刷新取消安全与多会话协调（2026-11-30）**：用户选推荐项，实现时把「存储文件锁跨网络
+请求」拆成 per-credential 刷新锁加短暂的存储锁——`mcp-oauth-refresh-<hash>.lock` 持有整个刷新事务，
+`mcp-oauth.lock` 只包每次读改写，所以重新登录不会被最长 30 秒的刷新挡住，刷新被拒后也能采用期间写入的新凭据。
+`kloop-mcp` 新增 `TokenStore`/`RefreshLock`（条件写入）：刷新前在刷新锁下重读，存储里的 token 不同就直接采用、
+不发请求；刷新与落盘在独立 task 里，调用方取消（Esc、请求超时）不再丢轮换后的 token；session 记任务句柄，
+lifecycle 关闭时在 transport 关闭后用共享 5 秒预算等待。条目被删除（logout）不复活；落盘失败保留内存 token，
+警告经 `NoteSink` 走 `eprint_note` 或 TUI transcript（TUI 在 MCP 握手前安装）。回归：`kloop-mcp` 49 项、CLI
+bin 184 项（含真实存储的取消落盘、两会话只刷新一次、关闭等待落盘），clippy、fmt 干净；未跑 `make check`、
+parity、真实 API。教训 434。
+
 **Plan 290 ✅：seatbelt 显式拒绝两个能改文件的 fcntl（2026-11-30）**：先实测确认 kloop 的 profile 挡不住——
 `F_MAKECOMPRESSED`（80）在只读策略下通过只读描述符返回 0。`(deny system-fcntl (fcntl-command 80 110))`
 作为独立 section 跟在 base policy 后，每条 profile 都带（kloop 没有全盘可写的沙箱模式，bypass 不套 profile，
@@ -5790,3 +5800,4 @@ Seatbelt 探针失败静默降级为静态只读判定，导致已要求沙箱�
 因在嵌套沙箱内跳过真实 Seatbelt 用例而未暴露。判据：工作区已显式配置沙箱策略时，探针失败不得静默落到
 `SandboxPlan::None`；libtest `--exact` 必须传含模块路径的完整测试名，改动了真实 Seatbelt 用例必须在沙箱外实跑一次。
 433. **写限制按操作分类，能改同一对象的系统调用要单独 deny，并且先用真实沙箱证明它能绕过去。** Plan 290：`(deny default)` 不覆盖 `system-fcntl`，`F_MAKECOMPRESSED`（80）与 `F_TRANSFEREXTENTS`（110）经只读描述符改文件，`file-write*`/`file-ioctl` 都看不到；实测未加规则时 `fcntl(fd, 80, …)` 返回 0，加 `(deny system-fcntl (fcntl-command 80 110))` 后两种策略下都返回 `EPERM`。判据：复查一类“只按路径限制”的边界时，列一遍能改同一对象的其它操作类别（fcntl 命令、`clonefile`、xattr、rename），逐条问 profile 里哪条规则覆盖它；子进程用例用测试二进制自身加 `--exact` 完整模块路径（教训 432），父进程保留 donor 描述符以免预分配 extent 被回收。**argv 只由启动 API 放一次**：`seatbelt_prefix` 已经把 program 放在 `--` 后，参数列表里再放一次不会报错——libtest 把多余的位置参数当过滤器、与真过滤器取或，测试照常通过，掩盖了错误；测试夹具要放在本来就受写保护的位置（临时目录在工作区策略下通常可写），并断言普通写真的被拒；再加一个阳性对照，`EPERM` 才能归因给规则。阳性对照本身也要走同一个嵌套沙箱门禁：子进程继承外层 profile，一旦 kloop 自己带上这条规则，"无沙箱地跑一次"就必须在真正没有外层策略的地方进行，否则普通 `cargo test` 会被这条规则弄红并弹升级提示；对照要和拒绝用例用同一种描述符模式（只读），否则"OS 本来就拒绝只读改动"无法排除。
+434. **轮换凭据的刷新是一个事务，取消安全和跨进程互斥都不能挂在调用方 future 上。** Plan 291：刷新和落盘放进独立 owned task，调用方只等结果；会话/进程关闭要显式等待这些 task（共享时间上限），否则退出前刚轮换的 token 会丢。跨进程不要拿聚合存储锁跨越网络请求——用 per-credential 刷新锁串起整个刷新事务，存储锁只包每次读改写，这样浏览器登录能插进来并在条件写入里赢；刷新前和 definitive 拒绝后都要重读并采用较新的凭据，已删除的条目不能复活。落盘失败仍保留内存里的新 token，警告走前端 note 通道，不直接写 stderr。

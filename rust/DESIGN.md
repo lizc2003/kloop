@@ -2574,19 +2574,32 @@ requests it did not ask for (another path, a mismatched `state`, an `error=`
 redirect without this flow's `state`, a pre-connect that never sends a request
 line), so nothing else on the machine can cancel the login; only the matching
 redirect ends it. Thereafter kloop injects the bearer per request and refreshes
-it proactively before expiry (and once more on a 401). Every OAuth request —
-discovery, registration, exchange, refresh — carries its own deadline so a
-stalled token endpoint cannot hold the refresh lock. A refresh rejected for good
-(400/401 carrying `invalid_grant`/`invalid_client`/`unauthorized_client`) marks
-the server as needing a fresh login and clears the flag on the next successful
-refresh; 5xx/429 and network failures stay transient and are retried by the next
-request. Startup never blocks: a server that needs OAuth but has no stored token
-degrades to a warning pointing at `kloop mcp login <name>`. Keyring storage,
-cross-process refresh locks, the legacy SSE transport, and the manual-paste
-(no-browser) fallback are out of scope (see the plan).
-本地凭据文件的读改写使用 `mcp-oauth.lock` 跨进程串行化：锁内重新读取后更新
-目标条目，再原子替换；不同实例更新不同服务不会互相覆盖。此锁只保护文件更新，
-不把远端 refresh 请求包进同一个事务。
+it proactively before expiry (and once more on a 401). A refresh never runs on
+the caller's future: it is spawned as an owned task, so Esc or a request
+deadline that cancels the caller cannot drop a token the provider has already
+rotated. Refreshes of one credential are serialized across processes by a
+per-credential lock (`mcp-oauth-refresh-<hash>.lock`, held until the new token
+is written), so another process waits, re-reads and adopts the winner instead of
+replaying the old refresh token. The token file's own `mcp-oauth.lock` wraps
+only each read-modify-write, so a `kloop mcp login` that lands during a refresh
+still wins: a refreshed token is written only while the stored token is still
+the one the refresh started from, and otherwise the session adopts the newer
+credential (a definitive rejection re-reads for the same reason). A removed
+entry (logout) is never recreated. Every OAuth request — discovery,
+registration, exchange, refresh — carries its own deadline, so a stalled token
+endpoint cannot hold a request or the per-credential refresh lock for longer
+than that. A refresh rejected for good (400/401 carrying
+`invalid_grant`/`invalid_client`/`unauthorized_client`) marks the server as
+needing a fresh login only when no newer credential was stored meanwhile; the
+flag clears on the next successful refresh, and 5xx/429 or network failures stay
+transient and are retried by the next request. A refreshed token that cannot be
+written is still used in memory and reported on the front-end's note channel
+(the TUI transcript, `eprint_note` elsewhere). Shutdown closes the transports
+first and then waits up to five seconds for an in-flight refresh to finish.
+Startup never blocks: a server that needs OAuth but has no stored token degrades
+to a warning pointing at `kloop mcp login <name>`. Keyring storage, the legacy
+SSE transport, and the manual-paste (no-browser) fallback are out of scope (see
+the plan).
 
 Servers are planned and connected once at startup, and they connect
 concurrently: each one's spawn → `initialize` → `notifications/initialized` →

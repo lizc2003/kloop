@@ -10,6 +10,7 @@ use kloop_mcp::McpServerCapabilities;
 use kloop_mcp::McpTransportFailure;
 use kloop_mcp::McpTransportHealth;
 use kloop_mcp::McpTransportState;
+use kloop_mcp::oauth::OAuthSession;
 use kloop_server::McpServerStatus;
 use kloop_server::McpTransportKind;
 use sha2::Digest;
@@ -19,6 +20,11 @@ use tokio_util::sync::CancellationToken;
 use super::config::McpServerConfig;
 use super::config::McpTransport;
 use super::tools::McpToolSource;
+
+/// How long process/session shutdown waits for an in-flight OAuth refresh. The
+/// token endpoint has its own 30s deadline; waiting that long at exit would be
+/// worse than losing a rotated token, so this is deliberately short.
+const REFRESH_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct McpEndpointBinding {
@@ -226,6 +232,7 @@ fn initial_auth_availability(server: &McpServerConfig) -> McpAuthAvailability {
 struct McpLifecycleInner {
     cancel: CancellationToken,
     sources: Mutex<Vec<Arc<McpToolSource>>>,
+    oauth_sessions: Mutex<Vec<Arc<OAuthSession>>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
@@ -254,6 +261,7 @@ impl Default for McpLifecycleOwner {
             inner: Arc::new(McpLifecycleInner {
                 cancel: CancellationToken::new(),
                 sources: Mutex::new(Vec::new()),
+                oauth_sessions: Mutex::new(Vec::new()),
                 tasks: Mutex::new(Vec::new()),
             }),
         }
@@ -263,6 +271,12 @@ impl Default for McpLifecycleOwner {
 impl McpLifecycleOwner {
     pub(super) fn register_source(&self, source: Arc<McpToolSource>) {
         self.inner.sources.lock().unwrap().push(source);
+    }
+
+    /// Register an OAuth session so shutdown can wait for a refresh that is
+    /// already contacting the token endpoint.
+    pub(super) fn register_oauth_session(&self, session: Arc<OAuthSession>) {
+        self.inner.oauth_sessions.lock().unwrap().push(session);
     }
 
     pub(super) fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
@@ -281,6 +295,17 @@ impl McpLifecycleOwner {
         }
         for source in &sources {
             source.shutdown_client().await;
+        }
+        // A refresh started just before shutdown owns a token the provider may
+        // already have rotated; give it a short, shared window to finish.
+        let sessions = self.inner.oauth_sessions.lock().unwrap().clone();
+        let deadline = tokio::time::Instant::now() + REFRESH_SHUTDOWN_TIMEOUT;
+        for session in sessions {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            session.wait_for_refreshes(remaining).await;
         }
         let tasks = std::mem::take(&mut *self.inner.tasks.lock().unwrap());
         for mut task in tasks {
@@ -507,5 +532,78 @@ mod tests {
             }
             state => panic!("shutdown route was exposed as {state:?}"),
         }
+    }
+
+    /// Shutdown must wait for a refresh that already reached the token
+    /// endpoint: the provider may have rotated the refresh token, so exiting
+    /// before the write loses the only usable credential.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_waits_for_an_in_flight_oauth_refresh() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use kloop_mcp::oauth::OAuthSession;
+        use sha2::Digest as _;
+        use wiremock::Mock;
+        use wiremock::MockServer;
+        use wiremock::ResponseTemplate;
+        use wiremock::matchers::method;
+        use wiremock::matchers::path;
+
+        use crate::mcp_auth::CredentialStore;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(400))
+                    .set_body_json(json!({
+                        "access_token": "at-new",
+                        "refresh_token": "rt-new",
+                        "expires_in": 3600,
+                    })),
+            )
+            .mount(&server)
+            .await;
+
+        let dir =
+            std::env::temp_dir().join(format!("kloop-lifecycle-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let url = "https://mcp.example.com/mcp";
+        let digest = Sha256::digest(url.as_bytes());
+        let key = format!("gh|{}", kloop_protocol::hex_lower(&digest[..8]));
+        let path = dir.join("mcp-oauth.json");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"version":1,"credentials":{{"{key}":{{"client_id":"c","token_endpoint":"{}/token","resource":"{url}","access_token":"at-old","refresh_token":"rt-old","expires_at":0}}}}}}"#,
+                server.uri()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let store = Arc::new(CredentialStore::new(path.clone()));
+        let session = store.session_for("gh", url).unwrap().unwrap();
+        let lifecycle = McpLifecycleOwner::default();
+        lifecycle.register_oauth_session(Arc::clone(&session));
+        let caller = tokio::spawn({
+            let session: Arc<OAuthSession> = session;
+            async move { session.bearer().await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        lifecycle.shutdown().await;
+
+        let stored = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            stored.contains("\"at-new\""),
+            "shutdown returned before the rotated token was written: {stored}"
+        );
+        assert_eq!(caller.await.unwrap().unwrap(), "at-new");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

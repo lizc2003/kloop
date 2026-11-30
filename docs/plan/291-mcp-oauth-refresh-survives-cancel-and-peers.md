@@ -2,7 +2,7 @@
 
 > 2026-11-20 立。来源：参考库近期提交复查（HANDOFF「〇⁶」节；codex 6bfdc75f0d、392ced7d3a、
 > 35757adb72、4ae6016a93，pi bde882c74、b2cb62923）。
-> 状态：待实现。行号是 2026-11-20 的读数。与 plan 292 改同一组文件，不要并行。
+> 状态：已实现（2026-11-30）。行号是 2026-11-20 的读数。与 plan 292 改同一组文件，不要并行。
 
 ## 问题
 
@@ -29,6 +29,10 @@ pi 修了刷新被取消时、以及进程退出前刷新未完成时的落盘�
   其余进程等锁后重读、直接采用。代价是锁的持有时间包含一次网络请求（有超时上限）。另一种是不持锁、写入时做
   比较交换，刷新冲突时多一次被拒再重读。
 
+**开工结论：持锁，但按凭据拆锁**（用户选推荐项，实现时为满足第 2 条把「存储文件锁」换成独立的 per-credential
+刷新锁）：网络请求期间持有 `mcp-oauth-refresh-<hash>.lock`，`mcp-oauth.lock` 只包住每次文件读改写。这样同一凭据
+同一时刻只有一个进程刷新，而用户重新登录不会被最长 30 秒的刷新挡住，刷新被拒后也能重读并采用期间写入的新凭据。
+
 ## 做法
 
 1. 刷新前在存储锁下重读：存储里的 token 与本会话手里的不同（别的会话已刷新，或用户重新登录过），就采用存储
@@ -48,3 +52,22 @@ pi 修了刷新被取消时、以及进程退出前刷新未完成时的落盘�
   - 用户重新登录后，旧会话的刷新不覆盖新凭据；logout 后刷新不让条目复活；
   - 刷新被拒但存储里已有更新 token 时，不置 `needs_relogin`。
 - `kloop-mcp`、`kloop`（cli）相关用例；DESIGN「MCP client」节的 OAuth 段落按新行为改写。
+
+## 实现（2026-11-30）
+
+- `kloop-mcp` 新增 `TokenStore`/`RefreshLock`/`StoreResult`：刷新任务先拿 per-credential 跨进程锁，再读存储；
+  存储里的 token 与本会话不同就采用、不发请求。请求成功后在存储文件锁内按「期望的旧 token」比较交换，冲突时
+  采用对方写入的凭据；definitive 拒绝也重读一次，期间完成的登录优先。条目被删除时标记重登、绝不重建。
+- 刷新与落盘在独立 `tokio::spawn` task 里，调用方只等 oneshot 结果；句柄记在 session 上，
+  `OAuthSession::wait_for_refreshes` 供关闭路径等待。MCP lifecycle 在 plan 时登记 session，
+  `shutdown` 在关掉 transport 后用共享的 5 秒预算等待进行中的刷新。
+- CLI 的 `RefreshStore` 实现上面两个 trait：`mcp-oauth.lock` 只包 read-modify-write，
+  `mcp-oauth-refresh-<16 hex of sha256(name|hash(url))>.lock` 持有整个刷新事务。落盘失败仍保留内存中的新 token，
+  警告经新的 `NoteSink` 走 `eprint_note`；TUI 在 `make_config` 里（MCP 握手之前）装上 transcript 通道，并带
+  `warning_note` 记号。
+- 回归：`kloop-mcp` 新增取消调用方仍落盘、第二个 session 采用首次刷新且 token 端点只收一次、刷新期间登录不被
+  覆盖、拒绝后采用期间登录、删除不复活、落盘失败告警六项；CLI 侧新增真实存储的取消落盘、两会话只刷新一次、
+  条件写入三种结果与 note sink 用例；lifecycle 新增关闭等待刷新落盘的用例。DESIGN 的 OAuth 段落已改写。
+- 验证：`cargo test -p kloop-mcp --lib`（49 项）、`cargo test -p kloop --bin kloop`（184 项）、
+  `cargo clippy -p kloop-mcp -p kloop --all-targets -D warnings`、`cargo fmt --all` 干净；未跑 `make check`、
+  parity、真实 API。

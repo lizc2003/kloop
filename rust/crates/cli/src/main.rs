@@ -96,6 +96,10 @@ struct ProcessState {
     runtime: Arc<RuntimeSettings>,
     tool_sources: Vec<Arc<dyn ToolSource>>,
     mcp_statuses: Vec<kloop_server::McpServerStatus>,
+    /// Where background OAuth warnings (a token that could not be persisted)
+    /// go. The TUI installs its transcript channel before MCP connects; the
+    /// other front-ends keep the stderr note.
+    oauth_notes: mcp_auth::NoteSink,
     /// Set by the TUI path (connect after the terminal owns the screen) and by
     /// `--plain` (connect after the trust question); every other front-end
     /// connects before it starts.
@@ -118,6 +122,7 @@ impl ProcessState {
         // child processes, no network-backed tools. The TUI defers the
         // handshakes so it can paint its banner and a progress line first;
         // plain/headless/serve have nothing to show until the catalog settles.
+        let oauth_notes = mcp_auth::NoteSink::default();
         let (tool_sources, mcp_statuses, mcp_lifecycle, mcp_startup) = if args.mock {
             (
                 Vec::new(),
@@ -142,7 +147,7 @@ impl ProcessState {
                     sources: mcp_sources,
                     statuses,
                     lifecycle,
-                } = mcp::connect_servers(servers, &warn).await?;
+                } = mcp::connect_servers(servers, &warn, oauth_notes.clone()).await?;
                 sources.extend(mcp_sources);
                 for warning in tool_merge_warnings(
                     &sources,
@@ -156,7 +161,7 @@ impl ProcessState {
                 // No MCP servers: nothing to defer, so no startup gate either.
                 (sources, Vec::new(), mcp::McpLifecycleOwner::default(), None)
             } else {
-                let startup = mcp::McpStartup::plan(servers)?;
+                let startup = mcp::McpStartup::plan(servers, oauth_notes.clone())?;
                 let lifecycle = startup.lifecycle();
                 // The merge warnings need the settled catalogs, so each
                 // front-end runs them after connecting; here the sources are
@@ -171,6 +176,7 @@ impl ProcessState {
                 runtime,
                 tool_sources,
                 mcp_statuses,
+                oauth_notes,
                 mcp_startup,
             },
             mcp_lifecycle,
@@ -674,6 +680,7 @@ async fn run_tui(
         runtime,
         tool_sources,
         mcp_statuses: _,
+        oauth_notes,
         mcp_startup,
     } = process;
     let factory_session_id = session_id.clone();
@@ -727,6 +734,9 @@ async fn run_tui(
     });
     kloop_tui::run(
         move |approver, questioner, notify| {
+            // Before the MCP startup task runs its handshakes, route background
+            // OAuth warnings into the transcript instead of raw stderr.
+            oauth_notes.install(notify.clone());
             let mut cfg = config_from_settings(
                 &args,
                 &provider,

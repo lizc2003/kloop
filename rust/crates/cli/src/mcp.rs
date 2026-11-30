@@ -43,6 +43,7 @@ use tools::McpToolSource;
 use tools::spawn_tool_refresh;
 
 use crate::mcp_auth::CredentialStore;
+use crate::mcp_auth::NoteSink;
 
 const DYNAMIC_CATALOG_UNSUPPORTED: &str = "server advertises tools/list_changed, but this transport has no notification stream; the startup tool catalog will remain fixed";
 
@@ -266,8 +267,11 @@ pub struct McpStartup {
 }
 
 impl McpStartup {
-    pub fn plan(servers: Vec<McpServerConfig>) -> Result<Self> {
-        let store = Arc::new(CredentialStore::default_path()?);
+    pub fn plan(servers: Vec<McpServerConfig>, notes: NoteSink) -> Result<Self> {
+        let store = Arc::new(CredentialStore::with_notes(
+            crate::user_config::oauth_store_path()?,
+            notes,
+        ));
         let lifecycle = McpLifecycleOwner::default();
         let mut resource_servers = Vec::new();
         let mut plans = Vec::new();
@@ -300,6 +304,9 @@ impl McpStartup {
                 } => store.session_for(&server.name, url),
                 _ => Ok(None),
             };
+            if let Ok(Some(session)) = &oauth_session {
+                lifecycle.register_oauth_session(Arc::clone(session));
+            }
             let startup_auth = if oauth_capable {
                 Some(match &oauth_session {
                     Ok(Some(_)) => McpAuthAvailability::OAuthAvailable,
@@ -494,8 +501,9 @@ impl McpStartup {
 pub async fn connect_servers(
     servers: Vec<McpServerConfig>,
     warn: &(dyn Fn(&str) + Sync),
+    notes: NoteSink,
 ) -> Result<McpConnections> {
-    McpStartup::plan(servers)?.connect(warn, None).await
+    McpStartup::plan(servers, notes)?.connect(warn, None).await
 }
 
 #[cfg(test)]
@@ -558,6 +566,7 @@ mod tests {
                 readonly_tools: Vec::new(),
             }],
             &warn,
+            NoteSink::default(),
         )
         .await
         .unwrap();
@@ -777,6 +786,7 @@ mod tests {
                 static_bearer_server("beta", second.uri()),
             ],
             &warn,
+            NoteSink::default(),
         )
         .await
         .unwrap();
@@ -826,10 +836,13 @@ mod tests {
             ));
         };
 
-        let startup = McpStartup::plan(vec![
-            static_bearer_server("slow", slow.uri()),
-            static_bearer_server("fast", fast.uri()),
-        ])
+        let startup = McpStartup::plan(
+            vec![
+                static_bearer_server("slow", slow.uri()),
+                static_bearer_server("fast", fast.uri()),
+            ],
+            NoteSink::default(),
+        )
         .unwrap();
         assert_eq!(startup.server_count(), 2);
         let planned_sources = startup.sources();

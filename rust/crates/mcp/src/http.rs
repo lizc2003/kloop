@@ -1205,6 +1205,7 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
                 expires_at: None, // not proactively refreshed — force the 401 path
                 scope: None,
             },
+            None,
             Box::new(|_| {}),
         ));
         let client = client_with_oauth(format!("{base}/mcp"), BTreeMap::new(), Some(session));
@@ -1246,6 +1247,7 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
                 expires_at: None,
                 scope: None,
             },
+            None,
             Box::new(|_| {}),
         ));
         let client = client_with_oauth(
