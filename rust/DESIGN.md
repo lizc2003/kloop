@@ -4129,6 +4129,11 @@ deny-by-default SBPL profile — the shape cc and codex converged on):
   `~/.kloop` state tree is a
   separate recursive deny-read/deny-write boundary. 当前 home 下 `.ssh`、`.aws`、`.gnupg`
   同样递归拒读与拒写；它们不享受 offload 的读取例外。
+- **两个能绕过写限制的 fcntl 在每条 profile 里都显式拒绝**：`F_MAKECOMPRESSED`（80）与
+  `F_TRANSFEREXTENTS`（110）通过只读描述符改动文件，`file-write*` 与 `file-ioctl` 都看不到它们；
+  seatbelt 的 `(deny default)` 又不管 `system-fcntl`。所以 profile 里固定带
+  `(deny system-fcntl (fcntl-command 80 110))`，文件本身可写时也一样。真实 seatbelt 实测：只读与
+  工作区写两种策略下两个命令都返回 `EPERM`、夹具文件的内容与元数据不变，普通读与工作区写照常（plan 290）。
 - **Reads** are full-disk apart from explicit credential/state denies; **network** is off unless configured — with one
   deliberate exception for the workspace-write policy: **loopback**. Its default admits `bind`,
   `listen` and `connect` on this machine, because that is where the project's

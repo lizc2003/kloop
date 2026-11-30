@@ -13,6 +13,15 @@ Seatbelt 探针不可应用时直接 fail-closed 拒绝，仅无工作区沙箱�
 错误，空结果提供限量的忽略规则诊断（含根最多 4096 项）。沙箱外相关回归 422 过，1 个本地会话语料
 用例按原标记忽略（全部真实 Seatbelt 用例实跑通过）。教训 431、432。
 
+**Plan 290 ✅：seatbelt 显式拒绝两个能改文件的 fcntl（2026-11-30）**：先实测确认 kloop 的 profile 挡不住——
+`F_MAKECOMPRESSED`（80）在只读策略下通过只读描述符返回 0。`(deny system-fcntl (fcntl-command 80 110))`
+作为独立 section 跟在 base policy 后，每条 profile 都带（kloop 没有全盘可写的沙箱模式，bypass 不套 profile，
+所以上游那个“非全盘可写”条件在这里恒成立）。真实 seatbelt 用例重执行测试二进制自身：canary 在 `.git/hooks`
+（工作区写策略下本来也写不进去）、donor 预分配 EOF 外 extent；只读与工作区写两种策略下两个 fcntl 都返回
+`EPERM`、内容与元数据不变，普通读与工作区写照常。沙箱外实跑红→绿；profile 形状与 tag 变换单元用例通过。
+立项时的“打扰面”评估：80 连公开 SDK 都没有，110 只用于搬运 extent，Apple 的 `cp` 走 clonefile/fcopyfile、
+`mv` 只在 Xsan 用 `F_PREALLOCATE`，日常命令不会因此变成审批提示。教训 433。
+
 **Plan 289 ✅：沙箱里写不动的 git 指针（2026-11-20）**：A+B 都做（用户定「尽量不打扰用户」：B 不新增询问，
 `core.hooksPath` 指向被跟踪目录不保护）。A 把 `.git/commondir`、`.git/config.worktree`、文件形态的 `.git`
 加入只读清单；子模块与 linked worktree 按 SBPL regex 匹配 `config`/`config.worktree`/`commondir`/`hooks`、
@@ -2032,7 +2041,7 @@ server），core 从不写进 `History`；plan 219 曾把它记成「模型面�
 | plan | 一句话 | 规模 | 确认程度 |
 |---|---|---|---|
 | **289** 沙箱里可写的 git 指针 | `.git/commondir`、子模块 config、linked worktree 的 `.git` 文件，让沙箱外的 `git status` 执行任意命令 | 中 | git 侧实测；kloop 侧读代码，worktree 两条待实测 |
-| **290** seatbelt 拒绝两个 fcntl | `F_MAKECOMPRESSED`/`F_TRANSFEREXTENTS` 经只读描述符改文件，profile 里没有对应规则 | 小 | 上游有实测；kloop 待实测 |
+| **290** ✅ seatbelt 拒绝两个 fcntl | `F_MAKECOMPRESSED`/`F_TRANSFEREXTENTS` 经只读描述符改文件，profile 里没有对应规则 | 小 | 已实现（2026-11-30，真实 seatbelt 红→绿） |
 | **291** MCP OAuth 刷新 | 取消或退出时丢掉轮换后的 token；多个会话互相覆盖、拿旧 token 刷新被拒 | 中 | 读代码确认 |
 | **292** MCP 授权地址只许 HTTP(S) | `authorization_endpoint` 不限 scheme 就交给系统打开 | 小 | 读代码确认 |
 | **293** MCP 取消通知 | 中断或超时后不发 `notifications/cancelled`，服务器继续跑 | 小 | 读代码确认 |
@@ -5771,3 +5780,4 @@ Seatbelt 探针失败静默降级为静态只读判定，导致已要求沙箱�
 触发仓库配置的 fsmonitor/filter 并失去凭据读保护）；同期给子进程嵌套回归加了 `--exact` 却只传短函数名，
 因在嵌套沙箱内跳过真实 Seatbelt 用例而未暴露。判据：工作区已显式配置沙箱策略时，探针失败不得静默落到
 `SandboxPlan::None`；libtest `--exact` 必须传含模块路径的完整测试名，改动了真实 Seatbelt 用例必须在沙箱外实跑一次。
+433. **写限制按操作分类，能改同一对象的系统调用要单独 deny，并且先用真实沙箱证明它能绕过去。** Plan 290：`(deny default)` 不覆盖 `system-fcntl`，`F_MAKECOMPRESSED`（80）与 `F_TRANSFEREXTENTS`（110）经只读描述符改文件，`file-write*`/`file-ioctl` 都看不到；实测未加规则时 `fcntl(fd, 80, …)` 返回 0，加 `(deny system-fcntl (fcntl-command 80 110))` 后两种策略下都返回 `EPERM`。判据：复查一类“只按路径限制”的边界时，列一遍能改同一对象的其它操作类别（fcntl 命令、`clonefile`、xattr、rename），逐条问 profile 里哪条规则覆盖它；子进程用例用测试二进制自身加 `--exact` 完整模块路径（教训 432），父进程保留 donor 描述符以免预分配 extent 被回收。

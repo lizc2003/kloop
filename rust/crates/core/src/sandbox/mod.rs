@@ -36,6 +36,12 @@ const SEATBELT_NETWORK_POLICY: &str = include_str!("seatbelt_network.sbpl");
 const SEATBELT_LOOPBACK_POLICY: &str = include_str!("seatbelt_loopback.sbpl");
 const SEATBELT_PLAN_POLICY: &str = include_str!("seatbelt_plan.sbpl");
 
+/// `F_MAKECOMPRESSED` (80) and `F_TRANSFEREXTENTS` (110) mutate a file through
+/// a read-only descriptor, so `file-write*` and `file-ioctl` never see them;
+/// even `(deny default)` leaves `system-fcntl` alone, so this deny has to be
+/// explicit (plan 290, upstream codex's finding).
+const SEATBELT_MUTATING_FCNTL_DENY: &str = "(deny system-fcntl (fcntl-command 80 110))";
+
 pub(crate) const PLAN_SANDBOX_UNAVAILABLE: &str = "bash: this command cannot run in a read-only sandbox in plan mode. Use grep, glob, or read_file to keep exploring.";
 pub(crate) const PLAN_SANDBOX_HINT: &str = "\n[Plan mode ran this command in a read-only sandbox with network access disabled. Use grep, glob, or read_file to keep exploring.]";
 
@@ -828,6 +834,7 @@ fn untagged_profile(
     // by the base policy's (deny default) unless allow rules are appended.
     let mut sections = vec![
         SEATBELT_BASE_POLICY.to_string(),
+        SEATBELT_MUTATING_FCNTL_DENY.to_string(),
         "; kloop dynamic policy: full-disk read minus credentials, allow-listed writes".to_string(),
         file_read,
     ];
@@ -1385,6 +1392,9 @@ fn clip_evidence(line: &str) -> String {
     kloop_protocol::clip_chars(line, MAX_DENIAL_EVIDENCE_CHARS, "…").into_owned()
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod mutating_fcntl_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1663,7 +1673,9 @@ mod tests {
         // locked by `network_denied_still_allows_loopback_but_nothing_off_machine`.
         assert_eq!(
             profile,
-            format!("{SEATBELT_BASE_POLICY}\n{expected_dynamic}\n{SEATBELT_LOOPBACK_POLICY}")
+            format!(
+                "{SEATBELT_BASE_POLICY}\n{SEATBELT_MUTATING_FCNTL_DENY}\n{expected_dynamic}\n{SEATBELT_LOOPBACK_POLICY}"
+            )
         );
         assert_eq!(
             params,
