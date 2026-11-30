@@ -107,7 +107,8 @@
   的是 `mach-lookup` 且 global-name 为 `com.apple.system.opendirectoryd.libinfo`（而不是 `/etc/passwd` 之类的读
   拒绝），才把它加入白名单；证据不同就修对应的问题。
 - 不得放 `cfprefsd.*`（教训 431：保留 base 的 Mach 服务查询会留下偏好写入口）。放行后重跑偏好写与读取断言。
-- 本轮审查只做了代码与调用路径的静态检查；本节仍是待测量的步骤，不是已确定的例外。
+- 实测结论：在真实 Plan Seatbelt（全禁 `mach-lookup mach-register`）下，`/usr/bin/whoami`、`/usr/bin/id` 与
+  `/usr/bin/id -un` 均正常返回，内核日志仅常规启动噪声，确认不加 Mach 白名单。
 
 ### 5. 把“Seatbelt 能否应用”变成门前置事实
 
@@ -176,7 +177,8 @@
 
 - 重定向：`shell::redirect_write` 成为唯一判定，合并删除冗余的 `redirect_is_stream_only`，`output_redirect_paths` 与
   `RedirectFact::may_open_for_write` 共用同一判定；`>|/dev/null`、`>"/dev/null"`、`2>&1` 不算写，`cat < file` 仍是
-  Opaque；删掉 `DUP_OPS` 中的 `target == "-"`，避免 `>& -` / `>& "-"` 穿过只读判定与写重定向拦截（zsh 下会写文件 `-`）。
+  Opaque；删掉 `DUP_OPS` 中的 `target == "-"`，使 `>& -` / `>& "-"` 与既有 `3>&-` 同口径保守判为 `Unknown`
+  （两者实际仅关闭 fd、不写文件，为避免无空格与带空格写法口径分裂而统一保守拒绝）。
   表驱动测试同时断言 `may_open_for_write` 与 `analysis.is_readonly()`，并覆盖 `3>&-`、`>& -`、`>& "-"`。
 - `/dev/null`：Plan profile 在 `(deny file-write*)` 之后重新放行 `/dev/null` 的 `file-write-data`，profile 单测同时
   断言清空 `writable_roots`、`denied_write_paths` 与 `allow_network`；真实 Seatbelt 派发覆盖 `ls 2>/dev/null`、

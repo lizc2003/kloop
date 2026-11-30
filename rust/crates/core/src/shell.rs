@@ -260,9 +260,10 @@ pub(crate) fn redirect_write<'a>(operator: &str, target: Option<&'a str>) -> Red
                 RedirectWrite::Unknown
             }
         }
-        // Only a numeric descriptor duplicates a stream; `>& -` / `>& "-"`
-        // writes a file named `-` in zsh, and `3>&-` parses as operator `>&-`
-        // with no destination so it stays `Unknown`.
+        // Only a numeric descriptor duplicates a stream. Descriptor closes
+        // (`3>&-`, `>& -`, `>& "-"`) do not write files, but are kept `Unknown`
+        // conservatively so spaced forms stay aligned with the strict walk's
+        // opaque verdict on `3>&-`.
         (op, Some(target)) if DUP_OPS.contains(&op) => {
             if !target.is_empty() && target.bytes().all(|b| b.is_ascii_digit()) {
                 RedirectWrite::None
