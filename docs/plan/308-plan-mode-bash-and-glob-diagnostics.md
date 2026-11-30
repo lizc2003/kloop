@@ -66,8 +66,8 @@
 ## 修订（2026-11-30 审查后，待实现）
 
 首版把 Plan 的“只读”定义在沙箱操作层面（文件写全禁、Mach lookup 全禁），而本计划要消除的是只读命令的误拦。
-审查确认新路径会挡住两类无害的只读操作，启动失败判定与 Plan 提示的范围也需要收紧。本节只补判据、例外和判定精度，
-不改沙箱与判决的架构；DESIGN 现在仍描述首版行为，实现时同步。
+审查确认新路径会挡住两类无害的只读操作，启动失败判定的方式与 Plan 提示的范围也需要改清楚。本节只补判据、例外和
+判定精度，不改沙箱与判决的架构；DESIGN 现在仍描述首版行为，实现时同步。
 
 ### 1. 判据
 
@@ -77,18 +77,22 @@
   与 fd 复制）”；“可修改持久状态的 Mach 服务查询”改为“全部 Mach lookup／register，按需白名单放行只读目录服务”，
   并写明已接受的损失（依赖 `cfprefsd` 的偏好读取在 Plan 模式不可用）。
 
-### 2. 写重定向判定的唯一 owner
+### 2. 重定向判定的唯一 owner
 
-- 定为 shell 分析层的 `redirect_is_stream_only` 语义；权限门只消费事实，不另立规则。`permissions/facts.rs` 的
-  `write_targets` 已经把字面 `/dev/null` 排除在写效果之外，门应与它同口径。
-- 实现：`RedirectFact` 增加 `discards`（解析时按同一套操作符与目标算好），`CallFacts::bash_has_write_redirect`
-  改读它；保留 `may_open_for_write` 时必须与它同一实现。
-- 表驱动一致性测试：`2>&1`、`>&2`、`>/dev/null`、`2>/dev/null`、`>file`、`>|/dev/null`、`>&-`、`>&$fd`
-  上，静态只读判定与门的判定一致。
+- owner 是严格分析实际使用的**最终分类**，不是单看 `redirect_is_stream_only`：后者只认 `>`、`>>`、`&>`、`&>>`
+  的字面 `/dev/null`，`>|/dev/null` 和 `>"/dev/null"` 是后面的 `output_redirect_paths` 才接受的；照搬前者会让门与
+  静态分类分叉。
+- 在 shell 分析层提供一个共享判定（按 AST 节点给出“无写效果 / 丢弃到 `/dev/null` / 写固定路径 / 未知”），
+  `output_redirect_paths` 与 `facts::analyze` 都用它；`RedirectFact` 存这份结果，名字用 `may_open_for_write` 或
+  `write_effect`，不要叫 `discards`（它同时覆盖 `2>&1` 这类 fd 复制）。
+- 判定范围：固定 fd 复制（`2>&1`、`>&2`）无写效果；`>`、`>>`、`>|`、`&>`、`&>>` 指向固定字面 `/dev/null`（含引号）
+  无写效果；读重定向（`<`、heredoc、herestring）不属于写判定；`>&-`/`<&-` 维持严格分析现有的“不可信”结论。
+- 门只用这个事实决定是否拒绝；`permissions/facts.rs` 的 `write_targets` 已经排除字面 `/dev/null`，两者同口径。
+- 表驱动一致性测试：用 `cat` 把重定向与 argv 分离，逐条断言写标记与 `analysis.is_readonly()` 互补：
+  `cat < file`、`cat >file`、`cat >/dev/null`、`cat 2>/dev/null`、`cat >|/dev/null`、`cat >"/dev/null"`、
+  `cat 2>&1`、`cat >&2`、`cat >&$fd`、`cat 3>&-`。
 - `<>` 不需要单列：tree-sitter-bash 0.25.1 的 `file_redirect` 操作符不含 `<>`，`<>1` 是解析错误，
   `facts_complete = false`，门会直接拒绝。
-- `>&-`/`<&-` 在严格分析里也不算 stream-only（尾随操作符），门与它保持一致即可；要让 close 通过，
-  先改共享规则，不要只改门。
 
 ### 3. `/dev/null` 两层放行
 
@@ -97,29 +101,43 @@
   （`(require-all (path "/dev/null") (vnode-type CHARACTER-DEVICE))`）。写 `/dev/null` 不产生持久状态。
 - 生成 profile 的字符串单测（参照现有 loopback/network 断言），防止 carve-out 被后续重构丢掉。
 
-### 4. Mach lookup 白名单
+### 4. Mach lookup 白名单（以实际拒绝为依据）
 
-- 先在真实 Seatbelt 下实测 Plan 模式的 `whoami` / `id`。能返回：不放行任何服务，只修 DESIGN 措辞。
-- 失败：只放 `com.apple.system.opendirectoryd.libinfo`；不得放 `cfprefsd.*`（教训 431：保留 base 的 Mach
-  服务查询会留下偏好写入口）。放行后重跑偏好写与读取断言。
+- 先在真实 Seatbelt 下实测 Plan 模式的 `whoami` / `id`，同时读该次运行的 DenialWatch/系统日志事件：只有确认阻塞它
+  的是 `mach-lookup` 且 global-name 为 `com.apple.system.opendirectoryd.libinfo`（而不是 `/etc/passwd` 之类的读
+  拒绝），才把它加入白名单；证据不同就修对应的问题。
+- 不得放 `cfprefsd.*`（教训 431：保留 base 的 Mach 服务查询会留下偏好写入口）。放行后重跑偏好写与读取断言。
+- 本轮审查只做了代码与调用路径的静态检查；本节仍是待测量的步骤，不是已确定的例外。
 
-### 5. 启动失败判定收紧
+### 5. 把“Seatbelt 能否应用”变成门前置事实
 
-- `contained_attempt` 的 Plan 分支先 `fail_if_timed_out`，再判策略应用失败；超时不能被改写成“沙箱不可用”。
-- 只在 `output.timed_out.is_none()`、`output.stdout` 为空且 `stderr` 首行以 `sandbox-exec:` 开头时判为应用失败。
-  被包命令正常输出里出现同前缀、或命令自己嵌套 `sandbox-exec` 失败，都不得改写。
-- 错误文本改传 `format_output(&output, Some(&ctx.cfg.offload_dir))`，大输出仍落盘。
-- 用例：超时且 stderr 含同名行仍报超时；命令打印同名日志并 exit 1 仍是普通失败；真嵌套启动失败仍报策略错误。
+- 运行期靠 `stderr` 文本判断启动失败区分不了三件事：外层策略没应用、命令自己启动 `sandbox-exec` 失败、命令打印了
+  同形日志。`contained_attempt` 里的那个判断删掉，不再用文本推断“外层策略应用失败”。
+- 抽一个缓存的 `sandbox::seatbelt_applicable()`：`KLOOP_SANDBOX=seatbelt` 直接 false；否则跑一次
+  `sandbox-exec -p '(version 1)(allow default)' /usr/bin/true`（与 `read_only_git_prefix` 现有探针同一形状，后者改用它）。
+- Plan 门选 `PlanReadOnly` 的条件改为 `execution.policy().is_some() && seatbelt_applicable()`；探针失败就走现有静态
+  回退：静态只读命令照旧放行、未收录命令用 `PLAN_SANDBOX_UNAVAILABLE` 提示探索工具。这也才落实首版步骤 4 的
+  “Seatbelt 无法应用时”分支。
+- 探针成功后仍出现 `sandbox_apply:`，只能来自命令自己嵌套调用（按普通失败返回）或我们的 profile/`-D` 参数错误
+  （应由 profile 单测兜住），不再改写成“沙箱不可用”。
+- 若仍要运行期兜底，必须用独立启动信号（给 shell 传一个只写管道 fd，由 replay prelude 在 `exec` 用户命令前写一字节；
+  策略没应用时没有字节），且先 `fail_if_timed_out`；文本匹配只能当推断，不能写进验收。
+- 验收替换首版的启动失败用例：嵌套环境下 `ls` 按静态只读放行、`go env GOROOT` 得到探索工具提示，且不出现
+  `sandbox_apply` 工具错误；正常环境 `go env GOROOT` 仍走 `PlanReadOnly`；超时仍报超时。
 
 ### 6. Plan 提示只跟随沙箱拒绝
 
 - `tools/bash.rs` 的 `if !success` 改为 `attempt.denial.is_some()`；普通非零退出（`git grep` 无匹配、`test`/`diff`
   为假等）不出现提示。
-- 不要直接把 Plan 新增的拒绝项加进 `classify_logged`：它刻意忽略 `mach-lookup`、`sysctl-read` 等启动噪声
-  （`sandbox/denials.rs` 的注释），把所有 mach 拒绝都算进去会让每个命令都像被拒。
-- 若要识别 `defaults write`、IPC 类拒绝，增加只用于 Plan 路径的分类（`user-preference-write`、`ipc-posix-*`、
-  `iokit-open`、`pseudo-tty`、`sysctl-write`，mach 只按 `com.apple.cfprefsd.*` 等具体 global-name），并补一条
-  “普通只读命令的启动噪声不会被判成 denial”的回归。做不到就接受这些拒绝没有 Plan 提示。
+- 现有 `plan_tests.rs` 的循环要求包括 `defaults write` 在内每条拒绝都带提示，必须拆开：所有命令统一断言非零退出与
+  “设置/文件未变”，提示只断言在 `denial` 能被分类的命令上（file-write、file-read、network）。
+- `defaults write` 这类 Plan 专属拒绝：若要做提示，只能加 Plan 专用分类（`user-preference-write`、`ipc-posix-*`、
+  `iokit-open`、`pseudo-tty`、`sysctl-write`，mach 只按具体 global-name），不能扩大 `classify_logged`——它刻意忽略
+  `mach-lookup`/`sysctl-read` 启动噪声。`cfprefsd` 尤其危险：很多 CoreFoundation 工具启动就会查它，把
+  `com.apple.cfprefsd.*` 算成 denial 会误报。
+- 回归用例必须用非零退出：`classify_logged` 只在失败或可能被掩盖的零退出时调用，成功命令证明不了“启动噪声不会误判”。
+  至少加：Plan 模式下 `git grep nonexistent`（exit 1）无提示；普通只读命令在 Plan 沙箱里 exit 1 不被判成 denial。
+- 若走“无提示”退路，§9 与 `plan_tests.rs` 只断言 `defaults write` 非零退出且偏好未写入。
 - DenialWatch 在任何失败命令上都会等待结果，这是首版已有行为，本次不改。
 
 ### 7. 后台分支的纵深防御
@@ -129,20 +147,25 @@
 
 ### 8. Glob 诊断的条目上限
 
-- `glob_has_ignored_match` 里 filter 与外层循环的两处 `>=` 都改为 `>`（或不再把 root 预置进计数），让
-  “最多检查 4096 个条目”与文档一致；同步预算测试的期望。其余 Glob 行为不改。
+- `glob_has_ignored_match` 里 filter 与外层循环的两处 `>=` 都改为 `>`（root 仍预置为 1），让“最多检查 4096 个条目”
+  与文档一致。预算测试的小上限从 4 改为 3：改为 `>` 后，limit=4 时是否在第 4 个条目上放行并检查取决于 `.git` 与
+  `sdk/` 的枚举顺序，会偶发；3 在两种顺序下都稳定为 false。
+- 其余 Glob 行为不改。
 
 ### 9. 验收补充
 
-- 真实 Seatbelt、正式工具派发：`ls 2>/dev/null`、`git status >/dev/null` 正常返回；`go env GOROOT`、`git grep`
-  仍零审批；`touch`、临时目录写、回环连接、`defaults write` 仍被拒；`whoami` 的结果按第 4 节定论。
+- 真实 Seatbelt、正式工具派发：`ls 2>/dev/null`、`git status >/dev/null`、`cat >|/dev/null` 正常返回；
+  `go env GOROOT`、`git grep` 仍零审批；`touch`、临时目录写、回环连接、`defaults write` 仍被拒（`defaults write`
+  只断言非零退出与偏好未写入，除非第 6 节实现了 Plan 专用分类）。
+- `git grep nonexistent`（exit 1）不带 Plan 提示；`touch`、`nc`、`cat private-state` 按分类结果带提示。
 - 权限单测：有策略时 `ls 2>/dev/null` 得到 `PlanReadOnly`；无沙箱时静态放行。
+- 嵌套环境：`ls` 静态放行、`go env GOROOT` 静态拒绝并提示探索工具，不发生 `sandbox_apply` 工具错误。
 - 后台：伪造 `PlanReadOnly` + `background: true` 直接得到错误，不发生无沙箱启动。
 - Glob 部分保持首版验收，另按第 8 节调整上限用例。
 
 ### 10. 整洁与收尾
 
-- `plan_seatbelt_command` 清空 `denied_write_paths`（否则 `untagged_profile` 仍会生成被全局 deny 覆盖的规则和
-  `-D` 参数）；`untagged_profile` 的位置布尔参数在两处调用点加 `/*plan_read_only*/` 注释；嵌套子进程测试的过滤
-  参数补 `--exact`。
+- `plan_seatbelt_command` 清空 `denied_write_paths` 并把 `allow_network` 设为 false（否则 `untagged_profile` 仍会
+  生成被全局 deny 覆盖的规则和 `-D` 参数）；`untagged_profile` 的位置布尔参数在两处调用点加 `/*plan_read_only*/`
+  注释；嵌套子进程测试的过滤参数补 `--exact`。
 - 实现后同步 DESIGN，在本节回填验证方式并恢复文件头部的 ✅；首版「完成记录」保留为当时事实。
