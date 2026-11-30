@@ -509,7 +509,7 @@ fn glob_has_ignored_match(
         .git_exclude(false)
         .filter_entry(move |entry| {
             let count = filter_count.fetch_add(1, Ordering::Relaxed) + 1;
-            count >= entry_limit
+            count > entry_limit
                 || started.elapsed() >= SEARCH_BUDGET
                 || (!is_vcs_entry(entry)
                     && !(entry.file_type().is_some_and(|kind| kind.is_dir())
@@ -519,7 +519,7 @@ fn glob_has_ignored_match(
     for entry in walk {
         let Ok(entry) = entry else { break };
         if started.elapsed() >= SEARCH_BUDGET
-            || visited.load(Ordering::Relaxed) >= entry_limit
+            || visited.load(Ordering::Relaxed) > entry_limit
             || entry.error().is_some()
         {
             break;
@@ -1465,7 +1465,10 @@ mod tests {
             !glob_has_ignored_match(root, pattern, &perms, Instant::now() - SEARCH_BUDGET, 20)
                 .unwrap()
         );
-        assert!(!glob_has_ignored_match(root, pattern, &perms, Instant::now(), 4).unwrap());
+        // With `>` the limit counts the root too: 3 entries leaves the walk no
+        // room to examine the matching file, whichever order the directories
+        // (`.git`, `sdk/`) are enumerated in.
+        assert!(!glob_has_ignored_match(root, pattern, &perms, Instant::now(), 3).unwrap());
         assert!(glob_has_ignored_match(root, pattern, &perms, Instant::now(), 20).unwrap());
     }
 

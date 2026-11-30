@@ -1704,11 +1704,15 @@ asks, including a worktree sub-agent reaching back into the main tree.
 
 **Plan mode** (`--permission-mode plan`, cc's `plan`) keeps exploration
 read-only until the user approves a plan. 全局 deny 与敏感路径硬拦截优先。
-前台 Bash 遇到写重定向、危险命令、显式 ask 或不完整的解析事实时直接拒绝。
-macOS 工作区启用 Seatbelt 时，通过权限门的前台 Bash 使用 Plan 专用只读策略，
-可运行静态分类器未收录的查询，例如 `go env GOROOT` 和 `git grep`。静态只读判定
-继续用于工具调度和无沙箱环境，后者拒绝未收录的命令并提示用探索工具。
-后台 Bash 调用在 Plan 模式直接拒绝。子代理的工具调用也逐条经过同一权限门。
+前台 Bash 遇到会落盘的输出重定向（`/dev/null` 丢弃与 fd 复制除外）、危险命令、
+显式 ask 或不完整的解析事实时直接拒绝。本机 Seatbelt 可应用时（启动探针缓存，
+嵌套在别的沙箱里即为不可用），通过权限门的前台 Bash 使用 Plan 专用只读策略，
+可运行静态分类器未收录的查询，例如 `go env GOROOT` 和 `git grep`。该策略保留
+凭据和私有状态读保护、清空可写根，只重新允许 `/dev/null` 的丢弃写。Seatbelt
+不可应用时退回静态判定：只读命令照旧放行，未收录命令拒绝并提示用探索工具。
+Bash 被沙箱拒绝时返回命令结果并附 Plan 提示，普通非零退出不附提示。后台 Bash
+调用在 Plan 模式直接拒绝（权限门与执行层各有一道）。子代理的工具调用也逐条经过
+同一权限门。
 A plan-mode reminder rides every request. The top-level model can
 call **`enter_plan_mode {}`** from manual or bypass; entering is
 idempotent and remembers the exact previous mode. When ready, it calls
@@ -4142,12 +4146,14 @@ deny-by-default SBPL profile — the shape cc and codex converged on):
   own configuration reads as a guarantee it cannot keep. Credentials are the
   one exception — see below — because those belong to this process, not to the
   command.
-- **Plan 模式 Bash** 从有效工作区策略保留凭据和私有状态读保护，清空可写根。
-  专用策略关闭回环和其他网络连接、文件写入、设备控制以及可修改持久状态的
-  Mach 服务查询等 IPC。后代进程继承约束。执行层按只读判决启动一次，沿用前台超时、
-  取消和输出限制。失败返回命令结果与 Plan 提示，策略应用失败返回工具错误。
-  已记住的项目和会话写入、网络与脱沙箱授权只适用于常规执行。批准
-  `exit_plan_mode` 后恢复进入前的权限模式。
+- **Plan 模式 Bash** 从有效工作区策略保留凭据和私有状态读保护，清空可写根和写拒绝清单。
+  专用策略关闭回环和其他网络连接、文件写入（只保留 base 的 `/dev/null` 丢弃写）、设备控制，
+  以及全部 Mach lookup／register（含目录服务查询；白名单要等真实拒绝实测后再加）。后代进程
+  继承约束。是否启用该策略由缓存的 Seatbelt 探针决定：探针失败（包括嵌套在别的沙箱里）退回
+  静态只读判定，而不是让每条命令在应用策略时失败。执行层按只读判决启动一次，沿用前台超时、
+  取消和输出限制。沙箱拒绝时返回命令结果与 Plan 提示；策略应用失败按普通失败返回。已记住的
+  项目和会话写入、网络与脱沙箱授权只适用于常规执行。批准 `exit_plan_mode` 后恢复进入前的
+  权限模式。
 - **`/bin/ps` does not run inside the sandbox.** It is setuid root, and a
   sandboxed process may not exec a setuid binary, so `ps` fails with
   `operation not permitted` and goes to the full escalation, allowed once

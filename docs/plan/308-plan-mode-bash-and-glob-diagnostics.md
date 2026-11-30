@@ -1,6 +1,6 @@
 # Plan 308 — 修复 Plan 模式的 Bash 误拦与 Glob 诊断
 
-> 2026-11-30 立；首版已实现（见「完成记录」），同日审查后的修订待实现（见「修订」一节）。来源为 11 月 23 日的 kloop 会话反馈。
+> 2026-11-30 立；首版已实现，审查后的修订除第 4 节（Mach 白名单待真实 Seatbelt 实测）外已实现（见「修订完成记录」）。来源为 11 月 23 日的 kloop 会话反馈。
 
 ## 现场与原因
 
@@ -63,18 +63,18 @@
   417 过，1 个依赖本地会话语料的手动用例按原标记忽略。覆盖范围为上述模块及真实 macOS Seatbelt。
   全工作区检查、parity、Windows 和真实 API 未纳入本次验证。
 
-## 修订（2026-11-30 审查后，待实现）
+## 修订（2026-11-30 审查后）
 
 首版把 Plan 的“只读”定义在沙箱操作层面（文件写全禁、Mach lookup 全禁），而本计划要消除的是只读命令的误拦。
 审查确认新路径会挡住两类无害的只读操作，启动失败判定的方式与 Plan 提示的范围也需要改清楚。本节只补判据、例外和
-判定精度，不改沙箱与判决的架构；DESIGN 现在仍描述首版行为，实现时同步。
+判定精度，不改沙箱与判决的架构；DESIGN 已同步，第 4 节仍待实测。
 
 ### 1. 判据
 
 - Plan 的只读 = 不产生持久状态、不出本机、不跨进程改变状态。沙箱按此判据拒绝；无害副作用显式列为白名单，
   不按“禁得越全越好”扩张。
 - DESIGN 的 Plan mode 与 Bash 沙箱两段据此改口径：“写重定向”改为“会落盘的输出重定向（不含 `/dev/null` 丢弃
-  与 fd 复制）”；“可修改持久状态的 Mach 服务查询”改为“全部 Mach lookup／register，按需白名单放行只读目录服务”，
+  与 fd 复制）”；“可修改持久状态的 Mach 服务查询”改为“全部 Mach lookup／register；白名单只在真实拒绝实测后考虑”，
   并写明已接受的损失（依赖 `cfprefsd` 的偏好读取在 Plan 模式不可用）。
 
 ### 2. 重定向判定的唯一 owner
@@ -88,9 +88,9 @@
 - 判定范围：固定 fd 复制（`2>&1`、`>&2`）无写效果；`>`、`>>`、`>|`、`&>`、`&>>` 指向固定字面 `/dev/null`（含引号）
   无写效果；读重定向（`<`、heredoc、herestring）不属于写判定；`>&-`/`<&-` 维持严格分析现有的“不可信”结论。
 - 门只用这个事实决定是否拒绝；`permissions/facts.rs` 的 `write_targets` 已经排除字面 `/dev/null`，两者同口径。
-- 表驱动一致性测试：用 `cat` 把重定向与 argv 分离，逐条断言写标记与 `analysis.is_readonly()` 互补：
-  `cat < file`、`cat >file`、`cat >/dev/null`、`cat 2>/dev/null`、`cat >|/dev/null`、`cat >"/dev/null"`、
-  `cat 2>&1`、`cat >&2`、`cat >&$fd`、`cat 3>&-`。
+- 表驱动测试用 `cat` 把重定向与 argv 分离：`cat < file` 只断言“不是写”（严格分析对它本来就是 Opaque）；其余输出
+  重定向（`>file`、`>/dev/null`、`2>/dev/null`、`>|/dev/null`、`>"/dev/null"`、`2>&1`、`>&2`、`>&$fd`）断言
+  `may_open_for_write` 与 `analysis.is_readonly()` 互补。`>&-`/`<&-` 的现有 Opaque 结论由既有严格测试锁定。
 - `<>` 不需要单列：tree-sitter-bash 0.25.1 的 `file_redirect` 操作符不含 `<>`，`<>1` 是解析错误，
   `facts_complete = false`，门会直接拒绝。
 
@@ -169,3 +169,24 @@
   生成被全局 deny 覆盖的规则和 `-D` 参数）；`untagged_profile` 的位置布尔参数在两处调用点加 `/*plan_read_only*/`
   注释；嵌套子进程测试的过滤参数补 `--exact`。
 - 实现后同步 DESIGN，在本节回填验证方式并恢复文件头部的 ✅；首版「完成记录」保留为当时事实。
+
+## 修订完成记录（2026-11-30）
+
+- 重定向：`shell::redirect_write` 成为唯一判定，严格遍历与 `RedirectFact::may_open_for_write` 共用；`>|/dev/null`、
+  `>"/dev/null"`、`2>&1` 都不再算写，`cat < file` 仍是 Opaque。表驱动测试同时断言 facts 标记与严格只读结论。
+- `/dev/null`：Plan profile 在 `(deny file-write*)` 之后重新放行 `/dev/null` 的 `file-write-data`，并有生成 profile 的
+  字符串测试；`plan_seatbelt_command` 同时清空 `denied_write_paths` 与 `allow_network`。
+- 可用性：`sandbox::seatbelt_applicable()` 缓存探针，`read_only_git_prefix` 与 Plan 门共用；`contained_attempt` 的
+  `sandbox-exec:` 文本判断删除。嵌套环境退回静态判定（`ls` 放行、`go env GOROOT` 拒绝），门与执行层的 PlanReadOnly
+  路径有单测覆盖（测试用 `SeatbeltApplicableForTest` 固定探针结果）。
+- 提示：只在 `attempt.denial.is_some()` 时附带；`git grep` 无匹配不带提示。没有实现 Plan 专用的偏好/IPC 分类，
+  `defaults write` 因此不断言提示（计划第 6 节的退路）。
+- 后台：`bash_tool` 对 `PlanReadOnly + background` 直接报错，并有单测。
+- Glob：诊断遍历两处 `>=` 改为 `>`，预算测试小上限改为 3；其余 Glob 行为不变。
+- 验证：`cargo check -p kloop-core --all-targets --locked`、`cargo clippy -p kloop-core --lib -- -D warnings` 通过；
+  `cargo test -p kloop-core --lib -- plan308 shell:: tools::search:: permissions::` 304 过，
+  `cargo test -p kloop-core --lib -- sandbox:: tools::bash::` 120 过（各有 1 个原标记忽略；真实 Seatbelt 用例
+  在本机嵌套环境按约定跳过）。全工作区检查、parity、Windows 与真实 API 未跑。
+- 第 4 节（Mach 白名单）未做：本机在 kloop 沙箱内，嵌套 `sandbox-exec` 无法应用，无法实测 `whoami`/`id`；需要在
+  真实终端跑一次，确认被阻塞的 operation/global-name 后再决定是否放行
+  `com.apple.system.opendirectoryd.libinfo`。

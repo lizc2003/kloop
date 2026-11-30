@@ -290,6 +290,11 @@ pub(super) async fn bash_tool(
     let sandbox = sandbox_for(verdict, workspace);
     let cwd = workspace.cwd.clone();
     if parsed.background {
+        // The gate refuses background Bash in plan mode; keep the executor from
+        // starting one uncontained if a future caller skips that gate.
+        if verdict.sandbox == crate::permissions::SandboxPlan::PlanReadOnly {
+            bail!(sandbox::PLAN_SANDBOX_UNAVAILABLE);
+        }
         // No timeout in background mode; the watchdog and stop_bash are the
         // safety net.
         return ctx.cfg.background_shells.spawn_background(
@@ -473,7 +478,9 @@ pub(crate) async fn run_foreground_bash(
         .await?;
         let mut text = format_output(&attempt.output, Some(&ctx.cfg.offload_dir));
         let success = attempt.output.status.success() && attempt.denial.is_none();
-        if !success {
+        // The hint explains a refusal the sandbox actually made; an ordinary
+        // non-zero exit (no matches, a false test) is the command's own result.
+        if attempt.denial.is_some() {
             text.push_str(sandbox::PLAN_SANDBOX_HINT);
         }
         return Ok(ForegroundRun { text, success });
@@ -657,18 +664,6 @@ async fn contained_attempt(
         protection,
     )
     .await?;
-    if matches!(policy, Some(Seatbelt::Plan(_)))
-        && !output.status.success()
-        && String::from_utf8_lossy(&output.stderr)
-            .lines()
-            .any(|line| line.starts_with("sandbox-exec:"))
-    {
-        bail!(
-            "{}\n{}",
-            sandbox::PLAN_SANDBOX_UNAVAILABLE,
-            format_output(&output, None)
-        );
-    }
     fail_if_timed_out(&output, Some(&ctx.cfg.offload_dir))?;
     // Only a failure — or a zero a pipe or `;` may have masked — is judged; a
     // success that logged a refusal coped with it on its own. 判定看完整捕获的
@@ -1242,6 +1237,29 @@ mod tests {
             ..workspace
         };
         assert!(super::sandbox_for(&plan(SandboxPlan::Contained), &no_policy).is_none());
+    }
+
+    /// Plan 308: the gate refuses background Bash in plan mode; the executor
+    /// must not start one uncontained if a future caller skips that gate.
+    #[tokio::test]
+    async fn plan308_plan_read_only_background_bash_is_refused() {
+        let ctx = test_ctx(0, "plan308-plan-read-only-background");
+        let workspace = ctx.cfg.base_workspace();
+        let verdict = crate::permissions::Verdict {
+            sandbox: crate::permissions::SandboxPlan::PlanReadOnly,
+            ..crate::permissions::Verdict::default()
+        };
+        let error = super::bash_tool(
+            &json!({"command": "touch plan308-marker", "background": true}),
+            &ctx,
+            &workspace,
+            &verdict,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("read-only sandbox"), "{error}");
+        assert_eq!(ctx.cfg.background_shells.running_count(), 0);
     }
 
     #[cfg(windows)]

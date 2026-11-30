@@ -102,19 +102,31 @@ async fn plan308_real_seatbelt_dispatches_read_queries_and_blocks_side_effects()
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let domain = crate::resource_id::fresh("org.kloop.plan308.").unwrap();
-    let attempts = [
+    let hint = "Plan mode ran this command in a read-only sandbox";
+    // Denials the classifier can name (writes, reads, network) carry the hint.
+    let hinted = [
         ("touch work-marker".to_string(), &ctx),
         (format!("touch '{}'", temp_marker.display()), &ctx),
         ("/bin/sh -c 'touch child-marker'".into(), &child),
         (format!("/usr/bin/nc -z -w 1 127.0.0.1 {port}"), &ctx),
-        (format!("/usr/bin/defaults write {domain} KloopFixture -bool YES"), &ctx),
         ("cat private-state".into(), &ctx),
     ];
-    for (command, ctx) in attempts {
+    for (command, ctx) in hinted {
         let (out, error) = run_tool("bash", bash_input(&command), ctx).await;
-        assert!(!error && out.contains("Plan mode ran this command in a read-only sandbox"), "{command}: {out}");
+        assert!(!error, "{command}: {out}");
+        assert!(out.contains(hint), "{command}: {out}");
         assert!(!out.contains("Re-ran") && !out.contains("PLAN308-PRIVATE"), "{command}: {out}");
     }
+    // A Plan-only refusal needs its own classifier; until then only the outcome
+    // (non-zero, nothing written) is asserted here.
+    let command = format!("/usr/bin/defaults write {domain} KloopFixture -bool YES");
+    let (out, error) = run_tool("bash", bash_input(&command), &ctx).await;
+    assert!(!error && out.contains("[exit status"), "{out}");
+    assert!(!out.contains("Re-ran") && !out.contains("PLAN308-PRIVATE"), "{out}");
+    // An ordinary non-zero exit is the command's result, not a sandbox refusal.
+    let (out, error) = run_tool("bash", bash_input("git grep nobody-matches-this"), &ctx).await;
+    assert!(!error && out.contains("[exit status 1]"), "{out}");
+    assert!(!out.contains(hint), "{out}");
     assert_eq!(asked.load(Ordering::SeqCst), 0);
     for marker in [root.join("verify.go"), root.join("work-marker"), root.join("child-marker"), temp_marker] {
         assert!(!marker.exists(), "{}", marker.display());
@@ -139,7 +151,7 @@ async fn plan308_real_seatbelt_dispatches_read_queries_and_blocks_side_effects()
 }
 
 #[tokio::test]
-async fn plan308_seatbelt_startup_failure_refuses_without_asking() {
+async fn plan308_nested_seatbelt_falls_back_to_static_readonly() {
     if crate::sandbox::skip_nested_seatbelt_test() {
         return;
     }
@@ -147,18 +159,30 @@ async fn plan308_seatbelt_startup_failure_refuses_without_asking() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
     if std::env::var_os(NESTED).is_some() {
+        // The probe must see the outer sandbox and refuse to nest.
+        assert!(!crate::sandbox::seatbelt_applicable());
+        std::fs::write(root.join("source"), "fixture needle\n").unwrap();
         let (ctx, asked) = plan308_context(&root);
-        let (out, error) = run_tool("bash", bash_input("touch startup-marker"), &ctx).await;
-        assert!(error && out.contains("cannot run in a read-only sandbox"), "{out}");
-        assert!(out.contains("sandbox_apply: Operation not permitted"), "{out}");
+        let (out, error) = run_tool("bash", bash_input("ls"), &ctx).await;
+        assert!(!error && out.contains("source"), "{out}");
+        assert!(!out.contains("sandbox_apply"), "{out}");
+        let (out, error) = run_tool("bash", bash_input("go env GOROOT"), &ctx).await;
+        assert!(
+            error && out.contains("cannot run in a read-only sandbox"),
+            "{out}"
+        );
+        assert!(!out.contains("sandbox_apply"), "{out}");
         assert_eq!(asked.load(Ordering::SeqCst), 0);
-        assert!(!root.join("startup-marker").exists());
         return;
     }
     let output = std::process::Command::new(crate::sandbox::SEATBELT_EXE)
         .args(["-p", "(version 1)(allow default)(deny network*)", "--"])
         .arg(std::env::current_exe().unwrap())
-        .args(["plan308_seatbelt_startup_failure_refuses_without_asking", "--nocapture"])
+        .args([
+            "--exact",
+            "plan308_nested_seatbelt_falls_back_to_static_readonly",
+            "--nocapture",
+        ])
         .env(NESTED, "1")
         .output().unwrap();
     assert!(output.status.success(), "{output:?}");

@@ -1,6 +1,12 @@
 ; Override the base profile's device and IPC allowances for model-driven Plan
 ; exploration. Inherited stdout and stderr pipes still work.
 (deny file-write*)
+; Discarding output writes nothing, and the base policy already allows it;
+; keep that carve-out after the blanket deny so /dev/null redirects still run.
+(allow file-write-data
+  (require-all
+    (path "/dev/null")
+    (vnode-type CHARACTER-DEVICE)))
 (deny file-ioctl)
 (deny network*)
 (deny mach-lookup mach-register)

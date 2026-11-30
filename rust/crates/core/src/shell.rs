@@ -222,6 +222,56 @@ fn word_only_commands_sequence(tree: &Tree, src: &str) -> Option<(Vec<Vec<String
     Some((commands, paths))
 }
 
+/// What one redirect does to the filesystem. The strict word-only walk
+/// ([`output_redirect_paths`]) and the permission facts (`facts::RedirectFact`)
+/// both classify through [`redirect_write`], so "does this redirect write?"
+/// has one definition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RedirectWrite<'a> {
+    /// Nothing is written: a fixed descriptor duplication (`2>&1`) or a
+    /// discard to `/dev/null` in any quoting (`>/dev/null`, `>|/dev/null`).
+    None,
+    /// A fixed output path is written.
+    Path(&'a str),
+    /// An output write whose operator or target cannot be pinned down, or a
+    /// descriptor close (`3>&-`) the strict walk keeps opaque.
+    Unknown,
+}
+
+impl RedirectWrite<'_> {
+    pub(crate) fn opens_for_write(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// One redirect's write effect, from its operator and resolved target.
+/// `target` is `None` when the destination is not a fixed word (a variable, a
+/// glob, or no destination at all).
+pub(crate) fn redirect_write<'a>(operator: &str, target: Option<&'a str>) -> RedirectWrite<'a> {
+    const OUTPUT_OPS: &[&str] = &[">", ">>", ">|", "&>", "&>>"];
+    const DUP_OPS: &[&str] = &[">&", "<&"];
+    match (operator, target) {
+        (op, Some(target)) if OUTPUT_OPS.contains(&op) => {
+            if target == "/dev/null" {
+                RedirectWrite::None
+            } else if !target.is_empty() && !target.contains(['\\', '\n', '\r']) {
+                RedirectWrite::Path(target)
+            } else {
+                RedirectWrite::Unknown
+            }
+        }
+        // `>&-` closes; a bare or digit destination duplicates a descriptor.
+        (op, Some(target)) if DUP_OPS.contains(&op) => {
+            if target == "-" || (!target.is_empty() && target.bytes().all(|b| b.is_ascii_digit())) {
+                RedirectWrite::None
+            } else {
+                RedirectWrite::Unknown
+            }
+        }
+        _ => RedirectWrite::Unknown,
+    }
+}
+
 /// Whether one redirect only moves streams around, leaving the argv a complete
 /// account of the call. Two forms qualify — duplicating onto another descriptor
 /// (`2>&1`, `>&2`) and discarding into `/dev/null` — and both are how a shell
@@ -230,12 +280,6 @@ fn word_only_commands_sequence(tree: &Tree, src: &str) -> Option<(Vec<Vec<String
 /// 文件输出由 `output_redirect_paths` 显式保留；输入重定向和动态目标仍 opaque。
 /// `foo > 1` 与 `2>&1` 的目标节点同为 number，必须同时看操作符，不能只看树形。
 fn redirect_is_stream_only(node: Node, src: &str) -> bool {
-    /// `2>&1`, `>&2`: the destination must be a bare descriptor number.
-    const DUP_OPS: &[&str] = &[">&", "<&"];
-    /// `>/dev/null`, `2>/dev/null`, `&>/dev/null`: nothing is kept.
-    const DISCARD_OPS: &[&str] = &[">", ">>", "&>", "&>>"];
-    const DISCARD_TARGET: &str = "/dev/null";
-
     let mut cursor = node.walk();
     let mut pending_op: Option<&str> = None;
     for child in node.children(&mut cursor) {
@@ -256,15 +300,10 @@ fn redirect_is_stream_only(node: Node, src: &str) -> bool {
         let Some(op) = pending_op.take() else {
             return false;
         };
-        let Ok(target) = child.utf8_text(src.as_bytes()) else {
+        let Some(target) = fixed_output_target(child, src) else {
             return false;
         };
-        let ok = if DUP_OPS.contains(&op) {
-            !target.is_empty() && target.chars().all(|c| c.is_ascii_digit())
-        } else {
-            DISCARD_OPS.contains(&op) && target == DISCARD_TARGET
-        };
-        if !ok {
+        if redirect_write(op, Some(&target)) != RedirectWrite::None {
             return false;
         }
     }
@@ -293,20 +332,10 @@ fn output_redirect_paths(node: Node, src: &str) -> Option<Vec<String>> {
         } else {
             let op = pending_op.take()?;
             let target = fixed_output_target(child, src)?;
-            if matches!(op, ">&" | "<&")
-                && !target.is_empty()
-                && target.chars().all(|ch| ch.is_ascii_digit())
-            {
-                continue;
-            }
-            if !matches!(op, ">" | ">>" | ">|" | "&>" | "&>>")
-                || target.is_empty()
-                || target.contains(['\\', '\n', '\r'])
-            {
-                return None;
-            }
-            if target != "/dev/null" {
-                paths.push(target);
+            match redirect_write(op, Some(&target)) {
+                RedirectWrite::None => continue,
+                RedirectWrite::Path(path) => paths.push(path.to_string()),
+                RedirectWrite::Unknown => return None,
             }
         }
     }
@@ -1461,6 +1490,43 @@ mod tests {
             commands("cat log &>/dev/null").unwrap(),
             vec![argv(&["cat", "log"])]
         );
+        // `>|` and a quoted target are discards too; the strict walk accepts
+        // them through the same classification the permission facts use.
+        assert_eq!(commands("cat >|/dev/null").unwrap(), vec![argv(&["cat"])]);
+        assert_eq!(
+            commands("cat >\"/dev/null\"").unwrap(),
+            vec![argv(&["cat"])]
+        );
+    }
+
+    /// The gate reads `RedirectFact::may_open_for_write`; the strict walk reads
+    /// the same classification, so a `/dev/null` discard or fd duplication must
+    /// never look like a write on one side and not the other.
+    #[test]
+    fn write_redirect_facts_match_the_strict_classification() {
+        for (script, opens_for_write) in [
+            ("cat < in.txt", false),
+            ("cat > out.log", true),
+            ("cat >> out.log", true),
+            ("cat >| out.log", true),
+            ("cat >/dev/null", false),
+            ("cat 2>/dev/null", false),
+            ("cat >|/dev/null", false),
+            ("cat >\"/dev/null\"", false),
+            ("cat 2>&1", false),
+            ("cat >&2", false),
+            ("cat >&$fd", true),
+        ] {
+            let facts = analyze_bash_facts(script);
+            assert!(facts.facts_complete, "{script}");
+            assert!(!facts.redirects.is_empty(), "{script}");
+            for redirect in &facts.redirects {
+                assert_eq!(
+                    redirect.may_open_for_write, opens_for_write,
+                    "{script}: {redirect:?}"
+                );
+            }
+        }
     }
 
     #[test]

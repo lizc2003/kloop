@@ -868,7 +868,7 @@ impl Permissions {
                 {
                     return Err(plan_mode_refusal(name));
                 }
-                if execution.policy().is_some() && crate::sandbox::availability().is_ok() {
+                if execution.policy().is_some() && crate::sandbox::seatbelt_applicable() {
                     return Ok(Verdict {
                         sandbox: SandboxPlan::PlanReadOnly,
                         ..Verdict::default()
@@ -4516,6 +4516,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn plan308_sandbox_verdict_ignores_project_and_session_grants() {
+        // The gate now asks the host whether seatbelt can be applied; force the
+        // yes path so this stays a verdict test, not a sandbox test.
+        let _applicable = crate::sandbox::SeatbeltApplicableForTest::set(true);
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().canonicalize().unwrap();
         let write = format!("sandbox_write({})", root.display());
@@ -4543,7 +4546,7 @@ mod tests {
         );
         assert!(p.sandbox_escalation_remembered("touch marker"));
         p.enter_plan();
-        for command in ["go env GOROOT", "touch marker", "ls"] {
+        for command in ["go env GOROOT", "touch marker", "ls", "ls 2>/dev/null"] {
             let outcome = p
                 .gate_call("bash", &bash(command), None, None, 0, execution, None)
                 .await;
@@ -4557,6 +4560,42 @@ mod tests {
             );
             assert!(outcome.approvals.is_empty(), "{command}");
         }
+        assert_eq!(approver.ask_count(), 0);
+    }
+
+    /// Without a usable Seatbelt, Plan mode keeps the static classifier: a
+    /// known read-only command runs, an unrecognized one is refused with the
+    /// exploration hint (plan 308).
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn plan308_no_seatbelt_falls_back_to_static_readonly() {
+        let _applicable = crate::sandbox::SeatbeltApplicableForTest::set(false);
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let approver = ScriptedApprover::new(vec![]);
+        let p = Permissions::new(
+            Mode::Manual,
+            &rules(&[], &[], &[]),
+            root.clone(),
+            Some(approver.clone()),
+        )
+        .unwrap();
+        let policy = crate::sandbox::SandboxPolicy::workspace(&root, &[], false);
+        let execution = crate::sandbox::ExecutionContext::sandboxed(Some(&policy));
+        p.enter_plan();
+        let ls = p
+            .check_call_with_execution("bash", &bash("ls"), 0, execution, None)
+            .await
+            .unwrap();
+        assert_eq!(ls.sandbox, SandboxPlan::None);
+        let error = p
+            .check_call_with_execution("bash", &bash("go env GOROOT"), 0, execution, None)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("cannot run in a read-only sandbox"),
+            "{error}"
+        );
         assert_eq!(approver.ask_count(), 0);
     }
 

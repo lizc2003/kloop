@@ -711,7 +711,7 @@ fn seatbelt_profile_tagged(
     policy: &SandboxPolicy,
     tag: Option<&str>,
 ) -> (String, Vec<(String, PathBuf)>) {
-    tag_seatbelt_profile(untagged_profile(policy, false), tag)
+    tag_seatbelt_profile(untagged_profile(policy, /*plan_read_only*/ false), tag)
 }
 
 fn tag_seatbelt_profile(
@@ -922,9 +922,13 @@ pub(crate) fn plan_seatbelt_command(
     command_args: &[std::ffi::OsString],
 ) -> (PathBuf, Vec<std::ffi::OsString>) {
     let mut policy = workspace.clone();
+    // Every write is denied by the plan profile, so the workspace's writable
+    // roots and write denies only add unused rules and -D parameters.
     policy.writable_roots.clear();
+    policy.denied_write_paths.clear();
+    policy.allow_network = false;
     seatbelt_prefix(
-        tag_seatbelt_profile(untagged_profile(&policy, true), tag),
+        tag_seatbelt_profile(untagged_profile(&policy, /*plan_read_only*/ true), tag),
         program,
         command_args,
     )
@@ -993,16 +997,18 @@ pub(crate) fn read_only_policy(scratch: Option<&Path>) -> SandboxPolicy {
     policy
 }
 
-/// `sandbox-exec` prefix for a Git read, with `git` already as its program.
-/// `None` where a read-only sandbox cannot be applied — non-macOS, or an outer
-/// sandbox (kloop's own shell, an executor) that seatbelt cannot nest inside
-/// (plan 283). The hardening in [`crate::git::read_command`] still applies.
+/// Whether this process can apply a Seatbelt profile at all: false inside
+/// kloop's own sandbox (seatbelt cannot nest) or when the probe fails. Cached
+/// for the process; the answer cannot change at runtime. Shared by the Git
+/// read prefix and the Plan Bash decision (plan 308).
 #[cfg(target_os = "macos")]
-pub(crate) fn read_only_git_prefix(
-    scratch: Option<&Path>,
-) -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
+pub(crate) fn seatbelt_applicable() -> bool {
+    #[cfg(test)]
+    if let Some(value) = applicable_override() {
+        return value;
+    }
     static APPLICABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let applicable = *APPLICABLE.get_or_init(|| {
+    *APPLICABLE.get_or_init(|| {
         if std::env::var_os("KLOOP_SANDBOX").is_some_and(|value| value == "seatbelt") {
             return false;
         }
@@ -1015,8 +1021,54 @@ pub(crate) fn read_only_git_prefix(
             .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|status| status.success())
-    });
-    applicable.then(|| {
+    })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    static APPLICABLE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn applicable_override() -> Option<bool> {
+    APPLICABLE_OVERRIDE.with(|slot| slot.get())
+}
+
+/// Test-only: force [`seatbelt_applicable`] on this thread so a gate test does
+/// not depend on whether the host can really apply a sandbox. Restores the
+/// previous value on drop; `#[tokio::test]` polls on one thread.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) struct SeatbeltApplicableForTest(Option<bool>);
+
+#[cfg(all(test, target_os = "macos"))]
+impl SeatbeltApplicableForTest {
+    pub(crate) fn set(value: bool) -> Self {
+        let previous = APPLICABLE_OVERRIDE.with(|slot| slot.replace(Some(value)));
+        Self(previous)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl Drop for SeatbeltApplicableForTest {
+    fn drop(&mut self) {
+        APPLICABLE_OVERRIDE.with(|slot| slot.set(self.0));
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn seatbelt_applicable() -> bool {
+    false
+}
+
+/// `sandbox-exec` prefix for a Git read, with `git` already as its program.
+/// `None` where a read-only sandbox cannot be applied — non-macOS, or an outer
+/// sandbox (kloop's own shell, an executor) that seatbelt cannot nest inside
+/// (plan 283). The hardening in [`crate::git::read_command`] still applies.
+#[cfg(target_os = "macos")]
+pub(crate) fn read_only_git_prefix(
+    scratch: Option<&Path>,
+) -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
+    seatbelt_applicable().then(|| {
         seatbelt_command(
             &read_only_policy(scratch),
             None,
@@ -2146,6 +2198,49 @@ mod tests {
             &args[2..],
             ["-DWRITABLE_ROOT_0=/w", "--", "sh", "-lc", "echo hi"]
         );
+    }
+
+    /// The Plan profile clears every writable root, keeps the credential read
+    /// denies, and re-allows only `/dev/null` writes after the blanket deny.
+    #[test]
+    fn plan_seatbelt_command_is_read_only_with_dev_null_carve_out() {
+        let mut policy = policy_with(
+            vec![WritableRoot {
+                root: PathBuf::from("/w"),
+                origins: vec![WritableRootOrigin::Workspace],
+                read_only_subpaths: vec![],
+            }],
+            /*allow_network*/ true,
+        );
+        policy = policy.with_denied_read_path(Path::new("/w/.ssh"));
+        let command_args = ["-c".into(), "ls".into()];
+        let (program, args) =
+            plan_seatbelt_command(&policy, None, std::ffi::OsStr::new("sh"), &command_args);
+        assert_eq!(program, PathBuf::from("/usr/bin/sandbox-exec"));
+        let profile = args[1].to_string_lossy();
+        let deny = profile.find("(deny file-write*)").expect("plan write deny");
+        assert!(
+            profile[deny..].contains("(path \"/dev/null\")"),
+            "the carve-out has to follow the blanket deny: {profile}"
+        );
+        assert!(profile.contains("(deny network*)"), "{profile}");
+        assert!(
+            profile.contains("(deny mach-lookup mach-register)"),
+            "{profile}"
+        );
+        assert!(!profile.contains("WRITABLE_ROOT_0"), "{profile}");
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.to_string_lossy().starts_with("-DWRITABLE_ROOT_")),
+            "{args:?}"
+        );
+        assert!(
+            args.iter()
+                .any(|arg| arg.to_string_lossy().contains("DENIED_READ_0=/w/.ssh")),
+            "{args:?}"
+        );
+        assert_eq!(&args[args.len() - 4..], ["--", "sh", "-c", "ls"]);
     }
 
     #[test]

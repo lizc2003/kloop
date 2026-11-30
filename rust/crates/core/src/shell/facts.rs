@@ -150,24 +150,12 @@ pub(crate) struct RedirectFact {
     pub direction: Direction,
     pub fd: Option<String>,
     pub syntax: ShellWord,
+    /// Whether opening this redirect's target can write: the same judgement
+    /// the strict walk uses ([`redirect_write`]). `/dev/null` and fd
+    /// duplications are false; reads, heredocs and herestrings are false.
+    pub may_open_for_write: bool,
     pub range: Range<usize>,
     pub context: Context,
-}
-
-impl RedirectFact {
-    pub(crate) fn may_open_for_write(&self) -> bool {
-        match self.direction {
-            Direction::Write => true,
-            // `>&` also accepts a filename. Only a fixed descriptor or close
-            // is safe to treat as a stream operation here.
-            Direction::Descriptor => !matches!(
-                self.syntax.evaluate(None),
-                WordEvaluation::Resolved(value)
-                    if value == "-" || (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
-            ),
-            Direction::Read | Direction::HereDoc | Direction::HereString => false,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -436,12 +424,13 @@ fn analyze_depth(src: &str, depth: u8) -> BashFacts {
                 }
             }
             "file_redirect" | "herestring_redirect" | "heredoc_redirect" => {
+                let mut op = None;
                 let direction = match node.kind() {
                     "herestring_redirect" => Direction::HereString,
                     "heredoc_redirect" => Direction::HereDoc,
                     _ => {
                         let mut cursor = node.walk();
-                        let op = node
+                        op = node
                             .children(&mut cursor)
                             .find(|child| !child.is_named())
                             .map(|child| child.kind());
@@ -473,10 +462,22 @@ fn analyze_depth(src: &str, depth: u8) -> BashFacts {
                         ShellWord::bind_quoted_variable,
                     )
                 }) {
+                    let may_open_for_write = match direction {
+                        Direction::Read | Direction::HereDoc | Direction::HereString => false,
+                        Direction::Write | Direction::Descriptor => {
+                            let target = match syntax.evaluate(None) {
+                                WordEvaluation::Resolved(value) => Some(value),
+                                WordEvaluation::Partial(_) | WordEvaluation::Unknown => None,
+                            };
+                            redirect_write(op.unwrap_or_default(), target.as_deref())
+                                .opens_for_write()
+                        }
+                    };
                     facts.redirects.push(RedirectFact {
                         direction,
                         fd: fd.clone(),
                         syntax,
+                        may_open_for_write,
                         range: node.byte_range(),
                         context: context.clone(),
                     });
@@ -1201,6 +1202,7 @@ mod tests {
                             direction: Direction::Write,
                             fd: None,
                             syntax: text("/tmp/probe"),
+                            may_open_for_write: true,
                             range: output_start..output_start + "> /tmp/probe".len(),
                             context: Context::default(),
                         }

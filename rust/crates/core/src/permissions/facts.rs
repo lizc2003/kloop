@@ -264,7 +264,7 @@ impl CallFacts {
                 facts
                     .redirects
                     .iter()
-                    .any(|redirect| redirect.may_open_for_write())
+                    .any(|redirect| redirect.may_open_for_write)
             }),
             writes,
             path,
