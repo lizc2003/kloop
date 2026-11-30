@@ -12,7 +12,7 @@
 //! runs；manual 下不能靠内容分类自动放行，沙箱、bypass 与逐字会话批准另行决定。
 //! Stream-only redirects (`2>&1`,
 //! `>/dev/null`) are the exception: they add nothing the argv does not
-//! already say ([`redirect_is_stream_only`]). 固定文件输出进入 `WithWrites`，
+//! already say ([`redirect_write`]). 固定文件输出进入 `WithWrites`，
 //! 同时保留 argv 与目标；只有 echo 参数的退出码展开例外地按纯数据分析。
 
 mod facts;
@@ -260,9 +260,11 @@ pub(crate) fn redirect_write<'a>(operator: &str, target: Option<&'a str>) -> Red
                 RedirectWrite::Unknown
             }
         }
-        // `>&-` closes; a bare or digit destination duplicates a descriptor.
+        // Only a numeric descriptor duplicates a stream; `>& -` / `>& "-"`
+        // writes a file named `-` in zsh, and `3>&-` parses as operator `>&-`
+        // with no destination so it stays `Unknown`.
         (op, Some(target)) if DUP_OPS.contains(&op) => {
-            if target == "-" || (!target.is_empty() && target.bytes().all(|b| b.is_ascii_digit())) {
+            if !target.is_empty() && target.bytes().all(|b| b.is_ascii_digit()) {
                 RedirectWrite::None
             } else {
                 RedirectWrite::Unknown
@@ -272,51 +274,10 @@ pub(crate) fn redirect_write<'a>(operator: &str, target: Option<&'a str>) -> Red
     }
 }
 
-/// Whether one redirect only moves streams around, leaving the argv a complete
-/// account of the call. Two forms qualify — duplicating onto another descriptor
-/// (`2>&1`, `>&2`) and discarding into `/dev/null` — and both are how a shell
-/// command says "I do not want this output", not how it touches the filesystem.
-///
-/// 文件输出由 `output_redirect_paths` 显式保留；输入重定向和动态目标仍 opaque。
-/// `foo > 1` 与 `2>&1` 的目标节点同为 number，必须同时看操作符，不能只看树形。
-fn redirect_is_stream_only(node: Node, src: &str) -> bool {
-    let mut cursor = node.walk();
-    let mut pending_op: Option<&str> = None;
-    for child in node.children(&mut cursor) {
-        // An anonymous token is the operator; its kind is its own text.
-        if !child.is_named() {
-            if pending_op.replace(child.kind()).is_some() {
-                return false;
-            }
-            continue;
-        }
-        // The leading `2` of `2>&1`, before any operator has been seen.
-        if child.kind() == "file_descriptor" {
-            if pending_op.is_some() {
-                return false;
-            }
-            continue;
-        }
-        let Some(op) = pending_op.take() else {
-            return false;
-        };
-        let Some(target) = fixed_output_target(child, src) else {
-            return false;
-        };
-        if redirect_write(op, Some(&target)) != RedirectWrite::None {
-            return false;
-        }
-    }
-    // A trailing operator with nothing to pair it with (`3>&-` closes a
-    // descriptor, and the `-` is not a destination node).
-    pending_op.is_none()
-}
-
-/// 只认固定文件输出；目标独立于 argv 进入权限门，不能静默丢掉。
+/// 只认固定文件输出与纯流操作（`2>&1`、`>/dev/null`）；输入重定向、动态目标和
+/// 尾随关闭符（`3>&-`）保持 opaque。`foo > 1` 与 `2>&1` 的目标节点同为 number，
+/// 必须同时看操作符，不能只看树形。
 fn output_redirect_paths(node: Node, src: &str) -> Option<Vec<String>> {
-    if redirect_is_stream_only(node, src) {
-        return Some(Vec::new());
-    }
     let mut paths = Vec::new();
     let mut pending_op = None;
     let mut cursor = node.walk();
@@ -1504,22 +1465,26 @@ mod tests {
     /// never look like a write on one side and not the other.
     #[test]
     fn write_redirect_facts_match_the_strict_classification() {
-        for (script, opens_for_write) in [
-            ("cat < in.txt", false),
-            ("cat > out.log", true),
-            ("cat >> out.log", true),
-            ("cat >| out.log", true),
-            ("cat >/dev/null", false),
-            ("cat 2>/dev/null", false),
-            ("cat >|/dev/null", false),
-            ("cat >\"/dev/null\"", false),
-            ("cat 2>&1", false),
-            ("cat >&2", false),
-            ("cat >&$fd", true),
+        for (script, opens_for_write, strict_readonly) in [
+            ("cat < in.txt", false, false),
+            ("cat > out.log", true, false),
+            ("cat >> out.log", true, false),
+            ("cat >| out.log", true, false),
+            ("cat >/dev/null", false, true),
+            ("cat 2>/dev/null", false, true),
+            ("cat >|/dev/null", false, true),
+            ("cat >\"/dev/null\"", false, true),
+            ("cat 2>&1", false, true),
+            ("cat >&2", false, true),
+            ("cat >&$fd", true, false),
+            ("cat 3>&-", true, false),
+            ("cat >& -", true, false),
+            ("cat >& \"-\"", true, false),
         ] {
             let facts = analyze_bash_facts(script);
             assert!(facts.facts_complete, "{script}");
             assert!(!facts.redirects.is_empty(), "{script}");
+            assert_eq!(facts.analysis.is_readonly(), strict_readonly, "{script}");
             for redirect in &facts.redirects {
                 assert_eq!(
                     redirect.may_open_for_write, opens_for_write,

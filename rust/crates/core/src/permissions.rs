@@ -868,18 +868,25 @@ impl Permissions {
                 {
                     return Err(plan_mode_refusal(name));
                 }
-                if execution.policy().is_some() && crate::sandbox::seatbelt_applicable() {
-                    return Ok(Verdict {
-                        sandbox: SandboxPlan::PlanReadOnly,
-                        ..Verdict::default()
-                    });
+                if execution.policy().is_some() {
+                    if crate::sandbox::seatbelt_applicable() {
+                        return Ok(Verdict {
+                            sandbox: SandboxPlan::PlanReadOnly,
+                            ..Verdict::default()
+                        });
+                    }
+                    // 工作区已要求沙箱但无法应用（嵌套沙箱、探针失败）时直接拒绝，
+                    // 不把 `git status` 等可能触发仓库配置或刷新索引的命令静默降级为无隔离。
+                    return Err(Refusal::Denied(
+                        crate::sandbox::PLAN_SANDBOX_UNAVAILABLE.into(),
+                    ));
                 }
                 if !call.is_readonly(name) {
                     return Err(Refusal::Denied(
                         crate::sandbox::PLAN_SANDBOX_UNAVAILABLE.into(),
                     ));
                 }
-                let sandbox = if execution.policy().is_none() && execution.auto_allow {
+                let sandbox = if execution.auto_allow {
                     // 沙箱盲入口可在静态只读判决中保留调用方声明的隔离方式。
                     SandboxPlan::Contained
                 } else {
@@ -4563,12 +4570,12 @@ mod tests {
         assert_eq!(approver.ask_count(), 0);
     }
 
-    /// Without a usable Seatbelt, Plan mode keeps the static classifier: a
-    /// known read-only command runs, an unrecognized one is refused with the
-    /// exploration hint (plan 308).
+    /// When the workspace configures a sandbox but Seatbelt cannot be applied,
+    /// Plan Bash must fail closed rather than silently running `git status` or
+    /// other statically read-only commands without isolation (plan 308).
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn plan308_no_seatbelt_falls_back_to_static_readonly() {
+    async fn plan308_unapplicable_configured_seatbelt_refuses_without_degrading() {
         let _applicable = crate::sandbox::SeatbeltApplicableForTest::set(false);
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().canonicalize().unwrap();
@@ -4583,11 +4590,49 @@ mod tests {
         let policy = crate::sandbox::SandboxPolicy::workspace(&root, &[], false);
         let execution = crate::sandbox::ExecutionContext::sandboxed(Some(&policy));
         p.enter_plan();
-        let ls = p
-            .check_call_with_execution("bash", &bash("ls"), 0, execution, None)
-            .await
-            .unwrap();
-        assert_eq!(ls.sandbox, SandboxPlan::None);
+        for command in ["ls", "ls 2>/dev/null", "git status", "go env GOROOT"] {
+            let error = p
+                .check_call_with_execution("bash", &bash(command), 0, execution, None)
+                .await
+                .unwrap_err();
+            assert!(
+                error.contains("cannot run in a read-only sandbox"),
+                "{command}: {error}"
+            );
+        }
+        assert_eq!(approver.ask_count(), 0);
+    }
+
+    /// Without a configured workspace sandbox, Plan Bash uses the static
+    /// read-only classifier: known read-only queries (including `/dev/null`
+    /// discards) pass, unrecognized commands get the exploration hint, and
+    /// ambiguous descriptor targets stay blocked (plan 308).
+    #[tokio::test]
+    async fn plan308_without_workspace_sandbox_uses_static_readonly() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let approver = ScriptedApprover::new(vec![]);
+        let p = Permissions::new(
+            Mode::Manual,
+            &rules(&[], &[], &[]),
+            root.clone(),
+            Some(approver.clone()),
+        )
+        .unwrap();
+        let execution = crate::sandbox::ExecutionContext::sandboxed(None);
+        p.enter_plan();
+        for command in ["ls", "ls 2>/dev/null", "git status"] {
+            assert_eq!(
+                p.check_call_with_execution("bash", &bash(command), 0, execution, None)
+                    .await
+                    .unwrap(),
+                Verdict {
+                    sandbox: SandboxPlan::None,
+                    ..Verdict::default()
+                },
+                "{command}"
+            );
+        }
         let error = p
             .check_call_with_execution("bash", &bash("go env GOROOT"), 0, execution, None)
             .await
@@ -4596,6 +4641,13 @@ mod tests {
             error.contains("cannot run in a read-only sandbox"),
             "{error}"
         );
+        for command in ["echo x >& -", "echo x >& \"-\""] {
+            let error = p
+                .check_call_with_execution("bash", &bash(command), 0, execution, None)
+                .await
+                .unwrap_err();
+            assert!(error.contains("plan mode"), "{command}: {error}");
+        }
         assert_eq!(approver.ask_count(), 0);
     }
 

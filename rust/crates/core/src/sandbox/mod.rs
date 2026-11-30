@@ -2212,7 +2212,9 @@ mod tests {
             }],
             /*allow_network*/ true,
         );
-        policy = policy.with_denied_read_path(Path::new("/w/.ssh"));
+        policy = policy
+            .with_denied_read_path(Path::new("/w/.ssh"))
+            .with_denied_write_path(Path::new("/w/.kloop"));
         let command_args = ["-c".into(), "ls".into()];
         let (program, args) =
             plan_seatbelt_command(&policy, None, std::ffi::OsStr::new("sh"), &command_args);
@@ -2224,15 +2226,21 @@ mod tests {
             "the carve-out has to follow the blanket deny: {profile}"
         );
         assert!(profile.contains("(deny network*)"), "{profile}");
+        assert!(!profile.contains("(allow network"), "{profile}");
         assert!(
             profile.contains("(deny mach-lookup mach-register)"),
             "{profile}"
         );
         assert!(!profile.contains("WRITABLE_ROOT_0"), "{profile}");
+        assert!(!profile.contains("DENIED_WRITE_"), "{profile}");
+        assert!(!profile.contains("DENIED_RENAME_"), "{profile}");
         assert!(
-            !args
-                .iter()
-                .any(|arg| arg.to_string_lossy().starts_with("-DWRITABLE_ROOT_")),
+            !args.iter().any(|arg| {
+                let arg = arg.to_string_lossy();
+                arg.starts_with("-DWRITABLE_ROOT_")
+                    || arg.starts_with("-DDENIED_WRITE_")
+                    || arg.starts_with("-DDENIED_RENAME_")
+            }),
             "{args:?}"
         );
         assert!(

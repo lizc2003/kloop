@@ -64,6 +64,31 @@ async fn plan308_real_seatbelt_dispatches_read_queries_and_blocks_side_effects()
         assert!(!error && out.contains("source:fixture needle"), "{out}");
         assert!(!out.contains("[exit status"), "{out}");
     }
+    for (command, expected) in [
+        ("ls 2>/dev/null", Some("source")),
+        ("git status >/dev/null", None),
+        ("cat source >|/dev/null", None),
+        ("cat >|/dev/null", None),
+    ] {
+        let (out, error) = run_tool("bash", bash_input(command), &ctx).await;
+        assert!(!error && !out.contains("[exit status"), "{command}: {out}");
+        if let Some(expected) = expected {
+            assert!(out.contains(expected), "{command}: {out}");
+        }
+    }
+    let expected_user = std::process::Command::new("/usr/bin/whoami")
+        .output()
+        .unwrap();
+    assert!(expected_user.status.success(), "{expected_user:?}");
+    let expected_user = String::from_utf8(expected_user.stdout).unwrap();
+    for command in ["/usr/bin/whoami", "/usr/bin/id -un"] {
+        let (out, error) = run_tool("bash", bash_input(command), &ctx).await;
+        assert!(!error, "{command}: {out}");
+        assert_eq!(out.trim(), expected_user.trim(), "{command}");
+    }
+    let (out, error) = run_tool("bash", bash_input("/usr/bin/id"), &ctx).await;
+    assert!(!error && out.contains(expected_user.trim()), "{out}");
+    assert!(!out.contains("[exit status"), "{out}");
 
     match std::process::Command::new("go").args(["env", "GOROOT"]).output() {
         Ok(expected) => {
@@ -85,6 +110,8 @@ async fn plan308_real_seatbelt_dispatches_read_queries_and_blocks_side_effects()
     for (input, reason) in [
         (bash_input("cat > verify.go <<'EOF'\npackage main\nEOF\ngo run verify.go"), "plan mode"),
         (bash_input("echo x >& verify.go"), "plan mode"),
+        (bash_input("echo x >& -"), "plan mode"),
+        (bash_input("echo x >& \"-\""), "plan mode"),
         (bash_input("rm -rf source"), "plan mode"),
         (bash_input("go env GOPATH"), "plan mode"),
         (bash_input("if git grep needle; then"), "plan mode"),
@@ -128,7 +155,13 @@ async fn plan308_real_seatbelt_dispatches_read_queries_and_blocks_side_effects()
     assert!(!error && out.contains("[exit status 1]"), "{out}");
     assert!(!out.contains(hint), "{out}");
     assert_eq!(asked.load(Ordering::SeqCst), 0);
-    for marker in [root.join("verify.go"), root.join("work-marker"), root.join("child-marker"), temp_marker] {
+    for marker in [
+        root.join("verify.go"),
+        root.join("-"),
+        root.join("work-marker"),
+        root.join("child-marker"),
+        temp_marker,
+    ] {
         assert!(!marker.exists(), "{}", marker.display());
     }
     assert_eq!(std::fs::read_to_string(root.join("source")).unwrap(), "fixture needle\n");
@@ -151,7 +184,7 @@ async fn plan308_real_seatbelt_dispatches_read_queries_and_blocks_side_effects()
 }
 
 #[tokio::test]
-async fn plan308_nested_seatbelt_falls_back_to_static_readonly() {
+async fn plan308_nested_seatbelt_refuses_configured_sandbox_without_asking() {
     if crate::sandbox::skip_nested_seatbelt_test() {
         return;
     }
@@ -163,15 +196,22 @@ async fn plan308_nested_seatbelt_falls_back_to_static_readonly() {
         assert!(!crate::sandbox::seatbelt_applicable());
         std::fs::write(root.join("source"), "fixture needle\n").unwrap();
         let (ctx, asked) = plan308_context(&root);
-        let (out, error) = run_tool("bash", bash_input("ls"), &ctx).await;
+        // When a workspace sandbox is configured but cannot be applied, Plan
+        // Bash fails closed instead of running uncontained.
+        for command in ["ls", "git status", "go env GOROOT"] {
+            let (out, error) = run_tool("bash", bash_input(command), &ctx).await;
+            assert!(
+                error && out.contains("cannot run in a read-only sandbox"),
+                "{command}: {out}"
+            );
+            assert!(!out.contains("sandbox_apply"), "{command}: {out}");
+        }
+        // Only an explicitly unsandboxed workspace uses the static classifier.
+        let mut unsandboxed_cfg = ctx.cfg.test_clone();
+        unsandboxed_cfg.sandbox = None;
+        let unsandboxed = test_ctx_with_cfg(0, Arc::new(unsandboxed_cfg));
+        let (out, error) = run_tool("bash", bash_input("ls 2>/dev/null"), &unsandboxed).await;
         assert!(!error && out.contains("source"), "{out}");
-        assert!(!out.contains("sandbox_apply"), "{out}");
-        let (out, error) = run_tool("bash", bash_input("go env GOROOT"), &ctx).await;
-        assert!(
-            error && out.contains("cannot run in a read-only sandbox"),
-            "{out}"
-        );
-        assert!(!out.contains("sandbox_apply"), "{out}");
         assert_eq!(asked.load(Ordering::SeqCst), 0);
         return;
     }
@@ -180,7 +220,7 @@ async fn plan308_nested_seatbelt_falls_back_to_static_readonly() {
         .arg(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "plan308_nested_seatbelt_falls_back_to_static_readonly",
+            "tools::bash::tests::seatbelt::plan308_nested_seatbelt_refuses_configured_sandbox_without_asking",
             "--nocapture",
         ])
         .env(NESTED, "1")
