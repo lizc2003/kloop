@@ -62,19 +62,23 @@ pi 修了刷新被取消时、以及进程退出前刷新未完成时的落盘�
   `access_token` 但延长了有效期的情形），401 路径额外要求换掉被拒的 bearer；若采纳的凭据仍临近过期则持锁直接续刷，
   401 路径仅采纳磁盘凭据且重放再遇 401（例如服务端未返 `expires_in` 或提前吊销）时再给一次真实刷新。请求成功后按基线做比较交换，
   冲突时采纳对方完整凭据；definitive 拒绝后也重读一次（读盘错误仅告警、不掩盖拒绝也不跳过 `needs_relogin`）。条目被删除时标记重登、绝不重建。
-- 刷新与落盘在独立 `tokio::spawn` task 里，调用方只等 oneshot 结果；句柄记在 session 上。MCP lifecycle 在 plan 时登记
-  session，`shutdown` 关掉 transport 后先对全部 session 调用 `OAuthSession::begin_shutdown` 统一置位 `shutting_down`
-  （阻止排队任务发新 POST，即使前面的慢刷新耗尽共享的 5 秒预算也不会放行后续 session），再逐个 `wait_for_refreshes` 等已发出的刷新写盘。
+- 刷新与落盘在独立 `tokio::spawn` task 里，调用方只等 oneshot 结果。MCP lifecycle 在 plan 时登记 session，
+  `shutdown` 开始时先对全部 session 调用 `OAuthSession::begin_shutdown`，使排队任务在关闭 transport 期间就停止发新 POST。
+  关停置位与刷新任务的启动、句柄登记共用一把会话内的锁。关闭 transport 后逐个 `wait_for_refreshes`，
+  在共享的 5 秒预算内等已发出的刷新完成落盘。
 - CLI 的 `RefreshStore` 实现上面两个 trait：`mcp-oauth.lock` 包住每次读和读改写，
   `mcp-oauth-refresh-<16 hex of sha256(name|hash(url))>.lock` 持有整个刷新事务。落盘失败保留内存新 token 且不推进磁盘基线
   （本进程继续使用轮换后的 `refresh_token`，磁盘恢复后可自愈写盘；共享文件本身不可写时无法跨进程通知其它进程），警告经
   `NoteSink` 走 `eprint_note` 或 TUI transcript；TUI 在 `make_config` 里安装 transcript 通道，退出时经 `NoteSinkReset` 自动复位回 stderr。
-- 回归：`kloop-mcp` 覆盖取消调用方仍落盘、两会话并发共享一次刷新、完整凭据替换（含新 `client_id` / `token_endpoint`）、
+- 回归：`kloop-mcp` 覆盖取消调用方后关停仍等刷新落盘、两会话并发共享一次刷新、完整凭据替换（含新 `client_id` / `token_endpoint`）、
   刷新期间登录不被覆盖、拒绝后采用期间登录与读盘报错不吞错、刷新前/中删除均不复活、采纳过期凭据直接续刷、主动刷新采纳同 `access_token`
   延长有效期与 401 拒绝同 bearer、401 采纳失效 token 仍获一次真实刷新、写盘失败后保留轮换 `refresh_token` 并自愈写盘、关闭期阻断排队新 POST；
   CLI 侧覆盖真实存储的取消落盘、直接持真实刷新锁文件阻塞同伴直至释放、`save` 不被刷新锁挡住、双会话 best-effort 并发（OS 文件锁无 waiter 通知）、
-  完整凭据条件写入与 `NoteSink` 复位；lifecycle 覆盖关闭等待在飞刷新落盘以及前一 session 耗尽预算时后续 session 仍被门禁阻断。
+  完整凭据条件写入与 `NoteSink` 复位。lifecycle 覆盖路由清理开始前关闭 OAuth 刷新入口、等待已发出的刷新落盘，
+  以及前一 session 耗尽预算时后续 session 仍被门禁阻断。
   DESIGN 的 OAuth 段落已改写。
 - 验证：`cargo test -p kloop-mcp --lib`（57 项）、`cargo test -p kloop --bin kloop mcp`（47 项）、
   `cargo clippy -p kloop-mcp -p kloop --all-targets -- -D warnings`、`cargo fmt --all -- --check` 干净；未跑 `make check`、
   parity、真实 API。
+- 第三轮复审修正验证：新增关停顺序回归在旧实现上失败。修正后 `kloop-mcp` 库 57 项、CLI `mcp` 48 项通过，
+  `cargo fmt --all -- --check` 通过。

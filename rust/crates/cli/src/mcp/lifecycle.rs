@@ -293,6 +293,11 @@ impl McpLifecycleOwner {
     }
 
     async fn shutdown_with_refresh_timeout(&self, refresh_timeout: Duration) {
+        // 关闭 transport 可能等待 stdio 子进程，先禁止所有会话发起刷新。
+        let sessions = self.inner.oauth_sessions.lock().unwrap().clone();
+        for session in &sessions {
+            session.begin_shutdown();
+        }
         self.inner.cancel.cancel();
         let sources = self.inner.sources.lock().unwrap().clone();
         for source in &sources {
@@ -300,13 +305,6 @@ impl McpLifecycleOwner {
         }
         for source in &sources {
             source.shutdown_client().await;
-        }
-        // Gate every OAuth session before entering the shared wait budget: if
-        // an earlier session spends the whole window, later sessions' queued
-        // tasks still must not start a fresh rotation right before exit.
-        let sessions = self.inner.oauth_sessions.lock().unwrap().clone();
-        for session in &sessions {
-            session.begin_shutdown();
         }
         let deadline = tokio::time::Instant::now() + refresh_timeout;
         for session in sessions {
@@ -541,6 +539,55 @@ mod tests {
             }
             state => panic!("shutdown route was exposed as {state:?}"),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_gates_oauth_before_closing_routes() {
+        use kloop_mcp::oauth::OAuthToken;
+
+        let (resource_server, _wire) = resource_pair("shutdown-oauth-order");
+        let source = resource_server.source;
+        let lifecycle = McpLifecycleOwner::default();
+        lifecycle.register_source(source.clone());
+        let session = Arc::new(OAuthSession::new(
+            "http://127.0.0.1:1/token".into(),
+            "client".into(),
+            "https://example.com/mcp".into(),
+            OAuthToken {
+                access_token: "expired".into(),
+                refresh_token: None,
+                expires_at: Some(0),
+                scope: None,
+            },
+            None,
+            Box::new(|_| {}),
+        ));
+        lifecycle.register_oauth_session(session.clone());
+
+        // 让 shutdown 卡在关闭路由的写锁上，直到检查完 OAuth 门禁。
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let held_route = tokio::task::spawn_blocking(move || {
+            let _state = source.state.read().unwrap();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.blocking_recv();
+        });
+        held_rx.await.unwrap();
+
+        let cancelled = lifecycle.cancel_token();
+        let shutdown = tokio::spawn(async move { lifecycle.shutdown().await });
+        tokio::time::timeout(Duration::from_secs(5), cancelled.cancelled())
+            .await
+            .expect("关停应在关闭路由前发出取消信号");
+        let outcome = session.bearer().await.unwrap_err();
+        release_tx.send(()).unwrap();
+        held_route.await.unwrap();
+        shutdown.await.unwrap();
+
+        assert_eq!(
+            outcome.to_string(),
+            "OAuth session is shutting down; skipped token refresh"
+        );
     }
 
     /// Shutdown must wait for a refresh that already reached the token

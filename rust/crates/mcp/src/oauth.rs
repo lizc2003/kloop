@@ -763,9 +763,7 @@ pub struct OAuthSession {
     store: Option<Arc<dyn TokenStore>>,
     warn: Box<dyn Fn(&str) + Send + Sync>,
     needs_relogin: AtomicBool,
-    /// Set by [`Self::wait_for_refreshes`] when shutdown begins: queued tasks
-    /// must not start new token-endpoint POSTs right before the shutdown budget
-    /// expires, while requests already in flight finish and persist.
+    /// 关停与任务登记在 `refreshes` 锁内互斥。已登记的任务在准备发请求时检查此标记。
     shutting_down: AtomicBool,
     /// Refreshes run on their own task so cancelling a caller cannot lose a
     /// rotated token; these handles are what shutdown waits on.
@@ -874,6 +872,7 @@ impl OAuthSession {
     /// entering its shared wait loop so an earlier slow refresh cannot leave
     /// later sessions un-gated when the shutdown budget runs out.
     pub fn begin_shutdown(&self) {
+        let _refreshes = self.refreshes.lock().unwrap();
         self.shutting_down.store(true, Ordering::Release);
     }
 
@@ -901,19 +900,18 @@ impl OAuthSession {
     /// while waiting for it (Esc, a request deadline) must not cancel the
     /// request or the write that follows a rotated refresh token.
     async fn refresh_if_current(self: &Arc<Self>, reason: RefreshReason) -> Result<RefreshOutcome> {
-        if self.shutting_down.load(Ordering::Acquire) {
-            bail!("OAuth session is shutting down; skipped token refresh");
-        }
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        let session = Arc::clone(self);
-        let task = tokio::spawn(async move {
-            let result = session.refresh_once(reason).await;
-            let _ = sender.send(result);
-        });
         {
             let mut refreshes = self.refreshes.lock().unwrap();
+            if self.shutting_down.load(Ordering::Acquire) {
+                bail!("OAuth session is shutting down; skipped token refresh");
+            }
             refreshes.retain(|task| !task.is_finished());
-            refreshes.push(task);
+            let session = Arc::clone(self);
+            refreshes.push(tokio::spawn(async move {
+                let result = session.refresh_once(reason).await;
+                let _ = sender.send(result);
+            }));
         }
         receiver
             .await
@@ -1911,9 +1909,12 @@ mod tests {
         wait_started(started, &mut caller).await;
         caller.abort();
         let _ = caller.await;
-        release.send(()).unwrap();
 
-        session.wait_for_refreshes(Duration::from_secs(2)).await;
+        let wait = session.wait_for_refreshes(Duration::from_secs(2));
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        release.send(()).unwrap();
+        wait.await;
 
         let stored = store.stored().expect("rotated token must be persisted");
         assert_eq!(stored.token.access_token, "at-new");

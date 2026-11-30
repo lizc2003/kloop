@@ -2606,11 +2606,13 @@ written stays in memory without advancing the on-disk baseline (so this process
 keeps using the rotated refresh token and can persist once the store recovers,
 though an unwritable store cannot inform peer processes), and is reported on the
 front-end's note channel (the TUI transcript while the TUI runs, reverting to
-`eprint_note` as soon as the TUI exits). Shutdown closes the transports first,
-gates every OAuth session up front so queued refreshes cannot start new
-token-endpoint POSTs even if an earlier session consumes the whole wait budget,
-and waits up to five seconds for refreshes already in flight to finish and
-persist.
+`eprint_note` as soon as the TUI exits).
+
+关停开始时先禁止所有 OAuth 会话启动新的刷新请求，再关闭 transport。
+启动任务和登记句柄与关停置位共用一把会话内的锁，
+确保关停等待能看到每个已启动且仍在运行的刷新。transport 关闭后，各会话共用
+五秒等待预算，让已经发出的请求完成落盘。
+
 Startup never blocks: a server that needs OAuth but has no stored token degrades
 to a warning pointing at `kloop mcp login <name>`. Keyring storage, the legacy
 SSE transport, and the manual-paste (no-browser) fallback are out of scope (see

@@ -19,8 +19,9 @@ Seatbelt 探针不可应用时直接 fail-closed 拒绝，仅无工作区沙箱�
 `kloop-mcp` 新增 `OAuthCredential`/`RefreshOutcome`/`TokenStore`/`RefreshLock`（条件写入）：刷新前在刷新锁下重读，
 存储里的凭据与上次已落盘基线不同就整体采纳（含 `client_id` 与 `token_endpoint`）；若采纳凭据已临近过期则持锁直接续刷，
 401 路径仅采纳磁盘凭据且重放仍 401 时再给一次真实刷新；刷新与落盘在独立 task 里，调用方取消不再丢轮换后的 token；
-lifecycle 关闭时先对全部 session 置位 `shutting_down` 阻止排队任务发新 POST（即使前面的慢刷新耗尽预算也不放行后续 session），
-再在 5 秒共享预算内等已发出的刷新落盘。条目被删除（logout）不复活；落盘失败保留内存 token 且不推进磁盘基线
+lifecycle 关停一开始就对全部 session 置位 `shutting_down`，阻止排队任务在关闭 transport 期间发新 POST。
+置位和启动、登记刷新任务共用同一把锁，关完 transport 后在 5 秒共享预算内等已发出的刷新落盘。
+条目被删除（logout）不复活；落盘失败保留内存 token 且不推进磁盘基线
 （本进程不回滚旧盘并可自愈），警告经 `NoteSink` 走 `eprint_note` 或 TUI transcript（TUI 退出经 `NoteSinkReset` 自动复位回 stderr）。
 回归：`kloop-mcp` 57 项、CLI `mcp` 47 项，clippy、fmt 干净；未跑 `make check`、parity、真实 API。教训 434。
 
@@ -5801,4 +5802,4 @@ Seatbelt 探针失败静默降级为静态只读判定，导致已要求沙箱�
 因在嵌套沙箱内跳过真实 Seatbelt 用例而未暴露。判据：工作区已显式配置沙箱策略时，探针失败不得静默落到
 `SandboxPlan::None`；libtest `--exact` 必须传含模块路径的完整测试名，改动了真实 Seatbelt 用例必须在沙箱外实跑一次。
 433. **写限制按操作分类，能改同一对象的系统调用要单独 deny，并且先用真实沙箱证明它能绕过去。** Plan 290：`(deny default)` 不覆盖 `system-fcntl`，`F_MAKECOMPRESSED`（80）与 `F_TRANSFEREXTENTS`（110）经只读描述符改文件，`file-write*`/`file-ioctl` 都看不到；实测未加规则时 `fcntl(fd, 80, …)` 返回 0，加 `(deny system-fcntl (fcntl-command 80 110))` 后两种策略下都返回 `EPERM`。判据：复查一类“只按路径限制”的边界时，列一遍能改同一对象的其它操作类别（fcntl 命令、`clonefile`、xattr、rename），逐条问 profile 里哪条规则覆盖它；子进程用例用测试二进制自身加 `--exact` 完整模块路径（教训 432），父进程保留 donor 描述符以免预分配 extent 被回收。**argv 只由启动 API 放一次**：`seatbelt_prefix` 已经把 program 放在 `--` 后，参数列表里再放一次不会报错——libtest 把多余的位置参数当过滤器、与真过滤器取或，测试照常通过，掩盖了错误；测试夹具要放在本来就受写保护的位置（临时目录在工作区策略下通常可写），并断言普通写真的被拒；再加一个阳性对照，`EPERM` 才能归因给规则。阳性对照本身也要走同一个嵌套沙箱门禁：子进程继承外层 profile，一旦 kloop 自己带上这条规则，"无沙箱地跑一次"就必须在真正没有外层策略的地方进行，否则普通 `cargo test` 会被这条规则弄红并弹升级提示；对照要和拒绝用例用同一种描述符模式（只读），否则"OS 本来就拒绝只读改动"无法排除。
-434. **轮换凭据的刷新是一个事务，取消安全和跨进程互斥都不能挂在调用方 future 上。** Plan 291：刷新和落盘放进独立 owned task，调用方只等结果；会话/进程关闭要先置 `shutting_down` 阻止排队任务在预算尾声发出新 POST，再等待已发出的 task（共享时间上限），否则退出前刚轮换的 token 会丢。跨进程不要拿聚合存储锁跨越网络请求——用 per-credential 刷新锁串起整个刷新事务，存储锁包每次读和读改写，这样浏览器登录能插进来并在条件写入里赢；采纳和 CAS 必须携带完整凭据（含 `client_id` 与 `token_endpoint`，不能只换 `OAuthToken`，否则 DCR 重登录或 AS 迁移后下次刷新必败/把新 `refresh_token` 发往旧端点）；刷新前和 definitive 拒绝后重读（读盘出错不得吞掉拒绝或跳过 `needs_relogin`），采纳到已过期凭据应持锁直接续刷，401 路径若仅采纳了无 `expires_in`/提前失效的磁盘 token 须保留一次真实刷新机会；已删除的条目不能复活。落盘失败保留内存新 token 且**不得推进磁盘基线**，否则下次刷新会误把磁盘旧条目当更新凭据覆盖回来、丢掉唯一活着的 `refresh_token`；警告走前端 note 通道并在 TUI 退出时复位回 stderr。
+434. **轮换凭据的刷新是一个事务，取消安全和跨进程互斥都不能挂在调用方 future 上。** Plan 291：刷新和落盘放进独立 owned task，调用方只等结果；关停先对所有会话置 `shutting_down`，然后才做可能阻塞的 transport 清理；置位与启动任务和登记句柄共用一把锁，避免漏等已经发出 POST 的任务。等待在飞请求落盘使用共享时间上限。跨进程不要拿聚合存储锁跨越网络请求——用 per-credential 刷新锁串起整个刷新事务，存储锁包每次读和读改写，这样浏览器登录能插进来并在条件写入里赢；采纳和 CAS 必须携带完整凭据（含 `client_id` 与 `token_endpoint`，不能只换 `OAuthToken`，否则 DCR 重登录或 AS 迁移后下次刷新必败/把新 `refresh_token` 发往旧端点）；刷新前和 definitive 拒绝后重读（读盘出错不得吞掉拒绝或跳过 `needs_relogin`），采纳到已过期凭据应持锁直接续刷，401 路径若仅采纳了无 `expires_in`/提前失效的磁盘 token 须保留一次真实刷新机会；已删除的条目不能复活。落盘失败保留内存新 token 且**不得推进磁盘基线**，否则下次刷新会误把磁盘旧条目当更新凭据覆盖回来、丢掉唯一活着的 `refresh_token`；警告走前端 note 通道并在 TUI 退出时复位回 stderr。
