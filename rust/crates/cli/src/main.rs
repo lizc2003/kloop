@@ -732,6 +732,10 @@ async fn run_tui(
             }),
         }
     });
+    // Restore the stderr fallback as soon as the TUI exits (including an early
+    // setup error), so post-UI MCP shutdown warnings do not hit a closed TUI
+    // event channel.
+    let _oauth_notes_reset = oauth_notes.reset_on_drop();
     kloop_tui::run(
         move |approver, questioner, notify| {
             // Before the MCP startup task runs its handshakes, route background

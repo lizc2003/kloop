@@ -1,4 +1,4 @@
-# Plan 291 — MCP OAuth 刷新：取消或退出不丢 token，多个会话不互踩
+# Plan 291 — MCP OAuth 刷新：取消或退出不丢 token，多个会话不互踩 ✅
 
 > 2026-11-20 立。来源：参考库近期提交复查（HANDOFF「〇⁶」节；codex 6bfdc75f0d、392ced7d3a、
 > 35757adb72、4ae6016a93，pi bde882c74、b2cb62923）。
@@ -55,19 +55,24 @@ pi 修了刷新被取消时、以及进程退出前刷新未完成时的落盘�
 
 ## 实现（2026-11-30）
 
-- `kloop-mcp` 新增 `TokenStore`/`RefreshLock`/`StoreResult`：刷新任务先拿 per-credential 跨进程锁，再读存储；
-  存储里的 token 与本会话不同就采用、不发请求。请求成功后在存储文件锁内按「期望的旧 token」比较交换，冲突时
-  采用对方写入的凭据；definitive 拒绝也重读一次，期间完成的登录优先。条目被删除时标记重登、绝不重建。
+- `kloop-mcp` 新增 `OAuthCredential`/`RefreshOutcome`/`TokenStore`/`RefreshLock`/`StoreResult`：刷新任务先拿
+  per-credential 跨进程锁，再在存储锁下读存储；存储里的凭据与本会话上次已落盘基线不同就整体采纳
+  （连同 `client_id` 与 `token_endpoint` 一起替换，避免 DCR 重新登录或 AS 迁移后把新 `refresh_token` 发往旧端点/旧
+  `client_id`）。若采纳的凭据本身已临近过期或与刚 401 的 bearer 相同，持锁直接续刷；401 路径仅采纳磁盘凭据且重放再遇
+  401（例如服务端未返 `expires_in` 或提前吊销）时再给一次真实刷新。请求成功后按基线做比较交换，冲突时采纳对方完整凭据；
+  definitive 拒绝后也重读一次（读盘错误仅告警、不掩盖拒绝也不跳过 `needs_relogin`）。条目被删除时标记重登、绝不重建。
 - 刷新与落盘在独立 `tokio::spawn` task 里，调用方只等 oneshot 结果；句柄记在 session 上，
-  `OAuthSession::wait_for_refreshes` 供关闭路径等待。MCP lifecycle 在 plan 时登记 session，
-  `shutdown` 在关掉 transport 后用共享的 5 秒预算等待进行中的刷新。
-- CLI 的 `RefreshStore` 实现上面两个 trait：`mcp-oauth.lock` 只包 read-modify-write，
-  `mcp-oauth-refresh-<16 hex of sha256(name|hash(url))>.lock` 持有整个刷新事务。落盘失败仍保留内存中的新 token，
-  警告经新的 `NoteSink` 走 `eprint_note`；TUI 在 `make_config` 里（MCP 握手之前）装上 transcript 通道，并带
-  `warning_note` 记号。
-- 回归：`kloop-mcp` 新增取消调用方仍落盘、第二个 session 采用首次刷新且 token 端点只收一次、刷新期间登录不被
-  覆盖、拒绝后采用期间登录、删除不复活、落盘失败告警六项；CLI 侧新增真实存储的取消落盘、两会话只刷新一次、
-  条件写入三种结果与 note sink 用例；lifecycle 新增关闭等待刷新落盘的用例。DESIGN 的 OAuth 段落已改写。
-- 验证：`cargo test -p kloop-mcp --lib`（49 项）、`cargo test -p kloop --bin kloop`（184 项）、
-  `cargo clippy -p kloop-mcp -p kloop --all-targets -D warnings`、`cargo fmt --all` 干净；未跑 `make check`、
+  `OAuthSession::wait_for_refreshes` 入口先置 `shutting_down` 阻止排队任务发起新的 token 端点 POST，只让已发出的刷新在
+  关闭窗口内完成写盘。MCP lifecycle 在 plan 时登记 session，`shutdown` 在关掉 transport 后用共享的 5 秒预算等待。
+- CLI 的 `RefreshStore` 实现上面两个 trait：`mcp-oauth.lock` 包住每次读和读改写，
+  `mcp-oauth-refresh-<16 hex of sha256(name|hash(url))>.lock` 持有整个刷新事务。落盘失败保留内存新 token 且不推进磁盘基线
+  （下次刷新继续使用轮换后的 `refresh_token`，磁盘恢复后可自愈写盘），警告经 `NoteSink` 走 `eprint_note` 或 TUI
+  transcript；TUI 在 `make_config` 里安装 transcript 通道，退出时经 `NoteSinkReset` 自动复位回 stderr，避免关闭等待期的告警丢失。
+- 回归：`kloop-mcp` 新增/更新取消调用方仍落盘、两会话真并发共享一次刷新、完整凭据替换（含新 `client_id` / `token_endpoint`）、
+  刷新期间登录不被覆盖、拒绝后采用期间登录与读盘报错不吞错、刷新前/中删除均不复活、采纳过期凭据直接续刷、401 采纳失效 token
+  仍获一次真实刷新、写盘失败后保留轮换 `refresh_token` 并自愈写盘、关闭期阻断排队新 POST；CLI 侧新增真实存储的取消落盘、真并发两会话只刷新一次、
+  刷新持锁期间登录不被阻塞且胜出、完整凭据条件写入与 `NoteSink` 复位用例；lifecycle 新增关闭等待刷新落盘用例（均用确定性握手同步，无 `sleep` 赌时序）。
+  DESIGN 的 OAuth 段落已改写。
+- 验证：`cargo test -p kloop-mcp --lib`（55 项）、`cargo test -p kloop --bin kloop mcp`（45 项）、
+  `cargo clippy -p kloop-mcp -p kloop --all-targets -- -D warnings`、`cargo fmt --all -- --check` 干净；未跑 `make check`、
   parity、真实 API。

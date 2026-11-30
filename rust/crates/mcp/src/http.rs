@@ -38,6 +38,7 @@ use crate::McpRpcError;
 use crate::McpSessionReinitialized;
 use crate::Transport;
 use crate::oauth::OAuthSession;
+use crate::oauth::RefreshOutcome;
 use crate::sse::SseParser;
 
 /// codex's schedule: back off 250ms, then 1s, then one final attempt (3
@@ -491,30 +492,43 @@ impl Transport for HttpTransport {
                     let capabilities = self.reinitialize(&session_before).await?;
                     return Err(anyhow::Error::new(McpSessionReinitialized { capabilities }));
                 }
-                Err(PostError::Unauthorized(used_bearer)) => {
+                Err(PostError::Unauthorized(mut used_bearer)) => {
                     // `Unauthorized` is only produced when oauth is set.
                     let oauth = self
                         .oauth
                         .as_ref()
                         .expect("Unauthorized requires an OAuth session");
-                    oauth.refresh_after_401(&used_bearer).await?;
-                    match self.post_with_retry(&body, Some(id), timeout, replay).await {
-                        Ok(value) => {
-                            self.publish_authentication_refreshed();
-                            value
+                    let mut adopted_retry_used = false;
+                    loop {
+                        let outcome = oauth.refresh_after_401(&used_bearer).await?;
+                        match self.post_with_retry(&body, Some(id), timeout, replay).await {
+                            Ok(value) => {
+                                self.publish_authentication_refreshed();
+                                break value;
+                            }
+                            Err(PostError::SessionExpired) => {
+                                drop(session_guard);
+                                let capabilities = self.reinitialize(&session_before).await?;
+                                return Err(anyhow::Error::new(McpSessionReinitialized {
+                                    capabilities,
+                                }));
+                            }
+                            Err(PostError::Unauthorized(retry_bearer))
+                                if outcome == RefreshOutcome::Adopted && !adopted_retry_used =>
+                            {
+                                // The first 401 only adopted another session's
+                                // stored token (e.g. no `expires_in` or revoked
+                                // early); give its refresh_token one real try
+                                // before demanding a fresh login.
+                                adopted_retry_used = true;
+                                used_bearer = retry_bearer;
+                            }
+                            Err(PostError::Unauthorized(_)) => {
+                                oauth.mark_relogin_required();
+                                return Err(anyhow::Error::new(McpAuthenticationError));
+                            }
+                            Err(other) => return Err(other.into_anyhow()),
                         }
-                        Err(PostError::SessionExpired) => {
-                            drop(session_guard);
-                            let capabilities = self.reinitialize(&session_before).await?;
-                            return Err(anyhow::Error::new(McpSessionReinitialized {
-                                capabilities,
-                            }));
-                        }
-                        Err(PostError::Unauthorized(_)) => {
-                            oauth.mark_relogin_required();
-                            return Err(anyhow::Error::new(McpAuthenticationError));
-                        }
-                        Err(other) => return Err(other.into_anyhow()),
                     }
                 }
                 Err(other) => return Err(other.into_anyhow()),
@@ -1265,5 +1279,91 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
                 .is_err(),
             "failed replay must not publish a successful auth revision"
         );
+    }
+
+    /// A 401 that only adopted another session's already-invalidated token
+    /// (with no `expires_in`) must still get one real token-endpoint refresh
+    /// using the adopted credential's `refresh_token` instead of marking
+    /// relogin immediately.
+    #[tokio::test]
+    async fn oauth_401_adopted_stale_token_still_gets_one_real_refresh() {
+        use crate::oauth::OAuthCredential;
+        use crate::oauth::TokenStore;
+        use crate::oauth::test_store::MemoryStore;
+        use wiremock::matchers::body_string_contains;
+
+        let server = MockServer::start().await;
+        let base = server.uri();
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("refresh_token=rt-peer"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "at-fresh",
+                "refresh_token": "rt-fresh",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .and(header("authorization", "Bearer at-old"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("stale"))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .and(header("authorization", "Bearer at-peer"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("peer token revoked"))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .and(header("authorization", "Bearer at-fresh"))
+            .respond_with(RpcResult::new(
+                json!({"content": [{"type": "text", "text": "authed"}]}),
+            ))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+
+        let endpoint = format!("{base}/token");
+        let store = MemoryStore::new(Some(OAuthCredential {
+            token_endpoint: endpoint.clone(),
+            client_id: "client-1".into(),
+            token: OAuthToken {
+                access_token: "at-peer".into(),
+                refresh_token: Some("rt-peer".into()),
+                expires_at: None, // no expires_in: bearer() cannot see staleness up front
+                scope: None,
+            },
+        }));
+        let session = Arc::new(OAuthSession::new(
+            endpoint,
+            "client-1".into(),
+            format!("{base}/mcp"),
+            OAuthToken {
+                access_token: "at-old".into(),
+                refresh_token: Some("rt-old".into()),
+                expires_at: None,
+                scope: None,
+            },
+            Some(Arc::new(store.clone()) as Arc<dyn TokenStore>),
+            Box::new(|_| {}),
+        ));
+        let client = client_with_oauth(
+            format!("{base}/mcp"),
+            BTreeMap::new(),
+            Some(session.clone()),
+        );
+
+        let out = client.call_tool("echo", &json!({})).await.unwrap();
+        assert_eq!(out, "authed");
+        assert!(!session.needs_relogin());
+        let stored = store.stored().unwrap();
+        assert_eq!(stored.token.access_token, "at-fresh");
+        assert_eq!(stored.token.refresh_token.as_deref(), Some("rt-fresh"));
+        server.verify().await;
     }
 }

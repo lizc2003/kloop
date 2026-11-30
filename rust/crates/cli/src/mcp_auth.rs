@@ -20,8 +20,8 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use kloop_mcp::oauth::LoginOutcome;
+use kloop_mcp::oauth::OAuthCredential;
 use kloop_mcp::oauth::OAuthSession;
-use kloop_mcp::oauth::OAuthToken;
 use kloop_mcp::oauth::RefreshLock;
 use kloop_mcp::oauth::StoreResult;
 use kloop_mcp::oauth::TokenStore;
@@ -42,7 +42,23 @@ struct StoredCredential {
     token_endpoint: String,
     resource: String,
     #[serde(flatten)]
-    token: OAuthToken,
+    token: kloop_mcp::oauth::OAuthToken,
+}
+
+impl StoredCredential {
+    fn oauth_credential(&self) -> OAuthCredential {
+        OAuthCredential {
+            token_endpoint: self.token_endpoint.clone(),
+            client_id: self.client_id.clone(),
+            token: self.token.clone(),
+        }
+    }
+
+    fn apply_oauth_credential(&mut self, credential: &OAuthCredential) {
+        self.token_endpoint = credential.token_endpoint.clone();
+        self.client_id = credential.client_id.clone();
+        self.token = credential.token.clone();
+    }
 }
 
 /// The whole file: a version tag plus credentials keyed by `name|hash(url)`.
@@ -62,9 +78,27 @@ pub struct NoteSink {
     sink: Arc<Mutex<Option<kloop_tui::NoteFn>>>,
 }
 
+/// Restores [`NoteSink`] to the stderr fallback when the owning front-end
+/// exits, so warnings emitted during post-UI shutdown (e.g. an in-flight OAuth
+/// refresh that fails to write) are not lost into a closed TUI channel.
+pub struct NoteSinkReset {
+    sink: NoteSink,
+}
+
+impl Drop for NoteSinkReset {
+    fn drop(&mut self) {
+        *self.sink.sink.lock().unwrap() = None;
+    }
+}
+
 impl NoteSink {
     pub fn install(&self, note: kloop_tui::NoteFn) {
         *self.sink.lock().unwrap() = Some(note);
+    }
+
+    #[must_use]
+    pub fn reset_on_drop(&self) -> NoteSinkReset {
+        NoteSinkReset { sink: self.clone() }
     }
 
     fn emit(&self, message: &str) {
@@ -220,25 +254,27 @@ struct StoreRefreshLock {
 }
 
 impl RefreshLock for StoreRefreshLock {
-    fn load(&self) -> Result<Option<OAuthToken>> {
+    fn load(&self) -> Result<Option<OAuthCredential>> {
+        let _lock = self.store.lock()?;
         Ok(self
             .store
             .read()?
             .credentials
             .remove(&self.key)
-            .map(|credential| credential.token))
+            .map(|credential| credential.oauth_credential()))
     }
 
-    fn store(&self, expected: &OAuthToken, new: &OAuthToken) -> Result<StoreResult> {
+    fn store(&self, expected: &OAuthCredential, new: &OAuthCredential) -> Result<StoreResult> {
         let _lock = self.store.lock()?;
         let mut file = self.store.read()?;
         let Some(credential) = file.credentials.get_mut(&self.key) else {
             return Ok(StoreResult::Removed);
         };
-        if credential.token != *expected {
-            return Ok(StoreResult::Replaced(credential.token.clone()));
+        let current = credential.oauth_credential();
+        if current != *expected {
+            return Ok(StoreResult::Replaced(current));
         }
-        credential.token = new.clone();
+        credential.apply_oauth_credential(new);
         self.store.write(&file)?;
         Ok(StoreResult::Stored)
     }
@@ -350,6 +386,7 @@ fn browser_command(platform: BrowserPlatform, url: &str) -> (&'static str, Vec<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kloop_mcp::oauth::OAuthToken;
 
     /// The authorization URL's query is joined with `&`; on Windows the URL
     /// must reach the protocol handler as one argv element, with no `cmd`
@@ -515,20 +552,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    async fn held_token_endpoint(
+        body: &'static str,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        use tokio::io::AsyncReadExt as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut started_tx = Some(started_tx);
+            let mut release_rx = Some(release_rx);
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf).await;
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(tx) = started_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.take() {
+                    let _ = rx.await;
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (endpoint, requests, started_rx, release_tx)
+    }
+
     #[test]
-    fn refresh_store_writes_only_when_the_stored_token_is_expected() {
+    fn refresh_store_writes_only_when_the_stored_credential_is_expected() {
         let (store, path) = store_in("refresh-cas");
         store.save("gh", outcome("at-1", "rt-1")).unwrap();
         let expected = store
             .get("gh", "https://mcp.example.com/mcp")
             .unwrap()
             .unwrap()
-            .token;
-        let refreshed = OAuthToken {
-            access_token: "at-2".into(),
-            refresh_token: Some("rt-2".into()),
-            expires_at: Some(12345),
-            scope: Some("s".into()),
+            .oauth_credential();
+        let refreshed = OAuthCredential {
+            token_endpoint: expected.token_endpoint.clone(),
+            client_id: expected.client_id.clone(),
+            token: OAuthToken {
+                access_token: "at-2".into(),
+                refresh_token: Some("rt-2".into()),
+                expires_at: Some(12345),
+                scope: Some("s".into()),
+            },
         };
         let lock = refresh_lock(&store, "gh", "https://mcp.example.com/mcp");
         assert_eq!(
@@ -539,8 +622,7 @@ mod tests {
             .get("gh", "https://mcp.example.com/mcp")
             .unwrap()
             .unwrap();
-        assert_eq!(got.token, refreshed);
-        assert_eq!(got.client_id, "client-1"); // untouched
+        assert_eq!(got.oauth_credential(), refreshed);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -552,25 +634,34 @@ mod tests {
             .get("gh", "https://mcp.example.com/mcp")
             .unwrap()
             .unwrap()
-            .token;
-        store.save("gh", outcome("at-login", "rt-login")).unwrap();
-        let refreshed = OAuthToken {
-            access_token: "at-refreshed".into(),
-            refresh_token: Some("rt-refreshed".into()),
-            expires_at: Some(12345),
-            scope: None,
+            .oauth_credential();
+        let mut fresh_login = outcome("at-login", "rt-login");
+        fresh_login.client_id = "client-dcr-new".into();
+        fresh_login.token_endpoint = "https://new-as/token".into();
+        store.save("gh", fresh_login).unwrap();
+        let refreshed = OAuthCredential {
+            token_endpoint: expected.token_endpoint.clone(),
+            client_id: expected.client_id.clone(),
+            token: OAuthToken {
+                access_token: "at-refreshed".into(),
+                refresh_token: Some("rt-refreshed".into()),
+                expires_at: Some(12345),
+                scope: None,
+            },
         };
         let lock = refresh_lock(&store, "gh", "https://mcp.example.com/mcp");
         let result = lock.store(&expected, &refreshed).unwrap();
         let StoreResult::Replaced(winner) = result else {
             panic!("expected a replacement, got {result:?}");
         };
-        assert_eq!(winner.access_token, "at-login");
+        assert_eq!(winner.client_id, "client-dcr-new");
+        assert_eq!(winner.token_endpoint, "https://new-as/token");
+        assert_eq!(winner.token.access_token, "at-login");
         let got = store
             .get("gh", "https://mcp.example.com/mcp")
             .unwrap()
             .unwrap();
-        assert_eq!(got.token, winner);
+        assert_eq!(got.oauth_credential(), winner);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -582,13 +673,17 @@ mod tests {
             .get("gh", "https://mcp.example.com/mcp")
             .unwrap()
             .unwrap()
-            .token;
+            .oauth_credential();
         std::fs::remove_file(&path).unwrap();
-        let refreshed = OAuthToken {
-            access_token: "at-2".into(),
-            refresh_token: Some("rt-2".into()),
-            expires_at: Some(12345),
-            scope: None,
+        let refreshed = OAuthCredential {
+            token_endpoint: expected.token_endpoint.clone(),
+            client_id: expected.client_id.clone(),
+            token: OAuthToken {
+                access_token: "at-2".into(),
+                refresh_token: Some("rt-2".into()),
+                expires_at: Some(12345),
+                scope: None,
+            },
         };
         let lock = refresh_lock(&store, "gh", "https://mcp.example.com/mcp");
         assert_eq!(
@@ -604,49 +699,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    async fn wait_started(
+        started: tokio::sync::oneshot::Receiver<()>,
+        caller: &mut tokio::task::JoinHandle<Result<String>>,
+    ) {
+        tokio::select! {
+            result = started => result.expect("held token endpoint exited before receiving a request"),
+            outcome = &mut *caller => panic!("caller finished before reaching token endpoint: {outcome:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("timed out waiting for token endpoint request"),
+        }
+    }
+
     #[tokio::test]
     async fn a_cancelled_caller_still_writes_the_rotated_token() {
-        use serde_json::json;
-        use wiremock::Mock;
-        use wiremock::MockServer;
-        use wiremock::ResponseTemplate;
-        use wiremock::matchers::method;
-        use wiremock::matchers::path;
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/token"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_delay(std::time::Duration::from_millis(300))
-                    .set_body_json(json!({
-                        "access_token": "at-new",
-                        "refresh_token": "rt-new",
-                        "expires_in": 3600,
-                    })),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
+        let (endpoint, requests, started, release) = held_token_endpoint(
+            r#"{"access_token":"at-new","refresh_token":"rt-new","expires_in":3600}"#,
+        )
+        .await;
         let (store, path) = store_in("cancel-refresh");
         store
-            .save(
-                "gh",
-                expired_outcome_at(&format!("{}/token", server.uri()), "at-old", "rt-old"),
-            )
+            .save("gh", expired_outcome_at(&endpoint, "at-old", "rt-old"))
             .unwrap();
         let store = Arc::new(store);
         let session = store
             .session_for("gh", "https://mcp.example.com/mcp")
             .unwrap()
             .unwrap();
-        let caller = tokio::spawn({
+        let mut caller = tokio::spawn({
             let session = Arc::clone(&session);
             async move { session.bearer().await }
         });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_started(started, &mut caller).await;
         caller.abort();
         let _ = caller.await;
+        release.send(()).unwrap();
 
         session
             .wait_for_refreshes(std::time::Duration::from_secs(2))
@@ -658,35 +744,22 @@ mod tests {
             .expect("rotated token must reach the store");
         assert_eq!(credential.token.access_token, "at-new");
         assert_eq!(credential.token.refresh_token.as_deref(), Some("rt-new"));
-        server.verify().await;
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// Two sessions racing on the real on-disk store serialize behind the
+    /// per-credential refresh lock file: the token endpoint sees one request
+    /// and both callers receive the rotated token.
     #[tokio::test]
-    async fn two_sessions_over_one_store_refresh_only_once() {
-        use serde_json::json;
-        use wiremock::Mock;
-        use wiremock::MockServer;
-        use wiremock::ResponseTemplate;
-        use wiremock::matchers::method;
-        use wiremock::matchers::path;
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/token"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(json!({"access_token": "at-new", "expires_in": 3600})),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
+    async fn concurrent_sessions_over_one_store_refresh_only_once() {
+        let (endpoint, requests, started, release) = held_token_endpoint(
+            r#"{"access_token":"at-new","refresh_token":"rt-new","expires_in":3600}"#,
+        )
+        .await;
         let (store, path) = store_in("shared-refresh");
         store
-            .save(
-                "gh",
-                expired_outcome_at(&format!("{}/token", server.uri()), "at-old", "rt-old"),
-            )
+            .save("gh", expired_outcome_at(&endpoint, "at-old", "rt-old"))
             .unwrap();
         let store = Arc::new(store);
         let first = store
@@ -698,27 +771,88 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert_eq!(first.bearer().await.unwrap(), "at-new");
-        assert_eq!(second.bearer().await.unwrap(), "at-new");
-        server.verify().await;
+        let mut first_call = tokio::spawn({
+            let first = Arc::clone(&first);
+            async move { first.bearer().await }
+        });
+        wait_started(started, &mut first_call).await;
+        let second_call = tokio::spawn({
+            let second = Arc::clone(&second);
+            async move { second.bearer().await }
+        });
+        // Give the second session a moment to contend on the per-credential
+        // file lock before releasing the first refresh.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        release.send(()).unwrap();
+
+        assert_eq!(first_call.await.unwrap().unwrap(), "at-new");
+        assert_eq!(second_call.await.unwrap().unwrap(), "at-new");
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
         let credential = store
             .get("gh", "https://mcp.example.com/mcp")
             .unwrap()
             .unwrap();
         assert_eq!(credential.token.access_token, "at-new");
+        assert_eq!(credential.token.refresh_token.as_deref(), Some("rt-new"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The per-credential refresh lock does not hold `mcp-oauth.lock` across
+    /// the network call: a fresh login can save immediately while a refresh is
+    /// in flight, and wins through compare-and-swap.
+    #[tokio::test]
+    async fn login_during_an_in_flight_refresh_is_not_blocked_and_wins() {
+        let (endpoint, _requests, started, release) = held_token_endpoint(
+            r#"{"access_token":"at-refreshed","refresh_token":"rt-refreshed","expires_in":3600}"#,
+        )
+        .await;
+        let (store, path) = store_in("login-during-refresh");
+        store
+            .save("gh", expired_outcome_at(&endpoint, "at-old", "rt-old"))
+            .unwrap();
+        let store = Arc::new(store);
+        let session = store
+            .session_for("gh", "https://mcp.example.com/mcp")
+            .unwrap()
+            .unwrap();
+        let mut caller = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.bearer().await }
+        });
+        wait_started(started, &mut caller).await;
+
+        let mut fresh_login = outcome("at-login", "rt-login");
+        fresh_login.client_id = "client-login".into();
+        fresh_login.token_endpoint = "https://new-as/token".into();
+        fresh_login.token.expires_at = None;
+        store.save("gh", fresh_login).unwrap();
+        release.send(()).unwrap();
+
+        assert_eq!(caller.await.unwrap().unwrap(), "at-login");
+        let stored = store
+            .get("gh", "https://mcp.example.com/mcp")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.client_id, "client-login");
+        assert_eq!(stored.token_endpoint, "https://new-as/token");
+        assert_eq!(stored.token.access_token, "at-login");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
-    fn note_sink_uses_the_installed_frontend_channel() {
+    fn note_sink_uses_the_installed_frontend_channel_and_resets_on_drop() {
         let sink = NoteSink::default();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let recorder = Arc::clone(&seen);
-        sink.install(Arc::new(move |message: &str| {
-            recorder.lock().unwrap().push(message.to_string());
-        }));
-        sink.emit("warning text");
+        {
+            let _reset = sink.reset_on_drop();
+            sink.install(Arc::new(move |message: &str| {
+                recorder.lock().unwrap().push(message.to_string());
+            }));
+            sink.emit("warning text");
+        }
         assert_eq!(*seen.lock().unwrap(), vec!["warning text".to_string()]);
+        assert!(sink.sink.lock().unwrap().is_none());
     }
 
     #[test]

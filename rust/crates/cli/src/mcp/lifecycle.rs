@@ -544,28 +544,30 @@ mod tests {
 
         use kloop_mcp::oauth::OAuthSession;
         use sha2::Digest as _;
-        use wiremock::Mock;
-        use wiremock::MockServer;
-        use wiremock::ResponseTemplate;
-        use wiremock::matchers::method;
-        use wiremock::matchers::path;
+        use tokio::io::AsyncReadExt as _;
+        use tokio::io::AsyncWriteExt as _;
 
         use crate::mcp_auth::CredentialStore;
 
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/token"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_delay(Duration::from_millis(400))
-                    .set_body_json(json!({
-                        "access_token": "at-new",
-                        "refresh_token": "rt-new",
-                        "expires_in": 3600,
-                    })),
-            )
-            .mount(&server)
-            .await;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 8192];
+            let _ = stream.read(&mut request).await;
+            let _ = started_tx.send(());
+            let _ = release_rx.await;
+            let body = r#"{"access_token":"at-new","refresh_token":"rt-new","expires_in":3600}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
 
         let dir =
             std::env::temp_dir().join(format!("kloop-lifecycle-refresh-{}", std::process::id()));
@@ -579,8 +581,7 @@ mod tests {
         std::fs::write(
             &path,
             format!(
-                r#"{{"version":1,"credentials":{{"{key}":{{"client_id":"c","token_endpoint":"{}/token","resource":"{url}","access_token":"at-old","refresh_token":"rt-old","expires_at":0}}}}}}"#,
-                server.uri()
+                r#"{{"version":1,"credentials":{{"{key}":{{"client_id":"c","token_endpoint":"{endpoint}","resource":"{url}","access_token":"at-old","refresh_token":"rt-old","expires_at":0}}}}}}"#,
             ),
         )
         .unwrap();
@@ -590,13 +591,25 @@ mod tests {
         let session = store.session_for("gh", url).unwrap().unwrap();
         let lifecycle = McpLifecycleOwner::default();
         lifecycle.register_oauth_session(Arc::clone(&session));
-        let caller = tokio::spawn({
+        let mut caller = tokio::spawn({
             let session: Arc<OAuthSession> = session;
             async move { session.bearer().await }
         });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::select! {
+            result = started_rx => result.expect("held token endpoint exited before receiving a request"),
+            outcome = &mut caller => panic!("caller finished before reaching token endpoint: {outcome:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("timed out waiting for token endpoint request"),
+        }
 
-        lifecycle.shutdown().await;
+        let shutdown = tokio::spawn({
+            let lifecycle = lifecycle.clone();
+            async move { lifecycle.shutdown().await }
+        });
+        // Release only after `shutdown` has started awaiting the refresh task.
+        tokio::task::yield_now().await;
+        assert!(!shutdown.is_finished());
+        release_tx.send(()).unwrap();
+        shutdown.await.unwrap();
 
         let stored = std::fs::read_to_string(&path).unwrap();
         assert!(

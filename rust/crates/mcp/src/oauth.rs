@@ -665,6 +665,33 @@ fn string_array(value: &Value) -> Option<Vec<String>> {
 // Request-time session: bearer injection + refresh
 // ---------------------------------------------------------------------------
 
+/// The refreshable half of a stored OAuth credential: the token plus the
+/// endpoint and `client_id` that issued it. `resource` stays fixed on the
+/// session because the store key hashes it; a fresh `kloop mcp login` can
+/// rotate `client_id` (dynamic client registration) or `token_endpoint`
+/// (authorization-server migration), so adoption and compare-and-swap must move
+/// all three together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OAuthCredential {
+    pub token_endpoint: String,
+    pub client_id: String,
+    pub token: OAuthToken,
+}
+
+/// How a refresh call updated the session's bearer. Callers on the 401 retry
+/// path distinguish adopting a stored credential from hitting the token
+/// endpoint: if an adopted token (e.g. one with no `expires_in`, or revoked
+/// early) also 401s, the caller may still try one real refresh with its
+/// `refresh_token` before demanding a new login.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    /// A fresh credential came back from the token endpoint.
+    Refreshed,
+    /// Adopted another credential from the shared store without contacting the
+    /// token endpoint.
+    Adopted,
+}
+
 /// The CLI's credential store, as a request-time session sees it. kloop-mcp
 /// never touches disk or a config file; the CLI implements this over its
 /// private token file and keeps the lock/serialization rules there.
@@ -675,52 +702,67 @@ pub trait TokenStore: Send + Sync {
     fn lock_for_refresh(&self) -> Result<Box<dyn RefreshLock>>;
 }
 
-/// Exclusive per-credential refresh lock plus the token reads/writes that must
-/// see the latest stored value. The store's own file lock is taken only for
-/// each operation here, so a concurrent login is not blocked by a refresh
+/// Exclusive per-credential refresh lock plus the credential reads/writes that
+/// must see the latest stored value. The store's own file lock is taken only
+/// for each operation here, so a concurrent login is not blocked by a refresh
 /// request and can win: [`RefreshLock::store`] reports that replacement back.
 pub trait RefreshLock: Send + Sync {
-    /// The token currently stored, or `None` if the credential was removed
-    /// (logout). A removed entry must never be recreated by a refresh.
-    fn load(&self) -> Result<Option<OAuthToken>>;
+    /// The credential currently stored, or `None` if it was removed (logout).
+    /// A removed entry must never be recreated by a refresh.
+    fn load(&self) -> Result<Option<OAuthCredential>>;
 
     /// Replace `expected` with `new` when the store still holds `expected`.
-    fn store(&self, expected: &OAuthToken, new: &OAuthToken) -> Result<StoreResult>;
+    fn store(&self, expected: &OAuthCredential, new: &OAuthCredential) -> Result<StoreResult>;
 }
 
 /// What a conditional write found in the store.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreResult {
-    /// The refreshed token is now stored.
+    /// The refreshed credential is now stored.
     Stored,
     /// Another refresh or a fresh login already replaced the credential. The
-    /// caller must adopt this token instead of writing its own result.
-    Replaced(OAuthToken),
+    /// caller must adopt this credential instead of writing its own result.
+    Replaced(OAuthCredential),
     /// The credential was removed (logout); it stays removed.
     Removed,
 }
 
-/// Holds a server's live OAuth token and refreshes it. Shared (one per server,
-/// across every thread) behind the [`HttpTransport`](crate). `refresh_lock`
-/// serializes refreshes inside one session (a herd of concurrent 401s refreshes
-/// once); `store` carries the cross-process lock and persistence.
+struct SessionState {
+    /// Active credential used for bearer injection and refresh requests.
+    current: OAuthCredential,
+    /// Last credential confirmed to match the on-disk store. When a write
+    /// fails, `current` advances to the rotated token while `persisted` stays
+    /// at the old value, so the next refresh does not mistake the stale file
+    /// for a newer peer credential and discard our live refresh token.
+    persisted: OAuthCredential,
+    /// Whether `current` came from a token-endpoint refresh or from adopting
+    /// the shared store, so concurrent 401 waiters receive the same verdict.
+    current_origin: RefreshOutcome,
+}
+
+/// Holds a server's live OAuth credential and refreshes it. Shared (one per
+/// server, across every thread) behind the [`HttpTransport`](crate).
+/// `refresh_lock` serializes refreshes inside one session (a herd of concurrent
+/// 401s refreshes once); `store` carries the cross-process lock and persistence.
 pub struct OAuthSession {
     http: reqwest::Client,
-    token_endpoint: String,
-    client_id: String,
     resource: String,
-    token: Mutex<OAuthToken>,
+    state: Mutex<SessionState>,
     refresh_lock: tokio::sync::Mutex<()>,
     store: Option<Arc<dyn TokenStore>>,
     warn: Box<dyn Fn(&str) + Send + Sync>,
     needs_relogin: AtomicBool,
+    /// Set by [`Self::wait_for_refreshes`] when shutdown begins: queued tasks
+    /// must not start new token-endpoint POSTs right before the shutdown budget
+    /// expires, while requests already in flight finish and persist.
+    shutting_down: AtomicBool,
     /// Refreshes run on their own task so cancelling a caller cannot lose a
     /// rotated token; these handles are what shutdown waits on.
     refreshes: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl OAuthSession {
-    /// `store` is where a refreshed token is persisted; `warn` receives
+    /// `store` is where a refreshed credential is persisted; `warn` receives
     /// non-fatal problems (a failed write whose in-memory token is still used).
     pub fn new(
         token_endpoint: String,
@@ -750,16 +792,24 @@ impl OAuthSession {
         store: Option<Arc<dyn TokenStore>>,
         warn: Box<dyn Fn(&str) + Send + Sync>,
     ) -> Self {
-        OAuthSession {
-            http,
+        let credential = OAuthCredential {
             token_endpoint,
             client_id,
+            token,
+        };
+        OAuthSession {
+            http,
             resource,
-            token: Mutex::new(token),
+            state: Mutex::new(SessionState {
+                current: credential.clone(),
+                persisted: credential,
+                current_origin: RefreshOutcome::Adopted,
+            }),
             refresh_lock: tokio::sync::Mutex::new(()),
             store,
             warn,
             needs_relogin: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             refreshes: Mutex::new(Vec::new()),
         }
     }
@@ -767,17 +817,30 @@ impl OAuthSession {
     /// The access token to send now, refreshing first if it's within the skew
     /// of expiring.
     pub async fn bearer(self: &Arc<Self>) -> Result<String> {
-        let access = self.token.lock().unwrap().access_token.clone();
-        if near_expiry(&self.token.lock().unwrap(), now_unix()) {
+        let (access, expired) = {
+            let state = self.state.lock().unwrap();
+            (
+                state.current.token.access_token.clone(),
+                near_expiry(&state.current.token, now_unix()),
+            )
+        };
+        if expired {
             self.refresh_if_current(&access).await?;
         }
-        Ok(self.token.lock().unwrap().access_token.clone())
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .current
+            .token
+            .access_token
+            .clone())
     }
 
     /// A request that carried `used_bearer` got a 401: refresh once (unless a
     /// concurrent caller already moved past that token) so the caller can
     /// replay with the fresh one.
-    pub async fn refresh_after_401(self: &Arc<Self>, used_bearer: &str) -> Result<()> {
+    pub async fn refresh_after_401(self: &Arc<Self>, used_bearer: &str) -> Result<RefreshOutcome> {
         self.refresh_if_current(used_bearer).await
     }
 
@@ -791,7 +854,10 @@ impl OAuthSession {
 
     /// Wait for refreshes already started. Shutdown uses this so a rotated
     /// token is not dropped when the process exits right after a refresh began.
+    /// Queued tasks that have not yet sent their token-endpoint POST are
+    /// stopped from starting a new rotation with no time left to persist it.
     pub async fn wait_for_refreshes(&self, timeout: Duration) {
+        self.shutting_down.store(true, Ordering::Release);
         let tasks = std::mem::take(&mut *self.refreshes.lock().unwrap());
         if tasks.is_empty() {
             return;
@@ -809,7 +875,10 @@ impl OAuthSession {
     /// single refresh. The refresh runs on its own task: a caller cancelled
     /// while waiting for it (Esc, a request deadline) must not cancel the
     /// request or the write that follows a rotated refresh token.
-    async fn refresh_if_current(self: &Arc<Self>, stale: &str) -> Result<()> {
+    async fn refresh_if_current(self: &Arc<Self>, stale: &str) -> Result<RefreshOutcome> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            bail!("OAuth session is shutting down; skipped token refresh");
+        }
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let session = Arc::clone(self);
         let stale = stale.to_string();
@@ -827,17 +896,26 @@ impl OAuthSession {
             .map_err(|_| anyhow!("token refresh task ended without a result"))?
     }
 
-    async fn refresh_once(self: &Arc<Self>, stale: &str) -> Result<()> {
+    async fn refresh_once(self: &Arc<Self>, stale: &str) -> Result<RefreshOutcome> {
         let _guard = self.refresh_lock.lock().await;
-        if self.token.lock().unwrap().access_token != stale {
-            return Ok(());
+        {
+            let state = self.state.lock().unwrap();
+            if state.current.token.access_token != stale {
+                return Ok(state.current_origin);
+            }
+        }
+        if self.shutting_down.load(Ordering::Acquire) {
+            bail!("OAuth session is shutting down; skipped queued token refresh");
         }
 
-        self.do_refresh().await
+        self.do_refresh(stale).await
     }
 
-    async fn do_refresh(&self) -> Result<()> {
-        let current = self.token.lock().unwrap().clone();
+    async fn do_refresh(&self, stale: &str) -> Result<RefreshOutcome> {
+        let (mut current, mut expected) = {
+            let state = self.state.lock().unwrap();
+            (state.current.clone(), state.persisted.clone())
+        };
         // Take the per-credential cross-process lock *before* touching the
         // token: a refresh another process started either finishes first and is
         // adopted below, or waits for this one. Holding it through the request
@@ -855,36 +933,51 @@ impl OAuthSession {
             }
             None => None,
         };
+        if self.shutting_down.load(Ordering::Acquire) {
+            bail!("OAuth session is shutting down; skipped token refresh");
+        }
         if let Some(guard) = &guard {
             match load_stored(guard).await? {
                 None => {
                     self.mark_relogin_required();
                     bail!("the stored OAuth credential was removed; re-run `kloop mcp login`");
                 }
-                Some(stored) if stored != current => {
+                Some(stored) if stored != expected => {
                     // Another session or process already refreshed, or the user
-                    // logged in again: adopt that result instead of replaying
+                    // logged in again: adopt its full credential (including any
+                    // rotated client_id or token_endpoint) instead of replaying
                     // the superseded refresh token.
-                    self.install(stored);
-                    return Ok(());
+                    self.install_adopted(stored.clone());
+                    // If the adopted token is already near expiry or carries
+                    // the exact bearer that just got a 401, keep the refresh
+                    // lock and refresh from this newer credential directly.
+                    if !near_expiry(&stored.token, now_unix()) && stored.token.access_token != stale
+                    {
+                        return Ok(RefreshOutcome::Adopted);
+                    }
+                    current = stored.clone();
+                    expected = stored;
                 }
                 Some(_) => {}
             }
         }
+        if self.shutting_down.load(Ordering::Acquire) {
+            bail!("OAuth session is shutting down; skipped token refresh");
+        }
 
-        let Some(refresh_token) = current.refresh_token.clone() else {
+        let Some(refresh_token) = current.token.refresh_token.clone() else {
             self.mark_relogin_required();
             bail!("no refresh token available; re-run `kloop mcp login`");
         };
         let form = [
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token.as_str()),
-            ("client_id", self.client_id.as_str()),
+            ("client_id", current.client_id.as_str()),
             ("resource", self.resource.as_str()),
         ];
         let resp = self
             .http
-            .post(&self.token_endpoint)
+            .post(&current.token_endpoint)
             .form(&form)
             .send()
             .await
@@ -898,13 +991,21 @@ impl OAuthSession {
             if refresh_failure_is_definitive(status.as_u16(), &body) {
                 // A browser login can finish while the provider request is
                 // pending. Its credential is newer than this rejection, so
-                // adopt it instead of demanding another login.
-                if let Some(guard) = &guard
-                    && let Some(stored) = load_stored(guard).await?
-                    && stored != current
-                {
-                    self.install(stored);
-                    return Ok(());
+                // adopt it instead of demanding another login. A store read
+                // error here must not mask the rejection or skip relogin.
+                if let Some(guard) = &guard {
+                    match load_stored(guard).await {
+                        Ok(Some(stored)) if stored != expected => {
+                            self.install_adopted(stored);
+                            return Ok(RefreshOutcome::Adopted);
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            (self.warn)(&format!(
+                                "could not re-check stored OAuth credential after refresh rejection: {error:#}"
+                            ));
+                        }
+                    }
                 }
                 self.mark_relogin_required();
                 bail!("token refresh failed: {status}: {body}; re-run `kloop mcp login`");
@@ -915,41 +1016,69 @@ impl OAuthSession {
             .json()
             .await
             .context("token refresh response is not JSON")?;
-        let refreshed = parsed.into_token(Some(refresh_token), now_unix());
+        let refreshed = OAuthCredential {
+            token_endpoint: current.token_endpoint,
+            client_id: current.client_id,
+            token: parsed.into_token(Some(refresh_token), now_unix()),
+        };
         if let Some(guard) = &guard {
-            match store_refreshed(guard, &current, &refreshed).await {
-                Ok(StoreResult::Stored) => {}
+            match store_refreshed(guard, &expected, &refreshed).await {
+                Ok(StoreResult::Stored) => {
+                    self.install_refreshed(refreshed);
+                    return Ok(RefreshOutcome::Refreshed);
+                }
                 Ok(StoreResult::Replaced(newer)) => {
                     // The provider rotated the token for us, but a fresh login
-                    // landed first. Its credential wins; never overwrite it.
-                    self.install(newer);
-                    return Ok(());
+                    // landed first. Its full credential wins; never overwrite.
+                    self.install_adopted(newer);
+                    return Ok(RefreshOutcome::Adopted);
                 }
                 Ok(StoreResult::Removed) => {
                     self.mark_relogin_required();
                     bail!("the stored OAuth credential was removed; re-run `kloop mcp login`");
                 }
                 // Keeping the refreshed token in memory matches the old
-                // warning-only behavior; the next process will have to refresh
-                // with the token this one rotated.
+                // warning-only behavior without advancing `persisted`, so a
+                // later refresh keeps our live refresh token instead of
+                // adopting the stale on-disk entry back.
                 Err(error) => {
                     (self.warn)(&format!(
                         "could not persist refreshed OAuth token: {error:#}"
                     ));
+                    self.install_refreshed_in_memory(refreshed);
+                    return Ok(RefreshOutcome::Refreshed);
                 }
             }
         }
-        self.install(refreshed);
-        Ok(())
+        self.install_refreshed(refreshed);
+        Ok(RefreshOutcome::Refreshed)
     }
 
-    fn install(&self, token: OAuthToken) {
-        *self.token.lock().unwrap() = token;
+    fn install_adopted(&self, credential: OAuthCredential) {
+        let mut state = self.state.lock().unwrap();
+        state.current = credential.clone();
+        state.persisted = credential;
+        state.current_origin = RefreshOutcome::Adopted;
+        self.needs_relogin.store(false, Ordering::Relaxed);
+    }
+
+    fn install_refreshed(&self, credential: OAuthCredential) {
+        let mut state = self.state.lock().unwrap();
+        state.current = credential.clone();
+        state.persisted = credential;
+        state.current_origin = RefreshOutcome::Refreshed;
+        self.needs_relogin.store(false, Ordering::Relaxed);
+    }
+
+    fn install_refreshed_in_memory(&self, credential: OAuthCredential) {
+        let mut state = self.state.lock().unwrap();
+        state.current = credential;
+        state.current_origin = RefreshOutcome::Refreshed;
         self.needs_relogin.store(false, Ordering::Relaxed);
     }
 }
 
-async fn load_stored(guard: &Arc<dyn RefreshLock>) -> Result<Option<OAuthToken>> {
+async fn load_stored(guard: &Arc<dyn RefreshLock>) -> Result<Option<OAuthCredential>> {
     let guard = Arc::clone(guard);
     tokio::task::spawn_blocking(move || guard.load())
         .await
@@ -959,8 +1088,8 @@ async fn load_stored(guard: &Arc<dyn RefreshLock>) -> Result<Option<OAuthToken>>
 
 async fn store_refreshed(
     guard: &Arc<dyn RefreshLock>,
-    expected: &OAuthToken,
-    refreshed: &OAuthToken,
+    expected: &OAuthCredential,
+    refreshed: &OAuthCredential,
 ) -> Result<StoreResult> {
     let guard = Arc::clone(guard);
     let expected = expected.clone();
@@ -989,7 +1118,165 @@ fn refresh_failure_is_definitive(status: u16, body: &str) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) mod test_store {
+    use super::*;
+    use std::sync::Condvar;
+
+    /// `Send + Sync` blocking lock for in-memory store tests, matching the
+    /// cross-process file lock's blocking acquisition and drop-to-release.
+    struct BlockingLock {
+        state: Mutex<BlockingLockState>,
+        ready: Condvar,
+    }
+
+    struct BlockingLockState {
+        held: bool,
+        waiter_notify: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    struct BlockingLockGuard(Arc<BlockingLock>);
+
+    impl BlockingLock {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(BlockingLockState {
+                    held: false,
+                    waiter_notify: None,
+                }),
+                ready: Condvar::new(),
+            })
+        }
+
+        fn acquire(self: &Arc<Self>) -> BlockingLockGuard {
+            let mut state = self.state.lock().unwrap();
+            while state.held {
+                if let Some(notify) = state.waiter_notify.take() {
+                    let _ = notify.send(());
+                }
+                state = self.ready.wait(state).unwrap();
+            }
+            state.held = true;
+            BlockingLockGuard(Arc::clone(self))
+        }
+
+        fn notify_next_waiter(&self) -> tokio::sync::oneshot::Receiver<()> {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.state.lock().unwrap().waiter_notify = Some(tx);
+            rx
+        }
+    }
+
+    impl Drop for BlockingLockGuard {
+        fn drop(&mut self) {
+            let mut state = self.0.state.lock().unwrap();
+            state.held = false;
+            self.0.ready.notify_one();
+        }
+    }
+
+    /// In-memory [`TokenStore`] for session tests: mirrors the CLI's
+    /// per-credential refresh lock, CAS rules, and read/write failure modes.
+    #[derive(Clone)]
+    pub(crate) struct MemoryStore {
+        inner: Arc<MemoryStoreInner>,
+    }
+
+    struct MemoryStoreInner {
+        refresh_lock: Arc<BlockingLock>,
+        credential: Mutex<Option<OAuthCredential>>,
+        fail_reads: AtomicBool,
+        fail_writes: AtomicBool,
+        writes: Mutex<usize>,
+    }
+
+    impl MemoryStore {
+        pub(crate) fn new(credential: Option<OAuthCredential>) -> Self {
+            MemoryStore {
+                inner: Arc::new(MemoryStoreInner {
+                    refresh_lock: BlockingLock::new(),
+                    credential: Mutex::new(credential),
+                    fail_reads: AtomicBool::new(false),
+                    fail_writes: AtomicBool::new(false),
+                    writes: Mutex::new(0),
+                }),
+            }
+        }
+
+        pub(crate) fn failing_writes(credential: OAuthCredential) -> Self {
+            let store = Self::new(Some(credential));
+            store.set_fail_writes(true);
+            store
+        }
+
+        pub(crate) fn set_credential(&self, credential: Option<OAuthCredential>) {
+            *self.inner.credential.lock().unwrap() = credential;
+        }
+
+        pub(crate) fn set_fail_reads(&self, fail: bool) {
+            self.inner.fail_reads.store(fail, Ordering::Relaxed);
+        }
+
+        pub(crate) fn set_fail_writes(&self, fail: bool) {
+            self.inner.fail_writes.store(fail, Ordering::Relaxed);
+        }
+
+        pub(crate) fn notify_next_waiter(&self) -> tokio::sync::oneshot::Receiver<()> {
+            self.inner.refresh_lock.notify_next_waiter()
+        }
+
+        pub(crate) fn stored(&self) -> Option<OAuthCredential> {
+            self.inner.credential.lock().unwrap().clone()
+        }
+
+        pub(crate) fn write_count(&self) -> usize {
+            *self.inner.writes.lock().unwrap()
+        }
+    }
+
+    struct MemoryLock {
+        inner: Arc<MemoryStoreInner>,
+        _guard: BlockingLockGuard,
+    }
+
+    impl TokenStore for MemoryStore {
+        fn lock_for_refresh(&self) -> Result<Box<dyn RefreshLock>> {
+            let guard = self.inner.refresh_lock.acquire();
+            Ok(Box::new(MemoryLock {
+                inner: Arc::clone(&self.inner),
+                _guard: guard,
+            }))
+        }
+    }
+
+    impl RefreshLock for MemoryLock {
+        fn load(&self) -> Result<Option<OAuthCredential>> {
+            if self.inner.fail_reads.load(Ordering::Relaxed) {
+                bail!("store unreadable");
+            }
+            Ok(self.inner.credential.lock().unwrap().clone())
+        }
+
+        fn store(&self, expected: &OAuthCredential, new: &OAuthCredential) -> Result<StoreResult> {
+            if self.inner.fail_writes.load(Ordering::Relaxed) {
+                bail!("disk full");
+            }
+            let mut stored = self.inner.credential.lock().unwrap();
+            match stored.as_ref() {
+                None => Ok(StoreResult::Removed),
+                Some(current) if current != expected => Ok(StoreResult::Replaced(current.clone())),
+                Some(_) => {
+                    *stored = Some(new.clone());
+                    *self.inner.writes.lock().unwrap() += 1;
+                    Ok(StoreResult::Stored)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_store::MemoryStore;
     use super::*;
     use std::sync::Arc;
     use wiremock::Mock;
@@ -999,87 +1286,33 @@ mod tests {
     use wiremock::matchers::method;
     use wiremock::matchers::path;
 
-    /// In-memory [`TokenStore`] for session tests: enough of the CLI's
-    /// lock/CAS rules to exercise adoption, replacement and write failures.
-    #[derive(Clone)]
-    struct MemoryStore {
-        inner: Arc<MemoryStoreInner>,
-    }
-
-    struct MemoryStoreInner {
-        token: Mutex<Option<OAuthToken>>,
-        fail_writes: bool,
-        writes: Mutex<usize>,
-    }
-
-    impl MemoryStore {
-        fn new(token: Option<OAuthToken>) -> Self {
-            Self::with_writes(token, /*fail_writes=*/ false)
-        }
-
-        fn failing_writes(token: OAuthToken) -> Self {
-            Self::with_writes(Some(token), /*fail_writes=*/ true)
-        }
-
-        fn with_writes(token: Option<OAuthToken>, fail_writes: bool) -> Self {
-            MemoryStore {
-                inner: Arc::new(MemoryStoreInner {
-                    token: Mutex::new(token),
-                    fail_writes,
-                    writes: Mutex::new(0),
-                }),
-            }
-        }
-
-        fn set_token(&self, token: Option<OAuthToken>) {
-            *self.inner.token.lock().unwrap() = token;
-        }
-
-        fn stored(&self) -> Option<OAuthToken> {
-            self.inner.token.lock().unwrap().clone()
-        }
-
-        fn write_count(&self) -> usize {
-            *self.inner.writes.lock().unwrap()
-        }
-    }
-
-    struct MemoryLock(Arc<MemoryStoreInner>);
-
-    impl TokenStore for MemoryStore {
-        fn lock_for_refresh(&self) -> Result<Box<dyn RefreshLock>> {
-            Ok(Box::new(MemoryLock(Arc::clone(&self.inner))))
-        }
-    }
-
-    impl RefreshLock for MemoryLock {
-        fn load(&self) -> Result<Option<OAuthToken>> {
-            Ok(self.0.token.lock().unwrap().clone())
-        }
-
-        fn store(&self, expected: &OAuthToken, new: &OAuthToken) -> Result<StoreResult> {
-            if self.0.fail_writes {
-                bail!("disk full");
-            }
-            let mut stored = self.0.token.lock().unwrap();
-            match stored.as_ref() {
-                None => Ok(StoreResult::Removed),
-                Some(current) if current != expected => Ok(StoreResult::Replaced(current.clone())),
-                Some(_) => {
-                    *stored = Some(new.clone());
-                    *self.0.writes.lock().unwrap() += 1;
-                    Ok(StoreResult::Stored)
-                }
-            }
-        }
-    }
-
     fn expired(access: &str, refresh: &str) -> OAuthToken {
         OAuthToken {
             access_token: access.into(),
             refresh_token: Some(refresh.into()),
             expires_at: Some(0),
             scope: None,
+        }
+    }
+
+    fn fresh(access: &str, refresh: &str) -> OAuthToken {
+        OAuthToken {
+            access_token: access.into(),
+            refresh_token: Some(refresh.into()),
+            expires_at: Some(now_unix() + 3600),
+            scope: None,
+        }
+    }
+
+    fn credential(
+        endpoint: impl Into<String>,
+        client_id: &str,
+        token: OAuthToken,
+    ) -> OAuthCredential {
+        OAuthCredential {
+            token_endpoint: endpoint.into(),
+            client_id: client_id.into(),
+            token,
         }
     }
 
@@ -1442,18 +1675,19 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let store = MemoryStore::new(Some(expired("at-old", "rt-old")));
-        let session = test_session(
-            format!("{}/token", server.uri()),
+        let endpoint = format!("{}/token", server.uri());
+        let store = MemoryStore::new(Some(credential(
+            &endpoint,
+            "client-1",
             expired("at-old", "rt-old"),
-            Some(store.clone()),
-        );
+        )));
+        let session = test_session(endpoint, expired("at-old", "rt-old"), Some(store.clone()));
         let bearer = session.bearer().await.unwrap();
         assert_eq!(bearer, "at-new");
         // Refresh with no rotated refresh_token keeps the old one.
         let persisted = store.stored().unwrap();
-        assert_eq!(persisted.access_token, "at-new");
-        assert_eq!(persisted.refresh_token.as_deref(), Some("rt-old"));
+        assert_eq!(persisted.token.access_token, "at-new");
+        assert_eq!(persisted.token.refresh_token.as_deref(), Some("rt-old"));
         assert!(!session.needs_relogin());
     }
 
@@ -1602,128 +1836,206 @@ mod tests {
         (endpoint, started_rx, release_tx)
     }
 
+    async fn wait_started(
+        started: tokio::sync::oneshot::Receiver<()>,
+        caller: &mut tokio::task::JoinHandle<Result<String>>,
+    ) {
+        tokio::select! {
+            result = started => result.expect("held token endpoint exited before receiving a request"),
+            outcome = &mut *caller => panic!("caller finished before reaching token endpoint: {outcome:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("timed out waiting for token endpoint request"),
+        }
+    }
+
     /// Cancelling the caller (Esc, a request deadline) must not cancel the
     /// refresh: the provider already rotated the token, so the write has to run.
     #[tokio::test]
     async fn a_cancelled_caller_does_not_lose_the_rotated_token() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/token"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_delay(Duration::from_millis(300))
-                    .set_body_json(json!({
-                        "access_token": "at-new",
-                        "refresh_token": "rt-new",
-                        "expires_in": 3600,
-                    })),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-        let store = MemoryStore::new(Some(expired("at-old", "rt-old")));
-        let session = test_session(
-            format!("{}/token", server.uri()),
+        let (endpoint, started, release) = held_token_endpoint(
+            "200 OK",
+            r#"{"access_token":"at-new","refresh_token":"rt-new","expires_in":3600}"#,
+        )
+        .await;
+        let store = MemoryStore::new(Some(credential(
+            &endpoint,
+            "client-1",
             expired("at-old", "rt-old"),
-            Some(store.clone()),
-        );
-        let caller = tokio::spawn({
+        )));
+        let session = test_session(endpoint, expired("at-old", "rt-old"), Some(store.clone()));
+        let mut caller = tokio::spawn({
             let session = Arc::clone(&session);
             async move { session.bearer().await }
         });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_started(started, &mut caller).await;
         caller.abort();
         let _ = caller.await;
+        release.send(()).unwrap();
 
         session.wait_for_refreshes(Duration::from_secs(2)).await;
 
         let stored = store.stored().expect("rotated token must be persisted");
-        assert_eq!(stored.access_token, "at-new");
-        assert_eq!(stored.refresh_token.as_deref(), Some("rt-new"));
-        server.verify().await;
+        assert_eq!(stored.token.access_token, "at-new");
+        assert_eq!(stored.token.refresh_token.as_deref(), Some("rt-new"));
     }
 
-    /// Two sessions share one credential: the second adopts the first's refresh
-    /// under the cross-process lock instead of replaying the old refresh token.
+    /// Two sessions racing on one credential serialize behind the
+    /// cross-process lock: only the first hits the token endpoint, and the
+    /// second adopts its persisted result.
     #[tokio::test]
-    async fn a_second_session_adopts_the_first_refresh_without_a_request() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/token"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(json!({"access_token": "at-new", "expires_in": 3600})),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-        let store = MemoryStore::new(Some(expired("at-old", "rt-old")));
+    async fn concurrent_sessions_share_one_refresh_behind_the_lock() {
+        let (endpoint, started, release) = held_token_endpoint(
+            "200 OK",
+            r#"{"access_token":"at-new","refresh_token":"rt-new","expires_in":3600}"#,
+        )
+        .await;
+        let store = MemoryStore::new(Some(credential(
+            &endpoint,
+            "client-1",
+            expired("at-old", "rt-old"),
+        )));
         let first = test_session(
-            format!("{}/token", server.uri()),
+            endpoint.clone(),
             expired("at-old", "rt-old"),
             Some(store.clone()),
         );
-        let second = test_session(
-            format!("{}/token", server.uri()),
-            expired("at-old", "rt-old"),
-            Some(store.clone()),
-        );
-        assert_eq!(first.bearer().await.unwrap(), "at-new");
-        assert_eq!(second.bearer().await.unwrap(), "at-new");
+        let second = test_session(endpoint, expired("at-old", "rt-old"), Some(store.clone()));
+        let mut first_call = tokio::spawn({
+            let first = Arc::clone(&first);
+            async move { first.bearer().await }
+        });
+        wait_started(started, &mut first_call).await;
+
+        let second_waiting = store.notify_next_waiter();
+        let second_call = tokio::spawn({
+            let second = Arc::clone(&second);
+            async move { second.bearer().await }
+        });
+        second_waiting.await.unwrap();
+        release.send(()).unwrap();
+
+        assert_eq!(first_call.await.unwrap().unwrap(), "at-new");
+        assert_eq!(second_call.await.unwrap().unwrap(), "at-new");
         assert_eq!(store.write_count(), 1);
-        server.verify().await;
     }
 
     /// A login that lands while the refresh request is in flight wins: the
-    /// session adopts it and never overwrites it with its own result.
+    /// session adopts its full credential and never overwrites it.
     #[tokio::test]
     async fn a_login_during_a_refresh_is_not_overwritten() {
-        let login = OAuthToken {
-            access_token: "at-login".into(),
-            refresh_token: Some("rt-login".into()),
-            expires_at: Some(9_999),
-            scope: None,
-        };
         let (endpoint, started, release) = held_token_endpoint(
             "200 OK",
             r#"{"access_token":"at-refreshed","refresh_token":"rt-refreshed","expires_in":3600}"#,
         )
         .await;
-        let store = MemoryStore::new(Some(expired("at-old", "rt-old")));
+        let login = credential(
+            "https://new-as.example.com/token",
+            "client-login",
+            fresh("at-login", "rt-login"),
+        );
+        let store = MemoryStore::new(Some(credential(
+            &endpoint,
+            "client-1",
+            expired("at-old", "rt-old"),
+        )));
         let session = test_session(endpoint, expired("at-old", "rt-old"), Some(store.clone()));
-        let caller = tokio::spawn({
+        let mut caller = tokio::spawn({
             let session = Arc::clone(&session);
             async move { session.bearer().await }
         });
-        started.await.unwrap();
-        store.set_token(Some(login.clone()));
+        wait_started(started, &mut caller).await;
+        store.set_credential(Some(login.clone()));
         release.send(()).unwrap();
 
         assert_eq!(caller.await.unwrap().unwrap(), "at-login");
         assert_eq!(store.stored(), Some(login));
         assert!(!session.needs_relogin());
+    }
+
+    /// Adopting a fresh login must also replace `client_id` and
+    /// `token_endpoint`: DCR assigns a new client_id per login and an AS
+    /// migration changes the endpoint, so the next refresh must never send the
+    /// new refresh token to the old endpoint or with the old client_id.
+    #[tokio::test]
+    async fn adopting_a_new_login_uses_its_client_id_and_token_endpoint_on_next_refresh() {
+        let old_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&old_server)
+            .await;
+
+        let new_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/new-token"))
+            .and(body_string_contains("client_id=client-new"))
+            .and(body_string_contains("refresh_token=rt-login"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "at-after-login",
+                "refresh_token": "rt-after-login",
+                "expires_in": 3600,
+            })))
+            .expect(1)
+            .mount(&new_server)
+            .await;
+
+        let old_endpoint = format!("{}/token", old_server.uri());
+        let new_endpoint = format!("{}/new-token", new_server.uri());
+        let store = MemoryStore::new(Some(credential(
+            &old_endpoint,
+            "client-1",
+            expired("at-old", "rt-old"),
+        )));
+        let session = test_session(
+            old_endpoint,
+            expired("at-old", "rt-old"),
+            Some(store.clone()),
+        );
+        // Simulate a fresh login with a new DCR client_id and token_endpoint.
+        store.set_credential(Some(credential(
+            &new_endpoint,
+            "client-new",
+            fresh("at-login", "rt-login"),
+        )));
+
+        assert_eq!(session.bearer().await.unwrap(), "at-login");
+        // Next refresh (e.g. after 401) must hit the new endpoint and client_id.
+        assert_eq!(
+            session.refresh_after_401("at-login").await.unwrap(),
+            RefreshOutcome::Refreshed
+        );
+        assert_eq!(session.bearer().await.unwrap(), "at-after-login");
+        let stored = store.stored().unwrap();
+        assert_eq!(stored.token_endpoint, new_endpoint);
+        assert_eq!(stored.client_id, "client-new");
+        assert_eq!(stored.token.access_token, "at-after-login");
+        assert_eq!(
+            stored.token.refresh_token.as_deref(),
+            Some("rt-after-login")
+        );
+        old_server.verify().await;
+        new_server.verify().await;
     }
 
     /// A definitive rejection is rechecked against the store: a login that
     /// finished meanwhile means "logged in", not "log in again".
     #[tokio::test]
     async fn a_rejected_refresh_adopts_a_login_that_landed_meanwhile() {
-        let login = OAuthToken {
-            access_token: "at-login".into(),
-            refresh_token: Some("rt-login".into()),
-            expires_at: Some(9_999),
-            scope: None,
-        };
         let (endpoint, started, release) =
             held_token_endpoint("400 Bad Request", r#"{"error":"invalid_grant"}"#).await;
-        let store = MemoryStore::new(Some(expired("at-old", "rt-old")));
+        let login = credential(&endpoint, "client-login", fresh("at-login", "rt-login"));
+        let store = MemoryStore::new(Some(credential(
+            &endpoint,
+            "client-1",
+            expired("at-old", "rt-old"),
+        )));
         let session = test_session(endpoint, expired("at-old", "rt-old"), Some(store.clone()));
-        let caller = tokio::spawn({
+        let mut caller = tokio::spawn({
             let session = Arc::clone(&session);
             async move { session.bearer().await }
         });
-        started.await.unwrap();
-        store.set_token(Some(login.clone()));
+        wait_started(started, &mut caller).await;
+        store.set_credential(Some(login.clone()));
         release.send(()).unwrap();
 
         assert_eq!(caller.await.unwrap().unwrap(), "at-login");
@@ -1731,7 +2043,47 @@ mod tests {
         assert!(!session.needs_relogin());
     }
 
-    /// A logout must not be undone by an in-flight refresh.
+    /// A store read error during the post-rejection recheck must not mask the
+    /// authorization server's definitive rejection or skip `needs_relogin`.
+    #[tokio::test]
+    async fn a_store_read_error_after_definitive_rejection_still_marks_relogin() {
+        let (endpoint, started, release) =
+            held_token_endpoint("400 Bad Request", r#"{"error":"invalid_grant"}"#).await;
+        let store = MemoryStore::new(Some(credential(
+            &endpoint,
+            "client-1",
+            expired("at-old", "rt-old"),
+        )));
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&warnings);
+        let session = Arc::new(OAuthSession::new(
+            endpoint,
+            "client-1".into(),
+            "https://mcp.example.com/mcp".into(),
+            expired("at-old", "rt-old"),
+            Some(Arc::new(store.clone())),
+            Box::new(move |message| sink.lock().unwrap().push(message.to_string())),
+        ));
+        let mut caller = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.bearer().await }
+        });
+        wait_started(started, &mut caller).await;
+        store.set_fail_reads(true);
+        release.send(()).unwrap();
+
+        let error = caller.await.unwrap().unwrap_err();
+        assert!(format!("{error:#}").contains("invalid_grant"), "{error:#}");
+        assert!(session.needs_relogin());
+        let warnings = warnings.lock().unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("re-check stored OAuth credential"),
+            "{warnings:?}"
+        );
+    }
+
+    /// A logout before refresh must not be undone.
     #[tokio::test]
     async fn a_removed_credential_is_not_revived() {
         let server = MockServer::start().await;
@@ -1744,13 +2096,14 @@ mod tests {
             .expect(0)
             .mount(&server)
             .await;
-        let store = MemoryStore::new(Some(expired("at-old", "rt-old")));
-        let session = test_session(
-            format!("{}/token", server.uri()),
+        let endpoint = format!("{}/token", server.uri());
+        let store = MemoryStore::new(Some(credential(
+            &endpoint,
+            "client-1",
             expired("at-old", "rt-old"),
-            Some(store.clone()),
-        );
-        store.set_token(None);
+        )));
+        let session = test_session(endpoint, expired("at-old", "rt-old"), Some(store.clone()));
+        store.set_credential(None);
 
         let error = session.bearer().await.unwrap_err();
         assert!(format!("{error:#}").contains("removed"), "{error:#}");
@@ -1759,24 +2112,106 @@ mod tests {
         server.verify().await;
     }
 
-    /// A failed write is a warning, not a lost refresh: the rotated token stays
-    /// usable for this process.
+    /// A logout while a refresh is already in flight must also stay removed
+    /// when the response comes back.
     #[tokio::test]
-    async fn a_failed_write_keeps_the_refreshed_token_and_warns() {
+    async fn a_credential_removed_mid_refresh_is_not_revived() {
+        let (endpoint, started, release) = held_token_endpoint(
+            "200 OK",
+            r#"{"access_token":"at-new","refresh_token":"rt-new","expires_in":3600}"#,
+        )
+        .await;
+        let store = MemoryStore::new(Some(credential(
+            &endpoint,
+            "client-1",
+            expired("at-old", "rt-old"),
+        )));
+        let session = test_session(endpoint, expired("at-old", "rt-old"), Some(store.clone()));
+        let mut caller = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.bearer().await }
+        });
+        wait_started(started, &mut caller).await;
+        store.set_credential(None);
+        release.send(()).unwrap();
+
+        let error = caller.await.unwrap().unwrap_err();
+        assert!(format!("{error:#}").contains("removed"), "{error:#}");
+        assert!(session.needs_relogin());
+        assert!(store.stored().is_none());
+    }
+
+    /// Adopting a stored credential that is itself already expired refreshes
+    /// from that newer credential right away instead of handing out a stale
+    /// bearer.
+    #[tokio::test]
+    async fn adopting_an_already_expired_stored_credential_refreshes_it() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/token"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(json!({"access_token": "at-new", "expires_in": 3600})),
-            )
+            .and(body_string_contains("refresh_token=rt-peer"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "at-fresh",
+                "refresh_token": "rt-fresh",
+                "expires_in": 3600,
+            })))
+            .expect(1)
             .mount(&server)
             .await;
-        let store = MemoryStore::failing_writes(expired("at-old", "rt-old"));
+        let endpoint = format!("{}/token", server.uri());
+        let store = MemoryStore::new(Some(credential(
+            &endpoint,
+            "client-1",
+            expired("at-peer", "rt-peer"),
+        )));
+        let session = test_session(endpoint, expired("at-old", "rt-old"), Some(store.clone()));
+
+        assert_eq!(session.bearer().await.unwrap(), "at-fresh");
+        let stored = store.stored().unwrap();
+        assert_eq!(stored.token.access_token, "at-fresh");
+        assert_eq!(stored.token.refresh_token.as_deref(), Some("rt-fresh"));
+        server.verify().await;
+    }
+
+    /// A failed write keeps the rotated refresh token in memory without
+    /// advancing the disk baseline: the next refresh must keep using the live
+    /// rotated token rather than rolling back to the stale on-disk entry, and
+    /// persists once the store recovers.
+    #[tokio::test]
+    async fn a_failed_write_keeps_the_rotated_token_across_the_next_refresh() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("refresh_token=rt-old"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "at-mem",
+                "refresh_token": "rt-mem",
+                "expires_in": 0,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("refresh_token=rt-mem"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "at-recovered",
+                "refresh_token": "rt-recovered",
+                "expires_in": 3600,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let endpoint = format!("{}/token", server.uri());
+        let store = MemoryStore::failing_writes(credential(
+            &endpoint,
+            "client-1",
+            expired("at-old", "rt-old"),
+        ));
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&warnings);
         let session = Arc::new(OAuthSession::new(
-            format!("{}/token", server.uri()),
+            endpoint,
             "client-1".into(),
             "https://mcp.example.com/mcp".into(),
             expired("at-old", "rt-old"),
@@ -1784,15 +2219,70 @@ mod tests {
             Box::new(move |message| sink.lock().unwrap().push(message.to_string())),
         ));
 
-        assert_eq!(session.bearer().await.unwrap(), "at-new");
-        assert_eq!(store.stored().unwrap().access_token, "at-old");
+        assert_eq!(session.bearer().await.unwrap(), "at-mem");
+        assert_eq!(store.stored().unwrap().token.access_token, "at-old");
         assert!(!session.needs_relogin());
-        let warnings = warnings.lock().unwrap();
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(
-            warnings[0].contains("could not persist refreshed OAuth token"),
-            "{warnings:?}"
-        );
+        {
+            let warnings = warnings.lock().unwrap();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].contains("could not persist refreshed OAuth token"),
+                "{warnings:?}"
+            );
+        }
+
+        // Disk recovers: the next refresh must use `rt-mem` (not roll back to
+        // the stale on-disk `at-old`/`rt-old`) and CAS against the old baseline.
+        store.set_fail_writes(false);
+        assert_eq!(session.bearer().await.unwrap(), "at-recovered");
+        let stored = store.stored().unwrap();
+        assert_eq!(stored.token.access_token, "at-recovered");
+        assert_eq!(stored.token.refresh_token.as_deref(), Some("rt-recovered"));
+        server.verify().await;
+    }
+
+    /// Once shutdown begins, a refresh still queued for the cross-process lock
+    /// must not start a new token-endpoint POST when the lock is released: a
+    /// rotation fired right before the shutdown deadline could not be persisted.
+    #[tokio::test]
+    async fn shutdown_stops_a_queued_refresh_from_starting_a_new_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let endpoint = format!("{}/token", server.uri());
+        let store = MemoryStore::new(Some(credential(
+            &endpoint,
+            "client-1",
+            expired("at-old", "rt-old"),
+        )));
+        // Hold the cross-process lock to simulate another process refreshing.
+        let peer_lock = store.lock_for_refresh().unwrap();
+        let queued = store.notify_next_waiter();
+        let session = test_session(endpoint, expired("at-old", "rt-old"), Some(store.clone()));
+        let caller = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.bearer().await }
+        });
+        queued.await.unwrap();
+
+        let wait = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.wait_for_refreshes(Duration::from_secs(2)).await }
+        });
+        // Give `wait_for_refreshes` a turn to set `shutting_down` before the
+        // peer releases the lock with the stored credential still unchanged.
+        while !session.shutting_down.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+        drop(peer_lock);
+
+        wait.await.unwrap();
+        assert!(caller.await.unwrap().is_err());
+        server.verify().await;
     }
 
     /// Full login over a mock AS: discovery + DCR + token exchange, with the
