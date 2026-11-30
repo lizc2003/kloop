@@ -45,7 +45,32 @@ kloop 的 `core/src/sandbox/seatbelt_base.sbpl` 里没有任何 fcntl 规则（g
   64 KiB EOF 之外 extent；父进程用 `seatbelt_command` 分别套只读策略与工作区写策略，重执行测试二进制自身
   （`--exact …::fcntl_child --ignored`）做子进程。子进程断言两个 fcntl 都返回 `EPERM`、普通读正常、工作区
   写策略下普通写正常（只读策略下写被拒）。父进程断言三个夹具文件的内容、blocks、flags、mtime、ctime 全不变。
-  `(with message)` 的 tag 变换由现有 `a_tagged_profile_marks_every_deny_rule` 锁定；真实用例按仓库惯例用无 tag
-  profile。
+  `(with message)` 的 tag 变换由现有 `a_tagged_profile_marks_every_deny_rule` 锁定；初版真实用例用无 tag
+  profile（复审后改为带 tag，见下节）。
 - **验证**：真实 seatbelt 用例在 kloop 沙箱外（`KLOOP_REQUIRE_SEATBELT_TESTS=1`）实跑通过；profile 形状与
   tag 变换两个单元用例在沙箱内通过。未跑全量 `make check`、parity、真实 API。
+
+## 复审修正（2026-11-30）
+
+审查指出三处测试问题，均成立；前两处已改，第三处的行为复跑仍卡在沙箱外审批上：
+
+- **重复的 argv**：`child_args` 又放了一次测试二进制路径，而 `seatbelt_prefix` 已经把 program 放在 `--` 后，
+  实际 argv 是 `<exe> <exe> --exact …`。libtest 把多余的位置参数当作过滤器（与另一个过滤器取或），碰巧
+  命中 `fcntl_child` 才没有报错。已删掉重复路径，`child_args` 只保留 libtest 参数。
+- **夹具不在写保护里**：`tempfile::tempdir()` 建在 `$TMPDIR`，而工作区策略默认允许写 `$TMPDIR` 与 `/tmp`，
+  所以 receiver 在 workspace 那轮其实可写；canary 虽在 `.git/hooks`，也没有断言普通写会被拒。现在三个文件
+  都在 `workspace/.git/hooks`，子进程先断言 canary 与 receiver 的 `write(true).open` 返回 `EPERM`，再跑 fcntl。
+- **EPERM 归因**：新增 `mutating_fcntls_are_available_without_a_sandbox`，不限沙箱地让同一子进程以读写描述符
+  调用两个 fcntl，证明本机允许这两个操作（本机 110 也可用，未打印 unsupported 标记）。该用例不跳过嵌套
+  沙箱，已在本机通过；沙箱下的 `EPERM` 因此可以归因给规则，而不是 OS 拒绝或参数不成立。
+- **tag**：真实用例与 `the_generated_profile_is_accepted_by_sandbox_exec` 都改成带 tag 的 profile（生产
+  Bash 的形态，`(with message …)` 会重写每条 deny）。tag 形态的 `sandbox-exec` 解析此前已核对过；行为复跑
+  见下。
+- **已知限制，未改**：`classify_logged` 只认 `file-write*`/`network-*`/`file-read`，`system-fcntl` 拒绝不会
+  进入日志分类。它没有可授权的对象，归成 write 会弹一个解除不了这条拒绝的目录授权；命令把拒绝文本打出来时
+  仍走输出识别。只有“静默非零 + 恰好用了这两个命令”才完全看不到。
+
+验证（复审修正）：`mutating_fcntls_are_available_without_a_sandbox` 与 `sandbox::` 单元用例在本机（kloop
+沙箱内）通过，`cargo clippy -p kloop-core --all-targets -D warnings` 干净。带 tag 的真实用例本轮未能在
+沙箱外复跑（审批等待三次超时）；修复前的无 tag 版本曾在沙箱外红→绿。复跑命令：
+`cd rust && KLOOP_REQUIRE_SEATBELT_TESTS=1 cargo test -p kloop-core --lib mutating_fcntl`。

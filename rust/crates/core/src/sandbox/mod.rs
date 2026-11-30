@@ -2060,8 +2060,14 @@ mod tests {
     fn the_generated_profile_is_accepted_by_sandbox_exec() {
         let root = std::env::temp_dir();
         let policy = SandboxPolicy::workspace(&root, &[], false);
-        let (program, args) =
-            seatbelt_command(&policy, None, std::ffi::OsStr::new("/usr/bin/true"), &[]);
+        // The tag rewrites every deny, including the fcntl rule; production
+        // Bash always passes one, so the parsed shape must be this one.
+        let (program, args) = seatbelt_command(
+            &policy,
+            Some("kloop-deny-parse-check"),
+            std::ffi::OsStr::new("/usr/bin/true"),
+            &[],
+        );
         let output = std::process::Command::new(program)
             .args(args)
             .output()

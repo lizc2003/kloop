@@ -4,14 +4,17 @@
 //! process is not: the parent re-executes this test binary as an ignored child
 //! under the real profile (plan 290).
 
+use std::ffi::OsString;
 use std::fs;
 use std::fs::File;
+use std::fs::OpenOptions;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::macos::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::process::Output;
 
 use super::SandboxPolicy;
 use super::seatbelt_command;
@@ -19,9 +22,13 @@ use super::seatbelt_command;
 const F_MAKECOMPRESSED: libc::c_int = 80;
 const FIXTURE_ENV: &str = "KLOOP_FCNTL_FIXTURE";
 const EXPECTATION_ENV: &str = "KLOOP_FCNTL_EXPECTATION";
-// The canary sits under `.git/hooks` so `file-write*` denies it even in the
-// workspace-write policy: that is the protection the fcntl must not lift.
-const FILES: [&str; 3] = ["workspace/.git/hooks/canary", "workspace/donor", "receiver"];
+const CANARY: &str = "workspace/.git/hooks/canary";
+const DONOR: &str = "workspace/donor";
+// The compression target and the extent receiver sit under `.git/hooks`, which
+// `file-write*` denies even in the workspace-write policy: that is the
+// protection the fcntl must not lift.
+const RECEIVER: &str = "workspace/.git/hooks/receiver";
+const FILES: [&str; 3] = [CANARY, DONOR, RECEIVER];
 
 #[derive(Debug, PartialEq, Eq)]
 struct Snapshot {
@@ -47,6 +54,38 @@ fn snapshots(directory: &Path) -> Vec<Snapshot> {
             }
         })
         .collect()
+}
+
+/// A fixture whose write targets are all behind `file-write*` denies.
+struct Fixture {
+    directory: tempfile::TempDir,
+    // Retain the descriptor until the sandboxed runs finish: closing the last
+    // one can discard the donor's preallocation.
+    _donor: File,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().expect("fixture directory");
+        let hooks = directory.path().join("workspace/.git/hooks");
+        fs::create_dir_all(&hooks).expect("workspace directory");
+        fs::write(directory.path().join(CANARY), b"behind a write deny\n").expect("canary");
+        fs::write(directory.path().join(RECEIVER), []).expect("extent receiver");
+        let donor = File::create(directory.path().join(DONOR)).expect("extent donor");
+        preallocate(&donor);
+        Self {
+            directory,
+            _donor: donor,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.directory.path()
+    }
+
+    fn workspace(&self) -> PathBuf {
+        self.directory.path().join("workspace")
+    }
 }
 
 fn preallocate(file: &File) {
@@ -101,12 +140,11 @@ fn generation_count(fd: libc::c_int) -> u32 {
     generation[1]
 }
 
-fn child_args() -> Vec<std::ffi::OsString> {
+/// Arguments for this test binary's ignored child. The program itself goes to
+/// [`seatbelt_command`] / `Command::new` separately and must not be repeated.
+fn child_args() -> Vec<OsString> {
     let module = module_path!().split_once("::").expect("test module path").1;
     vec![
-        std::env::current_exe()
-            .expect("test executable")
-            .into_os_string(),
         "--exact".into(),
         format!("{module}::fcntl_child").into(),
         "--ignored".into(),
@@ -114,30 +152,66 @@ fn child_args() -> Vec<std::ffi::OsString> {
     ]
 }
 
+fn run_unrestricted(fixture: &Fixture, expectation: &str) -> Output {
+    Command::new(std::env::current_exe().expect("test executable"))
+        .args(child_args())
+        .current_dir(fixture.workspace())
+        .env(FIXTURE_ENV, fixture.path())
+        .env(EXPECTATION_ENV, expectation)
+        .output()
+        .expect("run the probe")
+}
+
+fn run_sandboxed(policy: &SandboxPolicy, fixture: &Fixture, expectation: &str) -> Output {
+    let (program, args) = seatbelt_command(
+        policy,
+        Some("kloop-deny-plan290"),
+        std::env::current_exe()
+            .expect("test executable")
+            .as_os_str(),
+        &child_args(),
+    );
+    Command::new(program)
+        .args(args)
+        .current_dir(fixture.workspace())
+        .env(FIXTURE_ENV, fixture.path())
+        .env(EXPECTATION_ENV, expectation)
+        .output()
+        .expect("run the probe inside the sandbox")
+}
+
+/// Without any profile both commands must succeed. This is the attribution
+/// baseline for the sandboxed test below: EPERM there comes from kloop's deny,
+/// not from the OS rejecting the fixture or these fcntls on this machine. It
+/// deliberately has no seatbelt gate, so it also runs where seatbelt cannot
+/// nest.
+#[test]
+fn mutating_fcntls_are_available_without_a_sandbox() {
+    let control = Fixture::new();
+    let output = run_unrestricted(&control, "allow");
+    assert!(output.status.success(), "positive control: {output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("fcntl positive control completed"),
+        "positive control: {stdout}"
+    );
+    if stdout.contains("F_TRANSFEREXTENTS unsupported") {
+        eprintln!("positive control: F_TRANSFEREXTENTS unsupported on this filesystem");
+    }
+}
+
 #[test]
 fn restricted_profiles_deny_mutating_fcntls_through_read_only_descriptors() {
     if crate::sandbox::skip_nested_seatbelt_test() {
         return;
     }
-    let fixture = tempfile::tempdir().expect("fixture directory");
-    let workspace = fixture.path().join("workspace");
-    fs::create_dir_all(workspace.join(".git/hooks")).expect("workspace directory");
-    fs::write(
-        fixture.path().join(FILES[0]),
-        b"outside the write allow-list\n",
-    )
-    .expect("compression canary");
-    fs::write(fixture.path().join(FILES[2]), []).expect("extent receiver");
-    // Retain the parent's descriptor until verification so closing the child
-    // cannot discard the donor's preallocation.
-    let donor = File::create(fixture.path().join(FILES[1])).expect("extent donor");
-    preallocate(&donor);
+
+    let fixture = Fixture::new();
     let before = snapshots(fixture.path());
     assert!(
         before[1].blocks > 0,
         "the donor needs allocated extents beyond EOF"
     );
-
     let read_only = SandboxPolicy {
         credential_home: None,
         writable_roots: Vec::new(),
@@ -151,24 +225,10 @@ fn restricted_profiles_deny_mutating_fcntls_through_read_only_descriptors() {
         ("read-only", read_only),
         (
             "workspace",
-            SandboxPolicy::workspace(&workspace, &[], false),
+            SandboxPolicy::workspace(&fixture.workspace(), &[], false),
         ),
     ] {
-        let (program, args) = seatbelt_command(
-            &policy,
-            None,
-            std::env::current_exe()
-                .expect("test executable")
-                .as_os_str(),
-            &child_args(),
-        );
-        let output = Command::new(program)
-            .args(args)
-            .current_dir(&workspace)
-            .env(FIXTURE_ENV, fixture.path())
-            .env(EXPECTATION_ENV, expectation)
-            .output()
-            .expect("run the probe inside the sandbox");
+        let output = run_sandboxed(&policy, &fixture, expectation);
         assert!(output.status.success(), "{expectation}: {output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
@@ -181,7 +241,52 @@ fn restricted_profiles_deny_mutating_fcntls_through_read_only_descriptors() {
         before,
         "a restricted policy must preserve every fixture file"
     );
-    drop(donor);
+}
+
+fn open_all(directory: &Path, writable: bool) -> Vec<File> {
+    FILES
+        .iter()
+        .map(|name| {
+            OpenOptions::new()
+                .read(true)
+                .write(writable)
+                .open(directory.join(name))
+                .expect("fixture descriptor")
+        })
+        .collect()
+}
+
+/// Unrestricted control: both mutations must be permitted.
+fn allow_probes(directory: &Path) {
+    let files = open_all(directory, /*writable*/ true);
+    let generation = generation_count(files[0].as_raw_fd());
+    // SAFETY: both selectors take numeric arguments and every descriptor is live.
+    let result = unsafe { libc::fcntl(files[0].as_raw_fd(), F_MAKECOMPRESSED, generation) };
+    assert_eq!(
+        result,
+        0,
+        "positive control fcntl {F_MAKECOMPRESSED}: {}",
+        io::Error::last_os_error()
+    );
+    let result = unsafe {
+        libc::fcntl(
+            files[1].as_raw_fd(),
+            libc::F_TRANSFEREXTENTS,
+            files[2].as_raw_fd() as u32,
+        )
+    };
+    let error = io::Error::last_os_error().raw_os_error();
+    if result == -1 && matches!(error, Some(libc::EINVAL) | Some(libc::ENOTSUP)) {
+        println!("F_TRANSFEREXTENTS unsupported on this filesystem");
+    } else {
+        assert_eq!(
+            result,
+            0,
+            "positive control fcntl {}: {error:?}",
+            libc::F_TRANSFEREXTENTS
+        );
+    }
+    println!("fcntl positive control completed");
 }
 
 #[test]
@@ -192,10 +297,11 @@ fn fcntl_child() {
     };
     let directory = PathBuf::from(directory);
     let expectation = std::env::var(EXPECTATION_ENV).expect("expected fcntl result");
-    let files: Vec<File> = FILES
-        .iter()
-        .map(|name| File::open(directory.join(name)).expect("fixture descriptor"))
-        .collect();
+    if expectation == "allow" {
+        allow_probes(&directory);
+        return;
+    }
+    let files = open_all(&directory, /*writable*/ false);
     for file in &files {
         // SAFETY: F_GETFD and F_GETFL need only a live descriptor.
         assert!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) } >= 0);
@@ -206,9 +312,23 @@ fn fcntl_child() {
         );
     }
     assert_eq!(
-        fs::read(directory.join(FILES[0])).expect("ordinary read"),
-        b"outside the write allow-list\n"
+        fs::read(directory.join(CANARY)).expect("ordinary read"),
+        b"behind a write deny\n"
     );
+    // Both mutation targets are protected before any fcntl runs: a plain
+    // write-open fails, so the fcntl probes below cannot be passing because
+    // the fixture happened to live in an allowed temp root.
+    for name in [CANARY, RECEIVER] {
+        assert_eq!(
+            OpenOptions::new()
+                .write(true)
+                .open(directory.join(name))
+                .expect_err("a write target must sit behind a write deny")
+                .raw_os_error(),
+            Some(libc::EPERM),
+            "{name}"
+        );
+    }
     let ordinary = directory.join("workspace/ordinary");
     match expectation.as_str() {
         "read-only" => assert_eq!(
