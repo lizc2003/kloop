@@ -52,25 +52,32 @@ kloop 的 `core/src/sandbox/seatbelt_base.sbpl` 里没有任何 fcntl 规则（g
 
 ## 复审修正（2026-11-30）
 
-审查指出三处测试问题，均成立；前两处已改，第三处的行为复跑仍卡在沙箱外审批上：
+审查先后指出六处问题，均成立：argv 重复、夹具不在写保护里、阳性对照缺门禁、只读描述符归因不足、
+日志分类的影响写窄、donor 位置写错。修正如下，唯一仍未闭环的是带 tag 的真实用例沙箱外复跑：
 
 - **重复的 argv**：`child_args` 又放了一次测试二进制路径，而 `seatbelt_prefix` 已经把 program 放在 `--` 后，
   实际 argv 是 `<exe> <exe> --exact …`。libtest 把多余的位置参数当作过滤器（与另一个过滤器取或），碰巧
   命中 `fcntl_child` 才没有报错。已删掉重复路径，`child_args` 只保留 libtest 参数。
 - **夹具不在写保护里**：`tempfile::tempdir()` 建在 `$TMPDIR`，而工作区策略默认允许写 `$TMPDIR` 与 `/tmp`，
-  所以 receiver 在 workspace 那轮其实可写；canary 虽在 `.git/hooks`，也没有断言普通写会被拒。现在三个文件
-  都在 `workspace/.git/hooks`，子进程先断言 canary 与 receiver 的 `write(true).open` 返回 `EPERM`，再跑 fcntl。
-- **EPERM 归因**：新增 `mutating_fcntls_are_available_without_a_sandbox`，不限沙箱地让同一子进程以读写描述符
-  调用两个 fcntl，证明本机允许这两个操作（本机 110 也可用，未打印 unsupported 标记）。该用例不跳过嵌套
-  沙箱，已在本机通过；沙箱下的 `EPERM` 因此可以归因给规则，而不是 OS 拒绝或参数不成立。
+  所以 receiver 在 workspace 那轮其实可写；canary 虽在 `.git/hooks`，也没有断言普通写会被拒。现在 canary 与
+  receiver 两个写目标都在 `workspace/.git/hooks`（donor 仍在 `workspace/donor`，由可写的 donor 向受保护的
+  receiver 搬运 extent），子进程先断言 canary 与 receiver 的 `write(true).open` 返回 `EPERM`，再跑 fcntl。
+- **EPERM 归因**：新增 `mutating_fcntls_are_available_without_a_sandbox`，做两组阳性对照：读写描述符（即使
+  OS 日后自己禁掉只读描述符上的改动也仍可用）与**只读描述符**（和拒绝用例完全一致的打开方式）。本机实测两组
+  都返回 0（含 110），所以沙箱下的 `EPERM` 归因给规则，而不是 OS 拒绝只读改动或参数不成立。阳性对照的子进程
+  继承外层沙箱，新版 kloop 的 profile 本身就拒绝这两个命令，因此该用例走与其他真实 seatbelt 用例相同的
+  `skip_nested_seatbelt_test` 门禁（复审前一版曾漏掉，会在自举开发时把普通 `cargo test` 弄红并触发升级提示）。
 - **tag**：真实用例与 `the_generated_profile_is_accepted_by_sandbox_exec` 都改成带 tag 的 profile（生产
   Bash 的形态，`(with message …)` 会重写每条 deny）。tag 形态的 `sandbox-exec` 解析此前已核对过；行为复跑
   见下。
 - **已知限制，未改**：`classify_logged` 只认 `file-write*`/`network-*`/`file-read`，`system-fcntl` 拒绝不会
-  进入日志分类。它没有可授权的对象，归成 write 会弹一个解除不了这条拒绝的目录授权；命令把拒绝文本打出来时
-  仍走输出识别。只有“静默非零 + 恰好用了这两个命令”才完全看不到。
+  进入日志分类。它没有可授权的对象，归成 write 会弹一个解除不了这条拒绝的目录授权。反过来说，同一次运行里
+  只要有别的目录写/网络/读拒绝被日志分类，`classify_logged` 就优先于输出文本（`judge_denial`），即使命令把
+  `Operation not permitted` 打出来，kloop 也可能先请求一个对 system-fcntl 无效的授权；只有既没有已分类的
+  日志拒绝、输出里也看不出拒绝时，才完全看不到。
 
-验证（复审修正）：`mutating_fcntls_are_available_without_a_sandbox` 与 `sandbox::` 单元用例在本机（kloop
-沙箱内）通过，`cargo clippy -p kloop-core --all-targets -D warnings` 干净。带 tag 的真实用例本轮未能在
-沙箱外复跑（审批等待三次超时）；修复前的无 tag 版本曾在沙箱外红→绿。复跑命令：
+验证（复审修正）：`mutating_fcntls_are_available_without_a_sandbox`（用 `KLOOP_SANDBOX=` 临时绕过测试门禁、
+在尚未带新规则的 kloop 沙箱内实测）与 `sandbox::` 单元用例通过，`cargo clippy -p kloop-core --all-targets
+-D warnings` 干净。带 tag 的真实用例本轮未能在沙箱外复跑（审批等待三次超时）；修复前的无 tag 版本曾在沙箱外
+红→绿。复跑命令：
 `cd rust && KLOOP_REQUIRE_SEATBELT_TESTS=1 cargo test -p kloop-core --lib mutating_fcntl`。

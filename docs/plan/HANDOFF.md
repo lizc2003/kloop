@@ -22,11 +22,13 @@ Seatbelt 探针不可应用时直接 fail-closed 拒绝，仅无工作区沙箱�
 立项时的“打扰面”评估：80 连公开 SDK 都没有，110 只用于搬运 extent，Apple 的 `cp` 走 clonefile/fcopyfile、
 `mv` 只在 Xsan 用 `F_PREALLOCATE`，日常命令不会因此变成审批提示。教训 433。
 **同日复审修正**：`child_args` 重复传了测试二进制路径（`seatbelt_prefix` 已放 program），libtest 把多余位置
-参数当过滤器才碰巧通过；三个夹具文件都移到 `workspace/.git/hooks`（receiver 原先在 `$TMPDIR`，工作区策略
-默认可写），子进程断言 canary/receiver 普通写 `EPERM`；新增不限沙箱的阳性对照证明 80/110 本机可用（110 也可用），
-EPERM 才能归因给规则；真实用例与 profile 解析用例改用带 tag 的 profile。带 tag 的沙箱内用例尚未在沙箱外复跑
-（审批等待超时），修复前无 tag 版本曾红→绿；`classify_logged` 不识别 `system-fcntl`，留作已知限制（归成 write
-会弹一个解除不了这条拒绝的目录授权）。
+参数当过滤器才碰巧通过；canary 与 receiver 移到 `workspace/.git/hooks`（donor 仍在 `workspace/donor`，由可写的
+donor 向受保护的 receiver 搬运），子进程断言两者普通写 `EPERM`；阳性对照改为走与其他真实 seatbelt 用例相同的
+门禁（子进程继承外层沙箱，新版 kloop 自己就会拒绝这两个命令，不加门禁会让自举时的普通 `cargo test` 变红并触发
+升级提示），并增加只读描述符一组，本机实测两组都返回 0，EPERM 才能归因给规则；真实用例与 profile 解析用例改用
+带 tag 的 profile。带 tag 的沙箱内用例尚未在沙箱外复跑（审批等待超时），修复前无 tag 版本曾红→绿；
+`classify_logged` 不识别 `system-fcntl`，留作已知限制：归成 write 会弹一个解除不了这条拒绝的目录授权，而同一次
+运行里有已分类的目录写/网络/读拒绝时，日志分类优先于输出文本，仍可能先请求一个无效授权。
 
 **Plan 289 ✅：沙箱里写不动的 git 指针（2026-11-20）**：A+B 都做（用户定「尽量不打扰用户」：B 不新增询问，
 `core.hooksPath` 指向被跟踪目录不保护）。A 把 `.git/commondir`、`.git/config.worktree`、文件形态的 `.git`
@@ -5786,4 +5788,4 @@ Seatbelt 探针失败静默降级为静态只读判定，导致已要求沙箱�
 触发仓库配置的 fsmonitor/filter 并失去凭据读保护）；同期给子进程嵌套回归加了 `--exact` 却只传短函数名，
 因在嵌套沙箱内跳过真实 Seatbelt 用例而未暴露。判据：工作区已显式配置沙箱策略时，探针失败不得静默落到
 `SandboxPlan::None`；libtest `--exact` 必须传含模块路径的完整测试名，改动了真实 Seatbelt 用例必须在沙箱外实跑一次。
-433. **写限制按操作分类，能改同一对象的系统调用要单独 deny，并且先用真实沙箱证明它能绕过去。** Plan 290：`(deny default)` 不覆盖 `system-fcntl`，`F_MAKECOMPRESSED`（80）与 `F_TRANSFEREXTENTS`（110）经只读描述符改文件，`file-write*`/`file-ioctl` 都看不到；实测未加规则时 `fcntl(fd, 80, …)` 返回 0，加 `(deny system-fcntl (fcntl-command 80 110))` 后两种策略下都返回 `EPERM`。判据：复查一类“只按路径限制”的边界时，列一遍能改同一对象的其它操作类别（fcntl 命令、`clonefile`、xattr、rename），逐条问 profile 里哪条规则覆盖它；子进程用例用测试二进制自身加 `--exact` 完整模块路径（教训 432），父进程保留 donor 描述符以免预分配 extent 被回收。**argv 只由启动 API 放一次**：`seatbelt_prefix` 已经把 program 放在 `--` 后，参数列表里再放一次不会报错——libtest 把多余的位置参数当过滤器、与真过滤器取或，测试照常通过，掩盖了错误；测试夹具要放在本来就受写保护的位置（临时目录在工作区策略下通常可写），并断言普通写真的被拒；再加一个不限沙箱的阳性对照，`EPERM` 才能归因给规则。
+433. **写限制按操作分类，能改同一对象的系统调用要单独 deny，并且先用真实沙箱证明它能绕过去。** Plan 290：`(deny default)` 不覆盖 `system-fcntl`，`F_MAKECOMPRESSED`（80）与 `F_TRANSFEREXTENTS`（110）经只读描述符改文件，`file-write*`/`file-ioctl` 都看不到；实测未加规则时 `fcntl(fd, 80, …)` 返回 0，加 `(deny system-fcntl (fcntl-command 80 110))` 后两种策略下都返回 `EPERM`。判据：复查一类“只按路径限制”的边界时，列一遍能改同一对象的其它操作类别（fcntl 命令、`clonefile`、xattr、rename），逐条问 profile 里哪条规则覆盖它；子进程用例用测试二进制自身加 `--exact` 完整模块路径（教训 432），父进程保留 donor 描述符以免预分配 extent 被回收。**argv 只由启动 API 放一次**：`seatbelt_prefix` 已经把 program 放在 `--` 后，参数列表里再放一次不会报错——libtest 把多余的位置参数当过滤器、与真过滤器取或，测试照常通过，掩盖了错误；测试夹具要放在本来就受写保护的位置（临时目录在工作区策略下通常可写），并断言普通写真的被拒；再加一个阳性对照，`EPERM` 才能归因给规则。阳性对照本身也要走同一个嵌套沙箱门禁：子进程继承外层 profile，一旦 kloop 自己带上这条规则，"无沙箱地跑一次"就必须在真正没有外层策略的地方进行，否则普通 `cargo test` 会被这条规则弄红并弹升级提示；对照要和拒绝用例用同一种描述符模式（只读），否则"OS 本来就拒绝只读改动"无法排除。

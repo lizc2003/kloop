@@ -180,23 +180,33 @@ fn run_sandboxed(policy: &SandboxPolicy, fixture: &Fixture, expectation: &str) -
         .expect("run the probe inside the sandbox")
 }
 
-/// Without any profile both commands must succeed. This is the attribution
-/// baseline for the sandboxed test below: EPERM there comes from kloop's deny,
-/// not from the OS rejecting the fixture or these fcntls on this machine. It
-/// deliberately has no seatbelt gate, so it also runs where seatbelt cannot
-/// nest.
+/// Attribution baseline for the sandboxed test below: without a profile the
+/// commands must not be refused with EPERM, so the sandboxed EPERM comes from
+/// kloop's deny rather than from the OS rejecting the fixture or the
+/// descriptor mode. The child inherits whatever sandbox this test runs in, and
+/// a kloop that ships this rule denies the commands even to a child launched
+/// without `sandbox-exec`; hence the same gate as the other real-seatbelt
+/// tests.
 #[test]
 fn mutating_fcntls_are_available_without_a_sandbox() {
-    let control = Fixture::new();
-    let output = run_unrestricted(&control, "allow");
-    assert!(output.status.success(), "positive control: {output:?}");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("fcntl positive control completed"),
-        "positive control: {stdout}"
-    );
-    if stdout.contains("F_TRANSFEREXTENTS unsupported") {
-        eprintln!("positive control: F_TRANSFEREXTENTS unsupported on this filesystem");
+    if crate::sandbox::skip_nested_seatbelt_test() {
+        return;
+    }
+    for (expectation, marker) in [
+        ("allow", "fcntl positive control completed"),
+        ("readonly-allow", "read-only positive control completed"),
+    ] {
+        let control = Fixture::new();
+        let output = run_unrestricted(&control, expectation);
+        assert!(output.status.success(), "{expectation}: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(marker), "{expectation}: {stdout}");
+        if stdout.contains("F_TRANSFEREXTENTS unsupported") {
+            eprintln!("{expectation}: F_TRANSFEREXTENTS unsupported on this filesystem");
+        }
+        if expectation == "readonly-allow" {
+            eprintln!("{stdout}");
+        }
     }
 }
 
@@ -289,6 +299,32 @@ fn allow_probes(directory: &Path) {
     println!("fcntl positive control completed");
 }
 
+/// The exact descriptor mode the sandboxed probes use. Outside a profile this
+/// must not be refused with EPERM, or the sandboxed assertion would also pass
+/// with the rule removed.
+fn readonly_control_probes(directory: &Path) {
+    let files = open_all(directory, /*writable*/ false);
+    let generation = generation_count(files[0].as_raw_fd());
+    for (descriptor, selector, argument) in [
+        (files[0].as_raw_fd(), F_MAKECOMPRESSED, generation),
+        (
+            files[1].as_raw_fd(),
+            libc::F_TRANSFEREXTENTS,
+            files[2].as_raw_fd() as u32,
+        ),
+    ] {
+        // SAFETY: both selectors take numeric arguments and every descriptor is live.
+        let result = unsafe { libc::fcntl(descriptor, selector, argument) };
+        let error = io::Error::last_os_error().raw_os_error();
+        println!("read-only control fcntl {selector}: {result} {error:?}");
+        assert!(
+            result == 0 || matches!(error, Some(libc::EINVAL) | Some(libc::ENOTSUP)),
+            "fcntl {selector} over a read-only descriptor must not fail with EPERM outside the sandbox: {error:?}"
+        );
+    }
+    println!("read-only positive control completed");
+}
+
 #[test]
 #[ignore]
 fn fcntl_child() {
@@ -297,9 +333,16 @@ fn fcntl_child() {
     };
     let directory = PathBuf::from(directory);
     let expectation = std::env::var(EXPECTATION_ENV).expect("expected fcntl result");
-    if expectation == "allow" {
-        allow_probes(&directory);
-        return;
+    match expectation.as_str() {
+        "allow" => {
+            allow_probes(&directory);
+            return;
+        }
+        "readonly-allow" => {
+            readonly_control_probes(&directory);
+            return;
+        }
+        _ => {}
     }
     let files = open_all(&directory, /*writable*/ false);
     for file in &files {
