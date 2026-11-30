@@ -288,6 +288,11 @@ impl McpLifecycleOwner {
     }
 
     pub async fn shutdown(&self) {
+        self.shutdown_with_refresh_timeout(REFRESH_SHUTDOWN_TIMEOUT)
+            .await;
+    }
+
+    async fn shutdown_with_refresh_timeout(&self, refresh_timeout: Duration) {
         self.inner.cancel.cancel();
         let sources = self.inner.sources.lock().unwrap().clone();
         for source in &sources {
@@ -296,10 +301,14 @@ impl McpLifecycleOwner {
         for source in &sources {
             source.shutdown_client().await;
         }
-        // A refresh started just before shutdown owns a token the provider may
-        // already have rotated; give it a short, shared window to finish.
+        // Gate every OAuth session before entering the shared wait budget: if
+        // an earlier session spends the whole window, later sessions' queued
+        // tasks still must not start a fresh rotation right before exit.
         let sessions = self.inner.oauth_sessions.lock().unwrap().clone();
-        let deadline = tokio::time::Instant::now() + REFRESH_SHUTDOWN_TIMEOUT;
+        for session in &sessions {
+            session.begin_shutdown();
+        }
+        let deadline = tokio::time::Instant::now() + refresh_timeout;
         for session in sessions {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -618,5 +627,154 @@ mod tests {
         );
         assert_eq!(caller.await.unwrap().unwrap(), "at-new");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every registered OAuth session must be gated before the shared shutdown
+    /// wait begins: if an earlier session consumes the whole wait budget, a
+    /// later session's queued refresh still must not fire a new POST after its
+    /// lock releases.
+    #[tokio::test]
+    async fn shutdown_gates_later_oauth_sessions_when_earlier_session_exhausts_budget() {
+        use kloop_mcp::oauth::OAuthCredential;
+        use kloop_mcp::oauth::OAuthSession;
+        use kloop_mcp::oauth::OAuthToken;
+        use kloop_mcp::oauth::RefreshLock;
+        use kloop_mcp::oauth::StoreResult;
+        use kloop_mcp::oauth::TokenStore;
+        use tokio::io::AsyncReadExt as _;
+        use wiremock::Mock;
+        use wiremock::MockServer;
+        use wiremock::ResponseTemplate;
+        use wiremock::matchers::method;
+        use wiremock::matchers::path;
+
+        // Session A: its refresh reaches the token endpoint and stalls, so it
+        // spends the entire shutdown refresh budget.
+        let listener_a = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let endpoint_a = format!("http://{}/token", listener_a.local_addr().unwrap());
+        let (started_a_tx, started_a_rx) = tokio::sync::oneshot::channel();
+        let (_hold_a_tx, hold_a_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener_a.accept().await.unwrap();
+            let mut request = [0u8; 8192];
+            let _ = stream.read(&mut request).await;
+            let _ = started_a_tx.send(());
+            let _ = hold_a_rx.await;
+        });
+        let session_a = Arc::new(OAuthSession::new(
+            endpoint_a,
+            "client-a".into(),
+            "https://a.example.com/mcp".into(),
+            OAuthToken {
+                access_token: "at-a-old".into(),
+                refresh_token: Some("rt-a-old".into()),
+                expires_at: Some(0),
+                scope: None,
+            },
+            None,
+            Box::new(|_| {}),
+        ));
+
+        // Session B: queued behind a cross-process lock until after shutdown
+        // returns; its token endpoint must never receive a POST.
+        struct GateStore {
+            credential: OAuthCredential,
+            queued: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+        struct GateLock(OAuthCredential);
+        impl RefreshLock for GateLock {
+            fn load(&self) -> anyhow::Result<Option<OAuthCredential>> {
+                Ok(Some(self.0.clone()))
+            }
+            fn store(
+                &self,
+                _expected: &OAuthCredential,
+                _new: &OAuthCredential,
+            ) -> anyhow::Result<StoreResult> {
+                Ok(StoreResult::Stored)
+            }
+        }
+        impl TokenStore for GateStore {
+            fn lock_for_refresh(&self) -> anyhow::Result<Box<dyn RefreshLock>> {
+                if let Some(tx) = self.queued.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+                Ok(Box::new(GateLock(self.credential.clone())))
+            }
+        }
+
+        let server_b = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server_b)
+            .await;
+        let endpoint_b = format!("{}/token", server_b.uri());
+        let token_b = OAuthToken {
+            access_token: "at-b-old".into(),
+            refresh_token: Some("rt-b-old".into()),
+            expires_at: Some(0),
+            scope: None,
+        };
+        let (queued_b_tx, queued_b_rx) = tokio::sync::oneshot::channel();
+        let (release_b_tx, release_b_rx) = std::sync::mpsc::channel();
+        let store_b = Arc::new(GateStore {
+            credential: OAuthCredential {
+                token_endpoint: endpoint_b.clone(),
+                client_id: "client-b".into(),
+                token: token_b.clone(),
+            },
+            queued: Mutex::new(Some(queued_b_tx)),
+            release: Mutex::new(Some(release_b_rx)),
+        });
+        let session_b = Arc::new(OAuthSession::new(
+            endpoint_b,
+            "client-b".into(),
+            "https://b.example.com/mcp".into(),
+            token_b,
+            Some(store_b),
+            Box::new(|_| {}),
+        ));
+
+        let lifecycle = McpLifecycleOwner::default();
+        lifecycle.register_oauth_session(Arc::clone(&session_a));
+        lifecycle.register_oauth_session(Arc::clone(&session_b));
+
+        let mut caller_a = tokio::spawn({
+            let session_a = Arc::clone(&session_a);
+            async move { session_a.bearer().await }
+        });
+        tokio::select! {
+            result = started_a_rx => result.expect("endpoint A exited early"),
+            outcome = &mut caller_a => panic!("caller A finished early: {outcome:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("timed out waiting for endpoint A"),
+        }
+        let caller_b = tokio::spawn({
+            let session_b = Arc::clone(&session_b);
+            async move { session_b.bearer().await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), queued_b_rx)
+            .await
+            .expect("session B did not queue on its refresh lock")
+            .unwrap();
+
+        // Session A exhausts the short shutdown budget, so the loop breaks
+        // before calling wait_for_refreshes on session B.
+        lifecycle
+            .shutdown_with_refresh_timeout(Duration::from_millis(100))
+            .await;
+
+        // Now release session B's lock: because `begin_shutdown` gated every
+        // session up front, B must abort without posting to its token endpoint.
+        release_b_tx.send(()).unwrap();
+        assert!(caller_b.await.unwrap().is_err());
+        server_b.verify().await;
     }
 }

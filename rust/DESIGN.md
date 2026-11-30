@@ -2602,13 +2602,15 @@ than that. A refresh rejected for good (400/401 carrying
 needing a fresh login only when no newer credential was stored meanwhile; the
 flag clears on the next successful refresh, and 5xx/429 or network failures stay
 transient and are retried by the next request. A refreshed token that cannot be
-written stays in memory without advancing the on-disk baseline (so the next
-refresh keeps using the rotated refresh token and can persist once the store
-recovers), and is reported on the front-end's note channel (the TUI transcript
-while the TUI runs, reverting to `eprint_note` as soon as the TUI exits).
-Shutdown closes the transports first, stops queued refreshes from starting new
-token-endpoint POSTs, and waits up to five seconds for refreshes already in
-flight to finish and persist.
+written stays in memory without advancing the on-disk baseline (so this process
+keeps using the rotated refresh token and can persist once the store recovers,
+though an unwritable store cannot inform peer processes), and is reported on the
+front-end's note channel (the TUI transcript while the TUI runs, reverting to
+`eprint_note` as soon as the TUI exits). Shutdown closes the transports first,
+gates every OAuth session up front so queued refreshes cannot start new
+token-endpoint POSTs even if an earlier session consumes the whole wait budget,
+and waits up to five seconds for refreshes already in flight to finish and
+persist.
 Startup never blocks: a server that needs OAuth but has no stored token degrades
 to a warning pointing at `kloop mcp login <name>`. Keyring storage, the legacy
 SSE transport, and the manual-paste (no-browser) fallback are out of scope (see

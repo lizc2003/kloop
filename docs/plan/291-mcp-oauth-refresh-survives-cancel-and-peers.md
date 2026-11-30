@@ -58,21 +58,23 @@ pi 修了刷新被取消时、以及进程退出前刷新未完成时的落盘�
 - `kloop-mcp` 新增 `OAuthCredential`/`RefreshOutcome`/`TokenStore`/`RefreshLock`/`StoreResult`：刷新任务先拿
   per-credential 跨进程锁，再在存储锁下读存储；存储里的凭据与本会话上次已落盘基线不同就整体采纳
   （连同 `client_id` 与 `token_endpoint` 一起替换，避免 DCR 重新登录或 AS 迁移后把新 `refresh_token` 发往旧端点/旧
-  `client_id`）。若采纳的凭据本身已临近过期或与刚 401 的 bearer 相同，持锁直接续刷；401 路径仅采纳磁盘凭据且重放再遇
-  401（例如服务端未返 `expires_in` 或提前吊销）时再给一次真实刷新。请求成功后按基线做比较交换，冲突时采纳对方完整凭据；
-  definitive 拒绝后也重读一次（读盘错误仅告警、不掩盖拒绝也不跳过 `needs_relogin`）。条目被删除时标记重登、绝不重建。
-- 刷新与落盘在独立 `tokio::spawn` task 里，调用方只等 oneshot 结果；句柄记在 session 上，
-  `OAuthSession::wait_for_refreshes` 入口先置 `shutting_down` 阻止排队任务发起新的 token 端点 POST，只让已发出的刷新在
-  关闭窗口内完成写盘。MCP lifecycle 在 plan 时登记 session，`shutdown` 在关掉 transport 后用共享的 5 秒预算等待。
+  `client_id`）。区分主动到期刷新与 401 拒绝路径：主动路径只要采纳的凭据不再临近过期就直接采用（含相同
+  `access_token` 但延长了有效期的情形），401 路径额外要求换掉被拒的 bearer；若采纳的凭据仍临近过期则持锁直接续刷，
+  401 路径仅采纳磁盘凭据且重放再遇 401（例如服务端未返 `expires_in` 或提前吊销）时再给一次真实刷新。请求成功后按基线做比较交换，
+  冲突时采纳对方完整凭据；definitive 拒绝后也重读一次（读盘错误仅告警、不掩盖拒绝也不跳过 `needs_relogin`）。条目被删除时标记重登、绝不重建。
+- 刷新与落盘在独立 `tokio::spawn` task 里，调用方只等 oneshot 结果；句柄记在 session 上。MCP lifecycle 在 plan 时登记
+  session，`shutdown` 关掉 transport 后先对全部 session 调用 `OAuthSession::begin_shutdown` 统一置位 `shutting_down`
+  （阻止排队任务发新 POST，即使前面的慢刷新耗尽共享的 5 秒预算也不会放行后续 session），再逐个 `wait_for_refreshes` 等已发出的刷新写盘。
 - CLI 的 `RefreshStore` 实现上面两个 trait：`mcp-oauth.lock` 包住每次读和读改写，
   `mcp-oauth-refresh-<16 hex of sha256(name|hash(url))>.lock` 持有整个刷新事务。落盘失败保留内存新 token 且不推进磁盘基线
-  （下次刷新继续使用轮换后的 `refresh_token`，磁盘恢复后可自愈写盘），警告经 `NoteSink` 走 `eprint_note` 或 TUI
-  transcript；TUI 在 `make_config` 里安装 transcript 通道，退出时经 `NoteSinkReset` 自动复位回 stderr，避免关闭等待期的告警丢失。
-- 回归：`kloop-mcp` 新增/更新取消调用方仍落盘、两会话真并发共享一次刷新、完整凭据替换（含新 `client_id` / `token_endpoint`）、
-  刷新期间登录不被覆盖、拒绝后采用期间登录与读盘报错不吞错、刷新前/中删除均不复活、采纳过期凭据直接续刷、401 采纳失效 token
-  仍获一次真实刷新、写盘失败后保留轮换 `refresh_token` 并自愈写盘、关闭期阻断排队新 POST；CLI 侧新增真实存储的取消落盘、真并发两会话只刷新一次、
-  刷新持锁期间登录不被阻塞且胜出、完整凭据条件写入与 `NoteSink` 复位用例；lifecycle 新增关闭等待刷新落盘用例（均用确定性握手同步，无 `sleep` 赌时序）。
+  （本进程继续使用轮换后的 `refresh_token`，磁盘恢复后可自愈写盘；共享文件本身不可写时无法跨进程通知其它进程），警告经
+  `NoteSink` 走 `eprint_note` 或 TUI transcript；TUI 在 `make_config` 里安装 transcript 通道，退出时经 `NoteSinkReset` 自动复位回 stderr。
+- 回归：`kloop-mcp` 覆盖取消调用方仍落盘、两会话并发共享一次刷新、完整凭据替换（含新 `client_id` / `token_endpoint`）、
+  刷新期间登录不被覆盖、拒绝后采用期间登录与读盘报错不吞错、刷新前/中删除均不复活、采纳过期凭据直接续刷、主动刷新采纳同 `access_token`
+  延长有效期与 401 拒绝同 bearer、401 采纳失效 token 仍获一次真实刷新、写盘失败后保留轮换 `refresh_token` 并自愈写盘、关闭期阻断排队新 POST；
+  CLI 侧覆盖真实存储的取消落盘、直接持真实刷新锁文件阻塞同伴直至释放、`save` 不被刷新锁挡住、双会话 best-effort 并发（OS 文件锁无 waiter 通知）、
+  完整凭据条件写入与 `NoteSink` 复位；lifecycle 覆盖关闭等待在飞刷新落盘以及前一 session 耗尽预算时后续 session 仍被门禁阻断。
   DESIGN 的 OAuth 段落已改写。
-- 验证：`cargo test -p kloop-mcp --lib`（55 项）、`cargo test -p kloop --bin kloop mcp`（45 项）、
+- 验证：`cargo test -p kloop-mcp --lib`（57 项）、`cargo test -p kloop --bin kloop mcp`（47 项）、
   `cargo clippy -p kloop-mcp -p kloop --all-targets -- -D warnings`、`cargo fmt --all -- --check` 干净；未跑 `make check`、
   parity、真实 API。

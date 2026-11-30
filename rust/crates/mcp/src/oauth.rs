@@ -727,6 +727,17 @@ pub enum StoreResult {
     Removed,
 }
 
+enum RefreshReason {
+    /// Proactive refresh from `bearer()` because the current token was near
+    /// expiry. Adopting a stored credential with the same `access_token` is
+    /// still usable as long as its `expires_at` is no longer near expiry.
+    NearExpiry { stale_access: String },
+    /// Reactive refresh after the resource server returned 401 for
+    /// `rejected_bearer`. An adopted credential carrying the exact same bearer
+    /// cannot satisfy the server and must be refreshed further.
+    Rejected401 { rejected_bearer: String },
+}
+
 struct SessionState {
     /// Active credential used for bearer injection and refresh requests.
     current: OAuthCredential,
@@ -825,7 +836,10 @@ impl OAuthSession {
             )
         };
         if expired {
-            self.refresh_if_current(&access).await?;
+            self.refresh_if_current(RefreshReason::NearExpiry {
+                stale_access: access,
+            })
+            .await?;
         }
         Ok(self
             .state
@@ -841,7 +855,10 @@ impl OAuthSession {
     /// concurrent caller already moved past that token) so the caller can
     /// replay with the fresh one.
     pub async fn refresh_after_401(self: &Arc<Self>, used_bearer: &str) -> Result<RefreshOutcome> {
-        self.refresh_if_current(used_bearer).await
+        self.refresh_if_current(RefreshReason::Rejected401 {
+            rejected_bearer: used_bearer.to_string(),
+        })
+        .await
     }
 
     pub fn needs_relogin(&self) -> bool {
@@ -852,12 +869,20 @@ impl OAuthSession {
         self.needs_relogin.store(true, Ordering::Relaxed);
     }
 
+    /// Stop queued refreshes from starting new token-endpoint POSTs without
+    /// waiting. Multi-session shutdown calls this on every session before
+    /// entering its shared wait loop so an earlier slow refresh cannot leave
+    /// later sessions un-gated when the shutdown budget runs out.
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+    }
+
     /// Wait for refreshes already started. Shutdown uses this so a rotated
     /// token is not dropped when the process exits right after a refresh began.
     /// Queued tasks that have not yet sent their token-endpoint POST are
     /// stopped from starting a new rotation with no time left to persist it.
     pub async fn wait_for_refreshes(&self, timeout: Duration) {
-        self.shutting_down.store(true, Ordering::Release);
+        self.begin_shutdown();
         let tasks = std::mem::take(&mut *self.refreshes.lock().unwrap());
         if tasks.is_empty() {
             return;
@@ -870,20 +895,19 @@ impl OAuthSession {
         let _ = tokio::time::timeout(timeout, wait).await;
     }
 
-    /// Refresh only if the live access token still equals `stale` — the dedup
+    /// Refresh only if the live token still satisfies `reason` — the dedup
     /// that turns a herd of concurrent 401s (all holding the same token) into a
     /// single refresh. The refresh runs on its own task: a caller cancelled
     /// while waiting for it (Esc, a request deadline) must not cancel the
     /// request or the write that follows a rotated refresh token.
-    async fn refresh_if_current(self: &Arc<Self>, stale: &str) -> Result<RefreshOutcome> {
+    async fn refresh_if_current(self: &Arc<Self>, reason: RefreshReason) -> Result<RefreshOutcome> {
         if self.shutting_down.load(Ordering::Acquire) {
             bail!("OAuth session is shutting down; skipped token refresh");
         }
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let session = Arc::clone(self);
-        let stale = stale.to_string();
         let task = tokio::spawn(async move {
-            let result = session.refresh_once(&stale).await;
+            let result = session.refresh_once(reason).await;
             let _ = sender.send(result);
         });
         {
@@ -896,11 +920,20 @@ impl OAuthSession {
             .map_err(|_| anyhow!("token refresh task ended without a result"))?
     }
 
-    async fn refresh_once(self: &Arc<Self>, stale: &str) -> Result<RefreshOutcome> {
+    async fn refresh_once(self: &Arc<Self>, reason: RefreshReason) -> Result<RefreshOutcome> {
         let _guard = self.refresh_lock.lock().await;
         {
             let state = self.state.lock().unwrap();
-            if state.current.token.access_token != stale {
+            let already_moved_past = match &reason {
+                RefreshReason::NearExpiry { stale_access } => {
+                    state.current.token.access_token != *stale_access
+                        || !near_expiry(&state.current.token, now_unix())
+                }
+                RefreshReason::Rejected401 { rejected_bearer } => {
+                    state.current.token.access_token != *rejected_bearer
+                }
+            };
+            if already_moved_past {
                 return Ok(state.current_origin);
             }
         }
@@ -908,10 +941,10 @@ impl OAuthSession {
             bail!("OAuth session is shutting down; skipped queued token refresh");
         }
 
-        self.do_refresh(stale).await
+        self.do_refresh(&reason).await
     }
 
-    async fn do_refresh(&self, stale: &str) -> Result<RefreshOutcome> {
+    async fn do_refresh(&self, reason: &RefreshReason) -> Result<RefreshOutcome> {
         let (mut current, mut expected) = {
             let state = self.state.lock().unwrap();
             (state.current.clone(), state.persisted.clone())
@@ -948,11 +981,17 @@ impl OAuthSession {
                     // rotated client_id or token_endpoint) instead of replaying
                     // the superseded refresh token.
                     self.install_adopted(stored.clone());
-                    // If the adopted token is already near expiry or carries
-                    // the exact bearer that just got a 401, keep the refresh
-                    // lock and refresh from this newer credential directly.
-                    if !near_expiry(&stored.token, now_unix()) && stored.token.access_token != stale
-                    {
+                    // A proactive refresh only needs a non-expiring credential
+                    // (even if the server extended the same access token's
+                    // expiry); a 401 path also needs a different bearer.
+                    let adopted_is_usable = !near_expiry(&stored.token, now_unix())
+                        && match reason {
+                            RefreshReason::NearExpiry { .. } => true,
+                            RefreshReason::Rejected401 { rejected_bearer } => {
+                                stored.token.access_token != *rejected_bearer
+                            }
+                        };
+                    if adopted_is_usable {
                         return Ok(RefreshOutcome::Adopted);
                     }
                     current = stored.clone();
@@ -1038,9 +1077,12 @@ impl OAuthSession {
                     bail!("the stored OAuth credential was removed; re-run `kloop mcp login`");
                 }
                 // Keeping the refreshed token in memory matches the old
-                // warning-only behavior without advancing `persisted`, so a
-                // later refresh keeps our live refresh token instead of
-                // adopting the stale on-disk entry back.
+                // warning-only behavior without advancing `persisted`, so this
+                // process keeps using its rotated refresh token instead of
+                // rolling back to the stale on-disk entry. Because the shared
+                // store itself is unwritable, other processes cannot be told
+                // about the rotation and may still replay the old file until
+                // the store error is fixed.
                 Err(error) => {
                     (self.warn)(&format!(
                         "could not persist refreshed OAuth token: {error:#}"
@@ -2170,6 +2212,72 @@ mod tests {
         let stored = store.stored().unwrap();
         assert_eq!(stored.token.access_token, "at-fresh");
         assert_eq!(stored.token.refresh_token.as_deref(), Some("rt-fresh"));
+        server.verify().await;
+    }
+
+    /// Proactive expiry refresh only needs a non-expiring stored credential:
+    /// if a peer or fresh login extended `expires_at` on the same access token
+    /// (even without a `refresh_token`), `bearer()` adopts it without hitting
+    /// the token endpoint or marking relogin.
+    #[tokio::test]
+    async fn proactive_refresh_adopts_same_access_token_with_extended_expiry() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let endpoint = format!("{}/token", server.uri());
+        let extended = OAuthToken {
+            access_token: "at-same".into(),
+            refresh_token: None,
+            expires_at: Some(now_unix() + 3600),
+            scope: None,
+        };
+        let store = MemoryStore::new(Some(credential(&endpoint, "client-1", extended.clone())));
+        let session = test_session(endpoint, expired("at-same", "rt-old"), Some(store.clone()));
+
+        assert_eq!(session.bearer().await.unwrap(), "at-same");
+        assert!(!session.needs_relogin());
+        assert_eq!(store.stored().unwrap().token, extended);
+        server.verify().await;
+    }
+
+    /// On the 401 path, adopting a stored credential that carries the exact
+    /// same bearer the resource server just rejected is not enough even when
+    /// its `expires_at` is in the future: keep the lock and refresh it.
+    #[tokio::test]
+    async fn reactive_401_refreshes_when_stored_credential_has_same_rejected_bearer() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("refresh_token=rt-peer"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "at-new",
+                "refresh_token": "rt-new",
+                "expires_in": 3600,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let endpoint = format!("{}/token", server.uri());
+        let store = MemoryStore::new(Some(credential(
+            &endpoint,
+            "client-1",
+            fresh("at-rejected", "rt-peer"),
+        )));
+        let session = test_session(
+            endpoint,
+            fresh("at-rejected", "rt-old"),
+            Some(store.clone()),
+        );
+
+        assert_eq!(
+            session.refresh_after_401("at-rejected").await.unwrap(),
+            RefreshOutcome::Refreshed
+        );
+        assert_eq!(session.bearer().await.unwrap(), "at-new");
         server.verify().await;
     }
 

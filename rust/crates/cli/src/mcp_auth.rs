@@ -748,9 +748,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// Two sessions racing on the real on-disk store serialize behind the
-    /// per-credential refresh lock file: the token endpoint sees one request
-    /// and both callers receive the rotated token.
+    /// Holding the real per-credential file lock (`mcp-oauth-refresh-*.lock`)
+    /// deterministically blocks a peer session's refresh until the lock drops,
+    /// while `save` (`mcp-oauth.lock`) still completes and is adopted on wakeup.
+    #[tokio::test]
+    async fn a_held_refresh_lock_file_blocks_a_peer_until_release() {
+        let (endpoint, requests, _started, _release) = held_token_endpoint(
+            r#"{"access_token":"at-unexpected","refresh_token":"rt-unexpected","expires_in":3600}"#,
+        )
+        .await;
+        let (store, path) = store_in("held-lock-file");
+        store
+            .save("gh", expired_outcome_at(&endpoint, "at-old", "rt-old"))
+            .unwrap();
+        let store = Arc::new(store);
+        let session = store
+            .session_for("gh", "https://mcp.example.com/mcp")
+            .unwrap()
+            .unwrap();
+
+        // Take the real OS file lock directly before the session starts.
+        let peer_lock = refresh_lock(&store, "gh", "https://mcp.example.com/mcp");
+        let mut peer_call = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.bearer().await }
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut peer_call)
+                .await
+                .is_err(),
+            "peer refresh must stay blocked while the OS refresh lock file is held"
+        );
+
+        let mut peer_result = outcome("at-peer", "rt-peer");
+        peer_result.token_endpoint = endpoint;
+        peer_result.token.expires_at = None;
+        store.save("gh", peer_result).unwrap();
+        drop(peer_lock);
+
+        assert_eq!(peer_call.await.unwrap().unwrap(), "at-peer");
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Best-effort concurrent test over two sessions sharing the real store
+    /// (OS `flock`/`LockFileEx` exposes no waiter notification; the blocking
+    /// contract itself is pinned deterministically above).
     #[tokio::test]
     async fn concurrent_sessions_over_one_store_refresh_only_once() {
         let (endpoint, requests, started, release) = held_token_endpoint(

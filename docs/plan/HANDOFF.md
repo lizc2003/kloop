@@ -19,10 +19,10 @@ Seatbelt 探针不可应用时直接 fail-closed 拒绝，仅无工作区沙箱�
 `kloop-mcp` 新增 `OAuthCredential`/`RefreshOutcome`/`TokenStore`/`RefreshLock`（条件写入）：刷新前在刷新锁下重读，
 存储里的凭据与上次已落盘基线不同就整体采纳（含 `client_id` 与 `token_endpoint`）；若采纳凭据已临近过期则持锁直接续刷，
 401 路径仅采纳磁盘凭据且重放仍 401 时再给一次真实刷新；刷新与落盘在独立 task 里，调用方取消不再丢轮换后的 token；
-lifecycle 关闭时先置 `shutting_down` 阻止排队任务发新 POST，再在 5 秒共享预算内等已发出的刷新落盘。条目被删除（logout）不复活；
-落盘失败保留内存 token 且不推进磁盘基线（下次刷新不回滚旧盘并可自愈），警告经 `NoteSink` 走 `eprint_note` 或 TUI transcript
-（TUI 退出经 `NoteSinkReset` 自动复位回 stderr）。回归：`kloop-mcp` 55 项、CLI `mcp` 45 项，clippy、fmt 干净；未跑 `make check`、
-parity、真实 API。教训 434。
+lifecycle 关闭时先对全部 session 置位 `shutting_down` 阻止排队任务发新 POST（即使前面的慢刷新耗尽预算也不放行后续 session），
+再在 5 秒共享预算内等已发出的刷新落盘。条目被删除（logout）不复活；落盘失败保留内存 token 且不推进磁盘基线
+（本进程不回滚旧盘并可自愈），警告经 `NoteSink` 走 `eprint_note` 或 TUI transcript（TUI 退出经 `NoteSinkReset` 自动复位回 stderr）。
+回归：`kloop-mcp` 57 项、CLI `mcp` 47 项，clippy、fmt 干净；未跑 `make check`、parity、真实 API。教训 434。
 
 **Plan 290 ✅：seatbelt 显式拒绝两个能改文件的 fcntl（2026-11-30）**：先实测确认 kloop 的 profile 挡不住——
 `F_MAKECOMPRESSED`（80）在只读策略下通过只读描述符返回 0。`(deny system-fcntl (fcntl-command 80 110))`
