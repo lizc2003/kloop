@@ -34,6 +34,10 @@ pub const SEATBELT_EXE: &str = "/usr/bin/sandbox-exec";
 const SEATBELT_BASE_POLICY: &str = include_str!("seatbelt_base.sbpl");
 const SEATBELT_NETWORK_POLICY: &str = include_str!("seatbelt_network.sbpl");
 const SEATBELT_LOOPBACK_POLICY: &str = include_str!("seatbelt_loopback.sbpl");
+const SEATBELT_PLAN_POLICY: &str = include_str!("seatbelt_plan.sbpl");
+
+pub(crate) const PLAN_SANDBOX_UNAVAILABLE: &str = "bash: this command cannot run in a read-only sandbox in plan mode. Use grep, glob, or read_file to keep exploring.";
+pub(crate) const PLAN_SANDBOX_HINT: &str = "\n[Plan mode ran this command in a read-only sandbox with network access disabled. Use grep, glob, or read_file to keep exploring.]";
 
 /// 正文例外依赖凭据隔离；失败和启动前拒绝都不能建议移除该保护。
 pub const PROTECTION_REQUIRED: &str = "\n[This literal-input command requires credential read/write protection. Running it without that protection is blocked; sandbox escalation is unavailable.]";
@@ -703,11 +707,17 @@ pub fn seatbelt_profile(policy: &SandboxPolicy) -> (String, Vec<(String, PathBuf
 /// [`seatbelt_profile`] with every deny rule carrying `tag` as its message, so
 /// the kernel's log of each refusal names the call it came from (plan 283
 /// stage 2a). Every deny is a single-line form, the base policy's included.
-pub(crate) fn seatbelt_profile_tagged(
+fn seatbelt_profile_tagged(
     policy: &SandboxPolicy,
     tag: Option<&str>,
 ) -> (String, Vec<(String, PathBuf)>) {
-    let (profile, params) = untagged_profile(policy);
+    tag_seatbelt_profile(untagged_profile(policy, false), tag)
+}
+
+fn tag_seatbelt_profile(
+    (profile, params): (String, Vec<(String, PathBuf)>),
+    tag: Option<&str>,
+) -> (String, Vec<(String, PathBuf)>) {
     let Some(tag) = tag else {
         return (profile, params);
     };
@@ -729,7 +739,10 @@ pub(crate) fn seatbelt_profile_tagged(
     (tagged, params)
 }
 
-fn untagged_profile(policy: &SandboxPolicy) -> (String, Vec<(String, PathBuf)>) {
+fn untagged_profile(
+    policy: &SandboxPolicy,
+    plan_read_only: bool,
+) -> (String, Vec<(String, PathBuf)>) {
     let mut params: Vec<(String, PathBuf)> = Vec::new();
     let mut write_parts: Vec<String> = Vec::new();
     let protected = protected_subpaths_by_root(policy);
@@ -821,7 +834,9 @@ fn untagged_profile(policy: &SandboxPolicy) -> (String, Vec<(String, PathBuf)>) 
     if !file_write.is_empty() {
         sections.push(file_write);
     }
-    if policy.allow_network {
+    if plan_read_only {
+        sections.push(SEATBELT_PLAN_POLICY.to_string());
+    } else if policy.allow_network {
         sections.push(format!(
             "(allow network-outbound)\n(allow network-inbound)\n{SEATBELT_NETWORK_POLICY}"
         ));
@@ -897,7 +912,29 @@ pub fn seatbelt_command(
     program: &std::ffi::OsStr,
     command_args: &[std::ffi::OsString],
 ) -> (PathBuf, Vec<std::ffi::OsString>) {
-    let (profile, params) = seatbelt_profile_tagged(policy, tag);
+    seatbelt_prefix(seatbelt_profile_tagged(policy, tag), program, command_args)
+}
+
+pub(crate) fn plan_seatbelt_command(
+    workspace: &SandboxPolicy,
+    tag: Option<&str>,
+    program: &std::ffi::OsStr,
+    command_args: &[std::ffi::OsString],
+) -> (PathBuf, Vec<std::ffi::OsString>) {
+    let mut policy = workspace.clone();
+    policy.writable_roots.clear();
+    seatbelt_prefix(
+        tag_seatbelt_profile(untagged_profile(&policy, true), tag),
+        program,
+        command_args,
+    )
+}
+
+fn seatbelt_prefix(
+    (profile, params): (String, Vec<(String, PathBuf)>),
+    program: &std::ffi::OsStr,
+    command_args: &[std::ffi::OsString],
+) -> (PathBuf, Vec<std::ffi::OsString>) {
     let mut args = vec!["-p".into(), profile.into()];
     args.extend(
         params

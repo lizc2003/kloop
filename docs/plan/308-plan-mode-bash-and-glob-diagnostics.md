@@ -1,6 +1,6 @@
 # Plan 308 — 修复 Plan 模式的 Bash 误拦与 Glob 诊断
 
-> 2026-11-30 立，待实现。来源为 11 月 23 日的 kloop 会话反馈。
+> 2026-11-30 立，✅ 已实现。来源为 11 月 23 日的 kloop 会话反馈。
 
 ## 现场与原因
 
@@ -47,3 +47,18 @@
   已缓存授权、沙箱启动失败和无沙箱环境。断言受控文件及设置未变化，能力扩展和脱沙箱重跑均未发生。
 - 运行 `kloop-core` 相关权限、Bash、沙箱及搜索用例。真实 Seatbelt 用例按照仓库约定在执行器沙箱外运行。
   实现时修订 `rust/DESIGN.md` 的 Plan mode、Bash 沙箱和 Grep/Glob 段落，完成后回填本计划的验证结果。
+
+## 完成记录
+
+- 接入前先在真实 Seatbelt 下一次性验证候选策略。Go 和 Git 查询正常返回，直接写、临时目录写、
+  子进程写、回环连接和偏好设置修改均被阻止。
+- 启用 Seatbelt 的 Plan 前台 Bash 统一使用只读判决，避免静态白名单命令使用普通 Bash 的授权。
+  无沙箱时静态只读判定继续生效。通过正式工具派发验证顶层与继承 Plan 的子代理、零审批的
+  `go env GOROOT` 和 `git grep`、启动失败、缓存授权无效及批准退出 Plan 后恢复常规执行。
+  实测将 `go env GOROOT` 的输出直接交给 Glob，找到 `src/net/http/client.go`。
+- Glob 区分搜索根缺失、目录类型错误及其他 I/O 错误。空结果诊断共用 20 秒预算，最多检查
+  4096 个条目。回归覆盖目录符号链接、被忽略的子树、保护路径、VCS、预算耗尽和代码模式空数组。
+- 在执行器沙箱外运行
+  `KLOOP_REQUIRE_SEATBELT_TESTS=1 cargo test --locked -p kloop-core --lib -- plan308 tools::search:: permissions:: sandbox:: tools::bash:: shell::`，
+  417 过，1 个依赖本地会话语料的手动用例按原标记忽略。覆盖范围为上述模块及真实 macOS Seatbelt。
+  全工作区检查、parity、Windows 和真实 API 未纳入本次验证。

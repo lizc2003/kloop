@@ -669,7 +669,7 @@ async fn approval_replay() {
                         tally_record(&mut tally, &mut detail, record);
                     }
                 }
-                SandboxPlan::None => {}
+                SandboxPlan::None | SandboxPlan::PlanReadOnly => {}
             }
         }
         let cwd = files[root_stem]

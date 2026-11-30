@@ -12,12 +12,9 @@
 //! 不会因此结束当前 turn。
 //!
 //! Plan mode ([`Mode::Plan`], cc's `plan` permission mode) sits below deny and
-//! the credential-read hard block: a write/mutating call is refused outright —
-//! agent explores read-only and acts only after the user approves the plan via
-//! `exit_plan_mode`. It is placed above safety on purpose: a destructive
-//! command in plan mode is a flat "no", not a "[destructive] approve?" prompt
-//! whose yes would break the read-only promise. `exit_plan_mode` counts as
-//! read-only here (it only shows the plan and flips the mode), so it passes.
+//! the sensitive-path hard blocks. Foreground Bash can use a read-only
+//! sandbox. Destructive commands and explicit Bash ask rules are refused
+//! outright. `exit_plan_mode` shows the plan and asks to restore the prior mode.
 //!
 //! Bypass mode ([`Mode::Bypass`]) 下 bash 不进 OS 沙箱（plan 285）：ssh、git、Keychain、
 //! 网络照本机身份工作。前置硬限制照旧：deny 规则、明确拼出的凭据读取；字面正文点名
@@ -153,6 +150,14 @@ pub(crate) enum Refusal {
     /// The person answered [`Decision::Stop`]: this call does not run, and the
     /// turn ends once its batch is done.
     Stopped,
+}
+
+fn plan_mode_refusal(name: &str) -> Refusal {
+    Refusal::Denied(format!(
+        "{name}: this session is in plan mode, so only read-only exploration is allowed. \
+         Keep investigating, then call exit_plan_mode with your plan to get the user's approval \
+         before making any changes."
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -852,18 +857,42 @@ impl Permissions {
             )));
         }
 
-        // 3. Plan mode — read-only exploration only. A mutating call is refused
-        // outright (deny above still wins; safety/ask below never see one), so
-        // the model plans and acts only after the user approves exit_plan_mode.
-        // Above safety on purpose: a destructive command here is a flat "no",
-        // not a "[destructive] approve?" whose yes would break the promise.
-        if self.mode() == Mode::Plan && !call.is_readonly(name) {
-            return Err(Refusal::Denied(format!(
-                "{name}: this session is in plan mode, so only read-only exploration is allowed \
-                 — file edits and commands with side effects are blocked. Keep investigating \
-                 read-only, then call exit_plan_mode with your plan to get the user's approval \
-                 before making any changes."
-            )));
+        // 3. Plan Bash must settle before either approval or capability memory.
+        if self.mode() == Mode::Plan {
+            if name == "bash" {
+                if !call.shell_facts_complete
+                    || call.bash_has_write_redirect
+                    || input["background"].as_bool() == Some(true)
+                    || call.hazard(name).is_some()
+                    || self.matches_ask(name, &call)
+                {
+                    return Err(plan_mode_refusal(name));
+                }
+                if execution.policy().is_some() && crate::sandbox::availability().is_ok() {
+                    return Ok(Verdict {
+                        sandbox: SandboxPlan::PlanReadOnly,
+                        ..Verdict::default()
+                    });
+                }
+                if !call.is_readonly(name) {
+                    return Err(Refusal::Denied(
+                        crate::sandbox::PLAN_SANDBOX_UNAVAILABLE.into(),
+                    ));
+                }
+                let sandbox = if execution.policy().is_none() && execution.auto_allow {
+                    // 沙箱盲入口可在静态只读判决中保留调用方声明的隔离方式。
+                    SandboxPlan::Contained
+                } else {
+                    SandboxPlan::None
+                };
+                return Ok(Verdict {
+                    sandbox,
+                    ..Verdict::default()
+                });
+            }
+            if !call.is_readonly(name) {
+                return Err(plan_mode_refusal(name));
+            }
         }
 
         let (sandbox, protection) = self.execution_plan(input, &call, execution, facts);
@@ -4457,6 +4486,78 @@ mod tests {
             assert!(err.contains("plan mode"), "{name}: {err}");
         }
         assert_eq!(approver.ask_count(), 0, "plan mode never asks");
+    }
+
+    #[tokio::test]
+    async fn plan308_bash_has_no_approval_or_grant_fallback() {
+        let approver = ScriptedApprover::new(vec![]);
+        let p = gate(
+            Mode::Plan,
+            rules(&[], &[], &["bash(git status)"]),
+            approver.clone(),
+        );
+        for (command, reason) in [
+            ("go env GOROOT", "cannot run in a read-only sandbox"),
+            ("git status", "plan mode"),
+        ] {
+            let error = p.check("bash", &bash(command), 0).await.unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+        let input = json!({"command": "ls", "background": true});
+        assert!(
+            p.check("bash", &input, 0)
+                .await
+                .unwrap_err()
+                .contains("plan mode")
+        );
+        assert_eq!(approver.ask_count(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn plan308_sandbox_verdict_ignores_project_and_session_grants() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let write = format!("sandbox_write({})", root.display());
+        let approver = ScriptedApprover::new(vec![]);
+        let p = Permissions::new(
+            Mode::Manual,
+            &rules(&["sandbox_escalate(touch *)", &write], &[], &[]),
+            root.clone(),
+            Some(approver.clone()),
+        )
+        .unwrap();
+        p.remember_in_session([SESSION_NETWORK_SIGNATURE.into()]);
+        let policy = crate::sandbox::SandboxPolicy::workspace(&root, &[], false);
+        let execution = crate::sandbox::ExecutionContext::sandboxed(Some(&policy));
+        let normal = p
+            .check_call_with_execution("bash", &bash("go env GOROOT"), 0, execution, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            normal.grants,
+            SandboxGrants {
+                network: true,
+                writable: vec![root]
+            }
+        );
+        assert!(p.sandbox_escalation_remembered("touch marker"));
+        p.enter_plan();
+        for command in ["go env GOROOT", "touch marker", "ls"] {
+            let outcome = p
+                .gate_call("bash", &bash(command), None, None, 0, execution, None)
+                .await;
+            assert_eq!(
+                outcome.result.unwrap(),
+                Verdict {
+                    sandbox: SandboxPlan::PlanReadOnly,
+                    ..Verdict::default()
+                },
+                "{command}"
+            );
+            assert!(outcome.approvals.is_empty(), "{command}");
+        }
+        assert_eq!(approver.ask_count(), 0);
     }
 
     /// Plan mode sits above safety: a destructive command is a flat "no", not a

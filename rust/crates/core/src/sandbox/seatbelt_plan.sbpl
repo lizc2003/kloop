@@ -1,0 +1,10 @@
+; Override the base profile's device and IPC allowances for model-driven Plan
+; exploration. Inherited stdout and stderr pipes still work.
+(deny file-write*)
+(deny file-ioctl)
+(deny network*)
+(deny mach-lookup mach-register)
+(deny ipc-posix-sem ipc-posix-shm*)
+(deny iokit-open)
+(deny pseudo-tty)
+(deny sysctl-write user-preference-write)

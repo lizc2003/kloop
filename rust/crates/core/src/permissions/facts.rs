@@ -42,6 +42,7 @@ pub(crate) struct CallFacts {
     pub(super) shell: Option<ShellFacts>,
     /// Shell 解析树与局部事实是否完整；语法错误或节点上限为 false。
     pub(super) shell_facts_complete: bool,
+    pub(super) bash_has_write_redirect: bool,
     pub(super) writes: Vec<PathFacts>,
     pub(super) path: Option<PathFacts>,
     pub(super) path_key: Option<&'static str>,
@@ -259,6 +260,12 @@ impl CallFacts {
             shell_facts_complete: bash_facts
                 .as_ref()
                 .is_some_and(|facts| facts.facts_complete),
+            bash_has_write_redirect: bash_facts.is_some_and(|facts| {
+                facts
+                    .redirects
+                    .iter()
+                    .any(|redirect| redirect.may_open_for_write())
+            }),
             writes,
             path,
             path_key,

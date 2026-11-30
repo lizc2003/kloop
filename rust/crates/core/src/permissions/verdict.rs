@@ -38,6 +38,8 @@ pub enum SandboxPlan {
     None,
     /// Run inside the workspace sandbox.
     Contained,
+    /// Plan mode uses a read-only sandbox without any capability grants.
+    PlanReadOnly,
     /// A remembered per-command consent: skip the contained attempt entirely.
     Escalated,
 }

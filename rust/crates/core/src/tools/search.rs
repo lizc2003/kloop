@@ -5,6 +5,7 @@
 //! returns newest-first; both tools hide read-denied/sensitive paths and keep
 //! model-facing text below the inline History budget.
 
+use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -25,10 +26,12 @@ use grep_searcher::Sink;
 use grep_searcher::SinkContext;
 use grep_searcher::SinkMatch;
 use ignore::WalkBuilder;
+use ignore::overrides::Override;
 use ignore::overrides::OverrideBuilder;
 use serde_json::Value;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::args;
 use super::contract;
@@ -47,6 +50,9 @@ const GLOB_LIMIT: usize = 100;
 const SEARCH_CONTENT_CHARS: usize = 30_000;
 /// cc kills rg after 20s; we stop between files and return partial results.
 const SEARCH_BUDGET: Duration = Duration::from_secs(20);
+const GLOB_DIAGNOSTIC_ENTRY_LIMIT: usize = 4096;
+const GLOB_IGNORED_NOTE: &str =
+    "\n[Ignore rules excluded files matching this pattern. Try a narrower search path.]";
 
 #[derive(PartialEq, Clone, Copy)]
 enum OutputMode {
@@ -400,11 +406,24 @@ fn run_glob(
     absolute_paths: bool,
     perms: &Permissions,
 ) -> Result<(String, Vec<String>)> {
-    if !root.is_dir() {
-        bail!("glob: not a directory: {}", root.display());
+    match std::fs::metadata(root) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => bail!("glob: not a directory: {}", root.display()),
+        Err(error) => match error.kind() {
+            ErrorKind::NotFound => bail!("glob: path does not exist: {}", root.display()),
+            ErrorKind::NotADirectory => bail!(
+                "glob: not a directory: {} (a path component is not a directory)",
+                root.display()
+            ),
+            _ => {
+                return Err(error)
+                    .with_context(|| format!("glob: cannot access path {}", root.display()));
+            }
+        },
     }
     let started = Instant::now();
     let mut timed_out = false;
+    let mut walk_error = false;
     let mut hidden = 0usize;
     let mut files: Vec<(PathBuf, String)> = Vec::new();
     let glob = (!pattern.is_empty()).then_some(pattern);
@@ -413,7 +432,11 @@ fn run_glob(
             timed_out = true;
             break;
         }
-        let Ok(entry) = entry else { continue };
+        let Ok(entry) = entry else {
+            walk_error = true;
+            continue;
+        };
+        walk_error |= entry.error().is_some();
         if entry.file_type().is_some_and(|t| t.is_file()) {
             // Same read-accessibility filter as grep: a listed path is a read.
             if perms.read_path_blocked(entry.path()) {
@@ -452,7 +475,63 @@ fn run_glob(
             "\n[search stopped after 20s; results are partial — narrow the path or pattern]",
         );
     }
+    if paths.is_empty()
+        && !timed_out
+        && !walk_error
+        && glob_has_ignored_match(root, glob, perms, started, GLOB_DIAGNOSTIC_ENTRY_LIMIT)?
+    {
+        out.push_str(GLOB_IGNORED_NOTE);
+    }
     Ok((out, paths))
+}
+
+fn glob_has_ignored_match(
+    root: &Path,
+    glob: Option<&str>,
+    perms: &Permissions,
+    started: Instant,
+    entry_limit: usize,
+) -> Result<bool> {
+    if started.elapsed() >= SEARCH_BUDGET {
+        return Ok(false);
+    }
+    let patterns = Arc::new(glob_overrides(root, glob)?);
+    // Walk::next skips rejected entries internally. Count them in the filter
+    // and let the exhausted entry through so the caller can stop the walk.
+    let visited = Arc::new(AtomicUsize::new(1)); // The root bypasses filter_entry.
+    let filter_count = Arc::clone(&visited);
+    let filter_patterns = Arc::clone(&patterns);
+    let walk = WalkBuilder::new(root)
+        .hidden(false)
+        .ignore(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .filter_entry(move |entry| {
+            let count = filter_count.fetch_add(1, Ordering::Relaxed) + 1;
+            count >= entry_limit
+                || started.elapsed() >= SEARCH_BUDGET
+                || (!is_vcs_entry(entry)
+                    && !(entry.file_type().is_some_and(|kind| kind.is_dir())
+                        && filter_patterns.matched(entry.path(), true).is_ignore()))
+        })
+        .build();
+    for entry in walk {
+        let Ok(entry) = entry else { break };
+        if started.elapsed() >= SEARCH_BUDGET
+            || visited.load(Ordering::Relaxed) >= entry_limit
+            || entry.error().is_some()
+        {
+            break;
+        }
+        if entry.file_type().is_some_and(|kind| kind.is_file())
+            && !patterns.matched(entry.path(), false).is_ignore()
+            && !perms.read_path_blocked(entry.path())
+        {
+            return Ok(started.elapsed() < SEARCH_BUDGET);
+        }
+    }
+    Ok(false)
 }
 
 fn build_matcher(args: &GrepArgs) -> Result<RegexMatcher> {
@@ -493,19 +572,10 @@ fn build_searcher(args: &GrepArgs) -> Searcher {
 /// `glob` is an rg-style whitelist filter; `file_type` selects one of the
 /// ignore crate's built-in type definitions.
 fn build_walk(root: &Path, glob: Option<&str>, file_type: Option<&str>) -> Result<ignore::Walk> {
-    let mut over = OverrideBuilder::new(root);
-    for vcs in ["!.git", "!.hg", "!.svn", "!.jj"] {
-        over.add(vcs).expect("static vcs globs parse");
-    }
-    if let Some(glob) = glob {
-        for glob in expand_glob_filters(glob) {
-            over.add(glob)
-                .with_context(|| format!("invalid glob pattern '{glob}'"))?;
-        }
-    }
     let mut walk = WalkBuilder::new(root);
     walk.hidden(/*skip_hidden*/ false)
-        .overrides(over.build().context("building glob filter")?);
+        .filter_entry(|entry| !is_vcs_entry(entry))
+        .overrides(glob_overrides(root, glob)?);
     if let Some(name) = file_type {
         let mut types = ignore::types::TypesBuilder::new();
         types.add_defaults();
@@ -516,6 +586,24 @@ fn build_walk(root: &Path, glob: Option<&str>, file_type: Option<&str>) -> Resul
         walk.types(types.build().context("building type filter")?);
     }
     Ok(walk.build())
+}
+
+fn is_vcs_entry(entry: &ignore::DirEntry) -> bool {
+    matches!(
+        entry.file_name().to_str(),
+        Some(".git" | ".hg" | ".svn" | ".jj")
+    )
+}
+
+fn glob_overrides(root: &Path, glob: Option<&str>) -> Result<Override> {
+    let mut over = OverrideBuilder::new(root);
+    if let Some(glob) = glob {
+        for glob in expand_glob_filters(glob) {
+            over.add(glob)
+                .with_context(|| format!("invalid glob pattern '{glob}'"))?;
+        }
+    }
+    over.build().context("building glob filter")
 }
 
 /// Match rg's path presentation: an explicitly absolute search path yields
@@ -1277,12 +1365,19 @@ mod tests {
 
     #[tokio::test]
     async fn glob_errors() {
-        let err = glob(json!({"pattern": "*.rs", "path": "/nonexistent/kloop-glob"}))
-            .await
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("not a directory"));
-
-        let t = Tree::new("glob-bad", &[]);
+        let t = Tree::new("glob-bad", &[("file", "x")]);
+        for (path, reason) in [
+            ("missing", "path does not exist"),
+            ("file", "not a directory"),
+            #[cfg(unix)]
+            ("file/child", "path component is not a directory"),
+        ] {
+            let path = Path::new(t.path()).join(path);
+            let err = glob(json!({"pattern": "*.rs", "path": path}))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(reason), "{err:#}");
+        }
         let err = glob(json!({"pattern": "{unclosed", "path": t.path()}))
             .await
             .unwrap_err();
@@ -1290,6 +1385,88 @@ mod tests {
 
         let err = glob(json!({})).await.unwrap_err();
         assert!(format!("{err:#}").contains("missing required string argument 'pattern'"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn glob_directory_symlink_and_metadata_error() {
+        use std::os::unix::fs::symlink;
+        let t = Tree::new("glob-link-root", &[("source/main.rs", "x")]);
+        let root = Path::new(t.path());
+        let link = root.join("link");
+        symlink("source", &link).unwrap();
+        let out = glob(json!({"pattern": "*.rs", "path": link}))
+            .await
+            .unwrap();
+        assert_eq!(out, link.join("main.rs").display().to_string());
+
+        let loop_path = root.join("loop");
+        symlink("loop", &loop_path).unwrap();
+        let err = glob(json!({"pattern": "*.rs", "path": loop_path}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot access path"));
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+            Some(rustix::io::Errno::LOOP.raw_os_error()),
+        );
+    }
+
+    #[tokio::test]
+    async fn glob_diagnoses_pruned_subtrees_only_for_visible_matching_files() {
+        let t = Tree::new(
+            "glob-ignored-diagnostic",
+            &[
+                (".gitignore", "sdk/\nprotected/\n"),
+                ("sdk/src/net/http/client.go", "source"),
+                ("protected/only.pem", "secret"),
+                ("protected/.env", "secret"),
+                (".git/internal.lock", "vcs"),
+                ("nested/.hg/internal.lock", "vcs"),
+            ],
+        );
+        let root = Path::new(t.path());
+        let perms = gated(t.path(), &["read_file(**/*.pem)"]);
+        let slot = Default::default();
+        for (pattern, note) in [
+            ("**/src/net/http/client.go", GLOB_IGNORED_NOTE),
+            ("**/src/net/http/server.go", ""),
+            ("*.pem .env", ""),
+            ("**/internal.lock", ""),
+            ("*.go !sdk/", ""),
+        ] {
+            let out = glob_tool(
+                &json!({"pattern": pattern}),
+                root,
+                Some(&slot),
+                perms.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out, format!("No files found{note}"), "{pattern}");
+            assert_eq!(*slot.lock().unwrap(), Some(json!([])), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn glob_diagnostic_shares_time_and_counts_nonmatching_entries() {
+        let t = Tree::new(
+            "glob-diagnostic-budget",
+            &[
+                ("sdk/src/client.go", "source"),
+                ("sdk/src/readme.txt", "other"),
+                ("sdk/src/license.txt", "other"),
+            ],
+        );
+        let root = Path::new(t.path());
+        let perms = Permissions::allow_all();
+        let pattern = Some("client.go");
+        assert!(
+            !glob_has_ignored_match(root, pattern, &perms, Instant::now() - SEARCH_BUDGET, 20)
+                .unwrap()
+        );
+        assert!(!glob_has_ignored_match(root, pattern, &perms, Instant::now(), 4).unwrap());
+        assert!(glob_has_ignored_match(root, pattern, &perms, Instant::now(), 20).unwrap());
     }
 
     /// A gate rooted at the tree so cwd-relative deny globs and the

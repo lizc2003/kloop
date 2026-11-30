@@ -1702,15 +1702,14 @@ rules, the sensitive-path safety check (`.git`, `.kloop`, `.env*` ask even
 in-cwd), plan mode, explicit ask rules — and a write that escapes the cwd still
 asks, including a worktree sub-agent reaching back into the main tree.
 
-**Plan mode** (`--permission-mode plan`, cc's `plan`) is read-only exploration
-until you sign off on a plan. The gate sits just below deny: every write or
-side-effecting command is refused outright — not asked — so a destructive
-command is a flat "no", not a `[destructive]` prompt whose yes would break the
-promise ("what the gate shows = what runs" is the hardest contract, so the
-enforcement is the hard gate, not a prompt the model may ignore — codex's
-Plan is a soft prompt; kloop takes cc's hard form). Reads, searches, read-only
-bash, and sub-agents (each re-gated per call) still run. A plan-mode reminder
-rides every request so the model knows to plan, not act. The top-level model can
+**Plan mode** (`--permission-mode plan`, cc's `plan`) keeps exploration
+read-only until the user approves a plan. 全局 deny 与敏感路径硬拦截优先。
+前台 Bash 遇到写重定向、危险命令、显式 ask 或不完整的解析事实时直接拒绝。
+macOS 工作区启用 Seatbelt 时，通过权限门的前台 Bash 使用 Plan 专用只读策略，
+可运行静态分类器未收录的查询，例如 `go env GOROOT` 和 `git grep`。静态只读判定
+继续用于工具调度和无沙箱环境，后者拒绝未收录的命令并提示用探索工具。
+后台 Bash 调用在 Plan 模式直接拒绝。子代理的工具调用也逐条经过同一权限门。
+A plan-mode reminder rides every request. The top-level model can
 call **`enter_plan_mode {}`** from manual or bypass; entering is
 idempotent and remembers the exact previous mode. When ready, it calls
 **`exit_plan_mode`** with the plan text. **The plan goes in the transcript, not
@@ -3293,8 +3292,13 @@ Grep/Glob:
   20s budget with a partial-results note.
 - **glob**: gitignore-style `pattern` under `path` (an empty pattern lists the
   tree), newest-first, capped at exactly 100 paths with an explicit count of
-  paths actually shown after the character cap; model-facing text has the same
-  code-mode caller retains the full 100-entry array.
+  paths actually shown after the character cap. Code-mode callers receive the
+  count-capped array. 搜索根用 `metadata` 校验并跟随目录符号链接。路径不存在、目标或
+  中间分量类型错误、其他 I/O 错误分别报告，后者带原始错误原因。正式遍历正常结束且无
+  可见匹配时，诊断遍历关闭 `.ignore`、Git 忽略文件、全局规则与 `info/exclude`，沿用同一
+  模式、VCS 目录排除和读权限过滤。两次遍历共用 20 秒预算，诊断最多检查 4096 个条目，
+  含模式不匹配及被排除的条目。首个可见匹配只给模型文本追加忽略规则提示，候选路径
+  和内容不进入结果。达到预算、出现遍历错误或没有可见候选时保留原空结果。
 
 Two deliberate deviations from cc (documented in plan 14): `glob` honors
 .gitignore (cc's does not — a Rust tree would drown in `target/`), and the
@@ -4120,7 +4124,7 @@ deny-by-default SBPL profile — the shape cc and codex converged on):
   separate recursive deny-read/deny-write boundary. 当前 home 下 `.ssh`、`.aws`、`.gnupg`
   同样递归拒读与拒写；它们不享受 offload 的读取例外。
 - **Reads** are full-disk apart from explicit credential/state denies; **network** is off unless configured — with one
-  deliberate exception: **loopback**. A denied network still admits `bind`,
+  deliberate exception for the workspace-write policy: **loopback**. Its default admits `bind`,
   `listen` and `connect` on this machine, because that is where the project's
   own test servers listen (Go's `httptest` takes a loopback port for nearly
   every HTTP test, and refusing it drove one real session to escalate out of
@@ -4138,6 +4142,12 @@ deny-by-default SBPL profile — the shape cc and codex converged on):
   own configuration reads as a guarantee it cannot keep. Credentials are the
   one exception — see below — because those belong to this process, not to the
   command.
+- **Plan 模式 Bash** 从有效工作区策略保留凭据和私有状态读保护，清空可写根。
+  专用策略关闭回环和其他网络连接、文件写入、设备控制以及可修改持久状态的
+  Mach 服务查询等 IPC。后代进程继承约束。执行层按只读判决启动一次，沿用前台超时、
+  取消和输出限制。失败返回命令结果与 Plan 提示，策略应用失败返回工具错误。
+  已记住的项目和会话写入、网络与脱沙箱授权只适用于常规执行。批准
+  `exit_plan_mode` 后恢复进入前的权限模式。
 - **`/bin/ps` does not run inside the sandbox.** It is setuid root, and a
   sandboxed process may not exec a setuid binary, so `ps` fails with
   `operation not permitted` and goes to the full escalation, allowed once

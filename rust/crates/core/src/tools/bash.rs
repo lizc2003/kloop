@@ -145,7 +145,30 @@ fn shell_spec(
     login_env: &ShellLoginEnv,
     ui: &dyn Ui,
 ) -> ProcessSpec {
-    shell_spec_tagged(command, cwd, sandbox, None, bash, login_env, ui)
+    shell_spec_tagged(
+        command,
+        cwd,
+        sandbox.map(Seatbelt::Workspace),
+        None,
+        bash,
+        login_env,
+        ui,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Seatbelt<'a> {
+    Workspace(&'a SandboxPolicy),
+    Plan(&'a SandboxPolicy),
+}
+
+impl Seatbelt<'_> {
+    fn network_disabled(self) -> bool {
+        match self {
+            Self::Workspace(policy) => !policy.allow_network,
+            Self::Plan(_) => true,
+        }
+    }
 }
 
 /// [`shell_spec`] whose profile marks every refusal with `tag`, for a run whose
@@ -153,16 +176,20 @@ fn shell_spec(
 fn shell_spec_tagged(
     command: &str,
     cwd: &Path,
-    sandbox: Option<&SandboxPolicy>,
+    sandbox: Option<Seatbelt<'_>>,
     tag: Option<&str>,
     bash: &ShellProgram,
     login_env: &ShellLoginEnv,
     ui: &dyn Ui,
 ) -> ProcessSpec {
     let shell_args = shell_args(bash, command, login_env, ui);
+    let shell = bash.executable.as_os_str();
     let (program, args) = match sandbox {
-        Some(policy) => {
-            sandbox::seatbelt_command(policy, tag, bash.executable.as_os_str(), &shell_args)
+        Some(Seatbelt::Workspace(policy)) => {
+            sandbox::seatbelt_command(policy, tag, shell, &shell_args)
+        }
+        Some(Seatbelt::Plan(policy)) => {
+            sandbox::plan_seatbelt_command(policy, tag, shell, &shell_args)
         }
         None => (bash.executable.clone(), shell_args),
     };
@@ -170,9 +197,9 @@ fn shell_spec_tagged(
     #[cfg(windows)]
     spec.require_windows_descendant_debugging();
     spec.args = args;
-    if let Some(policy) = sandbox {
+    if let Some(sandbox) = sandbox {
         spec.env("KLOOP_SANDBOX", "seatbelt");
-        if !policy.allow_network {
+        if sandbox.network_disabled() {
             spec.env("KLOOP_SANDBOX_NETWORK_DISABLED", "1");
         }
     }
@@ -303,7 +330,9 @@ fn sandbox_for(
             .sandbox
             .as_ref()
             .map(|policy| Arc::new(policy.with_grants(&verdict.grants))),
-        crate::permissions::SandboxPlan::None | crate::permissions::SandboxPlan::Escalated => None,
+        crate::permissions::SandboxPlan::None
+        | crate::permissions::SandboxPlan::Escalated
+        | crate::permissions::SandboxPlan::PlanReadOnly => None,
     }
 }
 
@@ -426,6 +455,29 @@ pub(crate) async fn run_foreground_bash(
         bail!("interrupted");
     }
     let timeout_ms = timeout_ms.unwrap_or(DEFAULT_FOREGROUND_TIMEOUT_MS);
+    if verdict.sandbox == crate::permissions::SandboxPlan::PlanReadOnly {
+        let policy = workspace
+            .sandbox
+            .as_deref()
+            .context(sandbox::PLAN_SANDBOX_UNAVAILABLE)?;
+        let attempt = contained_attempt(
+            command,
+            &cwd,
+            Some(Seatbelt::Plan(policy)),
+            bash,
+            timeout_ms,
+            ctx,
+            verdict.protection,
+            facts,
+        )
+        .await?;
+        let mut text = format_output(&attempt.output, Some(&ctx.cfg.offload_dir));
+        let success = attempt.output.status.success() && attempt.denial.is_none();
+        if !success {
+            text.push_str(sandbox::PLAN_SANDBOX_HINT);
+        }
+        return Ok(ForegroundRun { text, success });
+    }
     // A remembered escalation is consent to run this command uncontained, so
     // the contained attempt is skipped rather than run and thrown away. The
     // gate decided that once; the contained run is the expensive half — the
@@ -441,7 +493,7 @@ pub(crate) async fn run_foreground_bash(
             contained_attempt(
                 command,
                 &cwd,
-                policy.as_deref(),
+                policy.as_deref().map(Seatbelt::Workspace),
                 bash,
                 timeout_ms,
                 ctx,
@@ -579,7 +631,7 @@ struct Attempt {
 async fn contained_attempt(
     command: &str,
     cwd: &Path,
-    policy: Option<&SandboxPolicy>,
+    policy: Option<Seatbelt<'_>>,
     bash: &ShellProgram,
     timeout_ms: u64,
     ctx: &ToolCtx,
@@ -605,6 +657,18 @@ async fn contained_attempt(
         protection,
     )
     .await?;
+    if matches!(policy, Some(Seatbelt::Plan(_)))
+        && !output.status.success()
+        && String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .any(|line| line.starts_with("sandbox-exec:"))
+    {
+        bail!(
+            "{}\n{}",
+            sandbox::PLAN_SANDBOX_UNAVAILABLE,
+            format_output(&output, None)
+        );
+    }
     fail_if_timed_out(&output, Some(&ctx.cfg.offload_dir))?;
     // Only a failure — or a zero a pipe or `;` may have masked — is judged; a
     // success that logged a refusal coped with it on its own. 判定看完整捕获的
@@ -617,7 +681,7 @@ async fn contained_attempt(
     };
     let denial = policy
         .filter(|_| candidate)
-        .and_then(|policy| judge_denial(&output, logged.as_deref(), !policy.allow_network));
+        .and_then(|policy| judge_denial(&output, logged.as_deref(), policy.network_disabled()));
     Ok(Attempt { output, denial })
 }
 
@@ -693,7 +757,7 @@ fn capability_request(
 async fn run_foreground(
     command: &str,
     cwd: &Path,
-    sandbox: Option<&SandboxPolicy>,
+    sandbox: Option<Seatbelt<'_>>,
     tag: Option<&str>,
     bash: &ShellProgram,
     timeout_ms: u64,
@@ -2342,6 +2406,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     mod seatbelt {
         include!("bash/protection_tests.rs");
+        include!("bash/plan_tests.rs");
         use super::*;
         use crate::sandbox::SandboxPolicy;
         use crate::sandbox::WritableRoot;
@@ -2802,7 +2867,7 @@ mod tests {
                 let attempt = super::super::contained_attempt(
                     command,
                     &cwd,
-                    Some(&policy),
+                    Some(super::super::Seatbelt::Workspace(&policy)),
                     bash,
                     super::super::DEFAULT_FOREGROUND_TIMEOUT_MS,
                     &ctx,

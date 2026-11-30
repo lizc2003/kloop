@@ -154,6 +154,22 @@ pub(crate) struct RedirectFact {
     pub context: Context,
 }
 
+impl RedirectFact {
+    pub(crate) fn may_open_for_write(&self) -> bool {
+        match self.direction {
+            Direction::Write => true,
+            // `>&` also accepts a filename. Only a fixed descriptor or close
+            // is safe to treat as a stream operation here.
+            Direction::Descriptor => !matches!(
+                self.syntax.evaluate(None),
+                WordEvaluation::Resolved(value)
+                    if value == "-" || (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+            ),
+            Direction::Read | Direction::HereDoc | Direction::HereString => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LiteralInput {
     pub body: Range<usize>,
