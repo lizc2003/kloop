@@ -856,6 +856,19 @@ impl OAuthSession {
         }
     }
 
+    /// The token currently held in memory, without attempting a refresh. The
+    /// cancellation path uses this so it can pick up a token another request
+    /// already rotated, while never starting a rotation itself.
+    pub(crate) fn current_access_token(&self) -> String {
+        self.state
+            .lock()
+            .unwrap()
+            .current
+            .token
+            .access_token
+            .clone()
+    }
+
     /// The access token to send now, refreshing first if it's within the skew
     /// of expiring.
     pub async fn bearer(self: &Arc<Self>) -> Result<String> {

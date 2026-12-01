@@ -338,6 +338,11 @@ impl HttpTransport {
 
         let status = resp.status();
         if !status.is_success() {
+            // The server answered, so nothing is in flight even while its body
+            // is still being read (429/503 explicitly say "not processed").
+            if let Some(cancel) = cancel {
+                cancel.disarm();
+            }
             let code = status.as_u16();
             if code == 404 && had_session {
                 return Err(Attempt::SessionExpired);
@@ -559,6 +564,7 @@ struct CancelGuard {
     request_id: u64,
     reason: &'static str,
     state: Arc<CancelState>,
+    oauth: Option<Arc<OAuthSession>>,
     client: reqwest::Client,
     url: String,
     base_headers: HeaderMap,
@@ -572,6 +578,7 @@ impl CancelGuard {
             request_id,
             reason: CANCEL_REASON_CANCELLED,
             state,
+            oauth: transport.oauth.clone(),
             client: transport.client.clone(),
             url: transport.url.clone(),
             base_headers: transport.base_headers.clone(),
@@ -590,7 +597,12 @@ impl Drop for CancelGuard {
         if !self.state.in_flight() {
             return;
         }
-        let bearer = self.state.bearer.lock().unwrap().clone();
+        // Prefer the session's current token: another request may have
+        // rotated it while this call was in flight. Reading it never refreshes.
+        let bearer = match &self.oauth {
+            Some(oauth) => Some(oauth.current_access_token()),
+            None => self.state.bearer.lock().unwrap().clone(),
+        };
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -1702,5 +1714,80 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
         // Give a (regressed) detached cancellation a chance to reach the server.
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(no_cancel_notification(&server).await);
+    }
+
+    /// A long call can outlive the token it was sent with. If another request
+    /// rotated the session's token meanwhile, the cancellation uses the current
+    /// one without starting a refresh of its own.
+    #[tokio::test]
+    async fn cancelled_request_uses_the_sessions_current_bearer() {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "at-new",
+                "refresh_token": "rt-new",
+                "expires_in": 3600,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .and(header("authorization", "Bearer at-old"))
+            .respond_with(ResponseTemplate::new(202).set_delay(Duration::from_secs(30)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .and(header("authorization", "Bearer at-new"))
+            .and(body_partial_json(
+                json!({"method": "notifications/cancelled"}),
+            ))
+            .respond_with(ResponseTemplate::new(202))
+            .mount(&server)
+            .await;
+
+        let session = std::sync::Arc::new(OAuthSession::new(
+            format!("{base}/token"),
+            "client-1".into(),
+            format!("{base}/mcp"),
+            OAuthToken {
+                access_token: "at-old".into(),
+                refresh_token: Some("rt-old".into()),
+                expires_at: None,
+                scope: None,
+            },
+            None,
+            Box::new(|_| {}),
+        ));
+        let transport = HttpTransport::with_retry(
+            format!("{base}/mcp"),
+            BTreeMap::new(),
+            Some(session.clone()),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut call = transport.request("tools/call", json!({}), Duration::from_secs(60));
+        let early = tokio::time::timeout(Duration::from_millis(100), call.as_mut()).await;
+        assert!(
+            early.is_err(),
+            "the call must still be in flight: {early:?}"
+        );
+        // Another request rotates the token while this call is waiting.
+        session.refresh_after_401("at-old").await.unwrap();
+        drop(call);
+
+        let cancel = await_cancel(&server).await;
+        let body: Value = serde_json::from_slice(&cancel.body).unwrap();
+        assert_eq!(body["params"]["requestId"], 1);
+        assert_eq!(
+            cancel
+                .headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer at-new")
+        );
     }
 }
