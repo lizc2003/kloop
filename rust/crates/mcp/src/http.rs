@@ -315,12 +315,7 @@ impl HttpTransport {
         // abandoned caller posts a cancellation. Everything before this point
         // (token acquisition, header assembly) has nothing to cancel.
         if let Some(cancel) = cancel {
-            cancel.arm(
-                used_bearer.as_deref(),
-                self.oauth
-                    .as_ref()
-                    .map_or(0, |oauth| oauth.adoption_revision()),
-            );
+            cancel.arm(used_bearer.as_deref());
         }
         let resp = req.send().await.map_err(|e| {
             // A connection that never opened cannot have been processed;
@@ -541,21 +536,18 @@ impl HttpTransport {
 
 /// What the current attempt actually put on the wire: active only from just
 /// before `send()` until the reply (or the attempt) completes, with the bearer
-/// that attempt used and the session's adoption revision at that moment. A
-/// drop during token acquisition, a 401 refresh or a retry backoff therefore
-/// cancels nothing, and the cancellation POST never starts an OAuth refresh.
+/// that attempt used. A drop during token acquisition, a 401 refresh or a
+/// retry backoff therefore cancels nothing, and the cancellation POST never
+/// starts an OAuth refresh.
 #[derive(Default)]
 struct CancelState {
     active: AtomicBool,
     bearer: Mutex<Option<String>>,
-    adoption_revision: std::sync::atomic::AtomicU64,
 }
 
 impl CancelState {
-    fn arm(&self, bearer: Option<&str>, adoption_revision: u64) {
+    fn arm(&self, bearer: Option<&str>) {
         *self.bearer.lock().unwrap() = bearer.map(str::to_string);
-        self.adoption_revision
-            .store(adoption_revision, Ordering::Release);
         self.active.store(true, Ordering::Release);
     }
 
@@ -608,19 +600,16 @@ impl Drop for CancelGuard {
         if !self.state.in_flight() {
             return;
         }
-        // Follow a same-session rotation, but not an account switch: once a
-        // whole credential has been adopted from the store, the in-flight MCP
-        // session still belongs to the account the request was sent under.
-        // Reading the token never refreshes it.
-        let bearer = match &self.oauth {
-            Some(oauth)
-                if oauth.adoption_revision()
-                    == self.state.adoption_revision.load(Ordering::Acquire) =>
-            {
-                Some(oauth.current_access_token())
-            }
-            _ => self.state.bearer.lock().unwrap().clone(),
-        };
+        // Start with the bearer this attempt actually used: the MCP session
+        // belongs to that account, so a re-login that adopted another account
+        // must not be mixed in first. A same-session rotation may have made it
+        // stale, so a 401 falls back to the session's current token (read
+        // without refreshing).
+        let primary = self.state.bearer.lock().unwrap().clone();
+        let fallback = self
+            .oauth
+            .as_ref()
+            .map(|oauth| oauth.current_access_token());
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -636,29 +625,72 @@ impl Drop for CancelGuard {
         let protocol_version = self.protocol_version.clone();
         handle.spawn(async move {
             // Best effort: the caller has already returned, and a cancellation
-            // that cannot be delivered must not surface anywhere.
+            // that cannot be delivered must not surface anywhere. Both attempts
+            // share the one bound.
             let _ = tokio::time::timeout(CANCEL_TIMEOUT, async move {
-                let mut request = client
-                    .post(&url)
-                    .headers(base_headers)
-                    .header(CONTENT_TYPE, "application/json")
-                    .header(ACCEPT, "application/json, text/event-stream")
-                    .json(&body);
-                if let Some(session) = session_id {
-                    request = request.header("Mcp-Session-Id", session);
+                let status = send_cancel(
+                    &client,
+                    &url,
+                    &base_headers,
+                    session_id.as_deref(),
+                    protocol_version.as_deref(),
+                    &body,
+                    primary.as_deref(),
+                )
+                .await;
+                let fallback =
+                    fallback.filter(|bearer| Some(bearer.as_str()) != primary.as_deref());
+                if status == Some(401)
+                    && let Some(bearer) = fallback
+                {
+                    let _ = send_cancel(
+                        &client,
+                        &url,
+                        &base_headers,
+                        session_id.as_deref(),
+                        protocol_version.as_deref(),
+                        &body,
+                        Some(&bearer),
+                    )
+                    .await;
                 }
-                if let Some(version) = protocol_version {
-                    request = request.header("MCP-Protocol-Version", version);
-                }
-                if let Some(bearer) = bearer {
-                    request = request.header(AUTHORIZATION, format!("Bearer {bearer}"));
-                }
-                // Only delivery matters; the reply (typically 202) is dropped.
-                let _ = request.send().await;
             })
             .await;
         });
     }
+}
+
+/// POST one cancellation notice; returns the HTTP status when a reply arrived.
+/// Only delivery matters, so the body is dropped.
+async fn send_cancel(
+    client: &reqwest::Client,
+    url: &str,
+    base_headers: &HeaderMap,
+    session_id: Option<&str>,
+    protocol_version: Option<&str>,
+    body: &Value,
+    bearer: Option<&str>,
+) -> Option<u16> {
+    let mut request = client
+        .post(url)
+        .headers(base_headers.clone())
+        .header(CONTENT_TYPE, "application/json")
+        .header(ACCEPT, "application/json, text/event-stream")
+        .json(body);
+    if let Some(session) = session_id {
+        request = request.header("Mcp-Session-Id", session);
+    }
+    if let Some(version) = protocol_version {
+        request = request.header("MCP-Protocol-Version", version);
+    }
+    if let Some(bearer) = bearer {
+        request = request.header(AUTHORIZATION, format!("Bearer {bearer}"));
+    }
+    request
+        .send()
+        .await
+        .ok()
+        .map(|response| response.status().as_u16())
 }
 
 impl Transport for HttpTransport {
@@ -1575,6 +1607,28 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
         panic!("no cancellation notification received");
     }
 
+    /// Poll until a cancellation notification carrying `bearer` shows up.
+    async fn await_cancel_with_bearer(server: &MockServer, bearer: &str) -> Request {
+        for _ in 0..300 {
+            let requests = server.received_requests().await.unwrap_or_default();
+            if let Some(request) = requests.into_iter().find(|request| {
+                let cancel = serde_json::from_slice::<Value>(&request.body)
+                    .map(|body| body["method"] == "notifications/cancelled")
+                    .unwrap_or(false);
+                cancel
+                    && request
+                        .headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        == Some(bearer)
+            }) {
+                return request;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no cancellation with {bearer}");
+    }
+
     async fn no_cancel_notification(server: &MockServer) -> bool {
         server
             .received_requests()
@@ -1751,10 +1805,23 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             .expect(1)
             .mount(&server)
             .await;
+        // The old bearer was rotated: a cancellation with it is rejected, so
+        // the client retries once with the session's current token.
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .and(header("authorization", "Bearer at-old"))
+            .and(body_partial_json(
+                json!({"method": "notifications/cancelled"}),
+            ))
+            .respond_with(ResponseTemplate::new(401))
+            .with_priority(1)
+            .mount(&server)
+            .await;
         Mock::given(method("POST"))
             .and(path("/mcp"))
             .and(header("authorization", "Bearer at-old"))
             .respond_with(ResponseTemplate::new(202).set_delay(Duration::from_secs(30)))
+            .with_priority(2)
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -1797,17 +1864,11 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
         session.refresh_after_401("at-old").await.unwrap();
         drop(call);
 
-        let cancel = await_cancel(&server).await;
+        let cancel = await_cancel_with_bearer(&server, "Bearer at-new").await;
         let body: Value = serde_json::from_slice(&cancel.body).unwrap();
         assert_eq!(body["params"]["requestId"], 1);
-        assert_eq!(
-            cancel
-                .headers
-                .get("authorization")
-                .and_then(|value| value.to_str().ok()),
-            Some("Bearer at-new")
-        );
     }
+
     /// Re-logging in to another account replaces the session credential while
     /// an old call is in flight. The MCP session still belongs to the old
     /// account, so the cancellation keeps the bearer that call was sent with
@@ -1886,5 +1947,87 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
                 .and_then(|value| value.to_str().ok()),
             Some("Bearer at-old")
         );
+    }
+    /// Another process refreshed the same account and wrote the store. The
+    /// token the request used may now be expired, so a rejected (401) first
+    /// attempt retries with the adopted token instead of losing the cancel.
+    #[tokio::test]
+    async fn cancelled_request_falls_back_to_a_peer_refreshed_token() {
+        use crate::oauth::OAuthCredential;
+        use crate::oauth::TokenStore;
+        use crate::oauth::test_store::MemoryStore;
+
+        let server = MockServer::start().await;
+        let base = server.uri();
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .and(header("authorization", "Bearer at-old"))
+            .and(body_partial_json(
+                json!({"method": "notifications/cancelled"}),
+            ))
+            .respond_with(ResponseTemplate::new(401))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .and(header("authorization", "Bearer at-old"))
+            .respond_with(ResponseTemplate::new(202).set_delay(Duration::from_secs(30)))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .and(header("authorization", "Bearer at-peer"))
+            .and(body_partial_json(
+                json!({"method": "notifications/cancelled"}),
+            ))
+            .respond_with(ResponseTemplate::new(202))
+            .mount(&server)
+            .await;
+
+        let endpoint = format!("{base}/token");
+        let store = MemoryStore::new(Some(OAuthCredential {
+            token_endpoint: endpoint.clone(),
+            client_id: "client-1".into(),
+            token: OAuthToken {
+                access_token: "at-peer".into(),
+                refresh_token: Some("rt-peer".into()),
+                expires_at: None,
+                scope: None,
+            },
+        }));
+        let session = std::sync::Arc::new(OAuthSession::new(
+            endpoint,
+            "client-1".into(),
+            format!("{base}/mcp"),
+            OAuthToken {
+                access_token: "at-old".into(),
+                refresh_token: Some("rt-old".into()),
+                expires_at: None,
+                scope: None,
+            },
+            Some(std::sync::Arc::new(store) as std::sync::Arc<dyn TokenStore>),
+            Box::new(|_| {}),
+        ));
+        let transport = HttpTransport::with_retry(
+            format!("{base}/mcp"),
+            BTreeMap::new(),
+            Some(session.clone()),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut call = transport.request("tools/call", json!({}), Duration::from_secs(60));
+        let early = tokio::time::timeout(Duration::from_millis(100), call.as_mut()).await;
+        assert!(
+            early.is_err(),
+            "the call must still be in flight: {early:?}"
+        );
+        session.refresh_after_401("at-old").await.unwrap();
+        drop(call);
+
+        let cancel = await_cancel_with_bearer(&server, "Bearer at-peer").await;
+        let body: Value = serde_json::from_slice(&cancel.body).unwrap();
+        assert_eq!(body["params"]["requestId"], 1);
     }
 }

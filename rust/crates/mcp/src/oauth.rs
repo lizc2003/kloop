@@ -15,7 +15,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -797,11 +796,6 @@ pub struct OAuthSession {
     store: Option<Arc<dyn TokenStore>>,
     warn: Box<dyn Fn(&str) + Send + Sync>,
     needs_relogin: AtomicBool,
-    /// Bumped whenever a whole credential is adopted from the shared store
-    /// (another process's refresh, or a fresh login that may be a different
-    /// account). A request uses this to tell a same-session rotation from an
-    /// account switch when choosing the bearer for its cancellation.
-    adoption_revision: AtomicU64,
     /// 关停与任务登记在 `refreshes` 锁内互斥。已登记的任务在准备发请求时检查此标记。
     shutting_down: AtomicBool,
     /// Refreshes run on their own task so cancelling a caller cannot lose a
@@ -857,7 +851,6 @@ impl OAuthSession {
             store,
             warn,
             needs_relogin: AtomicBool::new(false),
-            adoption_revision: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             refreshes: Mutex::new(Vec::new()),
         }
@@ -874,13 +867,6 @@ impl OAuthSession {
             .token
             .access_token
             .clone()
-    }
-
-    /// Advances only when the whole credential is replaced from the store (a
-    /// possible account switch). A plain token-endpoint refresh keeps it, so
-    /// an in-flight request can safely follow a same-account rotation.
-    pub(crate) fn adoption_revision(&self) -> u64 {
-        self.adoption_revision.load(Ordering::Acquire)
     }
 
     /// The access token to send now, refreshing first if it's within the skew
@@ -1155,7 +1141,6 @@ impl OAuthSession {
     }
 
     fn install_adopted(&self, credential: OAuthCredential) {
-        self.adoption_revision.fetch_add(1, Ordering::Release);
         let mut state = self.state.lock().unwrap();
         state.current = credential.clone();
         state.persisted = credential;

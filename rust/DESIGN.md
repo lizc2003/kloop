@@ -2564,12 +2564,13 @@ glue a frame to it). The same close-before-unlock rule covers request,
 notification and refusal writes. A sent one has the notice written by the
 marker's `Drop` on a detached task that waits a bounded time for the writer and
 closes the link if the notice itself stalls. Over HTTP the notice is a separate
-bounded POST carrying the session, protocol-version and bearer: it follows a
-same-session token rotation by reading the session's current in-memory token,
-but keeps the bearer the request was sent with once a whole credential has been
-adopted from the shared store (a fresh login may be another account, and the
-MCP session still belongs to the old one); neither path refreshes or rewrites a
-token. The active state arms only around `send()`-through-reply, so a drop
+bounded POST carrying the session, protocol-version and bearer. It first uses
+the bearer that attempt actually sent, because the MCP session belongs to that
+account; if the server rejects it with a 401 it retries once with the session's
+current in-memory token, which covers a same-account rotation (including one
+another process performed) without ever starting a refresh. A re-login that
+switched accounts therefore keeps the old bearer first, and the new account's
+token is only tried after the old one was already rejected. The active state arms only around `send()`-through-reply, so a drop
 during token acquisition, an OAuth refresh or a retry backoff cancels nothing.
 A status that is a definite rejection (4xx, and 429/503) disarms before its
 body is read, while a 408 or other 5xx keeps the notice armed until the body
