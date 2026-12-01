@@ -2776,11 +2776,11 @@ tool_search decision. Request assembly and route checks read definitions without
 building the paragraph; only the final inline attachment and the selected search
 results format it. A reconnect that changes the text is picked up through the
 ordinary catalog refresh and invalidates old unlocks; a deferred server's
-instructions never touch the request prefix until the model searches, and a
-source whose catalog changes between two matches in one search, or that goes
-unavailable during it, publishes none of its matches and records no unlocks,
-emitting the usual per-tool search-again diagnostic instead of a paragraph
-paired with stale schemas.
+instructions never touch the request prefix until the model searches.
+
+`tool_search` 在解析匹配项前读取来源的目录与就绪版本，发布前按已解析定义记录的实际来源复核。
+同一来源的匹配版本不一致，或来源版本在两次读取间变化时，搜索丢弃该来源的匹配与说明，并提示重搜。
+其他来源仍可正常发布。不可用诊断仍按名称查找生成。调用门禁负责拒绝发布后失效的凭据。
 
 Calls go out with the raw server-side tool name only after core has frozen both
 the source's catalog generation and readiness revision. Deferred discovery and a

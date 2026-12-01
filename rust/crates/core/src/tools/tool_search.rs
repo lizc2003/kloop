@@ -373,28 +373,22 @@ pub(super) async fn tool_search_tool(
     }
 
     let capability = CapabilityBinding::capture(ctx, workspace);
-    // Resolve every match first: publishing a receipt is only safe once the
-    // whole search agrees on one version and availability per source.
+    let sources = &ctx.cfg.tool_sources;
+    let catalog_versions: Vec<_> = sources
+        .iter()
+        .map(|source| source.catalog_version())
+        .collect();
     let mut snapshots = Vec::new();
-    let mut source_versions = BTreeMap::new();
+    let mut match_versions = BTreeMap::new();
     let mut unstable_sources = BTreeSet::new();
     for definition in found {
-        match super::source_definition_result(&ctx.cfg.tool_sources, &definition.name) {
+        match super::source_definition_result(sources, &definition.name) {
             Ok(Some(snapshot)) => {
-                // The definition, version and instruction paragraph come from
-                // one source read, so a refresh between matches cannot pair an
-                // old schema/unlock with a new paragraph.
                 let source_slot = snapshot.binding.source_slot;
-                match source_versions.entry(source_slot) {
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(snapshot.binding.version);
-                    }
-                    std::collections::btree_map::Entry::Occupied(entry)
-                        if *entry.get() != snapshot.binding.version =>
-                    {
-                        unstable_sources.insert(source_slot);
-                    }
-                    std::collections::btree_map::Entry::Occupied(_) => {}
+                if let Some(previous) = match_versions.insert(source_slot, snapshot.binding.version)
+                    && previous != snapshot.binding.version
+                {
+                    unstable_sources.insert(source_slot);
                 }
                 snapshots.push(snapshot);
             }
@@ -402,12 +396,14 @@ pub(super) async fn tool_search_tool(
                 "tool '{}' changed while search results were being published; search again",
                 definition.name
             )),
-            Err(error) => {
-                notes.push(error.reason);
-                // A source that goes unavailable mid-search invalidates any
-                // earlier match from it, even when that match resolved cleanly.
-                unstable_sources.insert(error.source_slot);
-            }
+            Err(reason) => notes.push(reason),
+        }
+    }
+    // 后续匹配可能已经消失，或不可用诊断来自名字前缀重叠的另一台服务器。
+    // 用成功快照记录的来源槽位复核版本，调用门禁仍会检查发布后发生的变化。
+    for source_slot in match_versions.into_keys() {
+        if sources[source_slot].catalog_version() != catalog_versions[source_slot] {
+            unstable_sources.insert(source_slot);
         }
     }
     let mut published = Vec::new();
@@ -415,10 +411,6 @@ pub(super) async fn tool_search_tool(
     for snapshot in snapshots {
         let source_slot = snapshot.binding.source_slot;
         if unstable_sources.contains(&source_slot) {
-            // Its receipt may already be stale relative to the version another
-            // match saw, or the source became unavailable after this match.
-            // Do not announce it as loaded; make the model search again for a
-            // coherent snapshot.
             notes.push(format!(
                 "tool '{}' changed while search results were being published; search again",
                 snapshot.definition.name
@@ -593,6 +585,8 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::history::History;
+    use crate::tools::SourceDefinitionState;
+    use crate::tools::SourceVersion;
     use crate::tools::ToolSource;
     use crate::tools::testutil::*;
     use kloop_protocol::AssistantBlock;
@@ -603,6 +597,8 @@ mod tests {
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
     use tokio_util::sync::CancellationToken;
 
     /// Two deferred-able tools with distinct names/descriptions so keyword
@@ -866,48 +862,72 @@ mod tests {
         );
     }
 
-    /// The first match resolves cleanly, then the same source goes unavailable
-    /// before the second match.
-    struct RefreshDuringSearchSrv;
+    enum SearchRefresh {
+        RemoveTool,
+        Unavailable,
+    }
+
+    struct RefreshDuringSearchSrv {
+        changed: AtomicBool,
+        change: SearchRefresh,
+    }
+
+    impl RefreshDuringSearchSrv {
+        fn new(change: SearchRefresh) -> Self {
+            Self {
+                changed: AtomicBool::new(false),
+                change,
+            }
+        }
+    }
 
     impl ToolSource for RefreshDuringSearchSrv {
         fn defs(&self) -> Arc<[ToolDef]> {
             Arc::from(vec![
                 ToolDef {
-                    name: "srv__old".into(),
+                    name: "srv__nested__old".into(),
                     description: "old".into(),
                     schema: json!({"type": "object"}),
                 },
                 ToolDef {
-                    name: "srv__new".into(),
+                    name: "srv__nested__new".into(),
                     description: "new".into(),
                     schema: json!({"type": "object"}),
                 },
             ])
         }
 
-        fn instructions(&self) -> Option<String> {
-            None
+        fn catalog_version(&self) -> SourceVersion {
+            let changed = self.changed.load(Ordering::Relaxed);
+            SourceVersion {
+                definition_generation: 1 + u64::from(
+                    changed && matches!(self.change, SearchRefresh::RemoveTool),
+                ),
+                readiness_revision: u64::from(changed),
+            }
         }
 
-        fn definition_state(&self, tool: &str) -> crate::tools::SourceDefinitionState {
+        fn definition_state(&self, tool: &str) -> SourceDefinitionState {
             match tool {
-                "srv__old" => crate::tools::SourceDefinitionState::Available {
+                "srv__nested__old" => SourceDefinitionState::Available {
                     definition: ToolDef {
-                        name: "srv__old".into(),
+                        name: tool.into(),
                         description: "old".into(),
                         schema: json!({"type": "object"}),
                     },
-                    version: crate::tools::SourceVersion {
-                        definition_generation: 1,
-                        readiness_revision: 0,
-                    },
+                    version: self.catalog_version(),
                     instructions: Some("OLD NOTES".into()),
                 },
-                "srv__new" => crate::tools::SourceDefinitionState::Unavailable {
-                    reason: "MCP server is refreshing".into(),
-                },
-                _ => crate::tools::SourceDefinitionState::Missing,
+                "srv__nested__new" => {
+                    self.changed.store(true, Ordering::Relaxed);
+                    match self.change {
+                        SearchRefresh::RemoveTool => SourceDefinitionState::Missing,
+                        SearchRefresh::Unavailable => SourceDefinitionState::Unavailable {
+                            reason: "MCP server is refreshing".into(),
+                        },
+                    }
+                }
+                _ => SourceDefinitionState::Missing,
             }
         }
 
@@ -924,28 +944,82 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_source_that_goes_unavailable_invalidates_earlier_matches() {
-        let source: Arc<dyn ToolSource> = Arc::new(RefreshDuringSearchSrv);
-        let ctx = deferred_ctx_with_source("refresh-during-search", source);
+    struct UnavailablePrefixSrv;
+
+    impl ToolSource for UnavailablePrefixSrv {
+        fn defs(&self) -> Arc<[ToolDef]> {
+            Arc::from([])
+        }
+
+        fn definition_state(&self, tool: &str) -> SourceDefinitionState {
+            if tool.starts_with("srv__") {
+                SourceDefinitionState::Unavailable {
+                    reason: "MCP server srv is unavailable".into(),
+                }
+            } else {
+                SourceDefinitionState::Missing
+            }
+        }
+
+        fn is_readonly(&self, _tool: &str) -> bool {
+            false
+        }
+
+        fn call<'a>(
+            &'a self,
+            _tool: &'a str,
+            _input: &'a Value,
+        ) -> Pin<Box<dyn Future<Output = Result<crate::tools::SourceOutput>> + Send + 'a>> {
+            Box::pin(async { unreachable!("unavailable source must not be called") })
+        }
+    }
+
+    async fn assert_refresh_invalidates_earlier_matches(ctx: &ToolCtx, diagnostic: &str) {
         let (output, is_error) = run_tool(
             "tool_search",
-            json!({"query": "select:srv__old,srv__new"}),
-            &ctx,
+            json!({"query": "select:srv__nested__old,srv__nested__new"}),
+            ctx,
         )
         .await;
         assert!(!is_error, "{output}");
-        assert!(output.contains("MCP server is refreshing"), "{output}");
+        assert!(output.contains(diagnostic), "{output}");
         assert!(
-            output.contains("tool 'srv__old' changed while search results were being published"),
+            output.contains(
+                "tool 'srv__nested__old' changed while search results were being published"
+            ),
             "{output}"
         );
-        assert!(!output.contains("## srv__old"), "{output}");
+        assert!(!output.contains("## srv__nested__old"), "{output}");
         assert!(!output.contains("OLD NOTES"), "{output}");
-        assert!(
-            ctx.cfg.unlocked_tools.receipts().is_empty(),
-            "the earlier match must not stay unlocked"
+        assert_eq!(ctx.cfg.unlocked_tools.receipts(), Vec::new());
+    }
+
+    #[tokio::test]
+    async fn a_source_that_goes_unavailable_invalidates_earlier_matches() {
+        let source = Arc::new(RefreshDuringSearchSrv::new(SearchRefresh::Unavailable));
+        let ctx = deferred_ctx_with_source("refresh-during-search", source);
+        assert_refresh_invalidates_earlier_matches(&ctx, "MCP server is refreshing").await;
+    }
+
+    #[tokio::test]
+    async fn a_source_refresh_removing_a_match_invalidates_earlier_matches() {
+        let source = Arc::new(RefreshDuringSearchSrv::new(SearchRefresh::RemoveTool));
+        let ctx = deferred_ctx_with_source("removed-during-search", source);
+        assert_refresh_invalidates_earlier_matches(&ctx, "tool 'srv__nested__new' changed").await;
+    }
+
+    #[tokio::test]
+    async fn a_source_with_an_overlapping_prefix_invalidates_earlier_matches() {
+        let ctx = test_ctx_with_sources(
+            0,
+            "overlapping-prefix-during-search",
+            vec![
+                Arc::new(UnavailablePrefixSrv),
+                Arc::new(RefreshDuringSearchSrv::new(SearchRefresh::Unavailable)),
+            ],
         );
+        let ctx = with_defer_threshold(ctx, 0);
+        assert_refresh_invalidates_earlier_matches(&ctx, "MCP server srv is unavailable").await;
     }
 
     #[test]
