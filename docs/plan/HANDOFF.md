@@ -23,7 +23,8 @@ lifecycle 关停一开始就对全部 session 置位 `shutting_down`，阻止排
 置位和启动、登记刷新任务共用同一把锁，关完 transport 后在 5 秒共享预算内等已发出的刷新落盘。
 条目被删除（logout）不复活；落盘失败保留内存 token 且不推进磁盘基线
 （本进程不回滚旧盘并可自愈），警告经 `NoteSink` 走 `eprint_note` 或 TUI transcript（TUI 退出经 `NoteSinkReset` 自动复位回 stderr）。
-回归：`kloop-mcp` 57 项、CLI `mcp` 47 项，clippy、fmt 干净；未跑 `make check`、parity、真实 API。教训 434。
+回归：`kloop-mcp` 57 项、CLI `mcp` 48 项（第三轮新增关停顺序用例）；clippy 第二轮通过、fmt 第三轮通过；
+未跑 `make check`、parity、真实 API。教训 434。
 
 **Plan 290 ✅：seatbelt 显式拒绝两个能改文件的 fcntl（2026-11-30）**：先实测确认 kloop 的 profile 挡不住——
 `F_MAKECOMPRESSED`（80）在只读策略下通过只读描述符返回 0。`(deny system-fcntl (fcntl-command 80 110))`
