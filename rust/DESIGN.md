@@ -2560,19 +2560,24 @@ request that was actually sent: stdio records how far its frame got, so one
 abandoned while still queued writes nothing and one abandoned mid-write closes
 the link while the writer lock is still held (its prefix may be in the pipe;
 releasing the lock first would let a queued writer pass its health check and
-glue a frame to it), while a sent one has the notice written by the marker's
-`Drop` on a detached task that waits a bounded time for the writer and closes
-the link if the notice itself stalls. Over HTTP the notice is a separate
-bounded POST carrying the session, protocol-version and bearer: it uses the
-session's current in-memory token (picking up a rotation another request
-performed) but never refreshes or rewrites one. The active state arms only
-around `send()`-through-reply, so a drop during token acquisition, an OAuth
-refresh or a retry backoff cancels nothing, and a non-success status (429/503
-included) disarms before its body is read. A closed transport refuses queued
-writes and the reader stops, `initialize` is never cancelled (the spec forbids
-it), a request that was answered sends nothing, and a late response to a
-cancelled id is still dropped silently instead of being treated as a protocol
-error.
+glue a frame to it). The same close-before-unlock rule covers request,
+notification and refusal writes. A sent one has the notice written by the
+marker's `Drop` on a detached task that waits a bounded time for the writer and
+closes the link if the notice itself stalls. Over HTTP the notice is a separate
+bounded POST carrying the session, protocol-version and bearer: it follows a
+same-session token rotation by reading the session's current in-memory token,
+but keeps the bearer the request was sent with once a whole credential has been
+adopted from the shared store (a fresh login may be another account, and the
+MCP session still belongs to the old one); neither path refreshes or rewrites a
+token. The active state arms only around `send()`-through-reply, so a drop
+during token acquisition, an OAuth refresh or a retry backoff cancels nothing.
+A status that is a definite rejection (4xx, and 429/503) disarms before its
+body is read, while a 408 or other 5xx keeps the notice armed until the body
+finishes because the upstream may still be running. A closed transport refuses
+queued writes and the reader stops, `initialize` is never cancelled (the spec
+forbids it), a request that was answered sends nothing, and a late response to
+a cancelled id is still dropped silently instead of being treated as a
+protocol error.
 
 **OAuth (plan 34b).** A remote server with no `bearer_token` takes the
 OAuth 2.1 authorization-code path — the way the hosted MCP servers (GitHub,

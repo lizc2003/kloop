@@ -315,7 +315,12 @@ impl HttpTransport {
         // abandoned caller posts a cancellation. Everything before this point
         // (token acquisition, header assembly) has nothing to cancel.
         if let Some(cancel) = cancel {
-            cancel.arm(used_bearer.as_deref());
+            cancel.arm(
+                used_bearer.as_deref(),
+                self.oauth
+                    .as_ref()
+                    .map_or(0, |oauth| oauth.adoption_revision()),
+            );
         }
         let resp = req.send().await.map_err(|e| {
             // A connection that never opened cannot have been processed;
@@ -338,12 +343,15 @@ impl HttpTransport {
 
         let status = resp.status();
         if !status.is_success() {
-            // The server answered, so nothing is in flight even while its body
-            // is still being read (429/503 explicitly say "not processed").
-            if let Some(cancel) = cancel {
+            let code = status.as_u16();
+            // Most non-success statuses are a definite rejection, but a 408
+            // and a 5xx (except an explicit 503) can come from an upstream that
+            // is still running, so keep the cancellation armed until the body
+            // is read (a stalled 504 body must still be able to cancel).
+            let may_be_in_flight = code == 408 || ((500..600).contains(&code) && code != 503);
+            if !may_be_in_flight && let Some(cancel) = cancel {
                 cancel.disarm();
             }
-            let code = status.as_u16();
             if code == 404 && had_session {
                 return Err(Attempt::SessionExpired);
             }
@@ -533,18 +541,21 @@ impl HttpTransport {
 
 /// What the current attempt actually put on the wire: active only from just
 /// before `send()` until the reply (or the attempt) completes, with the bearer
-/// that attempt used. A drop during token acquisition, a 401 refresh or a
-/// retry backoff therefore cancels nothing, and the cancellation POST never
-/// re-enters OAuth (which could refresh a token, write it, or warn).
+/// that attempt used and the session's adoption revision at that moment. A
+/// drop during token acquisition, a 401 refresh or a retry backoff therefore
+/// cancels nothing, and the cancellation POST never starts an OAuth refresh.
 #[derive(Default)]
 struct CancelState {
     active: AtomicBool,
     bearer: Mutex<Option<String>>,
+    adoption_revision: std::sync::atomic::AtomicU64,
 }
 
 impl CancelState {
-    fn arm(&self, bearer: Option<&str>) {
+    fn arm(&self, bearer: Option<&str>, adoption_revision: u64) {
         *self.bearer.lock().unwrap() = bearer.map(str::to_string);
+        self.adoption_revision
+            .store(adoption_revision, Ordering::Release);
         self.active.store(true, Ordering::Release);
     }
 
@@ -597,11 +608,18 @@ impl Drop for CancelGuard {
         if !self.state.in_flight() {
             return;
         }
-        // Prefer the session's current token: another request may have
-        // rotated it while this call was in flight. Reading it never refreshes.
+        // Follow a same-session rotation, but not an account switch: once a
+        // whole credential has been adopted from the store, the in-flight MCP
+        // session still belongs to the account the request was sent under.
+        // Reading the token never refreshes it.
         let bearer = match &self.oauth {
-            Some(oauth) => Some(oauth.current_access_token()),
-            None => self.state.bearer.lock().unwrap().clone(),
+            Some(oauth)
+                if oauth.adoption_revision()
+                    == self.state.adoption_revision.load(Ordering::Acquire) =>
+            {
+                Some(oauth.current_access_token())
+            }
+            _ => self.state.bearer.lock().unwrap().clone(),
         };
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
@@ -1788,6 +1806,85 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
                 .get("authorization")
                 .and_then(|value| value.to_str().ok()),
             Some("Bearer at-new")
+        );
+    }
+    /// Re-logging in to another account replaces the session credential while
+    /// an old call is in flight. The MCP session still belongs to the old
+    /// account, so the cancellation keeps the bearer that call was sent with
+    /// instead of mixing the new token with the old session id.
+    #[tokio::test]
+    async fn cancelled_request_keeps_its_bearer_across_an_account_switch() {
+        use crate::oauth::OAuthCredential;
+        use crate::oauth::TokenStore;
+        use crate::oauth::test_store::MemoryStore;
+
+        let server = MockServer::start().await;
+        let base = server.uri();
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .and(header("authorization", "Bearer at-old"))
+            .and(body_partial_json(json!({"method": "tools/call"})))
+            .respond_with(ResponseTemplate::new(202).set_delay(Duration::from_secs(30)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .and(header("authorization", "Bearer at-old"))
+            .and(body_partial_json(
+                json!({"method": "notifications/cancelled"}),
+            ))
+            .respond_with(ResponseTemplate::new(202))
+            .mount(&server)
+            .await;
+
+        let endpoint = format!("{base}/token");
+        let store = MemoryStore::new(Some(OAuthCredential {
+            token_endpoint: endpoint.clone(),
+            client_id: "client-1".into(),
+            token: OAuthToken {
+                access_token: "at-other".into(),
+                refresh_token: Some("rt-other".into()),
+                expires_at: None,
+                scope: None,
+            },
+        }));
+        let session = std::sync::Arc::new(OAuthSession::new(
+            endpoint,
+            "client-1".into(),
+            format!("{base}/mcp"),
+            OAuthToken {
+                access_token: "at-old".into(),
+                refresh_token: Some("rt-old".into()),
+                expires_at: None,
+                scope: None,
+            },
+            Some(std::sync::Arc::new(store) as std::sync::Arc<dyn TokenStore>),
+            Box::new(|_| {}),
+        ));
+        let transport = HttpTransport::with_retry(
+            format!("{base}/mcp"),
+            BTreeMap::new(),
+            Some(session.clone()),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut call = transport.request("tools/call", json!({}), Duration::from_secs(60));
+        let early = tokio::time::timeout(Duration::from_millis(100), call.as_mut()).await;
+        assert!(
+            early.is_err(),
+            "the call must still be in flight: {early:?}"
+        );
+        // A fresh login lands in the store and is adopted as a new credential.
+        session.refresh_after_401("at-old").await.unwrap();
+        drop(call);
+
+        let cancel = await_cancel(&server).await;
+        assert_eq!(
+            cancel
+                .headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer at-old")
         );
     }
 }

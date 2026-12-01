@@ -455,12 +455,13 @@ async fn write_line_before(
 async fn write_refusal(
     writer: &SharedWriter,
     health: &tokio::sync::watch::Sender<McpTransportHealth>,
+    pending: &Pending,
     msg: &Value,
     timeout: Duration,
 ) -> Option<Result<()>> {
     let mut line = msg.to_string();
     line.push('\n');
-    let Ok(mut writer) = writer.try_lock() else {
+    let Ok(writer_guard) = writer.try_lock() else {
         return None;
     };
     // A cancellation may have closed the link between the reader's check and
@@ -469,11 +470,22 @@ async fn write_refusal(
         return None;
     }
     let write = async {
+        let mut writer = writer_guard;
+        // Same invariant as a request write: a refusal that fails or stalls
+        // closes the link while this guard still holds the writer, before it
+        // is released.
+        let mut partial = PartialWrite {
+            armed: true,
+            health,
+            pending,
+        };
         writer
             .write_all(line.as_bytes())
             .await
             .context("mcp write failed")?;
-        writer.flush().await.context("mcp flush failed")
+        writer.flush().await.context("mcp flush failed")?;
+        partial.disarm();
+        Ok(())
     };
     Some(match tokio::time::timeout(timeout, write).await {
         Ok(result) => result,
@@ -581,7 +593,7 @@ async fn read_loop(
                     "error": {"code": -32601, "message": "method not supported by this client"},
                 });
                 if let Some(Err(error)) =
-                    write_refusal(&writer, &health, &refusal, REFUSAL_WRITE_TIMEOUT).await
+                    write_refusal(&writer, &health, &pending, &refusal, REFUSAL_WRITE_TIMEOUT).await
                 {
                     break (
                         McpTransportFailure::WriteFailed,
@@ -822,6 +834,7 @@ mod wire_tests {
             write_refusal(
                 &transport.writer,
                 &transport.health,
+                &transport.pending,
                 &json!({"jsonrpc": "2.0", "id": 7, "error": {"code": -32601}}),
                 Duration::from_millis(50),
             ),
@@ -871,6 +884,8 @@ mod wire_tests {
     /// appended to an unfinished frame.
     #[tokio::test]
     async fn stalled_refusal_write_reports_failure_instead_of_continuing() {
+        use super::McpTransportFailure;
+        use super::McpTransportState;
         use super::write_refusal;
         use serde_json::json;
         use std::sync::Arc;
@@ -881,9 +896,11 @@ mod wire_tests {
                 wrote: false,
             })));
         let (health, _) = tokio::sync::watch::channel(super::McpTransportHealth::healthy());
+        let pending = super::Pending::default();
         let outcome = write_refusal(
             &writer,
             &health,
+            &pending,
             &json!({"jsonrpc": "2.0", "id": 7, "error": {"code": -32601}}),
             Duration::from_millis(50),
         )
@@ -891,6 +908,11 @@ mod wire_tests {
         .expect("the lock is free");
         let error = outcome.expect_err("a stalled write must not report success");
         assert!(error.to_string().contains("partial frame"), "{error:#}");
+        assert_eq!(
+            health.borrow().state,
+            McpTransportState::Closed(McpTransportFailure::WriteFailed),
+            "the refusal must close the link before its lock is released"
+        );
     }
 
     /// Succeeds the first frame outright, then refuses every later write.
