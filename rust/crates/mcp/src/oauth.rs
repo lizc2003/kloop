@@ -303,7 +303,8 @@ fn validate_as_metadata(meta: &AuthServerMetadata) -> Result<()> {
 }
 
 fn validate_endpoint(field: &str, value: &str) -> Result<()> {
-    let url = Url::parse(value).with_context(|| format!("invalid {field}"))?;
+    // `url::ParseError`'s Display names the reason without echoing the input.
+    let url = Url::parse(value).map_err(|e| anyhow!("invalid {field}: {e}"))?;
     match url.scheme() {
         "http" | "https" => Ok(()),
         scheme => bail!(
@@ -1476,6 +1477,7 @@ mod tests {
         const WEB: &str = "https://as.example.com/ok";
         for endpoint in [
             "file:///etc/passwd",
+            "FILE:///tmp/authorize",
             "smb://host/share",
             "javascript:alert(1)",
             "kloop://open",
@@ -1496,6 +1498,20 @@ mod tests {
             assert!(register.contains("registration_endpoint"), "{register}");
             assert!(register.contains(&format!("'{scheme}'")), "{register}");
         }
+    }
+
+    #[test]
+    fn non_web_endpoint_errors_do_not_echo_the_url() {
+        let err = validate_as_metadata(&metadata_with(
+            "file:///tmp/authorize?secret=query-token",
+            "https://as.example.com/token",
+            None,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("authorization_endpoint"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+        assert!(!err.contains("/tmp/authorize"), "{err}");
     }
 
     #[test]
@@ -1640,6 +1656,7 @@ mod tests {
                 "authorization_endpoint": format!("{base}/authorize"),
                 "token_endpoint": format!("{base}/token"),
             })))
+            .expect(0)
             .mount(&server)
             .await;
 

@@ -342,22 +342,15 @@ pub async fn run_login(server_name: &str) -> Result<()> {
 /// Best-effort browser open. The URL is always printed too, so a failure here
 /// (headless box, no handler) is harmless — the user pastes it.
 fn open_browser(url: &str) {
-    if !is_web_url(url) {
+    let Some((program, args)) = browser_command(current_browser_platform(), url) else {
         return;
-    }
-    let (program, args) = browser_command(current_browser_platform(), url);
+    };
     let mut command = std::process::Command::new(program);
     command
         .args(args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let _ = kloop_process_spawn::spawn_std(&mut command);
-}
-
-/// Discovery already rejects non-web OAuth endpoints; this second check keeps a
-/// future caller from handing the system opener a `file:` or app scheme.
-fn is_web_url(url: &str) -> bool {
-    Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -377,20 +370,31 @@ fn current_browser_platform() -> BrowserPlatform {
     }
 }
 
-/// The handler command for one platform. Windows must not go through `cmd`:
-/// the authorization URL joins its query with `&`, which `Command` neither
-/// quotes nor escapes, so `cmd /C start` hands the browser a truncated URL and
-/// runs the rest as commands. `rundll32` receives the whole URL as one argv
-/// element and no shell parses it.
-fn browser_command(platform: BrowserPlatform, url: &str) -> (&'static str, Vec<String>) {
-    match platform {
-        BrowserPlatform::MacOs => ("open", vec![url.to_string()]),
+/// The handler command for one platform, or `None` when the URL must not reach
+/// the OS at all: discovery already rejects non-web OAuth endpoints, and this
+/// second check keeps a future caller from handing the system opener a `file:`
+/// or app scheme. The opener receives the parsed URL, not the raw input —
+/// `Url::parse` trims whitespace and rewrites special-scheme backslashes, so
+/// handing over the original string would validate one URL and open another.
+///
+/// Windows must not go through `cmd`: the authorization URL joins its query
+/// with `&`, which `Command` neither quotes nor escapes, so `cmd /C start`
+/// hands the browser a truncated URL and runs the rest as commands. `rundll32`
+/// receives the whole URL as one argv element and no shell parses it.
+fn browser_command(platform: BrowserPlatform, url: &str) -> Option<(&'static str, Vec<String>)> {
+    let url = Url::parse(url).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let url = url.to_string();
+    Some(match platform {
+        BrowserPlatform::MacOs => ("open", vec![url]),
         BrowserPlatform::Windows => (
             "rundll32",
-            vec!["url.dll,FileProtocolHandler".to_string(), url.to_string()],
+            vec!["url.dll,FileProtocolHandler".to_string(), url],
         ),
-        BrowserPlatform::Other => ("xdg-open", vec![url.to_string()]),
-    }
+        BrowserPlatform::Other => ("xdg-open", vec![url]),
+    })
 }
 
 #[cfg(test)]
@@ -405,10 +409,16 @@ mod tests {
     fn windows_browser_command_keeps_the_whole_authorize_url_as_one_argument() {
         let url = "https://as.example.com/authorize?response_type=code&client_id=c\
                    &redirect_uri=http%3A%2F%2F127.0.0.1%3A5000%2Fcallback&state=s&resource=r";
-        let (program, args) = browser_command(BrowserPlatform::Windows, url);
+        let (program, args) = browser_command(BrowserPlatform::Windows, url).unwrap();
         assert_eq!(program, "rundll32");
         assert_ne!(program.to_ascii_lowercase(), "cmd");
-        assert_eq!(args, vec!["url.dll,FileProtocolHandler", url]);
+        assert_eq!(
+            args,
+            vec![
+                "url.dll,FileProtocolHandler".to_string(),
+                Url::parse(url).unwrap().to_string(),
+            ]
+        );
         assert_eq!(args.iter().filter(|arg| arg.contains('&')).count(), 1);
     }
 
@@ -416,30 +426,56 @@ mod tests {
     fn browser_command_uses_the_platform_opener() {
         assert_eq!(
             browser_command(BrowserPlatform::MacOs, "https://x/"),
-            ("open", vec!["https://x/".to_string()])
+            Some(("open", vec!["https://x/".to_string()]))
         );
         assert_eq!(
             browser_command(BrowserPlatform::Other, "https://x/"),
-            ("xdg-open", vec!["https://x/".to_string()])
+            Some(("xdg-open", vec!["https://x/".to_string()]))
         );
     }
 
     /// The opener must never see a local-file, share, or app scheme, even if a
     /// future caller forgets that discovery already filters endpoints.
     #[test]
-    fn browser_hand_off_only_accepts_web_schemes() {
-        assert!(is_web_url(
-            "https://as.example.com/authorize?response_type=code"
-        ));
-        assert!(is_web_url("http://127.0.0.1:5000/callback"));
+    fn browser_command_refuses_non_web_schemes() {
         for bad in [
             "file:///tmp/authorize",
+            "FILE:///tmp/authorize",
             "smb://host/share",
             "javascript:alert(1)",
             "kloop://open",
             "not a url",
         ] {
-            assert!(!is_web_url(bad), "{bad}");
+            assert_eq!(browser_command(BrowserPlatform::MacOs, bad), None, "{bad}");
+        }
+    }
+
+    /// Plain http is accepted on every host; only the scheme is judged.
+    #[test]
+    fn browser_command_accepts_https_and_any_http_host() {
+        for good in [
+            "https://as.example.com/authorize?response_type=code",
+            "http://127.0.0.1:5000/callback",
+            "http://as.example.com/authorize",
+        ] {
+            assert!(
+                browser_command(BrowserPlatform::Other, good).is_some(),
+                "{good}"
+            );
+        }
+    }
+
+    /// The opener gets the parsed URL, so leading whitespace or backslash
+    /// rewrites cannot make it open something other than what was checked.
+    #[test]
+    fn browser_command_hands_over_the_parsed_url() {
+        for raw in [
+            "  https://as.example.com/a?b=c  ",
+            "http:\\\\as.example.com\\a",
+        ] {
+            let parsed = Url::parse(raw).unwrap().to_string();
+            let (_, args) = browser_command(BrowserPlatform::MacOs, raw).unwrap();
+            assert_eq!(args, vec![parsed]);
         }
     }
 

@@ -27,12 +27,13 @@ token 端点和注册端点由 reqwest 请求，只支持 http/https，但明文
 1. 在发现阶段（读取授权服务器元数据之后、使用之前）统一校验三个端点的 scheme（只许 `http`/`https`），
    不合规时报错并写明是哪个字段、给出的是什么 scheme，不在错误里回显完整 URL 的查询串；元数据本身完整却给出
    非 web 端点时直接失败，不退回其它 discovery 变体。
-2. `open_browser` 前再断言一次 scheme（纵深：将来别的地方也调用它时同样受限）。
+2. 构造浏览器启动命令的入口再校验一次 scheme（纵深：将来别的地方也调用它时同样受限），交给系统 opener 的是
+   解析后的 URL，不是原始串（WHATWG 解析会修剪空白、改写 special scheme 的反斜杠）。
 3. DESIGN「MCP client」节的登录段补一句约束。
 
 ## 验收
 
 - 单测：`file:`、`smb:`、`javascript:`、自定义 scheme 被拒；`https` 与明文 `http`（含 loopback 与非 loopback）
   通过；token、注册端点同样校验；`discover` 不会因后续 discovery 变体而掩盖坏端点。
-- cli 单测：`open_browser` 的 scheme 断言覆盖上述 scheme。
+- cli 单测：构造浏览器命令的入口对上述非 web scheme 返回 `None`；交给 opener 的是解析后的 URL。
 - `kloop-mcp` 与 cli 的 `mcp_auth` 相关用例。
