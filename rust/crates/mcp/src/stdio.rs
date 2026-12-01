@@ -57,6 +57,16 @@ const CANCEL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CANCEL_REASON_CANCELLED: &str = "request cancelled by the client";
 const CANCEL_REASON_TIMEOUT: &str = "request timed out";
 
+/// How far one frame got. `started` is set once the writer lock is held and
+/// bytes may be on the wire; `sent` only after the whole line was flushed.
+/// A dropped future can therefore tell "never began" from "half a frame" from
+/// "fully written, waiting for the reply".
+#[derive(Default)]
+struct WriteProgress {
+    started: std::sync::atomic::AtomicBool,
+    sent: std::sync::atomic::AtomicBool,
+}
+
 /// The in-flight marker for one request. The response reader removes the entry
 /// when it routes a reply, so an entry still present at drop means the caller
 /// abandoned the request before it was answered. That is when the server is
@@ -65,6 +75,7 @@ struct PendingRequest {
     id: u64,
     cancellable: bool,
     reason: &'static str,
+    progress: WriteProgress,
     pending: Pending,
     writer: SharedWriter,
     health: tokio::sync::watch::Sender<McpTransportHealth>,
@@ -73,7 +84,20 @@ struct PendingRequest {
 impl Drop for PendingRequest {
     fn drop(&mut self) {
         let abandoned = self.pending.lock().unwrap().remove(&self.id).is_some();
-        if !abandoned || !self.cancellable {
+        if !self.progress.sent.load(Ordering::Acquire) {
+            // A frame that never started leaves nothing behind; one that was
+            // interrupted mid-write may already have its prefix in the pipe,
+            // so the next request would be glued to it.
+            if self.progress.started.load(Ordering::Acquire) && !self.health.borrow().is_closed() {
+                publish_transport_state(
+                    &self.health,
+                    McpTransportState::Closed(McpTransportFailure::WriteFailed),
+                );
+                fail_pending(&self.pending, "mcp transport closed");
+            }
+            return;
+        }
+        if !abandoned || !self.cancellable || self.health.borrow().is_closed() {
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -88,11 +112,16 @@ impl Drop for PendingRequest {
         let pending = self.pending.clone();
         let health = self.health.clone();
         handle.spawn(async move {
-            // A busy writer already serializes another frame; skipping keeps
-            // the dropped caller from queueing behind it.
-            let Ok(mut writer) = writer.try_lock() else {
+            let deadline = tokio::time::Instant::now() + CANCEL_WRITE_TIMEOUT;
+            // Concurrent cancellations (an interrupted parallel batch) must
+            // each reach the server: wait for the writer on this detached
+            // task instead of dropping the notice on contention.
+            let Ok(mut writer) = tokio::time::timeout_at(deadline, writer.lock()).await else {
                 return;
             };
+            if health.borrow().is_closed() {
+                return;
+            }
             let mut line = message.to_string();
             line.push('\n');
             let write = async {
@@ -102,10 +131,7 @@ impl Drop for PendingRequest {
                     .context("mcp cancel write failed")?;
                 writer.flush().await.context("mcp cancel flush failed")
             };
-            if !matches!(
-                tokio::time::timeout(CANCEL_WRITE_TIMEOUT, write).await,
-                Ok(Ok(()))
-            ) {
+            if !matches!(tokio::time::timeout_at(deadline, write).await, Ok(Ok(()))) {
                 // A failed or stalled write may have left a partial frame, so
                 // the link is no longer usable.
                 publish_transport_state(
@@ -252,6 +278,7 @@ impl Transport for StdioTransport {
                 // initialize would leave a half-open session behind.
                 cancellable: method != "initialize",
                 reason: CANCEL_REASON_CANCELLED,
+                progress: WriteProgress::default(),
                 pending: self.pending.clone(),
                 writer: self.writer.clone(),
                 health: self.health.clone(),
@@ -264,7 +291,15 @@ impl Transport for StdioTransport {
             // itself, and the response: a child that stops draining stdin
             // must not park this request (and the write lock) forever.
             let deadline = tokio::time::Instant::now() + timeout;
-            if let Err(error) = write_line_before(&self.writer, &msg, deadline).await {
+            if let Err(error) = write_line_before(
+                &self.writer,
+                &self.health,
+                &msg,
+                deadline,
+                &pending_request.progress,
+            )
+            .await
+            {
                 self.close_local(McpTransportFailure::WriteFailed);
                 return Err(error);
             }
@@ -312,7 +347,10 @@ impl Transport for StdioTransport {
                 None => json!({"jsonrpc": "2.0", "method": method}),
             };
             let deadline = tokio::time::Instant::now() + NOTIFY_TIMEOUT;
-            if let Err(error) = write_line_before(&self.writer, &msg, deadline).await {
+            let progress = WriteProgress::default();
+            if let Err(error) =
+                write_line_before(&self.writer, &self.health, &msg, deadline, &progress).await
+            {
                 self.close_local(McpTransportFailure::WriteFailed);
                 return Err(error);
             }
@@ -341,18 +379,29 @@ impl Transport for StdioTransport {
 
 async fn write_line_before(
     writer: &SharedWriter,
+    health: &tokio::sync::watch::Sender<McpTransportHealth>,
     msg: &Value,
     deadline: tokio::time::Instant,
+    progress: &WriteProgress,
 ) -> Result<()> {
     let mut line = msg.to_string();
     line.push('\n');
     let write = async {
         let mut writer = writer.lock().await;
+        // The close may have happened while this request waited for the lock
+        // (a failed cancellation, an EOF): writing now would land after a
+        // half frame the caller was already told is gone.
+        if health.borrow().is_closed() {
+            bail!("mcp write: transport closed before the request could be written");
+        }
+        progress.started.store(true, Ordering::Release);
         writer
             .write_all(line.as_bytes())
             .await
             .context("mcp write failed")?;
-        writer.flush().await.context("mcp flush failed")
+        writer.flush().await.context("mcp flush failed")?;
+        progress.sent.store(true, Ordering::Release);
+        Ok(())
     };
     tokio::time::timeout_at(deadline, write)
         .await
@@ -479,6 +528,11 @@ async fn read_loop(
         };
         if msg.get("method").is_some() {
             if let Some(id) = msg.get("id") {
+                // A closed link may already carry a half frame; do not add a
+                // refusal to it. Pending requests were already failed.
+                if health.borrow().is_closed() {
+                    return;
+                }
                 let refusal = json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -792,5 +846,142 @@ mod wire_tests {
         .expect("the lock is free");
         let error = outcome.expect_err("a stalled write must not report success");
         assert!(error.to_string().contains("partial frame"), "{error:#}");
+    }
+
+    /// Succeeds the first frame outright, then refuses every later write.
+    struct FirstWriteThenFail {
+        writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl tokio::io::AsyncWrite for FirstWriteThenFail {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self
+                .writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                std::task::Poll::Ready(Ok(buf.len()))
+            } else {
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "fixture write failure",
+                )))
+            }
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A cancellation notice that cannot be written may have left its prefix
+    /// on the wire; the transport closes instead of leaving the writer usable.
+    #[tokio::test]
+    async fn failed_cancel_write_closes_the_transport() {
+        use super::McpTransportFailure;
+        use super::McpTransportState;
+        use super::StdioTransport;
+        use super::Transport;
+        use serde_json::json;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let (client_reader, _server_writer) = tokio::io::duplex(4096);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let transport = Arc::new(StdioTransport::over(
+            client_reader,
+            FirstWriteThenFail {
+                writes: writes.clone(),
+            },
+            None,
+        ));
+        let request_transport = transport.clone();
+        let request = tokio::spawn(async move {
+            request_transport
+                .request("tools/call", json!({}), Duration::from_secs(60))
+                .await
+        });
+        for _ in 0..100 {
+            if writes.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(writes.load(Ordering::SeqCst), 1, "request must be sent");
+        // Let the request task finish write_all/flush and park on the reply so
+        // the next write is the cancellation notice, not the request's tail.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        request.abort();
+        let _ = request.await;
+
+        for _ in 0..100 {
+            if transport.health.borrow().is_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            transport.health.borrow().state,
+            McpTransportState::Closed(McpTransportFailure::WriteFailed)
+        );
+    }
+
+    /// A request abandoned while it still waits for the write lock was never
+    /// sent: it must not produce a cancellation for an id the server never saw,
+    /// nor close a link that is still healthy.
+    #[tokio::test]
+    async fn abandoning_a_queued_request_writes_nothing() {
+        use super::StdioTransport;
+        use super::Transport;
+        use serde_json::json;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::io::AsyncBufReadExt;
+
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(client_io);
+        let (server_reader, _server_writer) = tokio::io::split(server_io);
+        let transport = Arc::new(StdioTransport::over(reader, writer, None));
+        let held = transport.writer.lock().await;
+        let request_transport = transport.clone();
+        let request = tokio::spawn(async move {
+            request_transport
+                .request("tools/call", json!({}), Duration::from_secs(60))
+                .await
+        });
+        for _ in 0..100 {
+            if !transport.pending.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        request.abort();
+        let _ = request.await;
+        drop(held);
+
+        let mut lines = BufReader::new(server_reader).lines();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), lines.next_line())
+                .await
+                .is_err(),
+            "an abandoned queued request must not put a frame on the wire"
+        );
+        assert!(!transport.health.borrow().is_closed());
     }
 }

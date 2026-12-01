@@ -8,12 +8,21 @@
 **Plan 293 ✅：中断 MCP 工具调用时通知服务器取消（2026-12-01）**：放弃请求时发
 `notifications/cancelled`，`reason` 区分调用方中断与超时。stdio 用请求的在飞标记判断是否真的还没应答：
 reader 路由响应时先把 id 从 pending 表移除，所以 `Drop` 里 `remove` 返回 `None` 就是正常完成、返回
-`Some` 才是被放弃，不需要额外的完成标志；通知在独立 task 里写，`try_lock` 忙就跳过，写失败或超时按半帧
-规则关闭 transport（`initialize` 不发）。HTTP 由 `CancelGuard` 快照会话 id、协议版本和 OAuth 会话，
-在 drop 或整体超时时起独立 POST，5 秒上限、不重试，调用方不等；为此把超时从 `Attempt::Fatal` 拆成
-`Attempt::Timeout`/`PostError::Timeout`，避免靠错误文本判断原因。回归：`kloop-mcp` lib 68 项、
-`tests/client.rs` 17 项（新增 stdio 中断/完成/initialize 三个与 HTTP 四个用例），fmt 通过；未跑
-`make check`、parity、真实 API。教训 436。
+`Some` 才是被放弃。只有整帧写完（`WriteProgress.sent`）才发取消：排队未写不写任何东西，写了一半则按半帧
+规则关闭 transport；通知在独立 task 里等写锁（有界），并发取消能各自发出，写失败/超时关闭 transport（`initialize`
+不发）。HTTP 在真正 `send` 前武装 `CancelState` 并记录本次尝试实际使用的 bearer，取消 POST 不再调用
+`oauth.bearer()`；drop 或整体超时时起独立 POST，5 秒上限、不重试，调用方不等；超时从 `Attempt::Fatal` 拆成
+`Attempt::Timeout`/`PostError::Timeout`，避免靠错误文本判断原因。回归：`kloop-mcp` lib 70 项、
+`tests/client.rs` 17 项，fmt 通过；未跑 `make check`、parity、真实 API。教训 436、437。
+
+**Plan 293 复审修正（2026-12-01）**：第一版在写锁与“是否已发出”上判断过早。现在 stdio 的 `WriteProgress`
+区分 started/sent：排队时中断不出声、写半帧则关闭、只有整帧写出才取消；取消 task 不再 `try_lock`（并发中断会
+互相撞锁丢通知），改为有界等锁，拿到锁后先看 health，已关闭就不写。`write_line_before` 拿到写锁后也重新检查
+health，避免关闭后已排队的请求仍写进可能含半帧的管道；reader 在写 refusal 前同样检查。HTTP 把 `CancelGuard`
+的提前武装改为 `CancelState`：只在 `send()` 到收到回复之间 active，bearer 随尝试记录，因此 token 刷新、
+401 重放和退避期间丢弃不会发幽灵取消，取消路径也不会触发刷新/落盘/告警或在关停时被吞掉。补齐测试：HTTP
+完成用例等待后再断言无取消，取消 POST 断言 session/协议版本/Authorization；stdio 增加取消写失败进
+`Closed(WriteFailed)` 与“排队时放弃不写任何帧”两个用例，完成用例在第二帧后等待并断言无尾随帧。
 
 **Plan 292 ✅：MCP 登录只打开 HTTP(S) 授权地址（2026-12-01）**：用户定「允许非 loopback 明文 http」，
 所以只按 scheme 收口：`authorization_endpoint`、`token_endpoint`、`registration_endpoint` 在 discovery
@@ -5823,3 +5832,4 @@ Seatbelt 探针失败静默降级为静态只读判定，导致已要求沙箱�
 434. **轮换凭据的刷新是一个事务，取消安全和跨进程互斥都不能挂在调用方 future 上。** Plan 291：刷新和落盘放进独立 owned task，调用方只等结果；关停先对所有会话置 `shutting_down`，然后才做可能阻塞的 transport 清理；置位与启动任务和登记句柄共用一把锁，避免漏等已经发出 POST 的任务。等待在飞请求落盘使用共享时间上限。跨进程不要拿聚合存储锁跨越网络请求——用 per-credential 刷新锁串起整个刷新事务，存储锁包每次读和读改写，这样浏览器登录能插进来并在条件写入里赢；采纳和 CAS 必须携带完整凭据（含 `client_id` 与 `token_endpoint`，不能只换 `OAuthToken`，否则 DCR 重登录或 AS 迁移后下次刷新必败/把新 `refresh_token` 发往旧端点）；刷新前和 definitive 拒绝后重读（读盘出错不得吞掉拒绝或跳过 `needs_relogin`），采纳到已过期凭据应持锁直接续刷，401 路径若仅采纳了无 `expires_in`/提前失效的磁盘 token 须保留一次真实刷新机会；已删除的条目不能复活。落盘失败保留内存新 token 且**不得推进磁盘基线**，否则下次刷新会误把磁盘旧条目当更新凭据覆盖回来、丢掉唯一活着的 `refresh_token`；警告走前端 note 通道并在 TUI 退出时复位回 stderr。
 435. **不可信发现结果里的安全校验要 fail-closed，别让“换个发现地址再试”把它变成一次 miss；错误链要让用户和测试都看得见。** Plan 292：授权服务器元数据完整却给出 `file:`/`smb:` 端点时，不能像缺字段那样继续试下一个 well-known 变体——那是明确回答，回退只会用后续的 404 覆盖掉真正的错误。校验错误只报字段名与 scheme，不回显 URL 查询串。anyhow 的 `.context()` 只显示最外层字符串；测试若断言底层原因，把底层消息拼进顶层（或断言 `{:#}`），否则“错误链里有”等于“看不到”。**校验和交给 OS 的必须是同一个值**：WHATWG 解析会修剪空白、改写 special scheme 的反斜杠，判定后把原始串交给 opener 等于验一个、开另一个；把校验放进构造启动命令的入口并传 `Url::as_str()`，测试断言非 web 输入不生成命令（删掉守卫用例会红），只测孤立的 `is_web_url` 挡不住这类回退。
 436. **“放弃请求”要在 future 被丢掉的那一侧留下证据，而不是等它返回后再判断；取消通知本身也必须脱离调用方 future。** Plan 293：stdio 用 pending 表当唯一真相——reader 路由响应时先 `remove` 再 send，所以 `Drop` 里的 `remove` 返回 `None` 就是已应答，返回 `Some` 才是放弃，正常完成、超时、任务 abort 三种路径都自动分对，不需要额外的完成标志（在 `await` 之后才置位的标志，future 被丢掉时根本执行不到）。`initialize` 必须按方法名排除；取消写入是 `write_all`，取消（超时）后流里可能留下半帧，只能关闭，不能继续用（教训 387）。HTTP 没有常驻连接可断开，要自己快照会话头、协议版本和 OAuth 会话再起独立 task；判定“超时”不要匹配错误字符串，拆出 `Attempt::Timeout`/`PostError::Timeout`，否则以后改一句错误文案就会悄悄换掉 `reason`。测试要同时覆盖“完成不发”“initialize 不发”和“迟到响应被静默丢弃”，否则只看“取消时发了”不足以证明没有多发。
+437. **取消通知只能属于“已经发出的请求”：武装时机比调用方的取消晚一步，通知本身也不许带副作用。** Plan 293 复审：stdio 的请求帧不是原子写出的，future 在写锁排队、写半帧、整帧写完这三个位置被丢掉必须区别对待——记 started/sent，排队中断不出声，半帧就关闭链路，整帧写完才发 `notifications/cancelled`；否则取消会粘在半帧尾部，服务器收到一行坏 JSON，客户端却仍把链路当好的。dedicated task 里不能用 `try_lock` 省事：并发中断一整批只读工具时，除了第一个，其余取消全部被跳过；改为有界 `lock()`，等锁超时只跳过（没有字节写出），拿到锁后再检查 health。关闭后已排队的写入要在拿到写锁后重新检查 health，否则请求会写进可能带半帧的管道，甚至在调用方已收到“连接已关闭”之后被服务器执行；reader 的 refusal 写同理。HTTP 不要重新调用 `oauth.bearer()` 取取消 POST 的令牌——那会触发刷新、轮换、落盘和告警，关停时还会被 `shutting_down` 拒掉；在真正 `send()` 前武装并记录该次尝试实际用的 bearer，`send` 到回复之间才算 in flight，token 获取、401 重放和退避期间丢弃都不该发取消。测试“完成后不发”不能返回后立刻断言：detached task 还没跑，删掉 disarm 也照样绿；要等一小段，stdio 还要在第二帧后再等一次并断言没有尾随帧。

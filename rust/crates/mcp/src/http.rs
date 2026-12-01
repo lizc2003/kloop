@@ -225,10 +225,11 @@ impl HttpTransport {
         expect_id: Option<u64>,
         timeout: Duration,
         replay: Replay,
+        cancel: Option<&CancelState>,
     ) -> std::result::Result<Option<Value>, PostError> {
         let mut attempt = 0;
         loop {
-            let error = match self.post_once(body, expect_id, timeout).await {
+            let error = match self.post_once(body, expect_id, timeout, cancel).await {
                 Ok(v) => return Ok(v),
                 Err(Attempt::SessionExpired) => return Err(PostError::SessionExpired),
                 Err(Attempt::Unauthorized(bearer)) => {
@@ -257,9 +258,17 @@ impl HttpTransport {
         body: &Value,
         expect_id: Option<u64>,
         timeout: Duration,
+        cancel: Option<&CancelState>,
     ) -> std::result::Result<Option<Value>, Attempt> {
-        match tokio::time::timeout(timeout, self.post_inner(body, expect_id)).await {
-            Ok(r) => r,
+        match tokio::time::timeout(timeout, self.post_inner(body, expect_id, cancel)).await {
+            Ok(result) => {
+                // Any outcome other than the deadline below ended this attempt:
+                // nothing stays in flight while we retry or refresh a token.
+                if let Some(cancel) = cancel {
+                    cancel.disarm();
+                }
+                result
+            }
             Err(_) => Err(Attempt::Timeout(anyhow!(
                 "mcp http: no response within {timeout:?}"
             ))),
@@ -270,6 +279,7 @@ impl HttpTransport {
         &self,
         body: &Value,
         expect_id: Option<u64>,
+        cancel: Option<&CancelState>,
     ) -> std::result::Result<Option<Value>, Attempt> {
         let mut req = self
             .client
@@ -301,6 +311,12 @@ impl HttpTransport {
             req = req.header("MCP-Protocol-Version", ver);
         }
 
+        // From here to the reply there may be work on the server, so an
+        // abandoned caller posts a cancellation. Everything before this point
+        // (token acquisition, header assembly) has nothing to cancel.
+        if let Some(cancel) = cancel {
+            cancel.arm(used_bearer.as_deref());
+        }
         let resp = req.send().await.map_err(|e| {
             // A connection that never opened cannot have been processed;
             // anything later (reset while reading headers) may have been.
@@ -403,8 +419,12 @@ impl HttpTransport {
         id: u64,
         timeout: Duration,
         replay: Replay,
+        cancel: Option<&CancelState>,
     ) -> std::result::Result<Option<Value>, PostError> {
-        let mut used_bearer = match self.post_with_retry(body, Some(id), timeout, replay).await {
+        let mut used_bearer = match self
+            .post_with_retry(body, Some(id), timeout, replay, cancel)
+            .await
+        {
             Ok(value) => return Ok(value),
             Err(PostError::Unauthorized(bearer)) => bearer,
             Err(other) => return Err(other),
@@ -420,7 +440,10 @@ impl HttpTransport {
                 .refresh_after_401(&used_bearer)
                 .await
                 .map_err(PostError::Other)?;
-            match self.post_with_retry(body, Some(id), timeout, replay).await {
+            match self
+                .post_with_retry(body, Some(id), timeout, replay, cancel)
+                .await
+            {
                 Ok(value) => {
                     self.publish_authentication_refreshed();
                     return Ok(value);
@@ -480,6 +503,7 @@ impl HttpTransport {
                 Some(id),
                 crate::HANDSHAKE_TIMEOUT,
                 Replay::Idempotent,
+                None,
             )
             .await
             .map_err(PostError::into_anyhow)
@@ -488,7 +512,7 @@ impl HttpTransport {
         let capabilities = crate::McpServerCapabilities::from_initialize(&result);
         let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
         if let Err(error) = self
-            .post_with_retry(&notif, None, NOTIFY_TIMEOUT, Replay::Idempotent)
+            .post_with_retry(&notif, None, NOTIFY_TIMEOUT, Replay::Idempotent, None)
             .await
         {
             self.clear_recovered_session();
@@ -502,51 +526,71 @@ impl HttpTransport {
     }
 }
 
+/// What the current attempt actually put on the wire: active only from just
+/// before `send()` until the reply (or the attempt) completes, with the bearer
+/// that attempt used. A drop during token acquisition, a 401 refresh or a
+/// retry backoff therefore cancels nothing, and the cancellation POST never
+/// re-enters OAuth (which could refresh a token, write it, or warn).
+#[derive(Default)]
+struct CancelState {
+    active: AtomicBool,
+    bearer: Mutex<Option<String>>,
+}
+
+impl CancelState {
+    fn arm(&self, bearer: Option<&str>) {
+        *self.bearer.lock().unwrap() = bearer.map(str::to_string);
+        self.active.store(true, Ordering::Release);
+    }
+
+    fn disarm(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+
+    fn in_flight(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+}
+
 /// Captures what a cancellation POST needs so it can outlive the caller's
-/// future. Armed only while an attempt may be running; disarmed as soon as the
-/// operation has a definite outcome (a reply, or a failure that means the
-/// operation is over) and left armed on a deadline so the reason is a timeout.
+/// future. The active attempt is tracked by [`CancelState`]; the reason is a
+/// timeout when the request's own deadline fired.
 struct CancelGuard {
-    armed: bool,
     request_id: u64,
     reason: &'static str,
+    state: Arc<CancelState>,
     client: reqwest::Client,
     url: String,
     base_headers: HeaderMap,
     session_id: Option<String>,
     protocol_version: Option<String>,
-    oauth: Option<Arc<OAuthSession>>,
 }
 
 impl CancelGuard {
-    fn new(transport: &HttpTransport, request_id: u64, cancellable: bool) -> Self {
+    fn new(transport: &HttpTransport, request_id: u64, state: Arc<CancelState>) -> Self {
         Self {
-            armed: cancellable,
             request_id,
             reason: CANCEL_REASON_CANCELLED,
+            state,
             client: transport.client.clone(),
             url: transport.url.clone(),
             base_headers: transport.base_headers.clone(),
             session_id: transport.session_id.lock().unwrap().clone(),
             protocol_version: transport.protocol_version.lock().unwrap().clone(),
-            oauth: transport.oauth.clone(),
         }
     }
 
     fn time_out(&mut self) {
         self.reason = CANCEL_REASON_TIMEOUT;
     }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
 }
 
 impl Drop for CancelGuard {
     fn drop(&mut self) {
-        if !self.armed {
+        if !self.state.in_flight() {
             return;
         }
+        let bearer = self.state.bearer.lock().unwrap().clone();
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -560,7 +604,6 @@ impl Drop for CancelGuard {
         let base_headers = self.base_headers.clone();
         let session_id = self.session_id.clone();
         let protocol_version = self.protocol_version.clone();
-        let oauth = self.oauth.clone();
         handle.spawn(async move {
             // Best effort: the caller has already returned, and a cancellation
             // that cannot be delivered must not surface anywhere.
@@ -577,13 +620,11 @@ impl Drop for CancelGuard {
                 if let Some(version) = protocol_version {
                     request = request.header("MCP-Protocol-Version", version);
                 }
-                if let Some(oauth) = oauth {
-                    let bearer = oauth.bearer().await.ok()?;
+                if let Some(bearer) = bearer {
                     request = request.header(AUTHORIZATION, format!("Bearer {bearer}"));
                 }
                 // Only delivery matters; the reply (typically 202) is dropped.
                 let _ = request.send().await;
-                Some(())
             })
             .await;
         });
@@ -628,13 +669,18 @@ impl Transport for HttpTransport {
             } else {
                 Replay::Idempotent
             };
-            let mut cancel = CancelGuard::new(self, id, method != "initialize");
-            let outcome = self.perform_operation(&body, id, timeout, replay).await;
-            match &outcome {
+            let cancel_state = Arc::new(CancelState::default());
+            let mut cancel = CancelGuard::new(self, id, cancel_state.clone());
+            // initialize is never cancelled; every other method arms the
+            // cancellation only while an attempt is actually on the wire.
+            let cancel_arming = (method != "initialize").then_some(cancel_state.as_ref());
+            let outcome = self
+                .perform_operation(&body, id, timeout, replay, cancel_arming)
+                .await;
+            if matches!(&outcome, Err(PostError::Timeout(_))) {
                 // Only a deadline leaves the server possibly still working; a
                 // reply (even an error) and an unreplayable attempt are done.
-                Err(PostError::Timeout(_)) => cancel.time_out(),
-                _ => cancel.disarm(),
+                cancel.time_out();
             }
             let result = match outcome {
                 Ok(v) => v,
@@ -668,7 +714,7 @@ impl Transport for HttpTransport {
                 Some(params) => json!({"jsonrpc": "2.0", "method": method, "params": params}),
                 None => json!({"jsonrpc": "2.0", "method": method}),
             };
-            self.post_with_retry(&body, None, NOTIFY_TIMEOUT, Replay::Idempotent)
+            self.post_with_retry(&body, None, NOTIFY_TIMEOUT, Replay::Idempotent, None)
                 .await
                 .map_err(PostError::into_anyhow)?;
             Ok(())
@@ -1513,10 +1559,10 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
     }
 
     /// Dropping the caller's future (Esc, a parent deadline) POSTs a
-    /// cancellation for that request id, carrying the session header and a
-    /// reason that says the client gave up.
+    /// cancellation for that request id, carrying the session, protocol and
+    /// bearer the request used, and a reason that says the client gave up.
     #[tokio::test]
-    async fn abandoned_request_posts_cancelled_notification_with_session_header() {
+    async fn abandoned_request_posts_cancelled_notification_with_its_headers() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(body_partial_json(json!({"method": "tools/call"})))
@@ -1531,9 +1577,24 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             .mount(&server)
             .await;
 
+        let session = std::sync::Arc::new(OAuthSession::new(
+            format!("{}/token", server.uri()),
+            "client-1".into(),
+            format!("{}/mcp", server.uri()),
+            OAuthToken {
+                access_token: "at-cancel".into(),
+                refresh_token: None,
+                expires_at: None,
+                scope: None,
+            },
+            None,
+            Box::new(|_| {}),
+        ));
         let transport =
-            HttpTransport::with_retry(server.uri(), BTreeMap::new(), None, Vec::new()).unwrap();
+            HttpTransport::with_retry(server.uri(), BTreeMap::new(), Some(session), Vec::new())
+                .unwrap();
         *transport.session_id.lock().unwrap() = Some("sess-9".into());
+        *transport.protocol_version.lock().unwrap() = Some("2025-06-18".into());
         let call = transport.request(
             "tools/call",
             json!({"name": "slow", "arguments": {}}),
@@ -1557,6 +1618,20 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
                 .get("mcp-session-id")
                 .and_then(|value| value.to_str().ok()),
             Some("sess-9")
+        );
+        assert_eq!(
+            cancel
+                .headers
+                .get("mcp-protocol-version")
+                .and_then(|value| value.to_str().ok()),
+            Some("2025-06-18")
+        );
+        assert_eq!(
+            cancel
+                .headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer at-cancel")
         );
     }
 
@@ -1624,6 +1699,8 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
 
         let client = client(server.uri(), BTreeMap::new());
         assert_eq!(client.call_tool("echo", &json!({})).await.unwrap(), "ok");
+        // Give a (regressed) detached cancellation a chance to reach the server.
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(no_cancel_notification(&server).await);
     }
 }

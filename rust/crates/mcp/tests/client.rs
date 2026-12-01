@@ -773,23 +773,33 @@ async fn completed_call_sends_no_cancelled_notification() {
     use std::time::Duration;
 
     let (client, mut server) = pair();
-    let server_task = tokio::spawn(async move {
-        let first = server.recv().await;
-        server
-            .respond(
-                &first["id"],
-                json!({"content": [{"type": "text", "text": "first"}]}),
-            )
-            .await;
-        let second = server.recv().await;
-        server
-            .respond(
-                &second["id"],
-                json!({"content": [{"type": "text", "text": "second"}]}),
-            )
-            .await;
-        second
-    });
+    let server_task =
+        tokio::spawn(async move {
+            let first = server.recv().await;
+            server
+                .respond(
+                    &first["id"],
+                    json!({"content": [{"type": "text", "text": "first"}]}),
+                )
+                .await;
+            let second = server.recv().await;
+            server
+                .respond(
+                    &second["id"],
+                    json!({"content": [{"type": "text", "text": "second"}]}),
+                )
+                .await;
+            // A cancellation spawned by a completed call would land after the
+            // second request's frame; wait for one so it cannot go unnoticed.
+            let trailing =
+                match tokio::time::timeout(Duration::from_millis(200), server.lines.next_line())
+                    .await
+                {
+                    Ok(Ok(Some(line))) => Some(line),
+                    _ => None,
+                };
+            (second, trailing)
+        });
 
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(2), client.call_tool("one", &json!({})),)
@@ -805,9 +815,13 @@ async fn completed_call_sends_no_cancelled_notification() {
             .unwrap(),
         "second"
     );
-    let second = server_task.await.unwrap();
+    let (second, trailing) = server_task.await.unwrap();
     assert_eq!(second["method"], "tools/call");
     assert_eq!(second["params"]["name"], "two");
+    assert!(
+        trailing.is_none(),
+        "completed call wrote a trailing frame: {trailing:?}"
+    );
 }
 
 /// `initialize` must never be cancelled, so abandoning it writes nothing.
