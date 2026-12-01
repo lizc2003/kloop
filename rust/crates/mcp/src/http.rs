@@ -1624,6 +1624,26 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
         server.verify().await;
     }
 
+    /// Answers 401 only after the test releases it, so a refresh can be made to
+    /// finish between the first cancellation POST and its rejection without a
+    /// timing race.
+    struct HeldRejection {
+        started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl Respond for HeldRejection {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            if let Some(started) = self.started.lock().unwrap().take() {
+                let _ = started.send(());
+            }
+            if let Some(release) = self.release.lock().unwrap().take() {
+                let _ = release.recv();
+            }
+            ResponseTemplate::new(401)
+        }
+    }
+
     /// Poll the mock server until a cancellation notification shows up.
     async fn await_cancel(server: &MockServer) -> Request {
         for _ in 0..300 {
@@ -1822,13 +1842,13 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
         assert!(no_cancel_notification(&server).await);
     }
 
-    /// A long call can outlive the token it was sent with. If another request
-    /// rotated the session's token meanwhile, the cancellation uses the current
-    /// one without starting a refresh of its own.
+    /// A long call can outlive the token it was sent with. The rejection of the
+    /// old bearer is held until a refresh finishes, proving the fallback reads
+    /// the token after the 401 instead of snapshotting it at drop time.
     #[tokio::test]
-    async fn cancelled_request_uses_the_sessions_current_bearer() {
+    async fn cancelled_request_uses_a_refresh_that_finishes_during_the_401() {
         let server = MockServer::start().await;
-        let base = server.uri();
+        let token_server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/token"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -1837,8 +1857,10 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
                 "expires_in": 3600,
             })))
             .expect(1)
-            .mount(&server)
+            .mount(&token_server)
             .await;
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
         // The old bearer was rotated: a cancellation with it is rejected, so
         // the client retries once with the session's current token.
         Mock::given(method("POST"))
@@ -1847,7 +1869,10 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             .and(body_partial_json(
                 json!({"method": "notifications/cancelled"}),
             ))
-            .respond_with(ResponseTemplate::new(401).set_delay(Duration::from_millis(100)))
+            .respond_with(HeldRejection {
+                started: std::sync::Mutex::new(Some(started_tx)),
+                release: std::sync::Mutex::new(Some(release_rx)),
+            })
             .with_priority(1)
             .mount(&server)
             .await;
@@ -1870,9 +1895,9 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
 
         let session = std::sync::Arc::new(OAuthSession::new(
             "cred-test".into(),
-            format!("{base}/token"),
+            format!("{}/token", token_server.uri()),
             "client-1".into(),
-            format!("{base}/mcp"),
+            format!("{}/mcp", server.uri()),
             OAuthToken {
                 access_token: "at-old".into(),
                 refresh_token: Some("rt-old".into()),
@@ -1883,7 +1908,7 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             Box::new(|_| {}),
         ));
         let transport = HttpTransport::with_retry(
-            format!("{base}/mcp"),
+            format!("{}/mcp", server.uri()),
             BTreeMap::new(),
             Some(session.clone()),
             Vec::new(),
@@ -1895,11 +1920,15 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             early.is_err(),
             "the call must still be in flight: {early:?}"
         );
-        // Abandon the call; the old-token cancellation gets its 401 after a
-        // short delay, and a refresh that completes during that wait must be
-        // the token the fallback reads.
+        // Abandon the call and wait until its old-token cancellation is being
+        // held; only then rotate the token and let the 401 through.
         drop(call);
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("the first cancellation must be attempted")
+            .unwrap();
         session.refresh_after_401("at-old").await.unwrap();
+        release_tx.send(()).unwrap();
 
         let cancel = await_cancel_with_bearer(&server, "Bearer at-new").await;
         let body: Value = serde_json::from_slice(&cancel.body).unwrap();

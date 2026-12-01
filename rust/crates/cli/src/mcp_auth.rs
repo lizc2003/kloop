@@ -143,7 +143,26 @@ impl CredentialStore {
 
     fn read(&self) -> Result<StoreFile> {
         match crate::private_store::read_private_string(&self.path, OAUTH_STORE_LABEL)? {
-            Some(raw) => serde_json::from_str(&raw).context("cannot parse ~/.kloop/mcp-oauth.json"),
+            Some(raw) => serde_json::from_str(&raw).context("cannot parse the OAuth store"),
+            None => Ok(StoreFile::default()),
+        }
+    }
+
+    /// Read for a replacing write. An unparseable file (including one from
+    /// before `credential_id` existed) has no usable entries left, so a fresh
+    /// login replaces it instead of failing: otherwise the stale file would
+    /// block re-login for every server.
+    fn read_for_save(&self) -> Result<StoreFile> {
+        match crate::private_store::read_private_string(&self.path, OAUTH_STORE_LABEL)? {
+            Some(raw) => match serde_json::from_str(&raw) {
+                Ok(file) => Ok(file),
+                Err(_) => {
+                    self.notes.emit(&format!(
+                        "{OAUTH_STORE_LABEL} could not be parsed; replacing it with this login"
+                    ));
+                    Ok(StoreFile::default())
+                }
+            },
             None => Ok(StoreFile::default()),
         }
     }
@@ -190,7 +209,7 @@ impl CredentialStore {
     /// Persist a fresh login, replacing any prior credential for this server.
     fn save(&self, name: &str, outcome: LoginOutcome) -> Result<()> {
         let _lock = self.lock()?;
-        let mut file = self.read()?;
+        let mut file = self.read_for_save()?;
         file.version = 1;
         file.credentials.insert(
             credential_key(name, &outcome.resource),
@@ -568,6 +587,33 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A file written before `credential_id` existed no longer parses. A fresh
+    /// login must replace it instead of failing, or the stale file would block
+    /// re-login for every server.
+    #[test]
+    fn login_save_replaces_an_unparseable_store() {
+        let (store, path) = store_in("replace-unparseable");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"credentials":{"legacy|0000000000000000":{"client_id":"c","token_endpoint":"https://as/token","resource":"https://mcp.example.com/mcp","access_token":"at-old","refresh_token":"rt-old","expires_at":0}}}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        store.save("gh", outcome("at-new", "rt-new")).unwrap();
+        let got = store
+            .get("gh", "https://mcp.example.com/mcp")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.token.access_token, "at-new");
+        assert_eq!(got.credential_id, "cred-login");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
