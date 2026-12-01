@@ -2566,7 +2566,14 @@ WWW-Authenticate` header), registers a client if none is preconfigured
 (RFC 7591 dynamic client registration), opens your browser to authorize with
 PKCE (S256) + a CSRF `state`, catches the redirect on a loopback listener, and
 saves the token to `~/.kloop/mcp-oauth.json` (mode `0600`, keyed by
-`name|hash(url)`, with an **absolute** expiry). The browser hand-off never goes
+`name|hash(url)`, with an **absolute** expiry). The endpoints discovery
+returns are checked before use: `authorization_endpoint`, `token_endpoint`, and
+`registration_endpoint` must be `http` or `https` (plain `http` stays allowed,
+for local authorization servers); any other scheme (`file:`, `smb:`, a
+registered app scheme) is rejected naming the field and scheme, so server
+metadata cannot steer the hand-off into a local handler or share mount, and the
+CLI re-checks the scheme immediately before giving the URL to the OS opener.
+The browser hand-off never goes
 through a shell: on Windows it is `rundll32 url.dll,FileProtocolHandler <url>`,
 so the `&`-joined authorization query stays one argument instead of being split
 by `cmd`. The loopback listener gives each connection a short lease and ignores

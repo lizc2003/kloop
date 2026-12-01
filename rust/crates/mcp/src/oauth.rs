@@ -255,10 +255,17 @@ async fn fetch_as_metadata(http: &reqwest::Client, issuer: &str) -> Result<AuthS
         match response {
             Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
                 Ok(doc) => {
-                    if let Some(meta) = parse_as_metadata(&doc) {
-                        return Ok(meta);
+                    let Some(meta) = parse_as_metadata(&doc) else {
+                        last_err = Some(anyhow!("{candidate}: metadata missing endpoints"));
+                        continue;
+                    };
+                    match validate_as_metadata(&meta) {
+                        Ok(()) => return Ok(meta),
+                        // A well-formed document naming a non-web endpoint is
+                        // a definitive answer: do not fall back to another
+                        // discovery variant and hide it.
+                        Err(e) => return Err(anyhow!("{candidate}: {e}")),
                     }
-                    last_err = Some(anyhow!("{candidate}: metadata missing endpoints"));
                 }
                 Err(e) => last_err = Some(anyhow!("{candidate}: invalid JSON: {e}")),
             },
@@ -278,6 +285,31 @@ fn parse_as_metadata(doc: &Value) -> Option<AuthServerMetadata> {
         registration_endpoint: doc["registration_endpoint"].as_str().map(str::to_string),
         scopes_supported: string_array(&doc["scopes_supported"]),
     })
+}
+
+/// Endpoints reach the OS's URL opener or reqwest, so only `http`/`https` may
+/// pass: a server that advertises `file:`, `smb:` or a registered app scheme
+/// could otherwise make `kloop mcp login` launch a local handler or mount a
+/// share. Plain `http` is allowed (local authorization servers and tests).
+/// Errors name the field and the scheme, never the full URL (it may carry a
+/// query).
+fn validate_as_metadata(meta: &AuthServerMetadata) -> Result<()> {
+    validate_endpoint("authorization_endpoint", &meta.authorization_endpoint)?;
+    validate_endpoint("token_endpoint", &meta.token_endpoint)?;
+    if let Some(endpoint) = &meta.registration_endpoint {
+        validate_endpoint("registration_endpoint", endpoint)?;
+    }
+    Ok(())
+}
+
+fn validate_endpoint(field: &str, value: &str) -> Result<()> {
+    let url = Url::parse(value).with_context(|| format!("invalid {field}"))?;
+    match url.scheme() {
+        "http" | "https" => Ok(()),
+        scheme => bail!(
+            "{field} has unsupported scheme '{scheme}'; OAuth endpoints must be http or https"
+        ),
+    }
 }
 
 /// The RFC 8414 / OIDC well-known URLs to probe for `issuer`. For a path-scoped
@@ -1410,6 +1442,74 @@ mod tests {
         );
     }
 
+    fn metadata_with(
+        authorization_endpoint: &str,
+        token_endpoint: &str,
+        registration_endpoint: Option<&str>,
+    ) -> AuthServerMetadata {
+        AuthServerMetadata {
+            authorization_endpoint: authorization_endpoint.to_string(),
+            token_endpoint: token_endpoint.to_string(),
+            registration_endpoint: registration_endpoint.map(str::to_string),
+            scopes_supported: None,
+        }
+    }
+
+    #[test]
+    fn metadata_endpoints_accept_http_and_https() {
+        for endpoint in [
+            "https://as.example.com/authorize",
+            "http://as.example.com/authorize",
+            "http://127.0.0.1:5000/callback",
+            "http://[::1]:5000/callback",
+            "http://localhost:5000/callback",
+        ] {
+            assert!(
+                validate_as_metadata(&metadata_with(endpoint, endpoint, Some(endpoint))).is_ok(),
+                "{endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_endpoints_reject_non_web_schemes() {
+        const WEB: &str = "https://as.example.com/ok";
+        for endpoint in [
+            "file:///etc/passwd",
+            "smb://host/share",
+            "javascript:alert(1)",
+            "kloop://open",
+        ] {
+            let scheme = Url::parse(endpoint).unwrap().scheme().to_string();
+            let err =
+                |meta: &AuthServerMetadata| validate_as_metadata(meta).unwrap_err().to_string();
+
+            let authorize = err(&metadata_with(endpoint, WEB, Some(WEB)));
+            assert!(authorize.contains("authorization_endpoint"), "{authorize}");
+            assert!(authorize.contains(&format!("'{scheme}'")), "{authorize}");
+
+            let token = err(&metadata_with(WEB, endpoint, Some(WEB)));
+            assert!(token.contains("token_endpoint"), "{token}");
+            assert!(token.contains(&format!("'{scheme}'")), "{token}");
+
+            let register = err(&metadata_with(WEB, WEB, Some(endpoint)));
+            assert!(register.contains("registration_endpoint"), "{register}");
+            assert!(register.contains(&format!("'{scheme}'")), "{register}");
+        }
+    }
+
+    #[test]
+    fn metadata_endpoints_must_be_absolute_urls() {
+        let err = validate_as_metadata(&metadata_with(
+            "not a url",
+            "https://as.example.com/ok",
+            None,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("invalid authorization_endpoint"), "{err}");
+    }
+
     #[test]
     fn pkce_challenge_is_sha256_of_verifier() {
         let pkce = generate_pkce().unwrap();
@@ -1517,6 +1617,39 @@ mod tests {
         assert_eq!(meta.token_endpoint, format!("{base}/token"));
         assert_eq!(meta.registration_endpoint, Some(format!("{base}/register")));
         assert_eq!(scopes, Some(vec!["mcp.read".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn discovery_rejects_a_non_web_endpoint_instead_of_falling_back() {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        // No PRM is served, so discovery falls back to the origin's AS metadata.
+        Mock::given(method("GET"))
+            .and(path("/.well-known/oauth-authorization-server"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "authorization_endpoint": "file:///tmp/authorize",
+                "token_endpoint": format!("{base}/token"),
+            })))
+            .mount(&server)
+            .await;
+        // The OIDC fallback is valid; it must not be used to paper over the
+        // first document's non-web endpoint.
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "authorization_endpoint": format!("{base}/authorize"),
+                "token_endpoint": format!("{base}/token"),
+            })))
+            .mount(&server)
+            .await;
+
+        let http = reqwest::Client::new();
+        let err = discover(&http, &format!("{base}/mcp"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("authorization_endpoint"), "{err}");
+        assert!(err.contains("'file'"), "{err}");
     }
 
     #[tokio::test]

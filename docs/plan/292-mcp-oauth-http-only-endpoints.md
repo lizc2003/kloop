@@ -1,7 +1,7 @@
 # Plan 292 — MCP 登录只打开 HTTP(S) 授权地址
 
 > 2026-11-20 立。来源：参考库近期提交复查（HANDOFF「〇⁶」节；codex 2c2a42e65d、pi 9ffd27cfa）。
-> 状态：待实现。行号是 2026-11-20 的读数。与 plan 291 改同一组文件，不要并行。
+> 状态：✅ 已实现（2026-12-01）。行号是 2026-11-20 的读数。与 plan 291 改同一组文件，不要并行。
 
 ## 问题
 
@@ -20,16 +20,19 @@ token 端点和注册端点由 reqwest 请求，只支持 http/https，但明文
 
 - 非 loopback 的明文 `http:` 拒不拒（推荐拒）：授权、token、注册三个端点只许 `https`，`http` 只许 loopback 主机
   （`127.0.0.1`、`[::1]`、`localhost`，本地开发用的授权服务器）。OAuth 2.1 要求这些端点走 TLS。
+  2026-12-01 用户定：**允许非 loopback 的明文 `http`**，三个端点只限 scheme 为 `http`/`https`。
 
 ## 做法
 
-1. 在发现阶段（读取授权服务器元数据之后、使用之前）统一校验三个端点的 scheme 与主机，不合规时报错并写明
-   是哪个字段、给出的是什么 scheme，不在错误里回显完整 URL 的查询串。
+1. 在发现阶段（读取授权服务器元数据之后、使用之前）统一校验三个端点的 scheme（只许 `http`/`https`），
+   不合规时报错并写明是哪个字段、给出的是什么 scheme，不在错误里回显完整 URL 的查询串；元数据本身完整却给出
+   非 web 端点时直接失败，不退回其它 discovery 变体。
 2. `open_browser` 前再断言一次 scheme（纵深：将来别的地方也调用它时同样受限）。
 3. DESIGN「MCP client」节的登录段补一句约束。
 
 ## 验收
 
-- 单测：`file:`、`smb:`、`javascript:`、自定义 scheme 被拒；`https` 通过；`http://127.0.0.1` 与非 loopback 的
-  `http` 按开工结论；token、注册端点同样校验。
+- 单测：`file:`、`smb:`、`javascript:`、自定义 scheme 被拒；`https` 与明文 `http`（含 loopback 与非 loopback）
+  通过；token、注册端点同样校验；`discover` 不会因后续 discovery 变体而掩盖坏端点。
+- cli 单测：`open_browser` 的 scheme 断言覆盖上述 scheme。
 - `kloop-mcp` 与 cli 的 `mcp_auth` 相关用例。

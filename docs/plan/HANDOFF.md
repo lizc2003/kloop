@@ -26,6 +26,13 @@ lifecycle 关停一开始就对全部 session 置位 `shutting_down`，阻止排
 回归：`kloop-mcp` 57 项、CLI `mcp` 48 项（第三轮新增关停顺序用例）；clippy 第二轮通过、fmt 第三轮通过；
 未跑 `make check`、parity、真实 API。教训 434。
 
+**Plan 292 ✅：MCP 登录只打开 HTTP(S) 授权地址（2026-12-01）**：用户定「允许非 loopback 明文 http」，
+所以只按 scheme 收口：`authorization_endpoint`、`token_endpoint`、`registration_endpoint` 在 discovery
+读到后必须是 `http`/`https`，`file:`/`smb:`/`javascript:`/自定义 scheme 直接失败并写明字段与 scheme，
+不回显 URL；元数据完整但端点非法时直接失败，不退回其它 well-known 变体。`open_browser` 把地址交给系统
+打开前再判一次 scheme。回归：`kloop-mcp` lib 61 项、CLI `mcp_auth` 18 项；fmt 通过；未跑 `make check`、
+parity、真实 API。教训 435。
+
 **Plan 290 ✅：seatbelt 显式拒绝两个能改文件的 fcntl（2026-11-30）**：先实测确认 kloop 的 profile 挡不住——
 `F_MAKECOMPRESSED`（80）在只读策略下通过只读描述符返回 0。`(deny system-fcntl (fcntl-command 80 110))`
 作为独立 section 跟在 base policy 后，每条 profile 都带（kloop 没有全盘可写的沙箱模式，bypass 不套 profile，
@@ -2065,7 +2072,7 @@ server），core 从不写进 `History`；plan 219 曾把它记成「模型面�
 | **289** 沙箱里可写的 git 指针 | `.git/commondir`、子模块 config、linked worktree 的 `.git` 文件，让沙箱外的 `git status` 执行任意命令 | 中 | git 侧实测；kloop 侧读代码，worktree 两条待实测 |
 | **290** ✅ seatbelt 拒绝两个 fcntl | `F_MAKECOMPRESSED`/`F_TRANSFEREXTENTS` 经只读描述符改文件，profile 里没有对应规则 | 小 | 已实现（2026-11-30，真实 seatbelt 红→绿） |
 | **291** MCP OAuth 刷新 | 取消或退出时丢掉轮换后的 token；多个会话互相覆盖、拿旧 token 刷新被拒 | 中 | 读代码确认 |
-| **292** MCP 授权地址只许 HTTP(S) | `authorization_endpoint` 不限 scheme 就交给系统打开 | 小 | 读代码确认 |
+| **292** ✅ MCP 授权地址只许 HTTP(S) | `authorization_endpoint` 不限 scheme 就交给系统打开 | 小 | 读代码确认 |
 | **293** MCP 取消通知 | 中断或超时后不发 `notifications/cancelled`，服务器继续跑 | 小 | 读代码确认 |
 | **294** MCP `instructions` | `initialize` 结果里的使用说明被丢弃 | 小 | 读代码确认 |
 | **295** 粘贴图片路径卡住回车 | FIFO、大文件按扩展名当图片整读，回车等它读完 | 小 | 读代码确认 |
@@ -5804,3 +5811,4 @@ Seatbelt 探针失败静默降级为静态只读判定，导致已要求沙箱�
 `SandboxPlan::None`；libtest `--exact` 必须传含模块路径的完整测试名，改动了真实 Seatbelt 用例必须在沙箱外实跑一次。
 433. **写限制按操作分类，能改同一对象的系统调用要单独 deny，并且先用真实沙箱证明它能绕过去。** Plan 290：`(deny default)` 不覆盖 `system-fcntl`，`F_MAKECOMPRESSED`（80）与 `F_TRANSFEREXTENTS`（110）经只读描述符改文件，`file-write*`/`file-ioctl` 都看不到；实测未加规则时 `fcntl(fd, 80, …)` 返回 0，加 `(deny system-fcntl (fcntl-command 80 110))` 后两种策略下都返回 `EPERM`。判据：复查一类“只按路径限制”的边界时，列一遍能改同一对象的其它操作类别（fcntl 命令、`clonefile`、xattr、rename），逐条问 profile 里哪条规则覆盖它；子进程用例用测试二进制自身加 `--exact` 完整模块路径（教训 432），父进程保留 donor 描述符以免预分配 extent 被回收。**argv 只由启动 API 放一次**：`seatbelt_prefix` 已经把 program 放在 `--` 后，参数列表里再放一次不会报错——libtest 把多余的位置参数当过滤器、与真过滤器取或，测试照常通过，掩盖了错误；测试夹具要放在本来就受写保护的位置（临时目录在工作区策略下通常可写），并断言普通写真的被拒；再加一个阳性对照，`EPERM` 才能归因给规则。阳性对照本身也要走同一个嵌套沙箱门禁：子进程继承外层 profile，一旦 kloop 自己带上这条规则，"无沙箱地跑一次"就必须在真正没有外层策略的地方进行，否则普通 `cargo test` 会被这条规则弄红并弹升级提示；对照要和拒绝用例用同一种描述符模式（只读），否则"OS 本来就拒绝只读改动"无法排除。
 434. **轮换凭据的刷新是一个事务，取消安全和跨进程互斥都不能挂在调用方 future 上。** Plan 291：刷新和落盘放进独立 owned task，调用方只等结果；关停先对所有会话置 `shutting_down`，然后才做可能阻塞的 transport 清理；置位与启动任务和登记句柄共用一把锁，避免漏等已经发出 POST 的任务。等待在飞请求落盘使用共享时间上限。跨进程不要拿聚合存储锁跨越网络请求——用 per-credential 刷新锁串起整个刷新事务，存储锁包每次读和读改写，这样浏览器登录能插进来并在条件写入里赢；采纳和 CAS 必须携带完整凭据（含 `client_id` 与 `token_endpoint`，不能只换 `OAuthToken`，否则 DCR 重登录或 AS 迁移后下次刷新必败/把新 `refresh_token` 发往旧端点）；刷新前和 definitive 拒绝后重读（读盘出错不得吞掉拒绝或跳过 `needs_relogin`），采纳到已过期凭据应持锁直接续刷，401 路径若仅采纳了无 `expires_in`/提前失效的磁盘 token 须保留一次真实刷新机会；已删除的条目不能复活。落盘失败保留内存新 token 且**不得推进磁盘基线**，否则下次刷新会误把磁盘旧条目当更新凭据覆盖回来、丢掉唯一活着的 `refresh_token`；警告走前端 note 通道并在 TUI 退出时复位回 stderr。
+435. **不可信发现结果里的安全校验要 fail-closed，别让“换个发现地址再试”把它变成一次 miss；错误链要让用户和测试都看得见。** Plan 292：授权服务器元数据完整却给出 `file:`/`smb:` 端点时，不能像缺字段那样继续试下一个 well-known 变体——那是明确回答，回退只会用后续的 404 覆盖掉真正的错误。校验错误只报字段名与 scheme，不回显 URL 查询串。anyhow 的 `.context()` 只显示最外层字符串；测试若断言底层原因，把底层消息拼进顶层（或断言 `{:#}`），否则“错误链里有”等于“看不到”。

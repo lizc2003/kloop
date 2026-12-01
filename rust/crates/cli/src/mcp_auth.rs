@@ -26,6 +26,7 @@ use kloop_mcp::oauth::RefreshLock;
 use kloop_mcp::oauth::StoreResult;
 use kloop_mcp::oauth::TokenStore;
 use kloop_mcp::oauth::login;
+use url::Url;
 
 use crate::mcp::McpTransport;
 use crate::mcp::load_mcp_servers;
@@ -341,6 +342,9 @@ pub async fn run_login(server_name: &str) -> Result<()> {
 /// Best-effort browser open. The URL is always printed too, so a failure here
 /// (headless box, no handler) is harmless — the user pastes it.
 fn open_browser(url: &str) {
+    if !is_web_url(url) {
+        return;
+    }
     let (program, args) = browser_command(current_browser_platform(), url);
     let mut command = std::process::Command::new(program);
     command
@@ -348,6 +352,12 @@ fn open_browser(url: &str) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let _ = kloop_process_spawn::spawn_std(&mut command);
+}
+
+/// Discovery already rejects non-web OAuth endpoints; this second check keeps a
+/// future caller from handing the system opener a `file:` or app scheme.
+fn is_web_url(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,6 +422,25 @@ mod tests {
             browser_command(BrowserPlatform::Other, "https://x/"),
             ("xdg-open", vec!["https://x/".to_string()])
         );
+    }
+
+    /// The opener must never see a local-file, share, or app scheme, even if a
+    /// future caller forgets that discovery already filters endpoints.
+    #[test]
+    fn browser_hand_off_only_accepts_web_schemes() {
+        assert!(is_web_url(
+            "https://as.example.com/authorize?response_type=code"
+        ));
+        assert!(is_web_url("http://127.0.0.1:5000/callback"));
+        for bad in [
+            "file:///tmp/authorize",
+            "smb://host/share",
+            "javascript:alert(1)",
+            "kloop://open",
+            "not a url",
+        ] {
+            assert!(!is_web_url(bad), "{bad}");
+        }
     }
 
     fn store_in(tag: &str) -> (CredentialStore, PathBuf) {
