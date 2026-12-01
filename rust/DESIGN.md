@@ -2764,19 +2764,23 @@ catalog, so the paragraph is not duplicated into `run_program`'s TypeScript
 summary. Deferred search output keeps trusted diagnostics and untrusted server
 paragraphs in separate blocks, and truncates a paragraph rather than letting the
 extra text push the whole result over the per-result offload cap (which would
-hide the schemas the search exists to deliver). If the result is already over
-that cap, the full paragraph is kept because the result is about to be offloaded
-and the file should contain it. The added text also counts toward the round
-budget; a round already near 128 000 chars may still offload the longest result,
-which is the existing history policy rather than a tool_search decision. Request
-assembly and route checks read definitions without building the paragraph; only
-the final inline attachment and the selected search results format it. A
-reconnect that changes the text is picked up through the ordinary catalog refresh
-and invalidates old unlocks; a deferred server's instructions never touch the
-request prefix until the model searches, and a source whose catalog changes
-between two matches in one search publishes none of its matches and records no
-unlocks, emitting the usual per-tool search-again diagnostic instead of a
-paragraph paired with stale schemas.
+hide the schemas the search exists to deliver). A result that is at or just
+below the cap is left inline without a paragraph when no meaningful block fits;
+only a result already strictly over the cap is offloaded. In that case the full
+paragraph is kept because the file should contain it, and it is placed after the
+response header so the head preview still shows the server name and untrusted
+label while the tail preview keeps the schema tail. The added text also counts
+toward the round budget; a round already near 128 000 chars may still offload
+the longest result, which is the existing history policy rather than a
+tool_search decision. Request assembly and route checks read definitions without
+building the paragraph; only the final inline attachment and the selected search
+results format it. A reconnect that changes the text is picked up through the
+ordinary catalog refresh and invalidates old unlocks; a deferred server's
+instructions never touch the request prefix until the model searches, and a
+source whose catalog changes between two matches in one search, or that goes
+unavailable during it, publishes none of its matches and records no unlocks,
+emitting the usual per-tool search-again diagnostic instead of a paragraph
+paired with stale schemas.
 
 Calls go out with the raw server-side tool name only after core has frozen both
 the source's catalog generation and readiness revision. Deferred discovery and a

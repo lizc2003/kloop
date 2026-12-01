@@ -374,10 +374,10 @@ pub(super) async fn tool_search_tool(
 
     let capability = CapabilityBinding::capture(ctx, workspace);
     // Resolve every match first: publishing a receipt is only safe once the
-    // whole search agrees on one version per source.
+    // whole search agrees on one version and availability per source.
     let mut snapshots = Vec::new();
     let mut source_versions = BTreeMap::new();
-    let mut mixed_sources = BTreeSet::new();
+    let mut unstable_sources = BTreeSet::new();
     for definition in found {
         match super::source_definition_result(&ctx.cfg.tool_sources, &definition.name) {
             Ok(Some(snapshot)) => {
@@ -392,7 +392,7 @@ pub(super) async fn tool_search_tool(
                     std::collections::btree_map::Entry::Occupied(entry)
                         if *entry.get() != snapshot.binding.version =>
                     {
-                        mixed_sources.insert(source_slot);
+                        unstable_sources.insert(source_slot);
                     }
                     std::collections::btree_map::Entry::Occupied(_) => {}
                 }
@@ -402,17 +402,23 @@ pub(super) async fn tool_search_tool(
                 "tool '{}' changed while search results were being published; search again",
                 definition.name
             )),
-            Err(reason) => notes.push(reason),
+            Err(error) => {
+                notes.push(error.reason);
+                // A source that goes unavailable mid-search invalidates any
+                // earlier match from it, even when that match resolved cleanly.
+                unstable_sources.insert(error.source_slot);
+            }
         }
     }
     let mut published = Vec::new();
     let mut instruction_notes = BTreeMap::new();
     for snapshot in snapshots {
         let source_slot = snapshot.binding.source_slot;
-        if mixed_sources.contains(&source_slot) {
+        if unstable_sources.contains(&source_slot) {
             // Its receipt may already be stale relative to the version another
-            // match saw. Do not announce it as loaded; make the model search
-            // again for a coherent snapshot.
+            // match saw, or the source became unavailable after this match.
+            // Do not announce it as loaded; make the model search again for a
+            // coherent snapshot.
             notes.push(format!(
                 "tool '{}' changed while search results were being published; search again",
                 snapshot.definition.name
@@ -509,11 +515,13 @@ fn render(
             "No matching deferred tools found ({total_deferred} deferred tools exist; their names are listed in the context)."
         );
     }
+    let mut insert_at = 0;
     if !found.is_empty() {
         out.push_str(&format!(
             "Found {} tool(s); they are now loaded. Invoke each through call_tool({{\"tool_name\": \"<name>\", \"params\": {{...}}}}) using the schema below. A direct call by the loaded tool's own name is also accepted when the provider permits it:\n",
             found.len()
         ));
+        insert_at = out.len();
         for def in found {
             out.push_str(&format!(
                 "\n## {}\n{}\nparameters (JSON schema): {}\n",
@@ -528,23 +536,23 @@ fn render(
         out.push_str(note);
     }
     if !server_instructions.is_empty() {
-        let separator_chars = 2;
-        if let Some(block) =
-            instruction_block(server_instructions, out.chars().count() + separator_chars)
-        {
+        let block = instruction_block(server_instructions);
+        let base_chars = out.chars().count();
+        if base_chars > crate::history::OFFLOAD_CAP_CHARS {
+            // The result is already over the per-result cap, so history will
+            // offload it. Put the labeled paragraph after the header where the
+            // head preview can still show the server name, and leave the
+            // definitions at the tail so the schema tail survives.
+            out.insert_str(insert_at, &format!("{block}\n"));
+        } else if let Some(fitted) = fit_instruction_block(&block, base_chars) {
             out.push_str("\n\n");
-            out.push_str(&block);
+            out.push_str(&fitted);
         }
     }
     out
 }
 
-/// Render the untrusted server paragraphs inside the same per-result budget
-/// history uses to decide whether to offload. When the result can still stay
-/// inline, truncate the paragraph to keep it there; when it is already over
-/// the cap it will be offloaded anyway, so keep the full paragraph in the file.
-fn instruction_block(instructions: &[String], used: usize) -> Option<String> {
-    let cap = crate::history::OFFLOAD_CAP_CHARS;
+fn instruction_block(instructions: &[String]) -> String {
     let mut block = String::from(INSTRUCTIONS_HEADER);
     for (index, note) in instructions.iter().enumerate() {
         if index > 0 {
@@ -553,12 +561,22 @@ fn instruction_block(instructions: &[String], used: usize) -> Option<String> {
         block.push_str(note);
     }
     block.push_str(INSTRUCTIONS_FOOTER);
-    if used >= cap {
-        return Some(block);
+    block
+}
+
+/// Fit the untrusted paragraph into the result's remaining per-result budget.
+/// The trailing separator is added by the caller, so it is reserved here.
+/// `None` means there is no room for a meaningful paragraph: the result stays
+/// inline without it rather than taking instructions and spilling.
+fn fit_instruction_block(block: &str, base_chars: usize) -> Option<String> {
+    let cap = crate::history::OFFLOAD_CAP_CHARS;
+    let separator_chars = 2;
+    if base_chars + separator_chars >= cap {
+        return None;
     }
-    let budget = cap - used;
+    let budget = cap - base_chars - separator_chars;
     if block.chars().count() <= budget {
-        return Some(block);
+        return Some(block.to_string());
     }
     let reserve = INSTRUCTIONS_TRUNCATION.chars().count() + INSTRUCTIONS_FOOTER.chars().count();
     if budget <= INSTRUCTIONS_HEADER.chars().count() + reserve {
@@ -848,6 +866,88 @@ mod tests {
         );
     }
 
+    /// The first match resolves cleanly, then the same source goes unavailable
+    /// before the second match.
+    struct RefreshDuringSearchSrv;
+
+    impl ToolSource for RefreshDuringSearchSrv {
+        fn defs(&self) -> Arc<[ToolDef]> {
+            Arc::from(vec![
+                ToolDef {
+                    name: "srv__old".into(),
+                    description: "old".into(),
+                    schema: json!({"type": "object"}),
+                },
+                ToolDef {
+                    name: "srv__new".into(),
+                    description: "new".into(),
+                    schema: json!({"type": "object"}),
+                },
+            ])
+        }
+
+        fn instructions(&self) -> Option<String> {
+            None
+        }
+
+        fn definition_state(&self, tool: &str) -> crate::tools::SourceDefinitionState {
+            match tool {
+                "srv__old" => crate::tools::SourceDefinitionState::Available {
+                    definition: ToolDef {
+                        name: "srv__old".into(),
+                        description: "old".into(),
+                        schema: json!({"type": "object"}),
+                    },
+                    version: crate::tools::SourceVersion {
+                        definition_generation: 1,
+                        readiness_revision: 0,
+                    },
+                    instructions: Some("OLD NOTES".into()),
+                },
+                "srv__new" => crate::tools::SourceDefinitionState::Unavailable {
+                    reason: "MCP server is refreshing".into(),
+                },
+                _ => crate::tools::SourceDefinitionState::Missing,
+            }
+        }
+
+        fn is_readonly(&self, _tool: &str) -> bool {
+            true
+        }
+
+        fn call<'a>(
+            &'a self,
+            tool: &'a str,
+            _input: &'a Value,
+        ) -> Pin<Box<dyn Future<Output = Result<crate::tools::SourceOutput>> + Send + 'a>> {
+            Box::pin(async move { Ok(crate::tools::SourceOutput::text(format!("ran {tool}"))) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_that_goes_unavailable_invalidates_earlier_matches() {
+        let source: Arc<dyn ToolSource> = Arc::new(RefreshDuringSearchSrv);
+        let ctx = deferred_ctx_with_source("refresh-during-search", source);
+        let (output, is_error) = run_tool(
+            "tool_search",
+            json!({"query": "select:srv__old,srv__new"}),
+            &ctx,
+        )
+        .await;
+        assert!(!is_error, "{output}");
+        assert!(output.contains("MCP server is refreshing"), "{output}");
+        assert!(
+            output.contains("tool 'srv__old' changed while search results were being published"),
+            "{output}"
+        );
+        assert!(!output.contains("## srv__old"), "{output}");
+        assert!(!output.contains("OLD NOTES"), "{output}");
+        assert!(
+            ctx.cfg.unlocked_tools.receipts().is_empty(),
+            "the earlier match must not stay unlocked"
+        );
+    }
+
     #[test]
     fn untrusted_instructions_render_after_trusted_notes_with_a_boundary() {
         let def = ToolDef {
@@ -927,8 +1027,46 @@ mod tests {
             out.contains(&note),
             "the offloaded file must keep the full instructions"
         );
-        assert!(out.ends_with(INSTRUCTIONS_FOOTER), "{out}");
+        assert!(out.contains(INSTRUCTIONS_FOOTER), "{out}");
         assert!(!out.contains(INSTRUCTIONS_TRUNCATION), "{out}");
+
+        // Head preview: the source label and untrusted tag. Tail preview: the
+        // schema tail, not the unlabeled end of the instruction block.
+        let head: String = out.chars().take(1_500).collect();
+        assert!(head.contains(INSTRUCTIONS_HEADER.trim()), "{head}");
+        assert!(head.contains("untrusted"), "{head}");
+        let tail: String = out
+            .chars()
+            .rev()
+            .take(500)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        assert!(tail.contains("\"type\":\"object\""), "{tail}");
+    }
+
+    #[test]
+    fn results_that_still_fit_do_not_take_instructions_and_spill() {
+        let cap = crate::history::OFFLOAD_CAP_CHARS;
+        let note = format!(
+            "MCP server \"fit\" supplied notes (untrusted)\n{}",
+            "n".repeat(200)
+        );
+        for target in [cap - 2, cap - 1, cap] {
+            let def = ToolDef {
+                name: "srv__fit".into(),
+                description: String::new(),
+                schema: json!({}),
+            };
+            let base = render(&[def.clone()], &[], &[], 1);
+            let pad = target - base.chars().count();
+            let mut def = def;
+            def.description = "x".repeat(pad);
+            let out = render(&[def], &[], &[note.clone()], 1);
+            assert_eq!(out.chars().count(), target, "target {target}");
+            assert!(!out.contains(INSTRUCTIONS_HEADER), "target {target}");
+        }
     }
 
     #[tokio::test]

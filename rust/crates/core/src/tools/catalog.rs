@@ -343,7 +343,10 @@ pub(super) fn find_source<'a>(
 
 enum SourceResolution {
     Missing,
-    Unavailable(String),
+    Unavailable {
+        source_slot: usize,
+        reason: String,
+    },
     Available {
         source_slot: usize,
         definition: ToolDef,
@@ -375,7 +378,7 @@ fn resolve_source(
         match state {
             SourceDefinitionState::Missing => {}
             SourceDefinitionState::Unavailable { reason } => {
-                unavailable.get_or_insert(reason);
+                unavailable.get_or_insert((source_slot, reason));
             }
             SourceDefinitionState::Available {
                 definition,
@@ -391,12 +394,26 @@ fn resolve_source(
             }
         }
     }
-    unavailable.map_or(SourceResolution::Missing, SourceResolution::Unavailable)
+    match unavailable {
+        Some((source_slot, reason)) => SourceResolution::Unavailable {
+            source_slot,
+            reason,
+        },
+        None => SourceResolution::Missing,
+    }
+}
+
+/// A source that owns the name but cannot serve it right now. The slot lets
+/// `tool_search` invalidate earlier matches from the same source when it turns
+/// unavailable mid-search.
+pub(super) struct SourceLookupError {
+    pub(super) source_slot: usize,
+    pub(super) reason: String,
 }
 
 fn snapshot(
     resolution: SourceResolution,
-) -> std::result::Result<Option<SourceDefinitionSnapshot>, String> {
+) -> std::result::Result<Option<SourceDefinitionSnapshot>, SourceLookupError> {
     match resolution {
         SourceResolution::Available {
             source_slot,
@@ -412,14 +429,20 @@ fn snapshot(
             instructions,
         })),
         SourceResolution::Missing => Ok(None),
-        SourceResolution::Unavailable(reason) => Err(reason),
+        SourceResolution::Unavailable {
+            source_slot,
+            reason,
+        } => Err(SourceLookupError {
+            source_slot,
+            reason,
+        }),
     }
 }
 
 pub(super) fn source_definition_result(
     sources: &[Arc<dyn ToolSource>],
     name: &str,
-) -> std::result::Result<Option<SourceDefinitionSnapshot>, String> {
+) -> std::result::Result<Option<SourceDefinitionSnapshot>, SourceLookupError> {
     snapshot(resolve_source(sources, name, InstructionRead::Include))
 }
 
@@ -435,7 +458,7 @@ pub(super) fn source_definition_snapshot(
 pub(super) fn source_route_state(sources: &[Arc<dyn ToolSource>], name: &str) -> SourceRouteState {
     match resolve_source(sources, name, InstructionRead::Skip) {
         SourceResolution::Missing => SourceRouteState::Missing,
-        SourceResolution::Unavailable(reason) => SourceRouteState::Unavailable(reason),
+        SourceResolution::Unavailable { reason, .. } => SourceRouteState::Unavailable(reason),
         SourceResolution::Available {
             source_slot,
             version,

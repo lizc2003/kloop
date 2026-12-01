@@ -50,6 +50,10 @@ codewhale 两个客户端原来也丢，9 月补上并做了清洗。
   search-again 诊断；program manifest、路由校验和默认 `call_at_version` 走无说明的 `definition_state_without_instructions`，
   避免逐工具格式化；结果本身已超 per-result 上限时保留完整说明，因为落盘文件应包含它；截断块补回 footer 并保证正文
   非空；轮次总预算仍可能 spill 接近上限的结果，这是既有 history 策略，已记入 DESIGN。
+- 复查修正 3（2026-12-01）：预算判断改用未加分隔符的 base 和严格 `> cap`，修掉 31,998–32,000 字符时
+  误判“已落盘”并追加说明；base 已超限时把带来源标签的说明插在响应头之后，让落盘预览的头部保留服务器名和
+  untrusted 标签、尾部保留 schema 尾部；同一 source 在搜索中途转为 Unavailable 时，错误带回 source slot，
+  先前已解析的旧 match 也不再发布/解锁。
 - 用例：`kloop-mcp` 的 `instructions_*` / `initialize_captures_sanitized_instructions`；CLI
   `ready_source_labels_server_instructions_as_untrusted`；core `inline_source_instructions_*`、
   `allowlisted_source_instructions_follow_the_surviving_tool`、
@@ -57,7 +61,9 @@ codewhale 两个客户端原来也丢，9 月补上并做了清洗。
   `untrusted_instructions_render_after_trusted_notes_with_a_boundary`、
   `instructions_are_truncated_before_the_search_result_exceeds_the_offload_cap`、
   `an_already_oversized_result_keeps_full_instructions_in_the_offload_file`、
-  `mixed_source_versions_publish_no_tools_and_record_no_receipts`；agent 请求快照
+  `results_that_still_fit_do_not_take_instructions_and_spill`、
+  `mixed_source_versions_publish_no_tools_and_record_no_receipts`、
+  `a_source_that_goes_unavailable_invalidates_earlier_matches`；agent 请求快照
   `inline_source_instructions_ride_tool_defs_and_are_stable`（连续两轮 tools/messages 前缀相等，system 不含说明）。
 - 验证：`cargo test -p kloop-mcp --locked`；`cargo test -p kloop-core --lib instructions`；
   `cargo test -p kloop-core --lib tools::tool_search::tests`；`cargo test -p kloop-core --lib deferred_tools_shrink`；
