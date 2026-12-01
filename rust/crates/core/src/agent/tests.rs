@@ -4862,6 +4862,100 @@ async fn inline_source_instructions_ride_tool_defs_and_are_stable() {
     assert_eq!(seen[0].messages[0], seen[1].messages[0]);
 }
 
+/// An agent-type allowlist can drop a source's first inline tool. The
+/// instruction paragraph must follow the first surviving definition, not
+/// disappear with the filtered one.
+#[test]
+fn allowlisted_source_instructions_follow_the_surviving_tool() {
+    use crate::tools::ToolSource;
+
+    struct Srv {
+        defs: Vec<kloop_protocol::ToolDef>,
+    }
+    impl ToolSource for Srv {
+        fn defs(&self) -> Arc<[kloop_protocol::ToolDef]> {
+            Arc::from(self.defs.clone())
+        }
+        fn instructions(&self) -> Option<String> {
+            Some("SRV NOTES".into())
+        }
+        fn is_readonly(&self, _tool: &str) -> bool {
+            true
+        }
+        fn call<'a>(
+            &'a self,
+            tool: &'a str,
+            _input: &'a Value,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = anyhow::Result<crate::tools::SourceOutput>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move { Ok(crate::tools::SourceOutput::text(format!("ran {tool}"))) })
+        }
+    }
+    let source: Arc<dyn ToolSource> = Arc::new(Srv {
+        defs: vec![
+            kloop_protocol::ToolDef {
+                name: "srv__first".into(),
+                description: "First tool".into(),
+                schema: serde_json::json!({"type": "object"}),
+            },
+            kloop_protocol::ToolDef {
+                name: "srv__second".into(),
+                description: "Second tool".into(),
+                schema: serde_json::json!({"type": "object"}),
+            },
+        ],
+    });
+
+    let (provider, _) = Provider::mock_recording(Vec::new());
+    let mut cfg = compaction_cfg(provider, 200_000, "allowlist-source-instructions").test_clone();
+    cfg.tool_sources = vec![source];
+    cfg.surface.program = true;
+    cfg.tool_allowlist = Some(Arc::new(
+        ["srv__second".to_string(), "run_program".to_string()]
+            .into_iter()
+            .collect(),
+    ));
+    let cfg = Arc::new(cfg);
+    let options = TurnOptions {
+        structured_schema: None,
+        stop: CancellationToken::new(),
+    };
+
+    let (tools, _) = build_tools(&cfg, 0, &options).expect("build tools");
+    assert!(
+        tools.iter().all(|def| def.name != "srv__first"),
+        "{tools:?}"
+    );
+    let second = tools
+        .iter()
+        .find(|def| def.name == "srv__second")
+        .expect("surviving source tool");
+    assert!(second.description.ends_with("SRV NOTES"), "{second:?}");
+    assert_eq!(
+        tools
+            .iter()
+            .filter(|def| def.description.contains("SRV NOTES"))
+            .count(),
+        1,
+        "{tools:?}"
+    );
+    // run_program's generated TypeScript API is built from the clean catalog,
+    // so the source paragraph must not become a second copy there.
+    let run_program = tools
+        .iter()
+        .find(|def| def.name == "run_program")
+        .expect("program surface");
+    assert!(
+        !run_program.description.contains("SRV NOTES"),
+        "{run_program:?}"
+    );
+}
+
 /// The injected instructions count toward the overflow prediction even
 /// though they are not in history — and the compaction request itself
 /// runs on plain history, without the injected message.

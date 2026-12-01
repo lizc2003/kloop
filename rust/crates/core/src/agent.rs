@@ -438,11 +438,6 @@ fn build_tools(
             cfg.surface,
             &cfg.shell_programs,
         );
-        let after =
-            crate::tools::capture_program_tool_manifest(&cfg.tool_sources, &cfg.shell_programs);
-        if !before.is_consistent() || !after.is_consistent() || before != after {
-            continue;
-        }
         // The `skill` tool exists only at depth 0 (like `task`) and only when a
         // model-invocable skill is loaded — user commands (`SkillSource::Command`)
         // are `/name`-only and don't warrant the tool on their own. Skills are a
@@ -462,6 +457,16 @@ fn build_tools(
         if cfg.tool_allowlist.is_some() {
             let allow = cfg.tool_allowlist.as_deref();
             tools.retain(|t| crate::agent_type::tool_available(allow, &t.name));
+        }
+        // Attach after the allowlist so a restricted sub-agent gets the
+        // paragraph on a definition it can actually call, and before the
+        // consistency snapshot so an instructions change during the read is
+        // caught by the same retry loop as a catalog change.
+        crate::tools::attach_inline_instructions(&mut tools, &cfg.tool_sources);
+        let after =
+            crate::tools::capture_program_tool_manifest(&cfg.tool_sources, &cfg.shell_programs);
+        if !before.is_consistent() || !after.is_consistent() || before != after {
+            continue;
         }
         if let Some(schema) = &options.structured_schema {
             // Appended after agent-type filtering: this is an internal completion

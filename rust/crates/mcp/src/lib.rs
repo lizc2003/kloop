@@ -695,5 +695,17 @@ mod tests {
         let prefix = &oversized[..oversized.len() - INSTRUCTIONS_TRUNCATION_MARKER.len()];
         assert!(prefix.chars().all(|character| character == '界'));
         assert!(!oversized.contains('\u{FFFD}'));
+
+        // A one-byte prefix shifts the budget inside the next `界`, so this
+        // case actually exercises floor_char_boundary instead of landing on a
+        // boundary by luck.
+        let shifted =
+            instructions(json!(format!("a{}", "界".repeat(MAX_INSTRUCTIONS_BYTES)))).unwrap();
+        assert!(shifted.len() < MAX_INSTRUCTIONS_BYTES);
+        assert!(shifted.ends_with(INSTRUCTIONS_TRUNCATION_MARKER));
+        let prefix = &shifted[..shifted.len() - INSTRUCTIONS_TRUNCATION_MARKER.len()];
+        assert!(prefix.starts_with('a'));
+        assert!(prefix[1..].chars().all(|character| character == '界'));
+        assert!(!shifted.contains('\u{FFFD}'));
     }
 }

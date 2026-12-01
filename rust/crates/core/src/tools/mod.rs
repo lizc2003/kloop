@@ -65,6 +65,7 @@ pub(crate) use bash::truncate_incomplete_utf8;
 pub(crate) use builtin::Builtin;
 pub use builtin::builtin_tool_names;
 pub use catalog::all_tool_defs;
+pub(crate) use catalog::attach_inline_instructions;
 pub use catalog::defer_active;
 pub use catalog::deferred_tool_defs;
 pub use catalog::is_concurrency_safe;
@@ -268,6 +269,10 @@ pub enum SourceDefinitionState {
     Available {
         definition: ToolDef,
         version: SourceVersion,
+        /// The source's instruction paragraph, read under the same lock as the
+        /// definition and version. Dynamic sources override `definition_state`
+        /// to keep these three consistent across a refresh.
+        instructions: Option<String>,
     },
     Unavailable {
         reason: String,
@@ -290,6 +295,7 @@ struct SourceCallBinding {
 struct SourceDefinitionSnapshot {
     definition: ToolDef,
     binding: SourceCallBinding,
+    instructions: Option<String>,
 }
 
 pub trait ToolSource: Send + Sync {
@@ -355,6 +361,7 @@ pub trait ToolSource: Send + Sync {
                     definition_generation,
                     readiness_revision: self.readiness_revision(tool),
                 },
+                instructions: self.instructions(),
             },
             None => SourceDefinitionState::Missing,
         }

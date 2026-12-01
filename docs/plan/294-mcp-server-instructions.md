@@ -39,12 +39,21 @@ codewhale 两个客户端原来也丢，9 月补上并做了清洗。
 - `McpServerCapabilities::from_initialize` 现在捕获 `instructions`：只收字符串（其他类型静默忽略；该 crate 没有
   日志设施，没有额外加 debug 输出），去掉控制字符和双向覆盖字符（保留换行、制表），trim，4 KiB 按字符边界截断并
   加 `…[instructions truncated]`。
-- `ToolSource::instructions()` 暴露来源级段落。MCP source 负责加服务器名和 "untrusted" 标注；core 的目录分区把它
-  只附在 source 的第一个内联定义上，`tool_search` 对延迟 source 的解锁结果附一次。段落不进入 system prompt。
+- `ToolSource::instructions()` 暴露来源级段落。MCP source 负责加服务器名和 "untrusted" 标注；core 在 `build_tools`
+  里等 allowlist 过滤之后，把它只附在该 source 第一个仍然保留的内联定义上，`tool_search` 对延迟 source 的解锁结果
+  附一次。段落不进入 system prompt，也不进入 `run_program` 的 TypeScript 摘要。
+- 复查修正（2026-12-01）：内联挂载移到请求边界，修掉 allowlist 排除首个工具时整段说明丢失；`definition_state` 在
+  同一把锁里返回 `instructions`，`tool_search` 不再二次读取，并检测同一次搜索里的版本混用；可信 notes 与不可信
+  段落分开渲染；说明块纳入 `OFFLOAD_CAP_CHARS` 预算，空间不足时截断说明而不是让整段结果落盘；补了真正落在多字节
+  字符中间的回退用例。
 - 用例：`kloop-mcp` 的 `instructions_*` / `initialize_captures_sanitized_instructions`；CLI
   `ready_source_labels_server_instructions_as_untrusted`；core `inline_source_instructions_*`、
-  `deferred_search_returns_source_instructions_once_per_server`；agent 请求快照
+  `allowlisted_source_instructions_follow_the_surviving_tool`、
+  `deferred_search_returns_source_instructions_once_per_server`、`search_uses_instructions_from_the_definition_snapshot`、
+  `untrusted_instructions_render_after_trusted_notes_with_a_boundary`、
+  `instructions_are_truncated_before_the_search_result_exceeds_the_offload_cap`；agent 请求快照
   `inline_source_instructions_ride_tool_defs_and_are_stable`（连续两轮 tools/messages 前缀相等，system 不含说明）。
-- 验证：`cargo test -p kloop-mcp --locked`；`cargo test -p kloop-core --lib source_instructions`；
+- 验证：`cargo test -p kloop-mcp --locked`；`cargo test -p kloop-core --lib instructions`；
+  `cargo test -p kloop-core --lib tools::tool_search::tests`；`cargo test -p kloop-core --lib deferred_tools_shrink`；
   `cargo test -p kloop --bin kloop mcp::tools::tests::ready_source_labels_server_instructions_as_untrusted`；
   `cargo fmt --all -- --check`。未跑全量 `make check`。

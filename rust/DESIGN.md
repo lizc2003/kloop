@@ -2753,14 +2753,23 @@ bidirectional-override characters are stripped (newlines and tabs survive), the
 result is trimmed, and it is capped at 4 KiB on a character boundary with a
 truncation marker. It never enters the system prompt, and it is labeled as
 server-authored rather than as kloop or project instructions. Placement follows
-the tools: when the server's definitions are inline, the paragraph is appended
-once to that server's first inline definition (so a server with many tools does
-not repeat it); when its catalog is deferred, the paragraph rides the
-`tool_search` result that publishes that server's definitions. It is read from
-the same capability snapshot as the catalog, so a reconnect that changes the
+the tools and the request's final allowlist: when the server's definitions are
+inline, the paragraph is attached at request-build time to that server's first
+definition that survived the agent-type allowlist — so a restricted sub-agent
+still receives it with a tool it can call, and a server with many tools does not
+repeat it. When its catalog is deferred, the `tool_search` result that publishes
+the server's definitions carries the paragraph, read atomically with that
+definition's schema and version. The Program API is generated from the clean
+catalog, so the paragraph is not duplicated into `run_program`'s TypeScript
+summary. Deferred search output keeps trusted diagnostics and untrusted server
+paragraphs in separate blocks, and truncates a paragraph rather than letting the
+extra text push the whole result over the per-result offload cap (which would
+hide the schemas the search exists to deliver). A reconnect that changes the
 text is picked up through the ordinary catalog refresh and invalidates old
 unlocks; a deferred server's instructions never touch the request prefix until
-the model searches.
+the model searches, and a source whose catalog changes between two matches in
+one search gets a "search again" diagnostic instead of a paragraph paired with
+stale schemas.
 
 Calls go out with the raw server-side tool name only after core has frozen both
 the source's catalog generation and readiness revision. Deferred discovery and a

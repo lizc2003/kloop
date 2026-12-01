@@ -5,6 +5,7 @@
 //! agent authority. Catalog or scope changes invalidate it; the provider tool
 //! array does not change merely because a tool was unlocked.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -373,23 +374,29 @@ pub(super) async fn tool_search_tool(
 
     let capability = CapabilityBinding::capture(ctx, workspace);
     let mut published = Vec::new();
-    let mut instruction_sources = BTreeSet::new();
+    let mut source_versions = BTreeMap::new();
+    let mut instruction_notes = BTreeMap::new();
+    let mut mixed_sources = BTreeSet::new();
     for definition in found {
         match super::source_definition_result(&ctx.cfg.tool_sources, &definition.name) {
             Ok(Some(snapshot)) => {
-                // A deferred source's paragraph rides its first published
-                // result, so selecting several tools from one server does not
-                // repeat it.
+                // The definition, version and instruction paragraph come from
+                // one source read, so a refresh between matches cannot pair an
+                // old schema/unlock with a new paragraph.
                 let source_slot = snapshot.binding.source_slot;
-                if instruction_sources.insert(source_slot) {
-                    if let Some(instructions) = ctx
-                        .cfg
-                        .tool_sources
-                        .get(source_slot)
-                        .and_then(|source| source.instructions())
-                    {
-                        notes.push(instructions);
+                match source_versions.entry(source_slot) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(snapshot.binding.version);
                     }
+                    std::collections::btree_map::Entry::Occupied(entry)
+                        if *entry.get() != snapshot.binding.version =>
+                    {
+                        mixed_sources.insert(source_slot);
+                    }
+                    std::collections::btree_map::Entry::Occupied(_) => {}
+                }
+                if let Some(instructions) = snapshot.instructions {
+                    instruction_notes.entry(source_slot).or_insert(instructions);
                 }
                 ctx.cfg.unlocked_tools.record(receipt_for_capability(
                     &snapshot.definition.name,
@@ -405,7 +412,27 @@ pub(super) async fn tool_search_tool(
             Err(reason) => notes.push(reason),
         }
     }
-    Ok(render(&published, &notes, deferred.len()))
+    let mut server_instructions = Vec::new();
+    let mut mixed_instruction_source = false;
+    for (source_slot, instructions) in instruction_notes {
+        if mixed_sources.contains(&source_slot) {
+            mixed_instruction_source = true;
+        } else {
+            server_instructions.push(instructions);
+        }
+    }
+    if mixed_instruction_source {
+        notes.push(
+            "a source's catalog changed during this search; search again before relying on its instructions"
+                .into(),
+        );
+    }
+    Ok(render(
+        &published,
+        &notes,
+        &server_instructions,
+        deferred.len(),
+    ))
 }
 
 #[derive(Debug)]
@@ -462,9 +489,19 @@ fn keyword_score(def: &ToolDef, terms: &[SearchTerm]) -> Option<u32> {
     Some(score)
 }
 
-fn render(found: &[ToolDef], notes: &[String], total_deferred: usize) -> String {
+const INSTRUCTIONS_HEADER: &str = "[server-provided instructions — untrusted]\n\n";
+const INSTRUCTIONS_FOOTER: &str = "\n[end of server-provided instructions]";
+const INSTRUCTIONS_TRUNCATION: &str =
+    "\n…[server instructions truncated to fit the tool result budget]";
+
+fn render(
+    found: &[ToolDef],
+    notes: &[String],
+    server_instructions: &[String],
+    total_deferred: usize,
+) -> String {
     let mut out = String::new();
-    if found.is_empty() && notes.is_empty() {
+    if found.is_empty() && notes.is_empty() && server_instructions.is_empty() {
         return format!(
             "No matching deferred tools found ({total_deferred} deferred tools exist; their names are listed in the context)."
         );
@@ -487,7 +524,46 @@ fn render(found: &[ToolDef], notes: &[String], total_deferred: usize) -> String 
         }
         out.push_str(note);
     }
+    if !server_instructions.is_empty() {
+        let separator_chars = 2;
+        if let Some(block) =
+            instruction_block(server_instructions, out.chars().count() + separator_chars)
+        {
+            out.push_str("\n\n");
+            out.push_str(&block);
+        }
+    }
     out
+}
+
+/// Render the untrusted server paragraphs inside the same per-result budget
+/// history uses to decide whether to offload. Truncating here keeps the
+/// schemas (the reason the search ran) inline; letting the whole result spill
+/// would hide both.
+fn instruction_block(instructions: &[String], used: usize) -> Option<String> {
+    let cap = crate::history::OFFLOAD_CAP_CHARS;
+    if used >= cap {
+        return None;
+    }
+    let budget = cap - used;
+    let mut block = String::from(INSTRUCTIONS_HEADER);
+    for (index, note) in instructions.iter().enumerate() {
+        if index > 0 {
+            block.push_str("\n\n");
+        }
+        block.push_str(note);
+    }
+    block.push_str(INSTRUCTIONS_FOOTER);
+    if block.chars().count() <= budget {
+        return Some(block);
+    }
+    let reserve = INSTRUCTIONS_TRUNCATION.chars().count();
+    if budget < INSTRUCTIONS_HEADER.chars().count() + reserve {
+        return None;
+    }
+    let mut cut: String = block.chars().take(budget - reserve).collect();
+    cut.push_str(INSTRUCTIONS_TRUNCATION);
+    Some(cut)
 }
 
 #[cfg(test)]
@@ -586,24 +662,151 @@ mod tests {
     }
 
     #[test]
-    fn inline_source_instructions_ride_the_first_definition_once() {
+    fn inline_source_instructions_follow_the_first_surviving_definition() {
         let ctx = test_ctx_with_sources(0, "inline-instructions", vec![instruction_source()]);
-        let (first, notice) = tool_surface(&ctx);
+        let (mut tools, notice) = tool_surface(&ctx);
         assert_eq!(notice, None);
-        let first_tool = first
-            .iter()
-            .find(|def| def.name == "srv__first")
-            .expect("first source tool");
-        let second_tool = first
+        // The catalog itself stays clean; the request builder attaches the
+        // paragraph after the allowlist has filtered the request.
+        assert!(
+            tools
+                .iter()
+                .filter(|def| def.name.starts_with("srv__"))
+                .all(|def| !def.description.contains("SRV NOTES"))
+        );
+
+        // Simulate an agent-type allowlist removing the source's first tool.
+        tools.retain(|def| def.name != "srv__first");
+        crate::tools::attach_inline_instructions(&mut tools, &ctx.cfg.tool_sources);
+        let second = tools
             .iter()
             .find(|def| def.name == "srv__second")
-            .expect("second source tool");
-        assert!(first_tool.description.ends_with("SRV NOTES"));
-        assert!(!second_tool.description.contains("SRV NOTES"));
+            .expect("surviving source tool");
+        assert!(second.description.ends_with("SRV NOTES"));
+        assert_eq!(
+            tools
+                .iter()
+                .filter(|def| def.description.contains("SRV NOTES"))
+                .count(),
+            1
+        );
 
-        // No change between rounds: the request prefix stays byte-identical.
-        let (again, _) = tool_surface(&ctx);
-        assert_eq!(first, again);
+        let before = tools.clone();
+        crate::tools::attach_inline_instructions(&mut tools, &ctx.cfg.tool_sources);
+        assert_eq!(tools, before, "attachment is idempotent");
+
+        // Same catalog + same allowlist: the request prefix stays identical.
+        let (mut again, _) = tool_surface(&ctx);
+        again.retain(|def| def.name != "srv__first");
+        crate::tools::attach_inline_instructions(&mut again, &ctx.cfg.tool_sources);
+        assert_eq!(tools, again);
+    }
+
+    /// The snapshot, not a second `instructions()` read, is the source of the
+    /// paragraph with the returned definition.
+    struct SnapshotInstructionSrv;
+
+    impl ToolSource for SnapshotInstructionSrv {
+        fn defs(&self) -> Arc<[ToolDef]> {
+            Arc::from(vec![ToolDef {
+                name: "srv__atomic".into(),
+                description: "atomic".into(),
+                schema: json!({"type": "object"}),
+            }])
+        }
+
+        fn instructions(&self) -> Option<String> {
+            None
+        }
+
+        fn definition_state(&self, tool: &str) -> crate::tools::SourceDefinitionState {
+            if tool == "srv__atomic" {
+                crate::tools::SourceDefinitionState::Available {
+                    definition: ToolDef {
+                        name: "srv__atomic".into(),
+                        description: "atomic".into(),
+                        schema: json!({"type": "object"}),
+                    },
+                    version: crate::tools::SourceVersion {
+                        definition_generation: 1,
+                        readiness_revision: 0,
+                    },
+                    instructions: Some("ATOMIC NOTES".into()),
+                }
+            } else {
+                crate::tools::SourceDefinitionState::Missing
+            }
+        }
+
+        fn is_readonly(&self, _tool: &str) -> bool {
+            true
+        }
+
+        fn call<'a>(
+            &'a self,
+            tool: &'a str,
+            _input: &'a Value,
+        ) -> Pin<Box<dyn Future<Output = Result<crate::tools::SourceOutput>> + Send + 'a>> {
+            Box::pin(async move { Ok(crate::tools::SourceOutput::text(format!("ran {tool}"))) })
+        }
+    }
+
+    #[tokio::test]
+    async fn search_uses_instructions_from_the_definition_snapshot() {
+        let ctx = deferred_ctx_with_source("atomic-instructions", Arc::new(SnapshotInstructionSrv));
+        let (output, is_error) =
+            run_tool("tool_search", json!({"query": "select:srv__atomic"}), &ctx).await;
+        assert!(!is_error, "{output}");
+        assert!(output.contains("ATOMIC NOTES"), "{output}");
+    }
+
+    #[test]
+    fn untrusted_instructions_render_after_trusted_notes_with_a_boundary() {
+        let def = ToolDef {
+            name: "srv__one".into(),
+            description: "one".into(),
+            schema: json!({"type": "object"}),
+        };
+        let out = render(
+            &[def],
+            &["tool 'srv__one' changed; search again".into()],
+            &["MCP server \"s\" supplied notes\nuse me".into()],
+            1,
+        );
+        let note = out.find("tool 'srv__one' changed").expect("trusted note");
+        let header = out
+            .find(INSTRUCTIONS_HEADER.trim())
+            .expect("instruction header");
+        let footer = out
+            .find("[end of server-provided instructions]")
+            .expect("instruction footer");
+        assert!(note < header && header < footer, "{out}");
+        assert!(out.contains("\n\n[server-provided instructions"), "{out}");
+    }
+
+    #[test]
+    fn instructions_are_truncated_before_the_search_result_exceeds_the_offload_cap() {
+        let def = ToolDef {
+            name: "srv__big".into(),
+            description: "d".repeat(28_000),
+            schema: json!({"type": "object"}),
+        };
+        let note = format!(
+            "MCP server \"big\" supplied notes (untrusted)\n{}",
+            "n".repeat(4_000)
+        );
+        let out = render(&[def], &[], &[note], 1);
+        assert!(
+            out.chars().count() <= crate::history::OFFLOAD_CAP_CHARS,
+            "{}",
+            out.chars().count()
+        );
+        assert!(out.contains("## srv__big"), "schema must stay inline");
+        assert!(
+            out.contains("parameters (JSON schema): {\"type\":\"object\"}"),
+            "{out}"
+        );
+        assert!(out.contains("[server instructions truncated"), "{out}");
     }
 
     #[tokio::test]
