@@ -148,23 +148,59 @@ impl CredentialStore {
         }
     }
 
-    /// Read for a replacing write. An unparseable file (including one from
-    /// before `credential_id` existed) has no usable entries left, so a fresh
-    /// login replaces it instead of failing: otherwise the stale file would
-    /// block re-login for every server.
+    /// Read for a replacing write. A file that no longer parses (including one
+    /// from before `credential_id` existed) has no usable entries left, so a
+    /// fresh login replaces it instead of failing. When the outer shape still
+    /// parses but one entry does not, only that entry is dropped: another
+    /// server's recoverable credential must not be erased by this login.
     fn read_for_save(&self) -> Result<StoreFile> {
         match crate::private_store::read_private_string(&self.path, OAUTH_STORE_LABEL)? {
-            Some(raw) => match serde_json::from_str(&raw) {
-                Ok(file) => Ok(file),
-                Err(_) => {
-                    self.notes.emit(&format!(
-                        "{OAUTH_STORE_LABEL} could not be parsed; replacing it with this login"
-                    ));
-                    Ok(StoreFile::default())
-                }
-            },
+            Some(raw) => Ok(self.salvage_store(&raw)),
             None => Ok(StoreFile::default()),
         }
+    }
+
+    fn salvage_store(&self, raw: &str) -> StoreFile {
+        if let Ok(file) = serde_json::from_str::<StoreFile>(raw) {
+            return file;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+            self.notes.emit(&format!(
+                "{OAUTH_STORE_LABEL} could not be parsed; replacing it with this login"
+            ));
+            return StoreFile::default();
+        };
+        let Some(entries) = value.get("credentials").and_then(|value| value.as_object()) else {
+            self.notes.emit(&format!(
+                "{OAUTH_STORE_LABEL} has no credential map; replacing it with this login"
+            ));
+            return StoreFile::default();
+        };
+        let mut file = StoreFile {
+            version: value
+                .get("version")
+                .and_then(|value| value.as_u64())
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or(0),
+            credentials: BTreeMap::new(),
+        };
+        let mut dropped = 0usize;
+        for (key, entry) in entries {
+            match serde_json::from_value::<StoredCredential>(entry.clone()) {
+                Ok(credential) => {
+                    file.credentials.insert(key.clone(), credential);
+                }
+                Err(_) => dropped += 1,
+            }
+        }
+        if dropped > 0 {
+            self.notes.emit(&format!(
+                "{OAUTH_STORE_LABEL}: ignored {dropped} unreadable credential {}; \
+                 this login will rewrite the file",
+                if dropped == 1 { "entry" } else { "entries" }
+            ));
+        }
+        file
     }
 
     fn write(&self, file: &StoreFile) -> Result<()> {
@@ -613,6 +649,60 @@ mod tests {
             .unwrap();
         assert_eq!(got.token.access_token, "at-new");
         assert_eq!(got.credential_id, "cred-login");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// A single unreadable entry must not make a re-login drop the other
+    /// servers' still-valid credentials.
+    #[test]
+    fn login_save_keeps_other_servers_when_one_entry_is_unreadable() {
+        let (store, path) = store_in("salvage-other-servers");
+        let invalid_key = credential_key("a", "https://mcp.example.com/mcp");
+        let kept_key = credential_key("b", "https://b.example.com/mcp");
+        let mut credentials = serde_json::Map::new();
+        credentials.insert(
+            invalid_key,
+            serde_json::json!({
+                "client_id": "c",
+                "token_endpoint": "https://as/token",
+                "resource": "https://mcp.example.com/mcp",
+                "credential_id": "cred-a",
+                "access_token": "at-a",
+                "refresh_token": "rt-a",
+                "expires_at": "not-a-number",
+            }),
+        );
+        credentials.insert(
+            kept_key,
+            serde_json::json!({
+                "client_id": "c",
+                "token_endpoint": "https://as/token",
+                "resource": "https://b.example.com/mcp",
+                "credential_id": "cred-b",
+                "access_token": "at-b",
+                "refresh_token": "rt-b",
+                "expires_at": 9999,
+            }),
+        );
+        let file = serde_json::json!({"version": 1, "credentials": credentials});
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        store.save("a", outcome("at-new", "rt-new")).unwrap();
+        let kept = store
+            .get("b", "https://b.example.com/mcp")
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.token.access_token, "at-b");
+        let relogged = store
+            .get("a", "https://mcp.example.com/mcp")
+            .unwrap()
+            .unwrap();
+        assert_eq!(relogged.token.access_token, "at-new");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

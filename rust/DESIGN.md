@@ -2601,7 +2601,8 @@ saves the token to `~/.kloop/mcp-oauth.json` (mode `0600`, keyed by
 `credential_id` that refreshes preserve). A file that no longer parses
 (including one written before that field existed) is reported when read, and a
 fresh login replaces it instead of failing, so an upgrade cannot lock the user
-out of re-login. The endpoints discovery
+out of re-login; when only one entry is unreadable, the other entries are
+salvaged and kept in the rewritten file. The endpoints discovery
 returns are checked before use: `authorization_endpoint`, `token_endpoint`, and
 `registration_endpoint` must be `http` or `https` (plain `http` is allowed on
 any host; only the scheme is judged); any other scheme (`file:`, `smb:`, a
