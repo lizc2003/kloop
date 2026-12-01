@@ -51,14 +51,70 @@ const NOTIFY_TIMEOUT: Duration = crate::HANDSHAKE_TIMEOUT;
 /// request write and never holds up reading stdout.
 const REFUSAL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// A cancellation notice is abandoned with its request, so it runs on its own
+/// task and gets its own bound; the caller has already returned.
+const CANCEL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const CANCEL_REASON_CANCELLED: &str = "request cancelled by the client";
+const CANCEL_REASON_TIMEOUT: &str = "request timed out";
+
+/// The in-flight marker for one request. The response reader removes the entry
+/// when it routes a reply, so an entry still present at drop means the caller
+/// abandoned the request before it was answered. That is when the server is
+/// told, on a detached task, so `Drop` never waits on the pipe.
 struct PendingRequest {
     id: u64,
+    cancellable: bool,
+    reason: &'static str,
     pending: Pending,
+    writer: SharedWriter,
+    health: tokio::sync::watch::Sender<McpTransportHealth>,
 }
 
 impl Drop for PendingRequest {
     fn drop(&mut self) {
-        self.pending.lock().unwrap().remove(&self.id);
+        let abandoned = self.pending.lock().unwrap().remove(&self.id).is_some();
+        if !abandoned || !self.cancellable {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let message = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": self.id, "reason": self.reason},
+        });
+        let writer = self.writer.clone();
+        let pending = self.pending.clone();
+        let health = self.health.clone();
+        handle.spawn(async move {
+            // A busy writer already serializes another frame; skipping keeps
+            // the dropped caller from queueing behind it.
+            let Ok(mut writer) = writer.try_lock() else {
+                return;
+            };
+            let mut line = message.to_string();
+            line.push('\n');
+            let write = async {
+                writer
+                    .write_all(line.as_bytes())
+                    .await
+                    .context("mcp cancel write failed")?;
+                writer.flush().await.context("mcp cancel flush failed")
+            };
+            if !matches!(
+                tokio::time::timeout(CANCEL_WRITE_TIMEOUT, write).await,
+                Ok(Ok(()))
+            ) {
+                // A failed or stalled write may have left a partial frame, so
+                // the link is no longer usable.
+                publish_transport_state(
+                    &health,
+                    McpTransportState::Closed(McpTransportFailure::WriteFailed),
+                );
+                fail_pending(&pending, "mcp transport closed");
+            }
+        });
     }
 }
 
@@ -190,9 +246,15 @@ impl Transport for StdioTransport {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = oneshot::channel();
             self.pending.lock().unwrap().insert(id, tx);
-            let _pending = PendingRequest {
+            let mut pending_request = PendingRequest {
                 id,
+                // The spec forbids cancelling the handshake, and a cancelled
+                // initialize would leave a half-open session behind.
+                cancellable: method != "initialize",
+                reason: CANCEL_REASON_CANCELLED,
                 pending: self.pending.clone(),
+                writer: self.writer.clone(),
+                health: self.health.clone(),
             };
             if self.health.borrow().is_closed() {
                 bail!("{method}: MCP transport closed while registering the request");
@@ -218,6 +280,7 @@ impl Transport for StdioTransport {
                     Err(anyhow!("{method}: connection closed before response"))
                 }
                 Err(_) => {
+                    pending_request.reason = CANCEL_REASON_TIMEOUT;
                     self.publish_health(McpTransportState::Degraded(
                         McpTransportFailure::RequestTimeout,
                     ));
@@ -548,6 +611,43 @@ mod wire_tests {
         let _ = request.await;
         tokio::task::yield_now().await;
         assert!(transport.pending.lock().unwrap().is_empty());
+    }
+
+    /// A request that runs out its deadline tells the server to stop, and the
+    /// reason names the timeout rather than a caller interruption.
+    #[tokio::test]
+    async fn timed_out_request_sends_cancel_with_timeout_reason() {
+        use super::CANCEL_REASON_TIMEOUT;
+        use super::StdioTransport;
+        use super::Transport;
+        use serde_json::Value;
+        use serde_json::json;
+        use std::time::Duration;
+        use tokio::io::AsyncBufReadExt;
+
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(client_io);
+        let (server_reader, _server_writer) = tokio::io::split(server_io);
+        let transport = StdioTransport::over(reader, writer, None);
+        let mut lines = BufReader::new(server_reader).lines();
+
+        let error = transport
+            .request("tools/call", json!({}), Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("no response"), "{error:#}");
+
+        let request: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().expect("request line")).unwrap();
+        let cancel_line = tokio::time::timeout(Duration::from_secs(1), lines.next_line())
+            .await
+            .expect("cancel must not be delayed")
+            .unwrap()
+            .expect("cancel line");
+        let cancel: Value = serde_json::from_str(&cancel_line).unwrap();
+        assert_eq!(cancel["method"], "notifications/cancelled");
+        assert_eq!(cancel["params"]["requestId"], request["id"]);
+        assert_eq!(cancel["params"]["reason"], CANCEL_REASON_TIMEOUT);
     }
 
     /// A server that never reads stdin fills the pipe; the request must fail on

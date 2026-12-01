@@ -695,3 +695,146 @@ async fn concurrent_calls_route_responses_by_id() {
     assert_eq!(a.unwrap(), "alpha");
     assert_eq!(b.unwrap(), "beta");
 }
+
+/// Abandoning a request (the caller's future is dropped, as on Esc) tells the
+/// server to stop with `notifications/cancelled` carrying that request's id.
+/// A late response to the abandoned id is then dropped silently, and the link
+/// keeps working.
+#[tokio::test]
+async fn abandoned_call_sends_cancelled_notification_and_ignores_late_response() {
+    use std::time::Duration;
+
+    let (client, mut server) = pair();
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(async move {
+        let call = server.recv().await;
+        seen_tx.send(call["id"].clone()).unwrap();
+        let cancel = server.recv().await;
+        cancelled_tx.send(()).unwrap();
+        // The server may still answer a request it was told to cancel; the
+        // client has no pending entry left for it and must drop it.
+        server
+            .respond(
+                &call["id"],
+                json!({"content": [{"type": "text", "text": "late"}]}),
+            )
+            .await;
+        let next = server.recv().await;
+        server
+            .respond(
+                &next["id"],
+                json!({"content": [{"type": "text", "text": "after"}]}),
+            )
+            .await;
+        (call, cancel, next)
+    });
+
+    let args = json!({});
+    let call_id = tokio::select! {
+        result = client.call_tool("slow", &args) => {
+            panic!("abandoned call returned: {result:?}")
+        }
+        id = seen_rx => {
+            let id = id.unwrap();
+            // Let the client settle into waiting for the response.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            id
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), cancelled_rx)
+        .await
+        .expect("server must receive the cancellation")
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), client.call_tool("fast", &json!({})),)
+            .await
+            .expect("link must survive a cancelled request")
+            .unwrap(),
+        "after"
+    );
+
+    let (call, cancel, next) = server_task.await.unwrap();
+    assert_eq!(cancel["method"], "notifications/cancelled");
+    assert_eq!(cancel["params"]["requestId"], call_id);
+    assert_eq!(cancel["params"]["requestId"], call["id"]);
+    assert_eq!(
+        cancel["params"]["reason"],
+        "request cancelled by the client"
+    );
+    assert_eq!(next["method"], "tools/call");
+    assert_eq!(next["params"]["name"], "fast");
+}
+
+/// A call that completes normally leaves nothing to cancel: the next frame on
+/// the wire is the next request, not a cancellation notification.
+#[tokio::test]
+async fn completed_call_sends_no_cancelled_notification() {
+    use std::time::Duration;
+
+    let (client, mut server) = pair();
+    let server_task = tokio::spawn(async move {
+        let first = server.recv().await;
+        server
+            .respond(
+                &first["id"],
+                json!({"content": [{"type": "text", "text": "first"}]}),
+            )
+            .await;
+        let second = server.recv().await;
+        server
+            .respond(
+                &second["id"],
+                json!({"content": [{"type": "text", "text": "second"}]}),
+            )
+            .await;
+        second
+    });
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), client.call_tool("one", &json!({})),)
+            .await
+            .expect("first call must complete")
+            .unwrap(),
+        "first"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), client.call_tool("two", &json!({})),)
+            .await
+            .expect("second call must complete")
+            .unwrap(),
+        "second"
+    );
+    let second = server_task.await.unwrap();
+    assert_eq!(second["method"], "tools/call");
+    assert_eq!(second["params"]["name"], "two");
+}
+
+/// `initialize` must never be cancelled, so abandoning it writes nothing.
+#[tokio::test]
+async fn abandoned_initialize_sends_no_cancelled_notification() {
+    use std::time::Duration;
+
+    let (client, mut server) = pair();
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(async move {
+        let init = server.recv().await;
+        seen_tx.send(init["id"].clone()).unwrap();
+        match tokio::time::timeout(Duration::from_millis(300), server.lines.next_line()).await {
+            Ok(Ok(Some(line))) => Some(line),
+            _ => None,
+        }
+    });
+
+    tokio::select! {
+        result = client.initialize() => panic!("abandoned initialize returned: {result:?}"),
+        id = seen_rx => {
+            let _ = id.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    assert!(
+        server_task.await.unwrap().is_none(),
+        "initialize must not be cancelled"
+    );
+}

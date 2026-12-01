@@ -50,6 +50,12 @@ const DEFAULT_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duratio
 /// handshake budget for them.
 const NOTIFY_TIMEOUT: Duration = crate::HANDSHAKE_TIMEOUT;
 
+/// A cancellation notice outlives the caller's request, so it gets its own
+/// bound and is never retried.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+const CANCEL_REASON_CANCELLED: &str = "request cancelled by the client";
+const CANCEL_REASON_TIMEOUT: &str = "request timed out";
+
 /// Bound connection setup even though each request already has a whole-request
 /// deadline: a dead host fails fast instead of consuming that budget.
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -228,6 +234,7 @@ impl HttpTransport {
                 Err(Attempt::Unauthorized(bearer)) => {
                     return Err(PostError::Unauthorized(bearer));
                 }
+                Err(Attempt::Timeout(e)) => return Err(PostError::Timeout(e)),
                 Err(Attempt::Fatal(e)) => return Err(PostError::Other(e)),
                 Err(Attempt::NotProcessed(e)) => e,
                 Err(Attempt::MaybeProcessed(e)) => {
@@ -253,7 +260,7 @@ impl HttpTransport {
     ) -> std::result::Result<Option<Value>, Attempt> {
         match tokio::time::timeout(timeout, self.post_inner(body, expect_id)).await {
             Ok(r) => r,
-            Err(_) => Err(Attempt::Fatal(anyhow!(
+            Err(_) => Err(Attempt::Timeout(anyhow!(
                 "mcp http: no response within {timeout:?}"
             ))),
         }
@@ -388,6 +395,54 @@ impl HttpTransport {
         Ok(result)
     }
 
+    /// The request plus the OAuth 401 replay loop. Session expiry is returned
+    /// to the caller because it owns the session gate and the re-handshake.
+    async fn perform_operation(
+        &self,
+        body: &Value,
+        id: u64,
+        timeout: Duration,
+        replay: Replay,
+    ) -> std::result::Result<Option<Value>, PostError> {
+        let mut used_bearer = match self.post_with_retry(body, Some(id), timeout, replay).await {
+            Ok(value) => return Ok(value),
+            Err(PostError::Unauthorized(bearer)) => bearer,
+            Err(other) => return Err(other),
+        };
+        // `Unauthorized` is only produced when oauth is set.
+        let oauth = self
+            .oauth
+            .as_ref()
+            .expect("Unauthorized requires an OAuth session");
+        let mut adopted_retry_used = false;
+        loop {
+            let outcome = oauth
+                .refresh_after_401(&used_bearer)
+                .await
+                .map_err(PostError::Other)?;
+            match self.post_with_retry(body, Some(id), timeout, replay).await {
+                Ok(value) => {
+                    self.publish_authentication_refreshed();
+                    return Ok(value);
+                }
+                Err(PostError::Unauthorized(retry_bearer))
+                    if outcome == RefreshOutcome::Adopted && !adopted_retry_used =>
+                {
+                    // The first 401 only adopted another session's stored
+                    // token (e.g. no `expires_in` or revoked early); give its
+                    // refresh_token one real try before demanding a fresh login.
+                    adopted_retry_used = true;
+                    used_bearer = retry_bearer;
+                }
+                Err(PostError::Unauthorized(_)) => {
+                    oauth.mark_relogin_required();
+                    return Err(PostError::Other(anyhow::Error::new(McpAuthenticationError)));
+                }
+                Err(other) => return Err(other),
+            }
+        }
+    }
+
     /// Replay the stored `initialize` handshake to recover an expired session.
     /// Serialized so a burst of 404s re-handshakes once: if another caller
     /// already refreshed the session (it differs from the one that failed),
@@ -447,6 +502,94 @@ impl HttpTransport {
     }
 }
 
+/// Captures what a cancellation POST needs so it can outlive the caller's
+/// future. Armed only while an attempt may be running; disarmed as soon as the
+/// operation has a definite outcome (a reply, or a failure that means the
+/// operation is over) and left armed on a deadline so the reason is a timeout.
+struct CancelGuard {
+    armed: bool,
+    request_id: u64,
+    reason: &'static str,
+    client: reqwest::Client,
+    url: String,
+    base_headers: HeaderMap,
+    session_id: Option<String>,
+    protocol_version: Option<String>,
+    oauth: Option<Arc<OAuthSession>>,
+}
+
+impl CancelGuard {
+    fn new(transport: &HttpTransport, request_id: u64, cancellable: bool) -> Self {
+        Self {
+            armed: cancellable,
+            request_id,
+            reason: CANCEL_REASON_CANCELLED,
+            client: transport.client.clone(),
+            url: transport.url.clone(),
+            base_headers: transport.base_headers.clone(),
+            session_id: transport.session_id.lock().unwrap().clone(),
+            protocol_version: transport.protocol_version.lock().unwrap().clone(),
+            oauth: transport.oauth.clone(),
+        }
+    }
+
+    fn time_out(&mut self) {
+        self.reason = CANCEL_REASON_TIMEOUT;
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let body = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": self.request_id, "reason": self.reason},
+        });
+        let client = self.client.clone();
+        let url = self.url.clone();
+        let base_headers = self.base_headers.clone();
+        let session_id = self.session_id.clone();
+        let protocol_version = self.protocol_version.clone();
+        let oauth = self.oauth.clone();
+        handle.spawn(async move {
+            // Best effort: the caller has already returned, and a cancellation
+            // that cannot be delivered must not surface anywhere.
+            let _ = tokio::time::timeout(CANCEL_TIMEOUT, async move {
+                let mut request = client
+                    .post(&url)
+                    .headers(base_headers)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(ACCEPT, "application/json, text/event-stream")
+                    .json(&body);
+                if let Some(session) = session_id {
+                    request = request.header("Mcp-Session-Id", session);
+                }
+                if let Some(version) = protocol_version {
+                    request = request.header("MCP-Protocol-Version", version);
+                }
+                if let Some(oauth) = oauth {
+                    let bearer = oauth.bearer().await.ok()?;
+                    request = request.header(AUTHORIZATION, format!("Bearer {bearer}"));
+                }
+                // Only delivery matters; the reply (typically 202) is dropped.
+                let _ = request.send().await;
+                Some(())
+            })
+            .await;
+        });
+    }
+}
+
 impl Transport for HttpTransport {
     fn request<'a>(
         &'a self,
@@ -485,51 +628,20 @@ impl Transport for HttpTransport {
             } else {
                 Replay::Idempotent
             };
-            let result = match self.post_with_retry(&body, Some(id), timeout, replay).await {
+            let mut cancel = CancelGuard::new(self, id, method != "initialize");
+            let outcome = self.perform_operation(&body, id, timeout, replay).await;
+            match &outcome {
+                // Only a deadline leaves the server possibly still working; a
+                // reply (even an error) and an unreplayable attempt are done.
+                Err(PostError::Timeout(_)) => cancel.time_out(),
+                _ => cancel.disarm(),
+            }
+            let result = match outcome {
                 Ok(v) => v,
                 Err(PostError::SessionExpired) => {
                     drop(session_guard);
                     let capabilities = self.reinitialize(&session_before).await?;
                     return Err(anyhow::Error::new(McpSessionReinitialized { capabilities }));
-                }
-                Err(PostError::Unauthorized(mut used_bearer)) => {
-                    // `Unauthorized` is only produced when oauth is set.
-                    let oauth = self
-                        .oauth
-                        .as_ref()
-                        .expect("Unauthorized requires an OAuth session");
-                    let mut adopted_retry_used = false;
-                    loop {
-                        let outcome = oauth.refresh_after_401(&used_bearer).await?;
-                        match self.post_with_retry(&body, Some(id), timeout, replay).await {
-                            Ok(value) => {
-                                self.publish_authentication_refreshed();
-                                break value;
-                            }
-                            Err(PostError::SessionExpired) => {
-                                drop(session_guard);
-                                let capabilities = self.reinitialize(&session_before).await?;
-                                return Err(anyhow::Error::new(McpSessionReinitialized {
-                                    capabilities,
-                                }));
-                            }
-                            Err(PostError::Unauthorized(retry_bearer))
-                                if outcome == RefreshOutcome::Adopted && !adopted_retry_used =>
-                            {
-                                // The first 401 only adopted another session's
-                                // stored token (e.g. no `expires_in` or revoked
-                                // early); give its refresh_token one real try
-                                // before demanding a fresh login.
-                                adopted_retry_used = true;
-                                used_bearer = retry_bearer;
-                            }
-                            Err(PostError::Unauthorized(_)) => {
-                                oauth.mark_relogin_required();
-                                return Err(anyhow::Error::new(McpAuthenticationError));
-                            }
-                            Err(other) => return Err(other.into_anyhow()),
-                        }
-                    }
                 }
                 Err(other) => return Err(other.into_anyhow()),
             };
@@ -570,6 +682,8 @@ enum PostError {
     /// A 401 under OAuth, carrying the bearer that was rejected so `request`
     /// can refresh exactly that token and replay.
     Unauthorized(String),
+    /// The request ran out its deadline; the server may still be working.
+    Timeout(anyhow::Error),
     Other(anyhow::Error),
 }
 
@@ -578,7 +692,7 @@ impl PostError {
         match self {
             PostError::SessionExpired => anyhow!("mcp session expired"),
             PostError::Unauthorized(_) => anyhow::Error::new(McpAuthenticationError),
-            PostError::Other(e) => e,
+            PostError::Timeout(e) | PostError::Other(e) => e,
         }
     }
 }
@@ -592,6 +706,8 @@ enum Attempt {
     NotProcessed(anyhow::Error),
     /// The server may have acted on the request (other 5xx, a broken reply).
     MaybeProcessed(anyhow::Error),
+    /// The attempt ran out the whole-request deadline.
+    Timeout(anyhow::Error),
     Fatal(anyhow::Error),
 }
 
@@ -1365,5 +1481,149 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
         assert_eq!(stored.token.access_token, "at-fresh");
         assert_eq!(stored.token.refresh_token.as_deref(), Some("rt-fresh"));
         server.verify().await;
+    }
+
+    /// Poll the mock server until a cancellation notification shows up.
+    async fn await_cancel(server: &MockServer) -> Request {
+        for _ in 0..300 {
+            let requests = server.received_requests().await.unwrap_or_default();
+            if let Some(request) = requests.into_iter().find(|request| {
+                serde_json::from_slice::<Value>(&request.body)
+                    .map(|body| body["method"] == "notifications/cancelled")
+                    .unwrap_or(false)
+            }) {
+                return request;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no cancellation notification received");
+    }
+
+    async fn no_cancel_notification(server: &MockServer) -> bool {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .all(|request| {
+                serde_json::from_slice::<Value>(&request.body)
+                    .map(|body| body["method"] != "notifications/cancelled")
+                    .unwrap_or(true)
+            })
+    }
+
+    /// Dropping the caller's future (Esc, a parent deadline) POSTs a
+    /// cancellation for that request id, carrying the session header and a
+    /// reason that says the client gave up.
+    #[tokio::test]
+    async fn abandoned_request_posts_cancelled_notification_with_session_header() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "tools/call"})))
+            .respond_with(ResponseTemplate::new(202).set_delay(Duration::from_secs(30)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(
+                json!({"method": "notifications/cancelled"}),
+            ))
+            .respond_with(ResponseTemplate::new(202))
+            .mount(&server)
+            .await;
+
+        let transport =
+            HttpTransport::with_retry(server.uri(), BTreeMap::new(), None, Vec::new()).unwrap();
+        *transport.session_id.lock().unwrap() = Some("sess-9".into());
+        let call = transport.request(
+            "tools/call",
+            json!({"name": "slow", "arguments": {}}),
+            Duration::from_secs(60),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), call)
+                .await
+                .is_err(),
+            "the call must still be waiting when the caller is dropped"
+        );
+
+        let cancel = await_cancel(&server).await;
+        let body: Value = serde_json::from_slice(&cancel.body).unwrap();
+        assert_eq!(body["method"], "notifications/cancelled");
+        assert_eq!(body["params"]["requestId"], 1);
+        assert_eq!(body["params"]["reason"], "request cancelled by the client");
+        assert_eq!(
+            cancel
+                .headers
+                .get("mcp-session-id")
+                .and_then(|value| value.to_str().ok()),
+            Some("sess-9")
+        );
+    }
+
+    /// A request deadline also cancels server-side work, with a reason that
+    /// names the timeout — and the caller is not held up while the detached
+    /// cancellation POST is still trying to reach a stalled server.
+    #[tokio::test]
+    async fn timed_out_request_posts_cancelled_notification_without_blocking_the_caller() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(202).set_delay(Duration::from_secs(30)))
+            .mount(&server)
+            .await;
+
+        let transport =
+            HttpTransport::with_retry(server.uri(), BTreeMap::new(), None, Vec::new()).unwrap();
+        let started = std::time::Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            transport.request("tools/call", json!({}), Duration::from_millis(50)),
+        )
+        .await
+        .expect("the caller must not wait for the cancellation POST")
+        .unwrap_err();
+        assert!(error.to_string().contains("no response"), "{error:#}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let cancel = await_cancel(&server).await;
+        let body: Value = serde_json::from_slice(&cancel.body).unwrap();
+        assert_eq!(body["params"]["requestId"], 1);
+        assert_eq!(body["params"]["reason"], "request timed out");
+    }
+
+    /// `initialize` must never be cancelled.
+    #[tokio::test]
+    async fn abandoned_initialize_posts_no_cancelled_notification() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(202).set_delay(Duration::from_secs(30)))
+            .mount(&server)
+            .await;
+
+        let transport =
+            HttpTransport::with_retry(server.uri(), BTreeMap::new(), None, Vec::new()).unwrap();
+        let init = transport.request("initialize", json!({}), Duration::from_secs(60));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), init)
+                .await
+                .is_err()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(no_cancel_notification(&server).await);
+    }
+
+    /// A call that completes normally leaves nothing to cancel.
+    #[tokio::test]
+    async fn completed_http_call_posts_no_cancelled_notification() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(RpcResult::new(
+                json!({"content": [{"type": "text", "text": "ok"}]}),
+            ))
+            .mount(&server)
+            .await;
+
+        let client = client(server.uri(), BTreeMap::new());
+        assert_eq!(client.call_tool("echo", &json!({})).await.unwrap(), "ok");
+        assert!(no_cancel_notification(&server).await);
     }
 }

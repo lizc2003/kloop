@@ -2553,6 +2553,18 @@ follow a completed side effect. Every HTTP request carries its own deadline and
 connection setup has a separate connect budget, so a host that accepts and then
 stalls cannot pin the transport.
 
+Abandoning a request also tells the server to stop: `notifications/cancelled`
+carries that request's id and a reason that distinguishes a client-side
+interruption from the request's own timeout. Over stdio the in-flight marker's
+`Drop` writes it from a detached task, skipping it only when the writer is busy
+or the runtime is gone; a stalled notice closes the transport like any other
+half-written frame, because its prefix is already on the wire. Over HTTP it is
+a separate bounded POST carrying the session, protocol-version and OAuth
+headers that the request used, never retried, so an unresponsive server cannot
+delay the caller. `initialize` is never cancelled (the spec forbids it), a
+request that was answered sends nothing, and a late response to a cancelled id
+is still dropped silently instead of being treated as a protocol error.
+
 **OAuth (plan 34b).** A remote server with no `bearer_token` takes the
 OAuth 2.1 authorization-code path — the way the hosted MCP servers (GitHub,
 Linear, Notion) authenticate a user. Log in once:
