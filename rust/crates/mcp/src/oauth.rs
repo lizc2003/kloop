@@ -1524,6 +1524,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("invalid authorization_endpoint"), "{err}");
+        assert!(err.contains("relative URL without a base"), "{err}");
     }
 
     #[test]
@@ -1667,6 +1668,32 @@ mod tests {
             .to_string();
         assert!(err.contains("authorization_endpoint"), "{err}");
         assert!(err.contains("'file'"), "{err}");
+    }
+
+    /// `fetch_as_metadata` must keep the parse reason visible. Flattening the
+    /// validation error through `.context()` shows only the field name, and a
+    /// unit test on the validator alone would not catch it.
+    #[tokio::test]
+    async fn discovery_reports_the_url_parse_reason_without_echoing_the_endpoint() {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        Mock::given(method("GET"))
+            .and(path("/.well-known/oauth-authorization-server"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "authorization_endpoint": "not a url?secret=query-token",
+                "token_endpoint": format!("{base}/token"),
+            })))
+            .mount(&server)
+            .await;
+
+        let http = reqwest::Client::new();
+        let err = discover(&http, &format!("{base}/mcp"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid authorization_endpoint"), "{err}");
+        assert!(err.contains("relative URL without a base"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
     }
 
     #[tokio::test]

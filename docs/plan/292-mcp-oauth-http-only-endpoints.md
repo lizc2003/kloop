@@ -34,6 +34,7 @@ token 端点和注册端点由 reqwest 请求，只支持 http/https，但明文
 ## 验收
 
 - 单测：`file:`、`smb:`、`javascript:`、自定义 scheme 被拒；`https` 与明文 `http`（含 loopback 与非 loopback）
-  通过；token、注册端点同样校验；`discover` 不会因后续 discovery 变体而掩盖坏端点。
+  通过；token、注册端点同样校验；`discover` 不会因后续 discovery 变体而掩盖坏端点；不可解析的端点走 `discover`
+  时报错保留 `url::ParseError` 的原因且不回显查询串。
 - cli 单测：构造浏览器命令的入口对上述非 web scheme 返回 `None`；交给 opener 的是解析后的 URL。
 - `kloop-mcp` 与 cli 的 `mcp_auth` 相关用例。

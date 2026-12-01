@@ -9,7 +9,7 @@
 所以只按 scheme 收口：`authorization_endpoint`、`token_endpoint`、`registration_endpoint` 在 discovery
 读到后必须是 `http`/`https`，`file:`/`smb:`/`javascript:`/自定义 scheme 直接失败并写明字段与 scheme，
 不回显 URL；元数据完整但端点非法时直接失败，不退回其它 well-known 变体。浏览器的启动命令由同一个入口校验 scheme，并交给系统解析后的 URL
-而不是原始串。回归：`kloop-mcp` lib 62 项、CLI `mcp_auth` 20 项；fmt 通过；未跑 `make check`、
+而不是原始串。回归：`kloop-mcp` lib 63 项、CLI `mcp_auth` 20 项（解析原因用例在恢复旧的 `.with_context` 写法时实测变红）；fmt 通过；未跑 `make check`、
 parity、真实 API。教训 435。
 
 **Plan 308 ✅（2026-11-30）**：macOS Plan 前台 Bash 使用专用只读 Seatbelt 判决，保留凭据和
