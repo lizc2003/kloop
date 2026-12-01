@@ -87,6 +87,10 @@ pub struct LoginOutcome {
     pub client_id: String,
     pub token_endpoint: String,
     pub resource: String,
+    /// Stable identity for this login, preserved by every refresh. A re-login
+    /// (even to the same account) mints a new one, so an in-flight request can
+    /// tell a rotated token from a credential that may belong to another user.
+    pub credential_id: String,
 }
 
 /// Endpoints resolved from RFC 8414 authorization-server metadata.
@@ -636,6 +640,7 @@ pub async fn login(
         client_id,
         token_endpoint: meta.token_endpoint,
         resource: server_url.to_string(),
+        credential_id: random_token()?,
     })
 }
 
@@ -709,6 +714,9 @@ pub struct OAuthCredential {
     pub token_endpoint: String,
     pub client_id: String,
     pub token: OAuthToken,
+    /// Minted once per login and carried through every refresh; adoption of a
+    /// credential with a different id means the account may have changed.
+    pub credential_id: String,
 }
 
 /// How a refresh call updated the session's bearer. Callers on the 401 retry
@@ -807,6 +815,7 @@ impl OAuthSession {
     /// `store` is where a refreshed credential is persisted; `warn` receives
     /// non-fatal problems (a failed write whose in-memory token is still used).
     pub fn new(
+        credential_id: String,
         token_endpoint: String,
         client_id: String,
         resource: String,
@@ -816,10 +825,13 @@ impl OAuthSession {
     ) -> Self {
         Self::with_client(
             oauth_http_client(),
-            token_endpoint,
-            client_id,
+            OAuthCredential {
+                token_endpoint,
+                client_id,
+                token,
+                credential_id,
+            },
             resource,
-            token,
             store,
             warn,
         )
@@ -827,18 +839,11 @@ impl OAuthSession {
 
     fn with_client(
         http: reqwest::Client,
-        token_endpoint: String,
-        client_id: String,
+        credential: OAuthCredential,
         resource: String,
-        token: OAuthToken,
         store: Option<Arc<dyn TokenStore>>,
         warn: Box<dyn Fn(&str) + Send + Sync>,
     ) -> Self {
-        let credential = OAuthCredential {
-            token_endpoint,
-            client_id,
-            token,
-        };
         OAuthSession {
             http,
             resource,
@@ -856,22 +861,26 @@ impl OAuthSession {
         }
     }
 
-    /// The token currently held in memory, without attempting a refresh. The
-    /// cancellation path uses this so it can pick up a token another request
-    /// already rotated, while never starting a rotation itself.
-    pub(crate) fn current_access_token(&self) -> String {
-        self.state
-            .lock()
-            .unwrap()
-            .current
-            .token
-            .access_token
-            .clone()
+    /// The current token for `credential_id`, or `None` when the session has
+    /// moved to a credential with a different identity (a re-login that may be
+    /// another account). Read under one lock with the token, and never
+    /// refreshes.
+    pub(crate) fn current_access_token_for(&self, credential_id: &str) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        (state.current.credential_id == credential_id)
+            .then(|| state.current.token.access_token.clone())
     }
 
     /// The access token to send now, refreshing first if it's within the skew
     /// of expiring.
     pub async fn bearer(self: &Arc<Self>) -> Result<String> {
+        Ok(self.request_bearer().await?.0)
+    }
+
+    /// The bearer plus the credential identity it belongs to, read together
+    /// after any refresh so an in-flight request can later prove a rotated
+    /// token is still the same login.
+    pub(crate) async fn request_bearer(self: &Arc<Self>) -> Result<(String, String)> {
         let (access, expired) = {
             let state = self.state.lock().unwrap();
             (
@@ -885,14 +894,11 @@ impl OAuthSession {
             })
             .await?;
         }
-        Ok(self
-            .state
-            .lock()
-            .unwrap()
-            .current
-            .token
-            .access_token
-            .clone())
+        let state = self.state.lock().unwrap();
+        Ok((
+            state.current.token.access_token.clone(),
+            state.current.credential_id.clone(),
+        ))
     }
 
     /// A request that carried `used_bearer` got a 401: refresh once (unless a
@@ -1102,6 +1108,7 @@ impl OAuthSession {
         let refreshed = OAuthCredential {
             token_endpoint: current.token_endpoint,
             client_id: current.client_id,
+            credential_id: current.credential_id,
             token: parsed.into_token(Some(refresh_token), now_unix()),
         };
         if let Some(guard) = &guard {
@@ -1396,6 +1403,7 @@ mod tests {
         token: OAuthToken,
     ) -> OAuthCredential {
         OAuthCredential {
+            credential_id: "cred-test".into(),
             token_endpoint: endpoint.into(),
             client_id: client_id.into(),
             token,
@@ -1409,6 +1417,7 @@ mod tests {
     ) -> Arc<OAuthSession> {
         let store = store.map(|store| Arc::new(store) as Arc<dyn TokenStore>);
         Arc::new(OAuthSession::new(
+            "cred-test".into(),
             endpoint,
             "client-1".into(),
             "https://mcp.example.com/mcp".into(),
@@ -1983,10 +1992,13 @@ mod tests {
             .unwrap();
         let session = Arc::new(OAuthSession::with_client(
             http,
-            endpoint,
-            "client-1".into(),
+            OAuthCredential {
+                credential_id: "cred-test".into(),
+                token_endpoint: endpoint,
+                client_id: "client-1".into(),
+                token: expired("at-old", "rt-1"),
+            },
             "https://mcp.example.com/mcp".into(),
-            expired("at-old", "rt-1"),
             None,
             Box::new(|_| {}),
         ));
@@ -2290,6 +2302,7 @@ mod tests {
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&warnings);
         let session = Arc::new(OAuthSession::new(
+            "cred-test".into(),
             endpoint,
             "client-1".into(),
             "https://mcp.example.com/mcp".into(),
@@ -2510,6 +2523,7 @@ mod tests {
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&warnings);
         let session = Arc::new(OAuthSession::new(
+            "cred-test".into(),
             endpoint,
             "client-1".into(),
             "https://mcp.example.com/mcp".into(),

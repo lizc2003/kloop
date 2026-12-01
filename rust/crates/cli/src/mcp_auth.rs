@@ -42,6 +42,10 @@ struct StoredCredential {
     client_id: String,
     token_endpoint: String,
     resource: String,
+    /// Stable per-login identity, preserved by refreshes and changed by a
+    /// fresh login. Sent to the session so cancellation can stay within one
+    /// account.
+    credential_id: String,
     #[serde(flatten)]
     token: kloop_mcp::oauth::OAuthToken,
 }
@@ -52,6 +56,7 @@ impl StoredCredential {
             token_endpoint: self.token_endpoint.clone(),
             client_id: self.client_id.clone(),
             token: self.token.clone(),
+            credential_id: self.credential_id.clone(),
         }
     }
 
@@ -59,6 +64,7 @@ impl StoredCredential {
         self.token_endpoint = credential.token_endpoint.clone();
         self.client_id = credential.client_id.clone();
         self.token = credential.token.clone();
+        self.credential_id = credential.credential_id.clone();
     }
 }
 
@@ -193,6 +199,7 @@ impl CredentialStore {
                 token_endpoint: outcome.token_endpoint,
                 resource: outcome.resource,
                 token: outcome.token,
+                credential_id: outcome.credential_id,
             },
         );
         self.write(&file)
@@ -222,6 +229,7 @@ impl CredentialStore {
             notes.emit(&kloop_core::event::warning_note(message));
         });
         Ok(Some(Arc::new(OAuthSession::new(
+            cred.credential_id,
             cred.token_endpoint,
             cred.client_id,
             cred.resource,
@@ -503,6 +511,7 @@ mod tests {
             client_id: "client-1".into(),
             token_endpoint: "https://as/token".into(),
             resource: "https://mcp.example.com/mcp".into(),
+            credential_id: "cred-login".into(),
         }
     }
 
@@ -589,6 +598,7 @@ mod tests {
                         token_endpoint: "https://as/token".into(),
                         resource: "https://mcp.example.com/mcp".into(),
                         token: outcome("access", "refresh").token,
+                        credential_id: "cred-login".into(),
                     },
                 )
             })
@@ -669,6 +679,7 @@ mod tests {
             .unwrap()
             .oauth_credential();
         let refreshed = OAuthCredential {
+            credential_id: "cred-test".into(),
             token_endpoint: expected.token_endpoint.clone(),
             client_id: expected.client_id.clone(),
             token: OAuthToken {
@@ -705,6 +716,7 @@ mod tests {
         fresh_login.token_endpoint = "https://new-as/token".into();
         store.save("gh", fresh_login).unwrap();
         let refreshed = OAuthCredential {
+            credential_id: "cred-test".into(),
             token_endpoint: expected.token_endpoint.clone(),
             client_id: expected.client_id.clone(),
             token: OAuthToken {
@@ -741,6 +753,7 @@ mod tests {
             .oauth_credential();
         std::fs::remove_file(&path).unwrap();
         let refreshed = OAuthCredential {
+            credential_id: "cred-test".into(),
             token_endpoint: expected.token_endpoint.clone(),
             client_id: expected.client_id.clone(),
             token: OAuthToken {

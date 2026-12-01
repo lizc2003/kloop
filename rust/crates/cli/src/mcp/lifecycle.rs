@@ -550,6 +550,7 @@ mod tests {
         let lifecycle = McpLifecycleOwner::default();
         lifecycle.register_source(source.clone());
         let session = Arc::new(OAuthSession::new(
+            "cred-test".into(),
             "http://127.0.0.1:1/token".into(),
             "client".into(),
             "https://example.com/mcp".into(),
@@ -637,7 +638,7 @@ mod tests {
         std::fs::write(
             &path,
             format!(
-                r#"{{"version":1,"credentials":{{"{key}":{{"client_id":"c","token_endpoint":"{endpoint}","resource":"{url}","access_token":"at-old","refresh_token":"rt-old","expires_at":0}}}}}}"#,
+                r#"{{"version":1,"credentials":{{"{key}":{{"client_id":"c","token_endpoint":"{endpoint}","resource":"{url}","credential_id":"cred-1","access_token":"at-old","refresh_token":"rt-old","expires_at":0}}}}}}"#,
             ),
         )
         .unwrap();
@@ -711,6 +712,7 @@ mod tests {
             let _ = hold_a_rx.await;
         });
         let session_a = Arc::new(OAuthSession::new(
+            "cred-test".into(),
             endpoint_a,
             "client-a".into(),
             "https://a.example.com/mcp".into(),
@@ -774,6 +776,7 @@ mod tests {
         let (release_b_tx, release_b_rx) = std::sync::mpsc::channel();
         let store_b = Arc::new(GateStore {
             credential: OAuthCredential {
+                credential_id: "cred-test".into(),
                 token_endpoint: endpoint_b.clone(),
                 client_id: "client-b".into(),
                 token: token_b.clone(),
@@ -782,6 +785,7 @@ mod tests {
             release: Mutex::new(Some(release_b_rx)),
         });
         let session_b = Arc::new(OAuthSession::new(
+            "cred-test".into(),
             endpoint_b,
             "client-b".into(),
             "https://b.example.com/mcp".into(),

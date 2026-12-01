@@ -2568,10 +2568,14 @@ bounded POST carrying the session, protocol-version and bearer. It first uses
 the bearer that attempt actually sent, because the MCP session belongs to that
 account; if the server rejects it with a 401 it retries once with the session's
 current in-memory token, which covers a same-account rotation (including one
-another process performed) without ever starting a refresh. A re-login that
-switched accounts therefore keeps the old bearer first, and the new account's
-token is only tried after the old one was already rejected. The active state arms only around `send()`-through-reply, so a drop
-during token acquisition, an OAuth refresh or a retry backoff cancels nothing.
+another process performed) without ever starting a refresh. The retry is
+guarded by a login identity minted at login and preserved by every refresh
+(and by a peer's write to the shared store): a re-login that replaced the
+credential never sends its token — and a possibly same-numbered request of its
+own — against the old session. The fallback is read only after the 401, so a
+refresh that finished during the wait is picked up. The active state arms only
+around `send()`-through-reply, so a drop during token acquisition, an OAuth
+refresh or a retry backoff cancels nothing.
 A status that is a definite rejection (4xx, and 429/503) disarms before its
 body is read, while a 408 or other 5xx keeps the notice armed until the body
 finishes because the upstream may still be running. A closed transport refuses

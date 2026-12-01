@@ -11,10 +11,10 @@ reader 路由响应时先把 id 从 pending 表移除，所以 `Drop` 里 `remov
 `Some` 才是被放弃。只有整帧写完（`WriteProgress.sent`）才发取消：排队未写不写任何东西，写了一半由
 `write_line_before` 内的持锁 RAII 守卫关闭 transport；通知在独立 task 里等写锁（有界），并发取消能各自发出，
 写失败/超时关闭 transport（`initialize` 不发）。HTTP 在真正 `send` 前武装 `CancelState`，取消 POST 先用
-发送时的 bearer，收到 401 才用会话当前内存 token 重试一次（不触发刷新）；drop 或整体超时时起独立 POST，
-5 秒上限、调用方不等；超时从 `Attempt::Fatal` 拆成
+发送时的 bearer，收到 401 才用会话当前内存 token 重试一次（要求凭据身份未变，见下；不触发刷新）；
+drop 或整体超时时起独立 POST，5 秒上限、调用方不等；超时从 `Attempt::Fatal` 拆成
 `Attempt::Timeout`/`PostError::Timeout`，避免靠错误文本判断原因。回归：`kloop-mcp` lib 74 项、
-`tests/client.rs` 17 项，fmt 通过；未跑 `make check`、parity、真实 API。教训 436、437、438、439、440。
+`tests/client.rs` 17 项，fmt 通过；未跑 `make check`、parity、真实 API。教训 436、437、438、439、440、441。
 
 **Plan 293 复审修正（2026-12-01）**：第一版在写锁与“是否已发出”上判断过早。现在 stdio 用整帧标志
 （`WriteProgress.sent`）：排队时中断不出声、写半帧则关闭、只有整帧写出才取消；取消 task 不再 `try_lock`
@@ -5860,3 +5860,4 @@ Seatbelt 探针失败静默降级为静态只读判定，导致已要求沙箱�
 438. **链路关闭必须发生在写锁仍然持有的时候；锁外再置 Closed 等于给排队者留了一条穿过的缝。** Plan 293 第二轮：`write_line_before` 原来在 `timeout_at`/future drop 之后才由调用方 `close_local`，而写锁已在离开 await 时释放——被唤醒的排队请求能在 `is_closed()` 读到旧值、把新帧粘在半帧后面。修法是把「写失败/超时/被 drop 就关闭」放进写块内的 RAII 守卫，声明在 `writer` 之后（drop 先于锁），成功才 disarm；这样也顺手覆盖没有 PendingRequest 的 `notify`。同理，任何「先检查、再加锁写」的路径都有 TOCTOU：reader 的 `write_refusal` 必须在 `try_lock` 之后再复查一次 health，读循环也应在每条消息后检查，否则链路关闭后它还会继续广播通知或写拒绝。取消 POST 的凭据要用会话当前的内存 token（同步读取，不触发刷新）：长调用可能比 token 活得更久，别的请求已经轮换过凭据时，继续用发送时的旧 bearer 只会换回 401。HTTP 收到任何非成功状态就先 disarm，再读 body——429/503 已经明确说「未处理」，body 卡住时中断不该发取消。
 439. **“先关链、再放锁”要对所有写路径成立；取消用的凭据要区分“同账号轮换”和“整份凭据被替换”。** Plan 293 第三轮：`write_refusal` 和请求写入是同一个形状——超时或失败后先释放写锁、再由外层置 Closed，排队者仍能穿过去把帧接在半帧后；把 `PartialWrite` RAII 守卫放进 `write_refusal`（它已经在请求/通知路径里）后，三条写路径才共享同一个不变量。HTTP 的非 2xx 也不是一律“服务器已答复”：504/502 来自网关，上游可能还在跑，408 也是；只有 4xx 和显式的 429/503 可以提前 disarm，其余要 armed 到 body 读完，否则 body 卡住时中断会把唯一一次取消机会丢掉。取消凭据不要只看“当前 token”：整份凭据从共享存储被采纳可能意味着换了账号，而本次在飞的 MCP 会话仍绑定旧账号——用一个 adoption revision 区分“本会话刷新轮换”（可用当前 token）与“整份凭据被替换”（保留发送时的 bearer）。判断“是否已答复”要看语义而不是 status class，判断“能否复用新凭据”要看会话身份而不是 token 新旧。
 440. **判断“该用哪份凭据”时，先试“已经证明属于这个会话的那一份”，失败再试新的，往往比猜身份更可靠。** Plan 293 第四轮：想用 adoption revision 区分“同账号跨进程刷新”和“换账号”两件事，但凭据里没有账号身份，而且 revision 与 token 是两次读，发送侧和取消侧各留一个 TOCTOU 窗口。改成顺序探测：取消先用请求实际发出的 bearer（它和 MCP 会话必然同账号），401 才用当前 token 重试一次；同账号轮换/别的进程刷新在旧 token 失效后自然落到新 token，换账号且旧 token 仍有效时直接成功，不会先把新账号凭据发给旧会话。代价是旧 token 已被吊销时会多一次必败的 fallback，比“先发错账号凭据”便宜。通用判据：当缺少身份字段时，不要用启发式去猜身份，用“先试已知安全的一份、失败再升级”的有序尝试代替，并把预算放在整组尝试上。
+441. **“回退到新凭据”前面必须再加一道身份闸，而且要在失败之后才读新凭据。** Plan 293 第五轮：取消先试发送时的 bearer、401 再试当前 token，看似覆盖了轮换与换账号，但服务端可能省略 `Mcp-Session-Id` 而按账号+`requestId` 找在途调用，而每个客户端都从 1 分配请求 ID——换账号后把新 token 发到旧会话，可能取消新账号里另一条同号调用（P2）。解法是给持久化凭据加一个登录时生成、刷新（包括别的进程写回存储）保留的 `credential_id`，取消侧在 401 之后才读当前 token，并且要求当前身份等于发送时的身份；不相等就只保留旧 bearer。身份字段必须跨进程持久化才分得清“同账号轮换”和“换账号登录”，只在内存里加 revision 做不到。顺带：fallback 若在发送前快照，会漏掉“等 401 期间刚完成的刷新”，所以 fallback 的读取点要放在 401 之后。

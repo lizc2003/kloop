@@ -288,13 +288,15 @@ impl HttpTransport {
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "application/json, text/event-stream")
             .json(body);
-        // OAuth bearer, refreshed proactively if near expiry. Remembered so a
-        // 401 can refresh exactly the token that failed (the herd-dedup key).
+        // OAuth bearer, refreshed proactively if near expiry. Remembered with
+        // the login identity so a 401 can refresh exactly the token that failed
+        // (the herd-dedup key), and a cancellation can stay within that login.
         let used_bearer = match &self.oauth {
             Some(oauth) => {
-                let bearer = oauth.bearer().await.map_err(Attempt::Fatal)?;
+                let (bearer, credential_id) =
+                    oauth.request_bearer().await.map_err(Attempt::Fatal)?;
                 req = req.header(AUTHORIZATION, format!("Bearer {bearer}"));
-                Some(bearer)
+                Some((bearer, credential_id))
             }
             None => None,
         };
@@ -315,7 +317,14 @@ impl HttpTransport {
         // abandoned caller posts a cancellation. Everything before this point
         // (token acquisition, header assembly) has nothing to cancel.
         if let Some(cancel) = cancel {
-            cancel.arm(used_bearer.as_deref());
+            cancel.arm(
+                used_bearer
+                    .as_ref()
+                    .map(|(bearer, credential_id)| AttemptCredential {
+                        bearer: bearer.clone(),
+                        credential_id: credential_id.clone(),
+                    }),
+            );
         }
         let resp = req.send().await.map_err(|e| {
             // A connection that never opened cannot have been processed;
@@ -353,7 +362,7 @@ impl HttpTransport {
             // With OAuth, a 401 means the token was rejected — refresh it once
             // and replay (handled in `request`). Without OAuth it's terminal.
             if code == 401
-                && let Some(bearer) = used_bearer
+                && let Some((bearer, _)) = used_bearer
             {
                 return Err(Attempt::Unauthorized(bearer));
             }
@@ -536,18 +545,24 @@ impl HttpTransport {
 
 /// What the current attempt actually put on the wire: active only from just
 /// before `send()` until the reply (or the attempt) completes, with the bearer
-/// that attempt used. A drop during token acquisition, a 401 refresh or a
-/// retry backoff therefore cancels nothing, and the cancellation POST never
-/// starts an OAuth refresh.
+/// and login identity that attempt used. A drop during token acquisition, a
+/// 401 refresh or a retry backoff therefore cancels nothing, and the
+/// cancellation POST never starts an OAuth refresh.
 #[derive(Default)]
 struct CancelState {
     active: AtomicBool,
-    bearer: Mutex<Option<String>>,
+    credential: Mutex<Option<AttemptCredential>>,
+}
+
+#[derive(Clone)]
+struct AttemptCredential {
+    bearer: String,
+    credential_id: String,
 }
 
 impl CancelState {
-    fn arm(&self, bearer: Option<&str>) {
-        *self.bearer.lock().unwrap() = bearer.map(str::to_string);
+    fn arm(&self, credential: Option<AttemptCredential>) {
+        *self.credential.lock().unwrap() = credential;
         self.active.store(true, Ordering::Release);
     }
 
@@ -601,15 +616,12 @@ impl Drop for CancelGuard {
             return;
         }
         // Start with the bearer this attempt actually used: the MCP session
-        // belongs to that account, so a re-login that adopted another account
-        // must not be mixed in first. A same-session rotation may have made it
-        // stale, so a 401 falls back to the session's current token (read
-        // without refreshing).
-        let primary = self.state.bearer.lock().unwrap().clone();
-        let fallback = self
-            .oauth
-            .as_ref()
-            .map(|oauth| oauth.current_access_token());
+        // belongs to that login. A same-login rotation may have made it stale,
+        // so a 401 falls back to the current token — but only while the session
+        // still holds the same credential identity, otherwise the new token may
+        // belong to another account (and a same-numbered request of its own).
+        let credential = self.state.credential.lock().unwrap().clone();
+        let oauth = self.oauth.clone();
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -628,6 +640,20 @@ impl Drop for CancelGuard {
             // that cannot be delivered must not surface anywhere. Both attempts
             // share the one bound.
             let _ = tokio::time::timeout(CANCEL_TIMEOUT, async move {
+                let Some(credential) = credential else {
+                    // No OAuth: base headers carry any static Authorization.
+                    let _ = send_cancel(
+                        &client,
+                        &url,
+                        &base_headers,
+                        session_id.as_deref(),
+                        protocol_version.as_deref(),
+                        &body,
+                        None,
+                    )
+                    .await;
+                    return;
+                };
                 let status = send_cancel(
                     &client,
                     &url,
@@ -635,13 +661,16 @@ impl Drop for CancelGuard {
                     session_id.as_deref(),
                     protocol_version.as_deref(),
                     &body,
-                    primary.as_deref(),
+                    Some(&credential.bearer),
                 )
                 .await;
-                let fallback =
-                    fallback.filter(|bearer| Some(bearer.as_str()) != primary.as_deref());
+                // Read the fallback only after the old token was rejected: a
+                // refresh that completed while the 401 was in flight is then
+                // visible, and a re-login that switched accounts is not used.
                 if status == Some(401)
-                    && let Some(bearer) = fallback
+                    && let Some(oauth) = oauth
+                    && let Some(current) = oauth.current_access_token_for(&credential.credential_id)
+                    && current != credential.bearer
                 {
                     let _ = send_cancel(
                         &client,
@@ -650,7 +679,7 @@ impl Drop for CancelGuard {
                         session_id.as_deref(),
                         protocol_version.as_deref(),
                         &body,
-                        Some(&bearer),
+                        Some(&current),
                     )
                     .await;
                 }
@@ -1434,6 +1463,7 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             .await;
 
         let session = Arc::new(OAuthSession::new(
+            "cred-test".into(),
             format!("{base}/token"),
             "client-1".into(),
             format!("{base}/mcp"),
@@ -1476,6 +1506,7 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             .await;
 
         let session = Arc::new(OAuthSession::new(
+            "cred-test".into(),
             format!("{base}/token"),
             "client-1".into(),
             format!("{base}/mcp"),
@@ -1554,6 +1585,7 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
 
         let endpoint = format!("{base}/token");
         let store = MemoryStore::new(Some(OAuthCredential {
+            credential_id: "cred-test".into(),
             token_endpoint: endpoint.clone(),
             client_id: "client-1".into(),
             token: OAuthToken {
@@ -1564,6 +1596,7 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             },
         }));
         let session = Arc::new(OAuthSession::new(
+            "cred-test".into(),
             endpoint,
             "client-1".into(),
             format!("{base}/mcp"),
@@ -1662,6 +1695,7 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             .await;
 
         let session = std::sync::Arc::new(OAuthSession::new(
+            "cred-test".into(),
             format!("{}/token", server.uri()),
             "client-1".into(),
             format!("{}/mcp", server.uri()),
@@ -1813,7 +1847,7 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             .and(body_partial_json(
                 json!({"method": "notifications/cancelled"}),
             ))
-            .respond_with(ResponseTemplate::new(401))
+            .respond_with(ResponseTemplate::new(401).set_delay(Duration::from_millis(100)))
             .with_priority(1)
             .mount(&server)
             .await;
@@ -1835,6 +1869,7 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             .await;
 
         let session = std::sync::Arc::new(OAuthSession::new(
+            "cred-test".into(),
             format!("{base}/token"),
             "client-1".into(),
             format!("{base}/mcp"),
@@ -1860,9 +1895,11 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             early.is_err(),
             "the call must still be in flight: {early:?}"
         );
-        // Another request rotates the token while this call is waiting.
-        session.refresh_after_401("at-old").await.unwrap();
+        // Abandon the call; the old-token cancellation gets its 401 after a
+        // short delay, and a refresh that completes during that wait must be
+        // the token the fallback reads.
         drop(call);
+        session.refresh_after_401("at-old").await.unwrap();
 
         let cancel = await_cancel_with_bearer(&server, "Bearer at-new").await;
         let body: Value = serde_json::from_slice(&cancel.body).unwrap();
@@ -1894,12 +1931,22 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             .and(body_partial_json(
                 json!({"method": "notifications/cancelled"}),
             ))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .and(header("authorization", "Bearer at-other"))
+            .and(body_partial_json(
+                json!({"method": "notifications/cancelled"}),
+            ))
             .respond_with(ResponseTemplate::new(202))
             .mount(&server)
             .await;
 
         let endpoint = format!("{base}/token");
         let store = MemoryStore::new(Some(OAuthCredential {
+            credential_id: "cred-other".into(),
             token_endpoint: endpoint.clone(),
             client_id: "client-1".into(),
             token: OAuthToken {
@@ -1910,6 +1957,7 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             },
         }));
         let session = std::sync::Arc::new(OAuthSession::new(
+            "cred-test".into(),
             endpoint,
             "client-1".into(),
             format!("{base}/mcp"),
@@ -1939,15 +1987,27 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
         session.refresh_after_401("at-old").await.unwrap();
         drop(call);
 
-        let cancel = await_cancel(&server).await;
-        assert_eq!(
-            cancel
-                .headers
-                .get("authorization")
-                .and_then(|value| value.to_str().ok()),
-            Some("Bearer at-old")
+        // The old bearer is tried (and rejected), but the adopted credential
+        // has a different identity, so the fallback is not attempted at all.
+        await_cancel_with_bearer(&server, "Bearer at-old").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let requests = server.received_requests().await.unwrap_or_default();
+        assert!(
+            requests.iter().all(|request| {
+                let cancel = serde_json::from_slice::<Value>(&request.body)
+                    .map(|body| body["method"] == "notifications/cancelled")
+                    .unwrap_or(false);
+                !cancel
+                    || request
+                        .headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        != Some("Bearer at-other")
+            }),
+            "a switched-account token must not cancel with the old session id"
         );
     }
+
     /// Another process refreshed the same account and wrote the store. The
     /// token the request used may now be expired, so a rejected (401) first
     /// attempt retries with the adopted token instead of losing the cancel.
@@ -1988,6 +2048,7 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
 
         let endpoint = format!("{base}/token");
         let store = MemoryStore::new(Some(OAuthCredential {
+            credential_id: "cred-test".into(),
             token_endpoint: endpoint.clone(),
             client_id: "client-1".into(),
             token: OAuthToken {
@@ -1998,6 +2059,7 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             },
         }));
         let session = std::sync::Arc::new(OAuthSession::new(
+            "cred-test".into(),
             endpoint,
             "client-1".into(),
             format!("{base}/mcp"),
