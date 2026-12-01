@@ -54,6 +54,10 @@ pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// cap them before they land in every sampling request (cc uses the same
 /// limit).
 const MAX_DESCRIPTION_CHARS: usize = 2048;
+/// `initialize.instructions` is server-authored prose that rides the model
+/// context. Cap it so one chatty server cannot crowd out the tool catalog.
+const MAX_INSTRUCTIONS_BYTES: usize = 4 * 1024;
+const INSTRUCTIONS_TRUNCATION_MARKER: &str = "\n…[instructions truncated]";
 const MAX_LIST_PAGES: usize = 20;
 const MAX_LIST_ITEMS: usize = 10_000;
 const MAX_LIST_BYTES: usize = 4 * 1024 * 1024;
@@ -69,6 +73,10 @@ pub struct McpServerCapabilities {
     pub resources: bool,
     pub resources_list_changed: bool,
     pub directory_read: bool,
+    /// The server's own usage instructions from `initialize`, sanitized and
+    /// bounded. Untrusted: callers render it with the tools, never in the
+    /// system prompt. A non-string `instructions` value is ignored.
+    pub instructions: Option<String>,
 }
 
 impl McpServerCapabilities {
@@ -86,8 +94,46 @@ impl McpServerCapabilities {
                 capabilities["extensions"]["io.modelcontextprotocol/skills"]["directoryRead"]
                     .as_bool()
                     .unwrap_or(false),
+            instructions: sanitize_instructions(&result["instructions"]),
         }
     }
+}
+
+/// Keep `instructions` usable as one model-visible paragraph: only strings,
+/// no control or bidirectional-override characters (newlines and tabs stay),
+/// trimmed, and capped on a character boundary. The handshake never fails
+/// because of this field.
+fn sanitize_instructions(value: &Value) -> Option<String> {
+    let raw = value.as_str()?;
+    let mut clean = String::with_capacity(raw.len().min(MAX_INSTRUCTIONS_BYTES));
+    for character in raw.chars() {
+        if character == '\n' || character == '\t' {
+            clean.push(character);
+        } else if !character.is_control() && !is_bidi_control(character) {
+            clean.push(character);
+        }
+    }
+    let clean = clean.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    if clean.len() <= MAX_INSTRUCTIONS_BYTES {
+        return Some(clean.to_string());
+    }
+    let budget = MAX_INSTRUCTIONS_BYTES - INSTRUCTIONS_TRUNCATION_MARKER.len();
+    let end = clean.floor_char_boundary(budget);
+    Some(format!("{}{INSTRUCTIONS_TRUNCATION_MARKER}", &clean[..end]))
+}
+
+fn is_bidi_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -602,4 +648,52 @@ fn validate_call_tool_result(result: &Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn instructions(value: Value) -> Option<String> {
+        McpServerCapabilities::from_initialize(&json!({"instructions": value})).instructions
+    }
+
+    #[test]
+    fn non_string_instructions_are_ignored() {
+        for value in [json!(42), json!(null), json!({"text": "x"}), json!(["x"])] {
+            assert_eq!(instructions(value), None);
+        }
+    }
+
+    #[test]
+    fn instructions_strip_control_and_bidi_characters_but_keep_layout() {
+        assert_eq!(
+            instructions(json!("  a\u{0007}b\u{202E}c\u{2066}d\r\nnext\tline  ")),
+            Some("abcd\nnext\tline".into())
+        );
+        assert_eq!(
+            instructions(json!(
+                "\u{061C}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\
+                 \u{2066}\u{2067}\u{2068}\u{2069}"
+            )),
+            None
+        );
+        assert_eq!(instructions(json!(" \n\t ")), None);
+    }
+
+    #[test]
+    fn instructions_are_capped_on_a_character_boundary() {
+        let exact = "a".repeat(MAX_INSTRUCTIONS_BYTES);
+        let exact = instructions(json!(exact)).unwrap();
+        assert_eq!(exact.len(), MAX_INSTRUCTIONS_BYTES);
+        assert!(!exact.ends_with(INSTRUCTIONS_TRUNCATION_MARKER));
+
+        let oversized = instructions(json!("界".repeat(MAX_INSTRUCTIONS_BYTES))).unwrap();
+        assert_eq!(oversized.len(), MAX_INSTRUCTIONS_BYTES);
+        assert!(oversized.ends_with(INSTRUCTIONS_TRUNCATION_MARKER));
+        let prefix = &oversized[..oversized.len() - INSTRUCTIONS_TRUNCATION_MARKER.len()];
+        assert!(prefix.chars().all(|character| character == '界'));
+        assert!(!oversized.contains('\u{FFFD}'));
+    }
 }

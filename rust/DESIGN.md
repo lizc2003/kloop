@@ -2746,6 +2746,22 @@ Name sanitization folds everything outside `[A-Za-z0-9_]` to `_` (so persisted
 allow rules round-trip through the permission-rule grammar); collisions warn at
 startup and the colliding later definitions are skipped.
 
+`initialize` may also carry a server-authored `instructions` string, and kloop
+hands it to the model as untrusted text. Only a string is accepted (any other
+JSON type is ignored and the handshake still succeeds); control and
+bidirectional-override characters are stripped (newlines and tabs survive), the
+result is trimmed, and it is capped at 4 KiB on a character boundary with a
+truncation marker. It never enters the system prompt, and it is labeled as
+server-authored rather than as kloop or project instructions. Placement follows
+the tools: when the server's definitions are inline, the paragraph is appended
+once to that server's first inline definition (so a server with many tools does
+not repeat it); when its catalog is deferred, the paragraph rides the
+`tool_search` result that publishes that server's definitions. It is read from
+the same capability snapshot as the catalog, so a reconnect that changes the
+text is picked up through the ordinary catalog refresh and invalidates old
+unlocks; a deferred server's instructions never touch the request prefix until
+the model searches.
+
 Calls go out with the raw server-side tool name only after core has frozen both
 the source's catalog generation and readiness revision. Deferred discovery and a
 Program manifest bind the same pair; core checks availability before hooks and

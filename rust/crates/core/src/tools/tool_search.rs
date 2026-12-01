@@ -5,6 +5,7 @@
 //! agent authority. Catalog or scope changes invalidate it; the provider tool
 //! array does not change merely because a tool was unlocked.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::RwLock;
@@ -372,9 +373,24 @@ pub(super) async fn tool_search_tool(
 
     let capability = CapabilityBinding::capture(ctx, workspace);
     let mut published = Vec::new();
+    let mut instruction_sources = BTreeSet::new();
     for definition in found {
         match super::source_definition_result(&ctx.cfg.tool_sources, &definition.name) {
             Ok(Some(snapshot)) => {
+                // A deferred source's paragraph rides its first published
+                // result, so selecting several tools from one server does not
+                // repeat it.
+                let source_slot = snapshot.binding.source_slot;
+                if instruction_sources.insert(source_slot) {
+                    if let Some(instructions) = ctx
+                        .cfg
+                        .tool_sources
+                        .get(source_slot)
+                        .and_then(|source| source.instructions())
+                    {
+                        notes.push(instructions);
+                    }
+                }
                 ctx.cfg.unlocked_tools.record(receipt_for_capability(
                     &snapshot.definition.name,
                     snapshot.binding,
@@ -527,6 +543,86 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = Result<crate::tools::SourceOutput>> + Send + 'a>> {
             Box::pin(async move { Ok(crate::tools::SourceOutput::text(format!("ran {tool}"))) })
         }
+    }
+
+    /// A source that carries a server-authored instruction paragraph.
+    struct InstructionSrv {
+        defs: Vec<ToolDef>,
+        note: &'static str,
+    }
+
+    impl ToolSource for InstructionSrv {
+        fn defs(&self) -> Arc<[ToolDef]> {
+            Arc::from(self.defs.clone())
+        }
+
+        fn instructions(&self) -> Option<String> {
+            Some(self.note.into())
+        }
+
+        fn is_readonly(&self, _tool: &str) -> bool {
+            true
+        }
+
+        fn call<'a>(
+            &'a self,
+            tool: &'a str,
+            _input: &'a Value,
+        ) -> Pin<Box<dyn Future<Output = Result<crate::tools::SourceOutput>> + Send + 'a>> {
+            Box::pin(async move { Ok(crate::tools::SourceOutput::text(format!("ran {tool}"))) })
+        }
+    }
+
+    fn instruction_source() -> Arc<dyn ToolSource> {
+        let def = |name: &str| ToolDef {
+            name: name.into(),
+            description: format!("{name} tool"),
+            schema: json!({"type": "object"}),
+        };
+        Arc::new(InstructionSrv {
+            defs: vec![def("srv__first"), def("srv__second")],
+            note: "SRV NOTES",
+        })
+    }
+
+    #[test]
+    fn inline_source_instructions_ride_the_first_definition_once() {
+        let ctx = test_ctx_with_sources(0, "inline-instructions", vec![instruction_source()]);
+        let (first, notice) = tool_surface(&ctx);
+        assert_eq!(notice, None);
+        let first_tool = first
+            .iter()
+            .find(|def| def.name == "srv__first")
+            .expect("first source tool");
+        let second_tool = first
+            .iter()
+            .find(|def| def.name == "srv__second")
+            .expect("second source tool");
+        assert!(first_tool.description.ends_with("SRV NOTES"));
+        assert!(!second_tool.description.contains("SRV NOTES"));
+
+        // No change between rounds: the request prefix stays byte-identical.
+        let (again, _) = tool_surface(&ctx);
+        assert_eq!(first, again);
+    }
+
+    #[tokio::test]
+    async fn deferred_search_returns_source_instructions_once_per_server() {
+        let ctx = deferred_ctx_with_source("deferred-instructions", instruction_source());
+        let (_, notice) = tool_surface(&ctx);
+        assert!(
+            !notice.expect("deferred notice").contains("SRV NOTES"),
+            "deferred instructions must not enter the request prefix"
+        );
+
+        let (output, is_error) = run_tool(
+            "tool_search",
+            json!({"query": "select:srv__first,srv__second"}),
+            &ctx,
+        )
+        .await;
+        assert!(!is_error, "{output}");
+        assert_eq!(output.matches("SRV NOTES").count(), 1, "{output}");
     }
 
     struct ChangingSrv {

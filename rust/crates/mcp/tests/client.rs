@@ -98,6 +98,7 @@ async fn handshake_sends_initialize_then_initialized_notification() {
             resources: true,
             resources_list_changed: true,
             directory_read: true,
+            instructions: None,
         }
     );
 
@@ -116,6 +117,55 @@ async fn handshake_sends_initialize_then_initialized_notification() {
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         "initialized must be an id-less notification"
     );
+}
+
+/// `initialize` may carry a server-authored `instructions` string; it is
+/// captured sanitized while a non-string value simply leaves it absent.
+#[tokio::test]
+async fn initialize_captures_sanitized_instructions() {
+    let (client, mut server) = pair();
+    let server_task = tokio::spawn(async move {
+        let init = server.recv().await;
+        server
+            .respond(
+                &init["id"],
+                json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "serverInfo": {"name": "mock", "version": "0"},
+                    "instructions": "  call search\u{202E} before fetch  ",
+                }),
+            )
+            .await;
+        server.recv().await;
+    });
+
+    let capabilities = client.initialize().await.unwrap();
+    assert_eq!(
+        capabilities.instructions.as_deref(),
+        Some("call search before fetch")
+    );
+    server_task.await.unwrap();
+
+    let (client, mut server) = pair();
+    let server_task = tokio::spawn(async move {
+        let init = server.recv().await;
+        server
+            .respond(
+                &init["id"],
+                json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "serverInfo": {"name": "mock", "version": "0"},
+                    "instructions": {"text": "not a string"},
+                }),
+            )
+            .await;
+        server.recv().await;
+    });
+    let capabilities = client.initialize().await.unwrap();
+    assert_eq!(capabilities.instructions, None);
+    server_task.await.unwrap();
 }
 
 /// tools/list follows nextCursor pagination; the inputSchema lands verbatim

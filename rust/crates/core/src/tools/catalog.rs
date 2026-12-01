@@ -173,18 +173,43 @@ pub(super) fn tool_name_is_inline(
 /// One walk: `all_tool_defs` needs both halves, and computing them as two
 /// independent calls merged the whole catalog twice and then subtracted one
 /// result from the other.
+///
+/// A source's [`ToolSource::instructions`] paragraph rides its first inline
+/// definition, once: the model sees it in the same request as the tools it
+/// describes, and a server with many tools does not repeat it per definition.
+/// Fully deferred sources attach nothing here; `tool_search` renders their
+/// paragraph with the unlock result instead.
 fn partition_source_defs(
     sources: &[Arc<dyn ToolSource>],
     defer_threshold: usize,
     shell_programs: &ShellPrograms,
 ) -> (Vec<ToolDef>, Vec<ToolDef>) {
-    let merged = merged_source_defs(sources);
+    let (merged, _) = merge_source_defs_with_slots(sources);
     if builtin_count(0, shell_programs) + merged.len() > defer_threshold {
-        return (Vec::new(), merged);
+        return (
+            Vec::new(),
+            merged.into_iter().map(|(def, _slot)| def).collect(),
+        );
     }
-    merged.into_iter().partition(|def| {
-        !find_source(sources, &def.name).is_some_and(|source| source.should_defer(&def.name))
-    })
+    let mut inline = Vec::new();
+    let mut deferred = Vec::new();
+    let mut noted = vec![false; sources.len()];
+    for (mut def, slot) in merged {
+        let source = &sources[slot];
+        if source.should_defer(&def.name) {
+            deferred.push(def);
+            continue;
+        }
+        if !noted[slot] {
+            noted[slot] = true;
+            if let Some(instructions) = source.instructions() {
+                def.description.push_str("\n\n");
+                def.description.push_str(&instructions);
+            }
+        }
+        inline.push(def);
+    }
+    (inline, deferred)
 }
 
 /// Every name an external source may not claim: every built-in ([`builtin::ALL`],
@@ -229,14 +254,26 @@ pub(super) fn merged_source_defs(sources: &[Arc<dyn ToolSource>]) -> Vec<ToolDef
 /// diagnostics and the request builder have to agree on what "merged" means,
 /// so both come from here.
 fn merge_source_defs(sources: &[Arc<dyn ToolSource>]) -> (Vec<ToolDef>, Vec<String>) {
+    let (merged, warnings) = merge_source_defs_with_slots(sources);
+    (
+        merged.into_iter().map(|(def, _slot)| def).collect(),
+        warnings,
+    )
+}
+
+/// [`merge_source_defs`] while keeping the owning slot, so the caller can
+/// attach a source-level paragraph to that source's first inline definition.
+fn merge_source_defs_with_slots(
+    sources: &[Arc<dyn ToolSource>],
+) -> (Vec<(ToolDef, usize)>, Vec<String>) {
     let mut seen = reserved_names().clone();
     let mut defs = Vec::new();
     let mut collisions = Vec::new();
-    for source in sources {
+    for (slot, source) in sources.iter().enumerate() {
         let source_defs = source.defs();
         for def in source_defs.iter() {
             if seen.insert(def.name.clone()) {
-                defs.push(def.clone());
+                defs.push((def.clone(), slot));
             } else {
                 collisions.push(format!(
                     "tool name collision: '{}' is already registered; the later definition is skipped",

@@ -4773,6 +4773,95 @@ async fn deferred_tools_shrink_defs_inject_notice_and_gate_dispatch() {
     );
 }
 
+/// Inline source instructions ride the tool array (once, on the source's first
+/// definition), never the system prompt; an unchanged catalog makes the request
+/// prefix byte-identical across rounds.
+#[tokio::test]
+async fn inline_source_instructions_ride_tool_defs_and_are_stable() {
+    use crate::tools::ToolSource;
+    use kloop_provider::MockTurn;
+
+    struct Srv {
+        defs: Vec<kloop_protocol::ToolDef>,
+    }
+    impl ToolSource for Srv {
+        fn defs(&self) -> Arc<[kloop_protocol::ToolDef]> {
+            Arc::from(self.defs.clone())
+        }
+        fn instructions(&self) -> Option<String> {
+            Some("SRV NOTES".into())
+        }
+        fn is_readonly(&self, _tool: &str) -> bool {
+            true
+        }
+        fn call<'a>(
+            &'a self,
+            tool: &'a str,
+            _input: &'a Value,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = anyhow::Result<crate::tools::SourceOutput>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move { Ok(crate::tools::SourceOutput::text(format!("ran {tool}"))) })
+        }
+    }
+    let source: Arc<dyn ToolSource> = Arc::new(Srv {
+        defs: vec![
+            kloop_protocol::ToolDef {
+                name: "srv__first".into(),
+                description: "First tool".into(),
+                schema: serde_json::json!({"type": "object"}),
+            },
+            kloop_protocol::ToolDef {
+                name: "srv__second".into(),
+                description: "Second tool".into(),
+                schema: serde_json::json!({"type": "object"}),
+            },
+        ],
+    });
+
+    let (provider, seen) = Provider::mock_recording(vec![
+        MockTurn::Blocks(vec![tool_use_named(
+            "t1",
+            "srv__first",
+            serde_json::json!({}),
+        )]),
+        MockTurn::Blocks(text("done")),
+    ]);
+    let mut cfg = compaction_cfg(provider, 200_000, "inline-source-instructions").test_clone();
+    cfg.tool_sources = vec![source];
+    let cfg = Arc::new(cfg);
+    let ui: Arc<dyn Ui> = Arc::new(NullUi);
+    let mut history = History::new(cfg.offload_dir.clone());
+    history.record(Message::user_text("go"));
+
+    let outcome = run_turn(&cfg, &mut history, &ui, &CancellationToken::new(), 0).await;
+
+    assert_eq!(outcome.reason, EndReason::Completed);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    for request in seen.iter() {
+        assert!(!request.system.contains("SRV NOTES"));
+        let first = request
+            .tools
+            .iter()
+            .find(|def| def.name == "srv__first")
+            .expect("inline source tool");
+        let second = request
+            .tools
+            .iter()
+            .find(|def| def.name == "srv__second")
+            .expect("inline source tool");
+        assert!(first.description.ends_with("SRV NOTES"), "{first:?}");
+        assert!(!second.description.contains("SRV NOTES"), "{second:?}");
+    }
+    assert_eq!(seen[0].tools, seen[1].tools);
+    assert_eq!(seen[0].messages[0], seen[1].messages[0]);
+}
+
 /// The injected instructions count toward the overflow prediction even
 /// though they are not in history — and the compaction request itself
 /// runs on plain history, without the injected message.

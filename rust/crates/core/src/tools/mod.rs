@@ -295,6 +295,13 @@ struct SourceDefinitionSnapshot {
 pub trait ToolSource: Send + Sync {
     /// Tool definitions as advertised by the source (schema passed through).
     fn defs(&self) -> Arc<[ToolDef]>;
+    /// A bounded, already-labeled paragraph the model should read alongside
+    /// this source's tools. MCP servers fill it from `initialize.instructions`;
+    /// it is untrusted, so callers render it with the tools rather than in the
+    /// system prompt. `None` when the source has nothing to say.
+    fn instructions(&self) -> Option<String> {
+        None
+    }
     fn should_defer(&self, _tool: &str) -> bool {
         false
     }
