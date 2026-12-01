@@ -46,12 +46,18 @@ codewhale 两个客户端原来也丢，9 月补上并做了清洗。
   同一把锁里返回 `instructions`，`tool_search` 不再二次读取，并检测同一次搜索里的版本混用；可信 notes 与不可信
   段落分开渲染；说明块纳入 `OFFLOAD_CAP_CHARS` 预算，空间不足时截断说明而不是让整段结果落盘；补了真正落在多字节
   字符中间的回退用例。
+- 复查修正 2（2026-12-01）：同一次发现里混版本时，不再发布该 source 的任何匹配、也不写解锁凭据，逐工具走
+  search-again 诊断；program manifest、路由校验和默认 `call_at_version` 走无说明的 `definition_state_without_instructions`，
+  避免逐工具格式化；结果本身已超 per-result 上限时保留完整说明，因为落盘文件应包含它；截断块补回 footer 并保证正文
+  非空；轮次总预算仍可能 spill 接近上限的结果，这是既有 history 策略，已记入 DESIGN。
 - 用例：`kloop-mcp` 的 `instructions_*` / `initialize_captures_sanitized_instructions`；CLI
   `ready_source_labels_server_instructions_as_untrusted`；core `inline_source_instructions_*`、
   `allowlisted_source_instructions_follow_the_surviving_tool`、
   `deferred_search_returns_source_instructions_once_per_server`、`search_uses_instructions_from_the_definition_snapshot`、
   `untrusted_instructions_render_after_trusted_notes_with_a_boundary`、
-  `instructions_are_truncated_before_the_search_result_exceeds_the_offload_cap`；agent 请求快照
+  `instructions_are_truncated_before_the_search_result_exceeds_the_offload_cap`、
+  `an_already_oversized_result_keeps_full_instructions_in_the_offload_file`、
+  `mixed_source_versions_publish_no_tools_and_record_no_receipts`；agent 请求快照
   `inline_source_instructions_ride_tool_defs_and_are_stable`（连续两轮 tools/messages 前缀相等，system 不含说明）。
 - 验证：`cargo test -p kloop-mcp --locked`；`cargo test -p kloop-core --lib instructions`；
   `cargo test -p kloop-core --lib tools::tool_search::tests`；`cargo test -p kloop-core --lib deferred_tools_shrink`；

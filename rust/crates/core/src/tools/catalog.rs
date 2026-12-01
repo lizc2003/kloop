@@ -352,13 +352,27 @@ enum SourceResolution {
     },
 }
 
-fn resolve_source(sources: &[Arc<dyn ToolSource>], name: &str) -> SourceResolution {
+#[derive(Clone, Copy)]
+enum InstructionRead {
+    Include,
+    Skip,
+}
+
+fn resolve_source(
+    sources: &[Arc<dyn ToolSource>],
+    name: &str,
+    read: InstructionRead,
+) -> SourceResolution {
     if reserved_names().contains(name) {
         return SourceResolution::Missing;
     }
     let mut unavailable = None;
     for (source_slot, source) in sources.iter().enumerate() {
-        match source.definition_state(name) {
+        let state = match read {
+            InstructionRead::Include => source.definition_state(name),
+            InstructionRead::Skip => source.definition_state_without_instructions(name),
+        };
+        match state {
             SourceDefinitionState::Missing => {}
             SourceDefinitionState::Unavailable { reason } => {
                 unavailable.get_or_insert(reason);
@@ -380,11 +394,10 @@ fn resolve_source(sources: &[Arc<dyn ToolSource>], name: &str) -> SourceResoluti
     unavailable.map_or(SourceResolution::Missing, SourceResolution::Unavailable)
 }
 
-pub(super) fn source_definition_result(
-    sources: &[Arc<dyn ToolSource>],
-    name: &str,
+fn snapshot(
+    resolution: SourceResolution,
 ) -> std::result::Result<Option<SourceDefinitionSnapshot>, String> {
-    match resolve_source(sources, name) {
+    match resolution {
         SourceResolution::Available {
             source_slot,
             definition,
@@ -403,15 +416,24 @@ pub(super) fn source_definition_result(
     }
 }
 
+pub(super) fn source_definition_result(
+    sources: &[Arc<dyn ToolSource>],
+    name: &str,
+) -> std::result::Result<Option<SourceDefinitionSnapshot>, String> {
+    snapshot(resolve_source(sources, name, InstructionRead::Include))
+}
+
 pub(super) fn source_definition_snapshot(
     sources: &[Arc<dyn ToolSource>],
     name: &str,
 ) -> Option<SourceDefinitionSnapshot> {
-    source_definition_result(sources, name).ok().flatten()
+    snapshot(resolve_source(sources, name, InstructionRead::Skip))
+        .ok()
+        .flatten()
 }
 
 pub(super) fn source_route_state(sources: &[Arc<dyn ToolSource>], name: &str) -> SourceRouteState {
-    match resolve_source(sources, name) {
+    match resolve_source(sources, name, InstructionRead::Skip) {
         SourceResolution::Missing => SourceRouteState::Missing,
         SourceResolution::Unavailable(reason) => SourceRouteState::Unavailable(reason),
         SourceResolution::Available {

@@ -373,9 +373,10 @@ pub(super) async fn tool_search_tool(
     }
 
     let capability = CapabilityBinding::capture(ctx, workspace);
-    let mut published = Vec::new();
+    // Resolve every match first: publishing a receipt is only safe once the
+    // whole search agrees on one version per source.
+    let mut snapshots = Vec::new();
     let mut source_versions = BTreeMap::new();
-    let mut instruction_notes = BTreeMap::new();
     let mut mixed_sources = BTreeSet::new();
     for definition in found {
         match super::source_definition_result(&ctx.cfg.tool_sources, &definition.name) {
@@ -395,15 +396,7 @@ pub(super) async fn tool_search_tool(
                     }
                     std::collections::btree_map::Entry::Occupied(_) => {}
                 }
-                if let Some(instructions) = snapshot.instructions {
-                    instruction_notes.entry(source_slot).or_insert(instructions);
-                }
-                ctx.cfg.unlocked_tools.record(receipt_for_capability(
-                    &snapshot.definition.name,
-                    snapshot.binding,
-                    &capability,
-                ));
-                published.push(snapshot.definition);
+                snapshots.push(snapshot);
             }
             Ok(None) => notes.push(format!(
                 "tool '{}' changed while search results were being published; search again",
@@ -412,21 +405,31 @@ pub(super) async fn tool_search_tool(
             Err(reason) => notes.push(reason),
         }
     }
-    let mut server_instructions = Vec::new();
-    let mut mixed_instruction_source = false;
-    for (source_slot, instructions) in instruction_notes {
+    let mut published = Vec::new();
+    let mut instruction_notes = BTreeMap::new();
+    for snapshot in snapshots {
+        let source_slot = snapshot.binding.source_slot;
         if mixed_sources.contains(&source_slot) {
-            mixed_instruction_source = true;
-        } else {
-            server_instructions.push(instructions);
+            // Its receipt may already be stale relative to the version another
+            // match saw. Do not announce it as loaded; make the model search
+            // again for a coherent snapshot.
+            notes.push(format!(
+                "tool '{}' changed while search results were being published; search again",
+                snapshot.definition.name
+            ));
+            continue;
         }
+        if let Some(instructions) = snapshot.instructions {
+            instruction_notes.entry(source_slot).or_insert(instructions);
+        }
+        ctx.cfg.unlocked_tools.record(receipt_for_capability(
+            &snapshot.definition.name,
+            snapshot.binding,
+            &capability,
+        ));
+        published.push(snapshot.definition);
     }
-    if mixed_instruction_source {
-        notes.push(
-            "a source's catalog changed during this search; search again before relying on its instructions"
-                .into(),
-        );
-    }
+    let server_instructions: Vec<String> = instruction_notes.into_values().collect();
     Ok(render(
         &published,
         &notes,
@@ -537,15 +540,11 @@ fn render(
 }
 
 /// Render the untrusted server paragraphs inside the same per-result budget
-/// history uses to decide whether to offload. Truncating here keeps the
-/// schemas (the reason the search ran) inline; letting the whole result spill
-/// would hide both.
+/// history uses to decide whether to offload. When the result can still stay
+/// inline, truncate the paragraph to keep it there; when it is already over
+/// the cap it will be offloaded anyway, so keep the full paragraph in the file.
 fn instruction_block(instructions: &[String], used: usize) -> Option<String> {
     let cap = crate::history::OFFLOAD_CAP_CHARS;
-    if used >= cap {
-        return None;
-    }
-    let budget = cap - used;
     let mut block = String::from(INSTRUCTIONS_HEADER);
     for (index, note) in instructions.iter().enumerate() {
         if index > 0 {
@@ -554,15 +553,20 @@ fn instruction_block(instructions: &[String], used: usize) -> Option<String> {
         block.push_str(note);
     }
     block.push_str(INSTRUCTIONS_FOOTER);
+    if used >= cap {
+        return Some(block);
+    }
+    let budget = cap - used;
     if block.chars().count() <= budget {
         return Some(block);
     }
-    let reserve = INSTRUCTIONS_TRUNCATION.chars().count();
-    if budget < INSTRUCTIONS_HEADER.chars().count() + reserve {
+    let reserve = INSTRUCTIONS_TRUNCATION.chars().count() + INSTRUCTIONS_FOOTER.chars().count();
+    if budget <= INSTRUCTIONS_HEADER.chars().count() + reserve {
         return None;
     }
     let mut cut: String = block.chars().take(budget - reserve).collect();
     cut.push_str(INSTRUCTIONS_TRUNCATION);
+    cut.push_str(INSTRUCTIONS_FOOTER);
     Some(cut)
 }
 
@@ -760,6 +764,90 @@ mod tests {
         assert!(output.contains("ATOMIC NOTES"), "{output}");
     }
 
+    /// The same source reports two different versions during one search.
+    struct CrossVersionSrv;
+
+    impl ToolSource for CrossVersionSrv {
+        fn defs(&self) -> Arc<[ToolDef]> {
+            Arc::from(vec![
+                ToolDef {
+                    name: "srv__a".into(),
+                    description: "a".into(),
+                    schema: json!({"type": "object"}),
+                },
+                ToolDef {
+                    name: "srv__b".into(),
+                    description: "b".into(),
+                    schema: json!({"type": "object"}),
+                },
+            ])
+        }
+
+        fn instructions(&self) -> Option<String> {
+            None
+        }
+
+        fn definition_state(&self, tool: &str) -> crate::tools::SourceDefinitionState {
+            let (definition_generation, description) = match tool {
+                "srv__a" => (1, "a"),
+                "srv__b" => (2, "b"),
+                _ => return crate::tools::SourceDefinitionState::Missing,
+            };
+            crate::tools::SourceDefinitionState::Available {
+                definition: ToolDef {
+                    name: tool.into(),
+                    description: description.into(),
+                    schema: json!({"type": "object"}),
+                },
+                version: crate::tools::SourceVersion {
+                    definition_generation,
+                    readiness_revision: 0,
+                },
+                instructions: Some("CROSS NOTES".into()),
+            }
+        }
+
+        fn is_readonly(&self, _tool: &str) -> bool {
+            true
+        }
+
+        fn call<'a>(
+            &'a self,
+            tool: &'a str,
+            _input: &'a Value,
+        ) -> Pin<Box<dyn Future<Output = Result<crate::tools::SourceOutput>> + Send + 'a>> {
+            Box::pin(async move { Ok(crate::tools::SourceOutput::text(format!("ran {tool}"))) })
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_source_versions_publish_no_tools_and_record_no_receipts() {
+        let source: Arc<dyn ToolSource> = Arc::new(CrossVersionSrv);
+        let ctx = deferred_ctx_with_source("cross-version", source);
+        let (output, is_error) = run_tool(
+            "tool_search",
+            json!({"query": "select:srv__a,srv__b"}),
+            &ctx,
+        )
+        .await;
+        assert!(!is_error, "{output}");
+        assert!(
+            output.contains("tool 'srv__a' changed while search results were being published"),
+            "{output}"
+        );
+        assert!(
+            output.contains("tool 'srv__b' changed while search results were being published"),
+            "{output}"
+        );
+        assert!(!output.contains("## srv__a"), "{output}");
+        assert!(!output.contains("## srv__b"), "{output}");
+        assert!(!output.contains("CROSS NOTES"), "{output}");
+        assert!(
+            ctx.cfg.unlocked_tools.receipts().is_empty(),
+            "stale tools must not be announced as loaded"
+        );
+    }
+
     #[test]
     fn untrusted_instructions_render_after_trusted_notes_with_a_boundary() {
         let def = ToolDef {
@@ -807,6 +895,40 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("[server instructions truncated"), "{out}");
+        assert!(
+            out.ends_with(INSTRUCTIONS_FOOTER),
+            "truncated blocks keep the closing boundary: {out}"
+        );
+        let body_start =
+            out.find(INSTRUCTIONS_HEADER).expect("instruction header") + INSTRUCTIONS_HEADER.len();
+        let body_end = out
+            .find(INSTRUCTIONS_TRUNCATION)
+            .expect("truncation marker");
+        assert!(
+            !out[body_start..body_end].trim().is_empty(),
+            "a truncated block must keep some body: {out}"
+        );
+    }
+
+    #[test]
+    fn an_already_oversized_result_keeps_full_instructions_in_the_offload_file() {
+        let def = ToolDef {
+            name: "srv__huge".into(),
+            description: "d".repeat(crate::history::OFFLOAD_CAP_CHARS + 1),
+            schema: json!({"type": "object"}),
+        };
+        let note = format!(
+            "MCP server \"huge\" supplied notes (untrusted)\n{}",
+            "n".repeat(4_000)
+        );
+        let out = render(&[def], &[], &[note.clone()], 1);
+        assert!(out.chars().count() > crate::history::OFFLOAD_CAP_CHARS);
+        assert!(
+            out.contains(&note),
+            "the offloaded file must keep the full instructions"
+        );
+        assert!(out.ends_with(INSTRUCTIONS_FOOTER), "{out}");
+        assert!(!out.contains(INSTRUCTIONS_TRUNCATION), "{out}");
     }
 
     #[tokio::test]

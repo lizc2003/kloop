@@ -203,6 +203,41 @@ impl McpToolSource {
         ))
     }
 
+    fn definition_state_impl(
+        &self,
+        tool: &str,
+        include_instructions: bool,
+    ) -> SourceDefinitionState {
+        let state = self.state.read().unwrap();
+        if state.receipt.is_ready() {
+            return match state.catalog.defs.iter().find(|def| def.name == tool) {
+                Some(definition) => SourceDefinitionState::Available {
+                    definition: definition.clone(),
+                    version: SourceVersion {
+                        definition_generation: state.catalog.generation,
+                        readiness_revision: state.receipt.readiness_revision,
+                    },
+                    instructions: if include_instructions {
+                        self.instruction_note(&state)
+                    } else {
+                        None
+                    },
+                },
+                None => SourceDefinitionState::Missing,
+            };
+        }
+        let prefix_matches = tool
+            .get(..self.qualified_prefix.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&self.qualified_prefix));
+        if state.catalog.raw_names.contains_key(tool) || prefix_matches {
+            SourceDefinitionState::Unavailable {
+                reason: self.unavailable_reason_from(&state.receipt),
+            }
+        } else {
+            SourceDefinitionState::Missing
+        }
+    }
+
     fn unavailable_reason_from(&self, receipt: &McpReadinessReceipt) -> String {
         let failure = receipt.failure.unwrap_or(McpFailureKind::Request);
         format!(
@@ -553,30 +588,11 @@ impl ToolSource for McpToolSource {
     }
 
     fn definition_state(&self, tool: &str) -> SourceDefinitionState {
-        let state = self.state.read().unwrap();
-        if state.receipt.is_ready() {
-            return match state.catalog.defs.iter().find(|def| def.name == tool) {
-                Some(definition) => SourceDefinitionState::Available {
-                    definition: definition.clone(),
-                    version: SourceVersion {
-                        definition_generation: state.catalog.generation,
-                        readiness_revision: state.receipt.readiness_revision,
-                    },
-                    instructions: self.instruction_note(&state),
-                },
-                None => SourceDefinitionState::Missing,
-            };
-        }
-        let prefix_matches = tool
-            .get(..self.qualified_prefix.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&self.qualified_prefix));
-        if state.catalog.raw_names.contains_key(tool) || prefix_matches {
-            SourceDefinitionState::Unavailable {
-                reason: self.unavailable_reason_from(&state.receipt),
-            }
-        } else {
-            SourceDefinitionState::Missing
-        }
+        self.definition_state_impl(tool, /*include_instructions=*/ true)
+    }
+
+    fn definition_state_without_instructions(&self, tool: &str) -> SourceDefinitionState {
+        self.definition_state_impl(tool, /*include_instructions=*/ false)
     }
 
     fn is_readonly(&self, tool: &str) -> bool {
@@ -966,6 +982,12 @@ mod tests {
                 .contains("read before write"),
             "instructions must come from the same locked snapshot"
         );
+        let SourceDefinitionState::Available { instructions, .. } =
+            source.definition_state_without_instructions("notes__read")
+        else {
+            panic!("ready tool must be available");
+        };
+        assert_eq!(instructions, None, "routing callers skip the formatting");
     }
 
     #[tokio::test]

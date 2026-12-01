@@ -366,6 +366,12 @@ pub trait ToolSource: Send + Sync {
             None => SourceDefinitionState::Missing,
         }
     }
+    /// [`definition_state`] for callers that only need the route binding.
+    /// Dynamic sources that build an instruction paragraph override this to
+    /// skip the formatting work; the default keeps the same semantics.
+    fn definition_state_without_instructions(&self, tool: &str) -> SourceDefinitionState {
+        self.definition_state(tool)
+    }
     /// Source-specific fail-fast validation performed before pre-tool hooks and
     /// permission. It must be side-effect free; the source still revalidates at
     /// the wire boundary after any approval wait.
@@ -406,7 +412,7 @@ pub trait ToolSource: Send + Sync {
         version: Option<SourceVersion>,
     ) -> Pin<Box<dyn Future<Output = Result<SourceOutput>> + Send + 'a>> {
         Box::pin(async move {
-            match self.definition_state(tool) {
+            match self.definition_state_without_instructions(tool) {
                 SourceDefinitionState::Missing => bail!("unknown source tool: {tool}"),
                 SourceDefinitionState::Unavailable { reason } => bail!(reason),
                 SourceDefinitionState::Available {
