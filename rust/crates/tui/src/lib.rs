@@ -1500,9 +1500,6 @@ struct UiState {
     app: App,
     cwd: std::path::PathBuf,
     msgs: mpsc::UnboundedSender<WorkerMsg>,
-    /// The worker's current Config; `inbox` and `permissions` are re-read from
-    /// it whenever the worker switches sessions.
-    session: Arc<std::sync::Mutex<Arc<Config>>>,
     inbox: Arc<Inbox>,
     permissions: Arc<kloop_core::permissions::Permissions>,
     /// The worker switched sessions since the loop last looked.
@@ -1598,20 +1595,17 @@ impl UiState {
 
     /// A pasted path may name an image. Its label is reserved now; a read that
     /// does not produce an image leaves the text in the label's place.
-    fn read_image_paste(&mut self, text: String, path: std::path::PathBuf) {
+    fn read_image_paste(
+        &mut self,
+        text: String,
+        read: impl Future<Output = Result<ImageSource, ImagePasteError>> + Send + 'static,
+    ) {
         let token = self.app.reserve_image();
         let generation = self.app.draft_generation();
         self.pending_pastes += 1;
         let tasks = self.tasks.clone();
         tokio::spawn(async move {
-            let read_path = path.clone();
-            let source = paste_read_with_timeout(
-                move || load_image_paste(&read_path),
-                PASTE_READ_TIMEOUT,
-                path,
-                &PASTE_READ_SLOTS,
-            )
-            .await;
+            let source = read.await;
             let _ = tasks.send(UiTask::ImagePaste {
                 token,
                 generation,
@@ -1794,7 +1788,16 @@ impl UiState {
             }
             Some(Event::Paste(s)) => {
                 match image_paste_path(&s) {
-                    Some(path) => self.read_image_paste(s, path),
+                    Some(path) => {
+                        let read_path = path.clone();
+                        let read = paste_read_with_timeout(
+                            move || load_image_paste(&read_path),
+                            PASTE_READ_TIMEOUT,
+                            path,
+                            &PASTE_READ_SLOTS,
+                        );
+                        self.read_image_paste(s, read);
+                    }
                     None => self.paste(&s),
                 }
                 ControlFlow::Continue(())
@@ -1944,11 +1947,11 @@ impl UiState {
 
     /// Point the loop's handles at the session the worker now runs. `true`
     /// when there was a switch, so the caller re-subscribes to the new inbox.
-    fn adopt_session(&mut self) -> bool {
+    fn adopt_session(&mut self, session: &std::sync::Mutex<Arc<Config>>) -> bool {
         if !std::mem::take(&mut self.session_switched) {
             return false;
         }
-        let cfg = Arc::clone(&self.session.lock().unwrap());
+        let cfg = Arc::clone(&session.lock().unwrap());
         let workspace = cfg.effective_workspace();
         self.inbox = Arc::clone(&cfg.inbox);
         self.permissions = workspace.permissions;
@@ -2024,7 +2027,6 @@ async fn ui_loop(
         app,
         cwd,
         msgs,
-        session,
         inbox,
         permissions,
         session_switched: false,
@@ -2104,7 +2106,7 @@ async fn ui_loop(
         if flow.is_break() {
             break Ok(());
         }
-        if state.adopt_session() {
+        if state.adopt_session(&session) {
             inbox_activity = state.inbox.subscribe_activity();
         }
     };
@@ -2510,16 +2512,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A read that never returns is abandoned at the deadline so the held
-    /// Enter is released; the late result is dropped with the join handle.
     #[tokio::test]
-    async fn a_paste_read_that_outlives_the_deadline_falls_back() {
+    async fn a_timed_out_image_paste_submits_its_path_with_the_held_enter() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
         static SLOTS: PasteReadSlots = PasteReadSlots::new(1);
+        const TEST_WAIT: Duration = Duration::from_secs(5);
+        let (msgs, mut worker_rx) = mpsc::unbounded_channel();
+        let (tasks, mut task_rx) = mpsc::unbounded_channel();
+        let mut state = UiState {
+            app: App::new("paste-timeout".into()),
+            cwd: ".".into(),
+            msgs,
+            inbox: Arc::new(Inbox::default()),
+            permissions: Arc::new(kloop_core::permissions::Permissions::allow_all()),
+            session_switched: false,
+            clear_terminal: false,
+            current_cancel: None,
+            turn_started: None,
+            thinking_started: None,
+            tasks,
+            file_search_seq: Default::default(),
+            pending_pastes: 0,
+            deferred_submit: None,
+        };
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-
-        let task = tokio::spawn(paste_read_with_timeout(
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let original = "'screenshots/slow.png'";
+        let read = paste_read_with_timeout(
             move || {
                 let _ = started_tx.send(());
                 let _ = release_rx.recv();
@@ -2527,22 +2548,48 @@ mod tests {
                 Err(ImagePasteError::NotAnImage)
             },
             Duration::from_millis(10),
-            std::path::PathBuf::from("/tmp/slow.png"),
+            "screenshots/slow.png".into(),
             &SLOTS,
+        );
+        state.read_image_paste(original.into(), read);
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(state.on_input(Some(enter), 80).is_continue());
+        assert!(matches!(
+            worker_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
         ));
-        started_rx.await.expect("the blocking read started");
-        match task.await.unwrap() {
-            Err(error @ ImagePasteError::TimedOut { .. }) => {
-                let note = error.note().expect("a timeout explains itself");
-                assert!(note.contains("timed out"), "{note}");
+
+        // 探测仍在等放行。独立的等待上限让超时回归以断言失败收尾。
+        let task = tokio::time::timeout(TEST_WAIT, async {
+            started_rx.await.expect("the blocking read started");
+            task_rx.recv().await.expect("the paste returned a result")
+        })
+        .await
+        .expect("the UI did not receive the paste timeout");
+        assert!(matches!(
+            &task,
+            UiTask::ImagePaste {
+                source: Err(ImagePasteError::TimedOut { .. }),
+                ..
             }
-            other => panic!("expected TimedOut, got {other:?}"),
-        }
-        // Let the abandoned read finish so the test runtime does not carry it.
+        ));
+        assert!(state.on_task(task).is_continue());
+        let WorkerMsg::Turn(turn) = worker_rx.try_recv().expect("the held Enter submitted") else {
+            panic!("expected a turn");
+        };
+        assert_eq!(turn.text, original);
+        assert!(turn.images.is_empty());
+        assert!(matches!(
+            state.app.cells.as_slice(),
+            [Cell::Note(note), Cell::User(text)]
+                if note.contains("image read timed out") && text == original
+        ));
+
         release_tx.send(()).unwrap();
-        done_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("the late read finished");
+        tokio::time::timeout(TEST_WAIT, done_rx)
+            .await
+            .expect("the late read finished")
+            .expect("the blocking read signalled completion");
     }
 
     /// With every slot held by a read that has not returned, the next paste

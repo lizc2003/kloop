@@ -76,3 +76,11 @@ TUI 粘贴一段文字时，`tui/src/lib.rs:1066` `image_paste_path` 只看扩�
 
 验证：`cargo test -p kloop-tui --lib` 366 项、`cargo clippy -p kloop-tui --lib --tests -- -D warnings`
 与 fmt 通过。未跑 `make check`、parity、真实 API。
+
+## 超时提交回归（2026-12-02）
+
+超时用例在探测阻塞时按回车，经 TUI 的任务结果处理确认提交内容是原路径文本、附件为空，且转录区有超时提示。
+测试用独立的 5 秒上限等结果。测试退出时，放行信号的发送端会随之释放，阻塞夹具也能退出。
+
+验证：`cargo test --locked -p kloop-tui --lib paste`（25 项）、`cargo fmt --check --package kloop-tui`。
+临时把夹具的探测超时延长到 20 秒，确认用例在 5 秒时报错退出，随后恢复夹具。
