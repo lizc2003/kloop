@@ -14,18 +14,8 @@ fn is_opening(character: char) -> bool {
 
 /// Whether the `@` at byte `index` in `text` starts a mention.
 ///
-/// A mention starts at the beginning of the text, after whitespace, after a
-/// common ASCII opening bracket or quote, after non-ASCII punctuation, or after
-/// a run of letters. Every other ASCII character rejects: `/`, `\`, `@`, `$`,
-/// `:`, `=`, and the email local-part characters all keep `@` inside a word or
-/// address.
-///
-/// A letter can end prose (`请看@a.rs和@b.rs`) but can also be the tail of a
-/// path or an earlier mention's query. The whole alphanumeric run is skipped
-/// backwards and the character before it is checked: `assets/logo图标@2x` and
-/// `@logo图标@2x` are rejected, while `用Rust写@src` and `请看@a.rs和@b.rs`
-/// are accepted. Stopping at the first non-alphanumeric keeps the scan bounded
-/// by the gap since the previous `@` or separator.
+/// 文本开头、空白、ASCII 开括号或引号、非 ASCII 非字母数字字符都能分隔提及。
+/// 紧邻 `@` 的非 ASCII 字母数字需要回看前缀，因为它也可能是文件名的一部分。
 pub fn starts_mention(text: &str, index: usize) -> bool {
     if text.as_bytes().get(index) != Some(&b'@') {
         return false;
@@ -42,11 +32,22 @@ pub fn starts_mention(text: &str, index: usize) -> bool {
     if !previous.is_alphanumeric() {
         return true;
     }
-    let before_stem = text[..index]
-        .chars()
-        .rev()
-        .find(|character| !character.is_alphanumeric());
-    !matches!(before_stem, Some('/' | '\\' | '@'))
+    let prefix = &text[..index];
+    let before_prose = prefix
+        .trim_end_matches(|character: char| !character.is_ascii() && character.is_alphanumeric());
+    let prose = &prefix[before_prose.len()..];
+    // ASCII 文件名或术语后紧跟连接词或「的」字短语时，下一次 @ 开始新的提及。
+    if before_prose.ends_with(|character: char| character.is_ascii_alphanumeric())
+        && (prose.ends_with('的')
+            || matches!(prose, "和" | "与" | "與" | "及" | "或" | "と" | "や"))
+    {
+        return true;
+    }
+    // 连字符和下划线常出现在文件名中，回看时也要越过它们。扫描止于路径标记或分隔符。
+    let before_stem = before_prose.trim_end_matches(|character: char| {
+        character.is_alphanumeric() || matches!(character, '-' | '_' | '+')
+    });
+    !before_stem.ends_with(['/', '\\', '@'])
 }
 
 #[cfg(test)]
@@ -77,6 +78,13 @@ mod tests {
             "foo（@a.rs）",
             "用Rust写@src/main.rs",
             "检查TUI的@menu.rs",
+            "修改crates/tui里的@menu.rs",
+            "支持macOS/Linux的@a.rs",
+            "请看@Makefile和@b.rs",
+            "请看@docs/README和@b.rs",
+            "请对比@Makefile和@Dockerfile",
+            "给foo@bar发的@a.rs",
+            "@READMEと@LICENSE",
             "1、@src/main.rs",
             "**请看@src/main.rs**",
             "[Image #1]请看@sr",
@@ -98,9 +106,13 @@ mod tests {
         for text in [
             "assets/图标@2x.png",
             "assets/logo图标@2x.png",
+            "assets/logo-图标@2x.png",
+            "assets/logo_图标@2x.png",
             "docs\\图标@2x",
             "@图标@2x",
             "@logo图标@2x",
+            "@logo-图标@2x",
+            "@图标和@2x",
             "请看@图标@2x",
         ] {
             assert!(!starts_mention(text, text.rfind('@').unwrap()), "{text:?}");

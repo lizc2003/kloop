@@ -110,25 +110,14 @@ pub fn detect_trigger(
 
 /// Whether the cursor has moved past the end of the mention starting at `at`.
 ///
-/// A CJK sentence mark ends the mention unless the rest of the query still
-/// looks like a path (contains `/` or `.`), so `你好，世界.md` keeps its comma
-/// while `请看@a.rs，帮我看一下` closes. Brackets and directional quotes are
-/// tracked as a stack over the query, so balanced inner pairs stay in a path:
-/// `(@app/(auth)/login.tsx)` closes at the outer `)`,
-/// `@docs/部署说明（旧版）.md` never closes at its `）`, and `（请看@a.rs）`
-/// closes at the first unmatched `）`. A plain quote only closes a mention that
-/// started inside the same quote, so `O'Brien.md` keeps its apostrophe.
+/// CJK 句读结束提及。括号和方向引号按栈配对，路径中的成对符号仍可参与查询。
+/// 普通引号只闭合同种引号开头的提及，以保留 `O'Brien.md` 中的撇号。
 fn mention_closed(text: &str, at: usize, cursor: usize) -> bool {
     let opening = text[..at].chars().next_back();
     let mut expected: Vec<char> = Vec::new();
-    let query = &text[at + 1..cursor];
-    for (offset, character) in query.char_indices() {
+    for character in text[at + 1..cursor].chars() {
         if is_sentence_mark(character) {
-            let rest = &query[offset + character.len_utf8()..];
-            if !rest.contains('/') && !rest.contains('.') {
-                return true;
-            }
-            continue;
+            return true;
         }
         match delimiter(character) {
             Some(Delimiter::Open(counterpart)) => expected.push(counterpart),
@@ -149,8 +138,6 @@ fn mention_closed(text: &str, at: usize, cursor: usize) -> bool {
     false
 }
 
-/// Non-bracket CJK punctuation that ends a mention when it is not part of a
-/// path.
 fn is_sentence_mark(character: char) -> bool {
     "。，、；：！？…～".contains(character)
 }
@@ -316,6 +303,8 @@ mod tests {
             ("see @icon@2x", "see ".len(), "icon@2x"),
             ("@图标@2x", 0, "图标@2x"),
             ("@logo图标@2x", 0, "logo图标@2x"),
+            ("@logo-图标@2x", 0, "logo-图标@2x"),
+            ("@logo_图标@2x", 0, "logo_图标@2x"),
         ] {
             assert_eq!(
                 detect_trigger(text, ByteOffset::new(text.len()), true),
@@ -395,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn full_width_punctuation_inside_a_path_does_not_close_it() {
+    fn balanced_brackets_and_apostrophes_stay_in_path_queries() {
         let text = "@docs/部署说明（旧版）.md";
         assert_eq!(
             detect_trigger(text, ByteOffset::new(text.len()), true),
@@ -417,17 +406,11 @@ mod tests {
                 partial.len()
             ))
         );
-        // Sentence punctuation and apostrophes inside a path stay in the query.
-        for (text, query) in [
-            ("@docs/你好，世界.md", "docs/你好，世界.md"),
-            ("@docs/O'Brien.md", "docs/O'Brien.md"),
-        ] {
-            assert_eq!(
-                detect_trigger(text, ByteOffset::new(text.len()), true),
-                Some(target(PopupKind::File, query, 0, text.len())),
-                "{text:?}"
-            );
-        }
+        let text = "@docs/O'Brien.md";
+        assert_eq!(
+            detect_trigger(text, ByteOffset::new(text.len()), true),
+            Some(target(PopupKind::File, "docs/O'Brien.md", 0, text.len()))
+        );
         // Without an opening bracket before the `@`, an unmatched closing mark
         // still ends the mention.
         let text = "@a.rs）";
@@ -438,11 +421,45 @@ mod tests {
     }
 
     #[test]
+    fn cjk_sentence_marks_end_queries_even_before_dotted_names_or_paths() {
+        for text in [
+            "请看@a.rs，里面b.rs有问题",
+            "请看@a.rs，修改foo.bar",
+            "请看@a.rs，对比src/b.rs",
+            "请看@a.rs。详见v1.2",
+        ] {
+            assert_eq!(
+                detect_trigger(text, ByteOffset::new(text.len()), true),
+                None,
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
     fn cjk_prose_allows_mixed_ascii_and_later_mentions() {
         for (text, start, query) in [
             ("请看@a.rs和@b.rs", "请看@a.rs和".len(), "b.rs"),
+            ("请看@Makefile和@b.rs", "请看@Makefile和".len(), "b.rs"),
+            (
+                "请看@docs/README和@b.rs",
+                "请看@docs/README和".len(),
+                "b.rs",
+            ),
+            (
+                "请对比@Makefile和@Dockerfile",
+                "请对比@Makefile和".len(),
+                "Dockerfile",
+            ),
             ("对比@a.rs、@b.rs", "对比@a.rs、".len(), "b.rs"),
             ("用Rust写@src/main.rs", "用Rust写".len(), "src/main.rs"),
+            (
+                "修改crates/tui里的@menu.rs",
+                "修改crates/tui里的".len(),
+                "menu.rs",
+            ),
+            ("支持macOS/Linux的@a.rs", "支持macOS/Linux的".len(), "a.rs"),
+            ("给foo@bar发的@a.rs", "给foo@bar发的".len(), "a.rs"),
             ("1、@src/main.rs", "1、".len(), "src/main.rs"),
         ] {
             assert_eq!(
@@ -467,6 +484,7 @@ mod tests {
             "x_y@host",
             "packages/@README.md",
             "assets/logo图标@2x.png",
+            "assets/logo-图标@2x.png",
             r"\@src",
             "$@src",
         ] {

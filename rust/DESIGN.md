@@ -2239,26 +2239,18 @@ and `@` lists files, searched from the project cwd off-thread with the same
 `ignore` crate the `grep`/`glob` tools use (`kloop_core::fs_complete`, so it
 honors .gitignore and prunes `.git`/`.hg`/`.svn`/`.jj` — one predicate over all
 four, whether each is a directory or a worktree pointer file; otherwise an empty
-query in a git repo fills the scan cap with `.git/objects`). A mention starts at
-the beginning of the text, after whitespace, after an ASCII opening bracket or
-quote (`( [ { < " '`), after non-ASCII punctuation, or after an alphanumeric run
-— a rule shared with prompt injection (`kloop_core::mention`). The run is
-skipped backwards and the character before it must not be `/`, `\`, or `@`, so
-`用Rust写@src` and `请看@a.rs和@b.rs` trigger while `assets/图标@2x`,
-`assets/logo图标@2x`, and `@logo图标@2x` stay one token. CJK prose and
-full-width punctuation therefore need no space before the `@`, while `a@b.com`,
-`packages/@scope/pkg`, `\@`, and `$@` stay plain text. The trigger uses the last
-such `@` in the token and checks closure only there, so closing a later mention
-never falls back to an earlier one; its range starts at that `@`, so accepting
-an entry never rewrites text before it. CJK sentence marks (`。，、；：！？…～`)
-end the mention when the remaining query no longer looks like a path (contains
-neither `/` nor `.`); brackets and directional quotes maintain a stack, and a
-plain quote closes only a mention that began inside the same quote. So
-`（请看@a.rs）`, `请看@a.rs。`, and `请看@a.rs和（@b.rs）` close the menu while
-punctuation inside a path such as `@docs/部署说明（旧版）.md`,
-`@docs/你好，世界.md`, `@docs/O'Brien.md`, or `@app/[id]/page.tsx` stays in the
-query, and `(@app/(auth)/login.tsx)` closes only at the outer `)`. **↑/↓**
-move the selection, **Tab / Enter** complete the highlighted entry into the
+query in a git repo fills the scan cap with `.git/objects`).
+提及起点与正文注入共用 `kloop_core::mention::starts_mention`。文本开头、空白、ASCII 开括号或引号
+（`( [ { < " '`）和非 ASCII 非字母数字字符直接提供边界。紧邻 `@` 的是非 ASCII 字母数字时才回扫。
+紧接 ASCII 字母数字的「和」「与」「與」「及」「或」「と」「や」和以「的」结尾的文字段按正文分隔，
+例如 `请看@Makefile和@b.rs` 和 `macOS/Linux的@a.rs`。其余字母数字段连同 `-`、`_`、`+` 一起回看，
+段前遇到 `/`、`\` 或 `@` 时保留为原路径，例如 `assets/logo-图标@2x` 和 `@logo图标@2x`。
+TUI 从光标前最后一个合法 `@` 开始替换，闭合后直接结束查询。CJK 句读（`。，、；：！？…～`）结束提及，
+`请看@a.rs。详见v1.2` 会保持菜单关闭。模糊查询可跳过文件名中的句读，例如 `@docs/你好世界` 可选中
+`docs/你好，世界.md`，插入完整路径。括号和方向引号按栈配对，`(@app/(auth)/login.tsx)` 到最外层 `)`
+才闭合。普通引号只闭合同种引号开头的提及，`@docs/O'Brien.md` 的撇号参与查询。
+
+**↑/↓** move the selection, **Tab / Enter** complete the highlighted entry into the
 composer (Enter completes rather than submits while the menu is open), **Esc**
 dismisses it, and every other key edits the query and re-filters. At most one
 menu is open at a time, and a pending approval prompt or rewind picker takes
@@ -5877,21 +5869,12 @@ literal text.
   hooks are the automation policy; the slash path predates turn hooks and keeps
   its original shape. The inline form only fires when `!` sits at line start or
   after whitespace (so `foo!`bar`` and `$!` don't).
-- **`@file`** — a `@path` mention that resolves to a readable file has its
-  contents appended to the prompt (the mention stays in place). A mention starts
-  at the beginning of the text, after whitespace, after an ASCII opening bracket
-  or quote, after non-ASCII punctuation, or after an alphanumeric run whose
-  character before the run is not `/`, `\`, or `@` (`assets/图标@2x.png` and
-  `assets/logo图标@2x.png` stay whole) — the same rule the TUI trigger uses
-  (`kloop_core::mention`), so mixed prose such as `用Rust写@src` and
-  `请看@a.rs和@b.rs` works, while `a@b.com`, URLs such as `https://x/@docs`, and
-  escaped `\@` / `@@` / `$@` stay untouched. It honors the
-  **read-path gate** (`read_path_blocked`: deny rules + the sensitive-path list,
-  plan 31) — a blocked file is noted, never inlined — and a mention that isn't an
-  existing file is left alone (so `@someone` prose is untouched). The read is
-  bounded (at most 100 KB plus a few bytes, on the blocking pool) and decoded as
-  UTF-8, so a large log cannot stall a runtime worker and binary bytes after the
-  cap do not discard the text before them; contents are truncated to 100 KB.
+- **`@file`** — 解析到可读文件后，将内容附在提示末尾，原文保留。起点使用与 TUI 相同的
+  `kloop_core::mention::starts_mention`，所以 `请看@docs/README和@b.rs` 能扫描到两个路径，
+  `assets/logo-图标@2x.png`、`a@b.com`、`https://x/@docs`、`\@`、`@@`、`$@` 保留为普通文本。
+  正文仍按 ASCII 路径字符提取。`read_path_blocked` 执行拒绝规则和敏感路径检查（plan 31）。被阻止的
+  文件只附提示，找不到对应文件的提及保持原样。读取在线程池中进行，最多读取 100 KB 加几个字节用于
+  检查 UTF-8 边界，附加内容最多 100 KB。上限以后的二进制字节不会使前面的文本失效。
 
 Both trigger paths expand injections on the same body: the user's `/name` and a
 model-activated skill (the `skill` tool). Because a `!cmd` always faces the bash

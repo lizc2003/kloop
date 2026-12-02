@@ -5679,18 +5679,41 @@ mod tests {
     }
 
     #[test]
-    fn at_inside_a_path_completes_the_whole_token_once() {
+    fn sentence_mark_and_following_path_leave_enter_available() {
         let mut app = app_with_commands();
-        let target = match app.paste_text("@packages/@scope/p") {
-            Command::SearchFiles(target) => target,
-            other => panic!("expected file search, got {other:?}"),
+        let Command::SearchFiles(target) = app.paste_text("请看@a.rs") else {
+            panic!("应发起文件搜索");
         };
-        assert_eq!(target.query, "packages/@scope/p");
-        assert_eq!(target.range.start().get(), 0);
+        app.set_file_results(target, vec!["a.rs".into()]);
+        assert!(app.popup.is_some());
 
-        app.set_file_results(target, vec!["packages/@scope/pkg/README.md".into()]);
-        assert_eq!(app.on_key(80, key(KeyCode::Enter)), Command::None);
-        assert_eq!(app.composer.text(), "@packages/@scope/pkg/README.md ");
+        assert_eq!(app.paste_text("，对比src/b.rs"), Command::None);
+        assert!(app.popup.is_none());
+        assert_eq!(
+            app.on_key(80, key(KeyCode::Enter)),
+            Command::Submit("请看@a.rs，对比src/b.rs".into())
+        );
+    }
+
+    #[test]
+    fn at_inside_a_path_completes_the_whole_token_once() {
+        for (query, path) in [
+            ("packages/@scope/p", "packages/@scope/pkg/README.md"),
+            ("logo-图标@2x", "logo-图标@2x.png"),
+            ("docs/你好世界", "docs/你好，世界.md"),
+        ] {
+            let mut app = app_with_commands();
+            let target = match app.paste_text(&format!("@{query}")) {
+                Command::SearchFiles(target) => target,
+                other => panic!("expected file search, got {other:?}"),
+            };
+            assert_eq!(target.query, query);
+            assert_eq!(target.range.start().get(), 0);
+
+            app.set_file_results(target, vec![path.into()]);
+            assert_eq!(app.on_key(80, key(KeyCode::Enter)), Command::None);
+            assert_eq!(app.composer.text(), format!("@{path} "));
+        }
     }
 
     #[test]

@@ -178,6 +178,22 @@ mod tests {
     }
 
     #[test]
+    fn query_can_omit_sentence_marks_inside_filenames() {
+        let tree = Tree::new("punctuation");
+        tree.write("docs/你好，世界.md", "");
+        tree.write("docs/部署、说明", "");
+
+        assert_eq!(
+            complete_files(&tree.0, "docs/你好世界", 10),
+            vec!["docs/你好，世界.md"]
+        );
+        assert_eq!(
+            complete_files(&tree.0, "docs/部署说明", 10),
+            vec!["docs/部署、说明"]
+        );
+    }
+
+    #[test]
     fn cap_limits_results() {
         let t = Tree::new("cap");
         for i in 0..20 {

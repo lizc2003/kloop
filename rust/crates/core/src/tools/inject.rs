@@ -475,11 +475,29 @@ mod tests {
         assert_eq!(find_mentions("用Rust写@src/main.rs"), vec!["src/main.rs"]);
         assert_eq!(find_mentions("**请看@src/main.rs**"), vec!["src/main.rs"]);
         assert_eq!(find_mentions("[Image #1]请看@sr"), vec!["sr"]);
+        assert_eq!(find_mentions("修改crates/tui里的@menu.rs"), vec!["menu.rs"]);
+        assert_eq!(find_mentions("支持macOS/Linux的@a.rs"), vec!["a.rs"]);
+        assert_eq!(find_mentions("给foo@bar发的@a.rs"), vec!["a.rs"]);
+        assert_eq!(find_mentions("请看@a和@b"), vec!["a", "b"]);
+        assert_eq!(
+            find_mentions("请看@Makefile和@b.rs"),
+            vec!["Makefile", "b.rs"]
+        );
+        assert_eq!(
+            find_mentions("请看@docs/README和@b.rs"),
+            vec!["docs/README", "b.rs"]
+        );
+        assert_eq!(
+            find_mentions("请对比@Makefile和@Dockerfile"),
+            vec!["Makefile", "Dockerfile"]
+        );
         for text in [
             "https://example.org/@docs/index.md",
             "packages/@README.md",
             "assets/图标@2x.png",
             "assets/logo图标@2x.png",
+            "assets/logo-图标@2x.png",
+            "assets/logo_图标@2x.png",
             "@图标@2x.png",
             r"\@src/main.rs",
             "$@src",
