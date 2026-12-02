@@ -2197,7 +2197,10 @@ are read (the read itself is bounded as well). The blocking read runs under a
 10-second deadline because a hard-mounted network file can stall `open`, `stat`,
 or `read` indefinitely. The deadline releases the loop and a held Enter, but it
 cannot cancel the thread: a timed-out read finishes on its own and its result is
-dropped.
+dropped. At most four pasted-image probes may occupy blocking threads at once;
+when all four are held by reads that have not returned, a new path is not started
+or queued — it falls back to text with a note, so a dead mount cannot consume the
+pool shared by file search and clipboard work.
 
 **图片也是原子(plan 242,照 codex)**:粘贴时在光标处插入 `[Image #N]`,与文字
 随意混排;光标进不去、按词移动一步跨过、相邻 Backspace/Delete 整块删掉，与粘贴

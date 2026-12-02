@@ -693,6 +693,14 @@ pub struct App {
     pub context_window: Option<u64>,
 }
 
+/// Result of replacing a paste reservation with its text. `landing` tells the
+/// caller whether the text actually landed (visible or stashed draft) or the
+/// label was already gone; `Command` alone conflates the latter two.
+pub struct PastedText {
+    pub command: Command,
+    pub landing: ReservationPaste,
+}
+
 impl App {
     pub fn new(session_id: String) -> Self {
         Self {
@@ -2061,13 +2069,19 @@ impl App {
     /// The pasted path did not read as an image: replace its label with the
     /// paste's text, in whichever document holds the label (history recall can
     /// have stashed it). Never at the cursor of whatever draft is current by
-    /// then. Returns the completion command a text paste in the visible draft
-    /// would; a replacement inside the stashed draft changes nothing on screen.
-    pub fn paste_text_at_reservation(&mut self, token: u64, text: &str) -> Command {
+    /// then. `command` is what a text paste in the visible draft would return;
+    /// `landing` says where the text actually went (or that it could not).
+    pub fn paste_text_at_reservation(&mut self, token: u64, text: &str) -> PastedText {
         let text = canonicalize_paste(text);
         match self.composer.paste_text_at_reservation(token, &text) {
-            ReservationPaste::Visible => self.after_edit(),
-            ReservationPaste::Stashed | ReservationPaste::Gone => Command::None,
+            ReservationPaste::Visible => PastedText {
+                command: self.after_edit(),
+                landing: ReservationPaste::Visible,
+            },
+            landing @ (ReservationPaste::Stashed | ReservationPaste::Gone) => PastedText {
+                command: Command::None,
+                landing,
+            },
         }
     }
 
@@ -4846,10 +4860,9 @@ mod tests {
         // runs; the fallback takes the label's place, exactly where a
         // synchronous paste would have put it, and the later typing follows.
         app.composer.insert_char('x');
-        assert!(matches!(
-            app.paste_text_at_reservation(token, "note"),
-            Command::None
-        ));
+        let pasted = app.paste_text_at_reservation(token, "note");
+        assert!(matches!(pasted.command, Command::None));
+        assert_eq!(pasted.landing, ReservationPaste::Visible);
         assert_eq!(app.composer.text(), "a notex b");
         // The reservation is gone, so a late result cannot land anywhere.
         assert!(!app.abandon_image(token));

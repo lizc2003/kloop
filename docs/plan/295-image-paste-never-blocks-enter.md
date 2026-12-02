@@ -62,3 +62,17 @@ TUI 粘贴一段文字时，`tui/src/lib.rs:1066` `image_paste_path` 只看扩�
 
 验证：`cargo test -p kloop-tui --lib paste`（24 项）与 `oversized_image`、`read_bounded`、`regular_png`
 通过；clippy 与 fmt 见提交记录。未跑 `make check`、parity、真实 API。
+
+## 复审修正（第二轮，2026-12-02）
+
+- **并发上限**：图片探测最多同时占 4 个阻塞线程；名额由阻塞闭包持有，只有读取真正返回才释放。
+  名额满时不 spawn、不排队，路径立即当文本并给 `Busy` note。这样失联挂载最多占 4 个线程，不再
+  拖垮共享 blocking pool；已卡住的线程仍无法取消。
+- **落地结果**：`App::paste_text_at_reservation` 返回 `PastedText { command, landing }`，外层按
+  `ReservationPaste` 判断 note：`Visible`/`Stashed` 才报图片原因，只有 `Gone` 且 generation 变了才报
+  “未插入”。翻历史再回来不再误报。
+- **测试**：超时用例改为闭包发启动信号并阻塞在 channel 上，测试收到信号后等 `TimedOut`，再放行并等闭包
+  结束；新增名额耗尽用例；超限用例直接对已打开句柄调用 `read_image_bytes_from`，断言游标仍为 0。
+
+验证：`cargo test -p kloop-tui --lib` 366 项、`cargo clippy -p kloop-tui --lib --tests -- -D warnings`
+与 fmt 通过。未跑 `make check`、parity、真实 API。

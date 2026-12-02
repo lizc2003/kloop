@@ -1085,6 +1085,43 @@ fn load_image_paste(path: &std::path::Path) -> Result<ImageSource, ImagePasteErr
 /// blocking thread itself cannot be cancelled and finishes in its own time.
 const PASTE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// At most this many pasted-image reads may occupy blocking threads. A
+/// timed-out read cannot be cancelled, so without a cap a dead network mount
+/// could consume the pool shared by file search and clipboard work. A slot is
+/// returned only when the blocking call itself ends, not when the wait does.
+const MAX_PASTE_READS: usize = 4;
+
+/// Slots are counted as free permits so a failed acquire does not need a
+/// second atomic. Held by the blocking closure, released on its drop.
+struct PasteReadSlots(std::sync::atomic::AtomicUsize);
+
+impl PasteReadSlots {
+    const fn new(free: usize) -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(free))
+    }
+
+    fn try_enter(&'static self) -> Option<PasteReadSlot> {
+        self.0
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |free| {
+                (free > 0).then(|| free - 1)
+            })
+            .ok()
+            .map(|_| PasteReadSlot { slots: self })
+    }
+}
+
+struct PasteReadSlot {
+    slots: &'static PasteReadSlots,
+}
+
+impl Drop for PasteReadSlot {
+    fn drop(&mut self) {
+        self.slots.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+static PASTE_READ_SLOTS: PasteReadSlots = PasteReadSlots::new(MAX_PASTE_READS);
+
 /// Why a pasted `.png` did not become an image. Only the conditions the user
 /// cannot see from the path — a FIFO/device, an oversized file, or a read that
 /// never returned — earn a note; a regular file that simply does not contain an
@@ -1102,6 +1139,11 @@ enum ImagePasteError {
         bytes: Option<u64>,
     },
     TimedOut {
+        path: std::path::PathBuf,
+    },
+    /// Every paste-read slot was still occupied by a read that has not
+    /// returned; the path is not queued behind them.
+    Busy {
         path: std::path::PathBuf,
     },
 }
@@ -1132,6 +1174,10 @@ impl ImagePasteError {
                 path.display(),
                 PASTE_READ_TIMEOUT.as_secs()
             )),
+            Self::Busy { path } => Some(format!(
+                "pasted {}: too many image reads are still loading — not attached as an image",
+                path.display()
+            )),
         }
     }
 }
@@ -1142,12 +1188,22 @@ impl ImagePasteError {
 fn read_image_bytes(path: &std::path::Path) -> Result<Vec<u8>, ImagePasteError> {
     let limit = kloop_core::image::MAX_IMAGE_BYTES;
     let (mut file, metadata) = open_image_file(path, limit)?;
+    read_image_bytes_from(path, &mut file, metadata, limit)
+}
+
+/// The check-and-read half, sharing one implementation so a test can hold the
+/// open handle and prove a rejected size leaves the cursor untouched.
+fn read_image_bytes_from(
+    path: &std::path::Path,
+    file: &mut std::fs::File,
+    metadata: std::fs::Metadata,
+    limit: usize,
+) -> Result<Vec<u8>, ImagePasteError> {
     // Unix can only classify the opened descriptor; Windows re-checks the
     // handle too, narrowing the gap between its metadata check and the open.
     check_image_file(path, &metadata, limit)?;
     let capacity = metadata.len().saturating_add(1).min(limit as u64 + 1) as usize;
-    let bytes =
-        read_bounded(&mut file, limit, capacity).map_err(|_| ImagePasteError::NotAnImage)?;
+    let bytes = read_bounded(file, limit, capacity).map_err(|_| ImagePasteError::NotAnImage)?;
     if bytes.len() > limit {
         // The file grew after the metadata check. Re-stat for the note, but a
         // virtual file that stays at length 0 gets no exact (bogus) size.
@@ -1242,21 +1298,34 @@ fn read_bounded(
     Ok(bytes)
 }
 
-/// Run the blocking read under a deadline. The timeout abandons the wait, not
-/// the blocking call: its thread keeps running and the late result is dropped
-/// with the join handle, so the UI never sees it.
+/// Run the blocking read under a deadline and one of the paste-read slots.
+/// The timeout abandons the wait, not the blocking call: its thread keeps
+/// running, holds its slot, and its late result is dropped with the join
+/// handle. When no slot is free the read is not started or queued at all.
 async fn paste_read_with_timeout<F>(
     work: F,
     timeout: Duration,
-    on_timeout: ImagePasteError,
+    path: std::path::PathBuf,
+    slots: &'static PasteReadSlots,
 ) -> Result<ImageSource, ImagePasteError>
 where
     F: FnOnce() -> Result<ImageSource, ImagePasteError> + Send + 'static,
 {
-    match tokio::time::timeout(timeout, tokio::task::spawn_blocking(work)).await {
+    let Some(slot) = slots.try_enter() else {
+        return Err(ImagePasteError::Busy { path });
+    };
+    match tokio::time::timeout(
+        timeout,
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            work()
+        }),
+    )
+    .await
+    {
         Ok(Ok(result)) => result,
         Ok(Err(_)) => Err(ImagePasteError::NotAnImage),
-        Err(_) => Err(on_timeout),
+        Err(_) => Err(ImagePasteError::TimedOut { path }),
     }
 }
 
@@ -1539,7 +1608,8 @@ impl UiState {
             let source = paste_read_with_timeout(
                 move || load_image_paste(&read_path),
                 PASTE_READ_TIMEOUT,
-                ImagePasteError::TimedOut { path },
+                path,
+                &PASTE_READ_SLOTS,
             )
             .await;
             let _ = tasks.send(UiTask::ImagePaste {
@@ -1649,27 +1719,33 @@ impl UiState {
             } => {
                 match source {
                     Ok(source) => self.land_paste(token, generation, source),
-                    // Not an image after all: the paste is plain text, and it
-                    // takes the place the label held — never the cursor of
-                    // whatever draft is current by then. A FIFO, an oversized
-                    // file, or a timed-out read also earns a note: the path
-                    // alone does not say why it was not attached. A draft that
-                    // moved on already gets its own note, not both.
+                    // Not an image after all: the paste is plain text and takes
+                    // the label's place wherever that label still exists — a
+                    // stashed draft counts, even if history recall moved the
+                    // generation. Only a label that is actually gone can mean
+                    // the draft was sent or cleared; otherwise report why the
+                    // path was not attached.
                     Err(error) => {
-                        let same_draft = self.app.draft_generation() == generation;
-                        let note = if same_draft { error.note() } else { None };
-                        if let Command::SearchFiles(target) =
-                            self.app.paste_text_at_reservation(token, &text)
-                        {
+                        let pasted = self.app.paste_text_at_reservation(token, &text);
+                        if let Command::SearchFiles(target) = pasted.command {
                             self.search_files(target);
-                        } else if !same_draft {
-                            self.note(
-                                "paste arrived after that draft was sent or cleared — not inserted"
-                                    .into(),
-                            );
                         }
-                        if let Some(note) = note {
-                            self.note(note);
+                        match pasted.landing {
+                            composer::ReservationPaste::Visible
+                            | composer::ReservationPaste::Stashed => {
+                                if let Some(note) = error.note() {
+                                    self.note(note);
+                                }
+                            }
+                            composer::ReservationPaste::Gone
+                                if self.app.draft_generation() != generation =>
+                            {
+                                self.note(
+                                    "paste arrived after that draft was sent or cleared — not inserted"
+                                        .into(),
+                                );
+                            }
+                            composer::ReservationPaste::Gone => {}
                         }
                     }
                 }
@@ -2343,6 +2419,8 @@ mod tests {
     /// first and rejects afterwards cannot pass by matching the sentinel size.
     #[test]
     fn an_oversized_image_file_is_rejected_before_reading() {
+        use std::io::Seek as _;
+
         let root = std::env::temp_dir().join(format!("kloop-tui-big-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -2351,7 +2429,16 @@ mod tests {
         let file = std::fs::File::create(&path).unwrap();
         file.set_len(size).unwrap();
 
-        match load_image_paste(&path) {
+        // Go through the shared check-and-read half with the open handle so
+        // "rejected before reading" is observable: the cursor must not move.
+        let mut file = std::fs::File::open(&path).unwrap();
+        let metadata = file.metadata().unwrap();
+        match read_image_bytes_from(
+            &path,
+            &mut file,
+            metadata,
+            kloop_core::image::MAX_IMAGE_BYTES,
+        ) {
             Err(error @ ImagePasteError::TooLarge { bytes, .. }) => {
                 assert_eq!(bytes, Some(size));
                 let note = error.note().expect("an oversized file explains itself");
@@ -2359,6 +2446,11 @@ mod tests {
             }
             other => panic!("expected TooLarge, got {other:?}"),
         }
+        assert_eq!(
+            file.stream_position().unwrap(),
+            0,
+            "rejected before any read"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2422,25 +2514,59 @@ mod tests {
     /// Enter is released; the late result is dropped with the join handle.
     #[tokio::test]
     async fn a_paste_read_that_outlives_the_deadline_falls_back() {
-        let path = std::path::PathBuf::from("/tmp/slow.png");
-        let started = Instant::now();
-        let result = paste_read_with_timeout(
-            || {
-                std::thread::sleep(Duration::from_millis(50));
+        static SLOTS: PasteReadSlots = PasteReadSlots::new(1);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let task = tokio::spawn(paste_read_with_timeout(
+            move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                let _ = done_tx.send(());
                 Err(ImagePasteError::NotAnImage)
             },
             Duration::from_millis(10),
-            ImagePasteError::TimedOut { path },
-        )
-        .await;
-        assert!(started.elapsed() < Duration::from_secs(1));
-        match result {
+            std::path::PathBuf::from("/tmp/slow.png"),
+            &SLOTS,
+        ));
+        started_rx.await.expect("the blocking read started");
+        match task.await.unwrap() {
             Err(error @ ImagePasteError::TimedOut { .. }) => {
                 let note = error.note().expect("a timeout explains itself");
                 assert!(note.contains("timed out"), "{note}");
             }
             other => panic!("expected TimedOut, got {other:?}"),
         }
+        // Let the abandoned read finish so the test runtime does not carry it.
+        release_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the late read finished");
+    }
+
+    /// With every slot held by a read that has not returned, the next paste
+    /// does not start or queue another blocking call.
+    #[tokio::test]
+    async fn a_full_paste_read_gate_falls_back_without_starting_the_read() {
+        static SLOTS: PasteReadSlots = PasteReadSlots::new(1);
+        let held = SLOTS.try_enter().expect("the test gate starts free");
+
+        let result = paste_read_with_timeout(
+            || panic!("a read must not start without a slot"),
+            Duration::from_millis(10),
+            std::path::PathBuf::from("/tmp/busy.png"),
+            &SLOTS,
+        )
+        .await;
+        match result {
+            Err(error @ ImagePasteError::Busy { .. }) => {
+                let note = error.note().expect("a busy gate explains itself");
+                assert!(note.contains("still loading"), "{note}");
+            }
+            other => panic!("expected Busy, got {other:?}"),
+        }
+        drop(held);
     }
 
     /// A regular image file still takes the normal path, and a regular file
