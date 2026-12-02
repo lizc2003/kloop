@@ -81,10 +81,10 @@ pub fn detect_trigger(
         .match_indices('@')
         .map(|(offset, _)| start + offset)
         .rev()
-        .find(|&at| {
-            kloop_core::mention::starts_mention(text, at) && !mention_closed(text, at, cursor.get())
-        });
-    if let Some(at) = mention {
+        .find(|&at| kloop_core::mention::starts_mention(text, at));
+    if let Some(at) = mention
+        && !mention_closed(text, at, cursor.get())
+    {
         // The range starts at `@`, so completing never rewrites CJK text
         // immediately before it.
         return Some(CompletionTarget {
@@ -110,76 +110,94 @@ pub fn detect_trigger(
 
 /// Whether the cursor has moved past the end of the mention starting at `at`.
 ///
-/// A CJK sentence mark always ends the mention. Brackets and quotes are tracked
-/// as a stack over the query, so balanced inner pairs stay in a path:
+/// A CJK sentence mark ends the mention unless the rest of the query still
+/// looks like a path (contains `/` or `.`), so `你好，世界.md` keeps its comma
+/// while `请看@a.rs，帮我看一下` closes. Brackets and directional quotes are
+/// tracked as a stack over the query, so balanced inner pairs stay in a path:
 /// `(@app/(auth)/login.tsx)` closes at the outer `)`,
 /// `@docs/部署说明（旧版）.md` never closes at its `）`, and `（请看@a.rs）`
-/// closes at the first unmatched `）`.
+/// closes at the first unmatched `）`. A plain quote only closes a mention that
+/// started inside the same quote, so `O'Brien.md` keeps its apostrophe.
 fn mention_closed(text: &str, at: usize, cursor: usize) -> bool {
+    let opening = text[..at].chars().next_back();
     let mut expected: Vec<char> = Vec::new();
-    for character in text[at + 1..cursor].chars() {
+    let query = &text[at + 1..cursor];
+    for (offset, character) in query.char_indices() {
         if is_sentence_mark(character) {
-            return true;
-        }
-        if let Some((opening, counterpart)) = delimiter(character) {
-            if opening {
-                expected.push(counterpart);
-            } else if expected.last() == Some(&character) {
-                expected.pop();
-            } else {
+            let rest = &query[offset + character.len_utf8()..];
+            if !rest.contains('/') && !rest.contains('.') {
                 return true;
             }
-        } else if is_quote(character) {
-            return true;
+            continue;
+        }
+        match delimiter(character) {
+            Some(Delimiter::Open(counterpart)) => expected.push(counterpart),
+            Some(Delimiter::Close) => {
+                if expected.last() == Some(&character) {
+                    expected.pop();
+                } else {
+                    return true;
+                }
+            }
+            None => {
+                if is_quote(character) && opening == Some(character) {
+                    return true;
+                }
+            }
         }
     }
     false
 }
 
-/// Non-bracket CJK punctuation that ends a mention regardless of pairing.
+/// Non-bracket CJK punctuation that ends a mention when it is not part of a
+/// path.
 fn is_sentence_mark(character: char) -> bool {
     "。，、；：！？…～".contains(character)
 }
 
-/// Quotes whose opening and closing glyph is the same character. The first one
-/// after a mention ends it (a quote inside a path is not supported).
+/// Quotes whose opening and closing glyph is the same character.
 fn is_quote(character: char) -> bool {
     matches!(character, '"' | '\'')
 }
 
-/// `(is_opening, counterpart)` for brackets and directional quotes.
-fn delimiter(character: char) -> Option<(bool, char)> {
+enum Delimiter {
+    Open(char),
+    Close,
+}
+
+/// Directional bracket or quote. Symmetric quotes are handled by [`is_quote`].
+fn delimiter(character: char) -> Option<Delimiter> {
     match character {
-        '(' => Some((true, ')')),
-        ')' => Some((false, '(')),
-        '[' => Some((true, ']')),
-        ']' => Some((false, '[')),
-        '{' => Some((true, '}')),
-        '}' => Some((false, '{')),
-        '<' => Some((true, '>')),
-        '>' => Some((false, '<')),
-        '（' => Some((true, '）')),
-        '）' => Some((false, '（')),
-        '［' => Some((true, '］')),
-        '］' => Some((false, '［')),
-        '｛' => Some((true, '｝')),
-        '｝' => Some((false, '｛')),
-        '“' => Some((true, '”')),
-        '”' => Some((false, '“')),
-        '‘' => Some((true, '’')),
-        '’' => Some((false, '‘')),
-        '「' => Some((true, '」')),
-        '」' => Some((false, '「')),
-        '『' => Some((true, '』')),
-        '』' => Some((false, '『')),
-        '《' => Some((true, '》')),
-        '》' => Some((false, '《')),
-        '〈' => Some((true, '〉')),
-        '〉' => Some((false, '〈')),
-        '【' => Some((true, '】')),
-        '】' => Some((false, '【')),
-        '〔' => Some((true, '〕')),
-        '〕' => Some((false, '〔')),
+        '(' => Some(Delimiter::Open(')')),
+        ')' => Some(Delimiter::Close),
+        '[' => Some(Delimiter::Open(']')),
+        ']' => Some(Delimiter::Close),
+        '{' => Some(Delimiter::Open('}')),
+        '}' => Some(Delimiter::Close),
+        '<' => Some(Delimiter::Open('>')),
+        '>' => Some(Delimiter::Close),
+        '（' => Some(Delimiter::Open('）')),
+        '）' => Some(Delimiter::Close),
+        '［' => Some(Delimiter::Open('］')),
+        '］' => Some(Delimiter::Close),
+        '｛' => Some(Delimiter::Open('｝')),
+        '｝' => Some(Delimiter::Close),
+        '“' => Some(Delimiter::Open('”')),
+        '”' => Some(Delimiter::Close),
+        '‘' => Some(Delimiter::Open('’')),
+        '’' => Some(Delimiter::Close),
+        '「' => Some(Delimiter::Open('」')),
+        '」' => Some(Delimiter::Close),
+        '『' => Some(Delimiter::Open('』')),
+        '』' => Some(Delimiter::Close),
+        '《' => Some(Delimiter::Open('》')),
+        '》' => Some(Delimiter::Close),
+        '〈' => Some(Delimiter::Open('〉')),
+        '〉' => Some(Delimiter::Close),
+        '【' => Some(Delimiter::Open('】')),
+        '】' => Some(Delimiter::Close),
+        '〔' => Some(Delimiter::Open('〕')),
+        '〕' => Some(Delimiter::Close),
         _ => None,
     }
 }
@@ -297,6 +315,7 @@ mod tests {
             ("@docs/a@b", 0, "docs/a@b"),
             ("see @icon@2x", "see ".len(), "icon@2x"),
             ("@图标@2x", 0, "图标@2x"),
+            ("@logo图标@2x", 0, "logo图标@2x"),
         ] {
             assert_eq!(
                 detect_trigger(text, ByteOffset::new(text.len()), true),
@@ -346,6 +365,16 @@ mod tests {
             );
         }
 
+        // Closing the second mention must not fall back to the first `@` in the
+        // same token.
+        for text in ["请看@a.rs和（@b.rs）", "请看@a.rs和(@b.rs)"] {
+            assert_eq!(
+                detect_trigger(text, ByteOffset::new(text.len()), true),
+                None,
+                "{text:?}"
+            );
+        }
+
         // Balanced inner brackets stay in the path; only the unmatched outer
         // close ends the mention.
         let text = "(@app/(auth)/login.tsx)";
@@ -388,6 +417,17 @@ mod tests {
                 partial.len()
             ))
         );
+        // Sentence punctuation and apostrophes inside a path stay in the query.
+        for (text, query) in [
+            ("@docs/你好，世界.md", "docs/你好，世界.md"),
+            ("@docs/O'Brien.md", "docs/O'Brien.md"),
+        ] {
+            assert_eq!(
+                detect_trigger(text, ByteOffset::new(text.len()), true),
+                Some(target(PopupKind::File, query, 0, text.len())),
+                "{text:?}"
+            );
+        }
         // Without an opening bracket before the `@`, an unmatched closing mark
         // still ends the mention.
         let text = "@a.rs）";
@@ -426,6 +466,7 @@ mod tests {
             "a@b.com",
             "x_y@host",
             "packages/@README.md",
+            "assets/logo图标@2x.png",
             r"\@src",
             "$@src",
         ] {

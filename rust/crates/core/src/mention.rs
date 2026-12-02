@@ -16,15 +16,16 @@ fn is_opening(character: char) -> bool {
 ///
 /// A mention starts at the beginning of the text, after whitespace, after a
 /// common ASCII opening bracket or quote, after non-ASCII punctuation, or after
-/// a run of non-ASCII letters. Every other ASCII character rejects: `/`, `\`,
-/// `@`, `$`, `:`, `=`, and the email local-part characters all keep `@` inside
-/// a word or address.
+/// a run of letters. Every other ASCII character rejects: `/`, `\`, `@`, `$`,
+/// `:`, `=`, and the email local-part characters all keep `@` inside a word or
+/// address.
 ///
-/// A CJK letter can end prose (`请看@a.rs和@b.rs`) but can also be the tail of a
-/// path or an earlier mention's query. To tell them apart, the letter's run is
-/// skipped backwards and the character before it is checked: `assets/图标@2x`
-/// and `@图标@2x` are rejected, while `用Rust写@src` and `请看@a.rs和@b.rs`
-/// are accepted.
+/// A letter can end prose (`请看@a.rs和@b.rs`) but can also be the tail of a
+/// path or an earlier mention's query. The whole alphanumeric run is skipped
+/// backwards and the character before it is checked: `assets/logo图标@2x` and
+/// `@logo图标@2x` are rejected, while `用Rust写@src` and `请看@a.rs和@b.rs`
+/// are accepted. Stopping at the first non-alphanumeric keeps the scan bounded
+/// by the gap since the previous `@` or separator.
 pub fn starts_mention(text: &str, index: usize) -> bool {
     if text.as_bytes().get(index) != Some(&b'@') {
         return false;
@@ -44,7 +45,7 @@ pub fn starts_mention(text: &str, index: usize) -> bool {
     let before_stem = text[..index]
         .chars()
         .rev()
-        .find(|character| character.is_ascii() || !character.is_alphanumeric());
+        .find(|character| !character.is_alphanumeric());
     !matches!(before_stem, Some('/' | '\\' | '@'))
 }
 
@@ -93,11 +94,13 @@ mod tests {
             let text = format!("{symbol}@a");
             assert!(!starts_mention(&text, 1), "{symbol:?} must block a mention");
         }
-        // A CJK letter tail of a path or an earlier mention is not a boundary.
+        // A letter tail of a path or an earlier mention is not a boundary.
         for text in [
             "assets/图标@2x.png",
+            "assets/logo图标@2x.png",
             "docs\\图标@2x",
             "@图标@2x",
+            "@logo图标@2x",
             "请看@图标@2x",
         ] {
             assert!(!starts_mention(text, text.rfind('@').unwrap()), "{text:?}");

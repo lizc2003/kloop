@@ -2241,20 +2241,23 @@ honors .gitignore and prunes `.git`/`.hg`/`.svn`/`.jj` — one predicate over al
 four, whether each is a directory or a worktree pointer file; otherwise an empty
 query in a git repo fills the scan cap with `.git/objects`). A mention starts at
 the beginning of the text, after whitespace, after an ASCII opening bracket or
-quote (`( [ { < " '`), after non-ASCII punctuation, or after a run of non-ASCII
-letters — a rule shared with prompt injection (`kloop_core::mention`). For
-letters the run is skipped backwards and the character before it must not be
-`/`, `\`, or `@`, so `用Rust写@src` and `请看@a.rs和@b.rs` trigger while
-`assets/图标@2x` and `@图标@2x` stay one token. CJK prose and full-width
-punctuation therefore need no space before the `@`, while `a@b.com`,
+quote (`( [ { < " '`), after non-ASCII punctuation, or after an alphanumeric run
+— a rule shared with prompt injection (`kloop_core::mention`). The run is
+skipped backwards and the character before it must not be `/`, `\`, or `@`, so
+`用Rust写@src` and `请看@a.rs和@b.rs` trigger while `assets/图标@2x`,
+`assets/logo图标@2x`, and `@logo图标@2x` stay one token. CJK prose and
+full-width punctuation therefore need no space before the `@`, while `a@b.com`,
 `packages/@scope/pkg`, `\@`, and `$@` stay plain text. The trigger uses the last
-such `@` in the token, so path components that begin with `@` complete as one
-token; its range starts at that `@`, so accepting an entry never rewrites text
-before it. CJK sentence marks (`。，、；：！？…～`) end the mention unconditionally;
-brackets and quotes maintain a stack over the query, so `（请看@a.rs）` and
-`请看@a.rs。` close the menu while punctuation inside a path such as
-`@docs/部署说明（旧版）.md` or `@app/[id]/page.tsx` stays in the query, and
-`(@app/(auth)/login.tsx)` closes only at the outer `)`. **↑/↓**
+such `@` in the token and checks closure only there, so closing a later mention
+never falls back to an earlier one; its range starts at that `@`, so accepting
+an entry never rewrites text before it. CJK sentence marks (`。，、；：！？…～`)
+end the mention when the remaining query no longer looks like a path (contains
+neither `/` nor `.`); brackets and directional quotes maintain a stack, and a
+plain quote closes only a mention that began inside the same quote. So
+`（请看@a.rs）`, `请看@a.rs。`, and `请看@a.rs和（@b.rs）` close the menu while
+punctuation inside a path such as `@docs/部署说明（旧版）.md`,
+`@docs/你好，世界.md`, `@docs/O'Brien.md`, or `@app/[id]/page.tsx` stays in the
+query, and `(@app/(auth)/login.tsx)` closes only at the outer `)`. **↑/↓**
 move the selection, **Tab / Enter** complete the highlighted entry into the
 composer (Enter completes rather than submits while the menu is open), **Esc**
 dismisses it, and every other key edits the query and re-filters. At most one
@@ -5877,12 +5880,12 @@ literal text.
 - **`@file`** — a `@path` mention that resolves to a readable file has its
   contents appended to the prompt (the mention stays in place). A mention starts
   at the beginning of the text, after whitespace, after an ASCII opening bracket
-  or quote, after non-ASCII punctuation, or after a run of non-ASCII letters
-  whose character before the run is not `/`, `\`, or `@` (`assets/图标@2x.png`
-  stays whole) — the same rule the TUI trigger uses (`kloop_core::mention`), so
-  mixed prose such as `用Rust写@src` and `请看@a.rs和@b.rs` works, while
-  `a@b.com`, URLs such as `https://x/@docs`, and escaped `\@` / `@@` / `$@`
-  stay untouched. It honors the
+  or quote, after non-ASCII punctuation, or after an alphanumeric run whose
+  character before the run is not `/`, `\`, or `@` (`assets/图标@2x.png` and
+  `assets/logo图标@2x.png` stay whole) — the same rule the TUI trigger uses
+  (`kloop_core::mention`), so mixed prose such as `用Rust写@src` and
+  `请看@a.rs和@b.rs` works, while `a@b.com`, URLs such as `https://x/@docs`, and
+  escaped `\@` / `@@` / `$@` stay untouched. It honors the
   **read-path gate** (`read_path_blocked`: deny rules + the sensitive-path list,
   plan 31) — a blocked file is noted, never inlined — and a mention that isn't an
   existing file is left alone (so `@someone` prose is untouched). The read is

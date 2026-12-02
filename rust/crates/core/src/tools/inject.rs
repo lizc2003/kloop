@@ -479,6 +479,7 @@ mod tests {
             "https://example.org/@docs/index.md",
             "packages/@README.md",
             "assets/图标@2x.png",
+            "assets/logo图标@2x.png",
             "@图标@2x.png",
             r"\@src/main.rs",
             "$@src",

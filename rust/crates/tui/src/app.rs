@@ -5658,7 +5658,11 @@ mod tests {
 
         // A bracket separated from the `@` by prose, and sentence punctuation,
         // also end the mention.
-        for (text, closing) in [("（请看@a.rs", "）"), ("请看@a.rs", "。")] {
+        for (text, closing) in [
+            ("（请看@a.rs", "）"),
+            ("请看@a.rs", "。"),
+            ("请看@a.rs和（@b.rs", "）"),
+        ] {
             let mut app = app_with_commands();
             type_str(&mut app, text);
             let target = app.detect_trigger().expect("@ token");
