@@ -1074,25 +1074,35 @@ fn image_paste_path(s: &str) -> Option<std::path::PathBuf> {
 }
 
 /// Read and validate an image file for a pasted path (blocking; the loop runs
-/// it on the blocking pool).
+/// it on the blocking pool under [`PASTE_READ_TIMEOUT`]).
 fn load_image_paste(path: &std::path::Path) -> Result<ImageSource, ImagePasteError> {
     let bytes = read_image_bytes(path)?;
     clipboard::image_source_from_bytes(&bytes).map_err(|_| ImagePasteError::NotAnImage)
 }
 
-/// Why a pasted `.png` did not become an image. Only the two conditions the
-/// user cannot see from the path — a FIFO/device and an oversized file — earn a
-/// note; a regular file that simply does not contain an image stays a silent
-/// text paste, as before.
+/// A hard-mounted network file can block `open`, `stat`, or `read` forever.
+/// The timeout only stops the loop (and a held Enter) from waiting on it; the
+/// blocking thread itself cannot be cancelled and finishes in its own time.
+const PASTE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why a pasted `.png` did not become an image. Only the conditions the user
+/// cannot see from the path — a FIFO/device, an oversized file, or a read that
+/// never returned — earn a note; a regular file that simply does not contain an
+/// image stays a silent text paste, as before.
 #[derive(Debug)]
 enum ImagePasteError {
     NotAnImage,
     NotRegularFile {
         path: std::path::PathBuf,
     },
+    /// `bytes` is `None` when the file grew past the cap between the metadata
+    /// check and the bounded read, so its true size is not known.
     TooLarge {
         path: std::path::PathBuf,
-        bytes: u64,
+        bytes: Option<u64>,
+    },
+    TimedOut {
+        path: std::path::PathBuf,
     },
 }
 
@@ -1100,71 +1110,154 @@ impl ImagePasteError {
     /// The transcript line shown after the path stays text, or `None` for the
     /// ordinary not-an-image fallback.
     fn note(&self) -> Option<String> {
+        let limit = kloop_core::image::MAX_IMAGE_BYTES;
         match self {
             Self::NotAnImage => None,
             Self::NotRegularFile { path } => Some(format!(
                 "pasted {}: not a regular file — not attached as an image",
                 path.display()
             )),
-            Self::TooLarge { path, bytes } => Some(format!(
-                "pasted {}: {bytes} bytes, over the {} byte image limit — not attached as an image",
+            Self::TooLarge { path, bytes } => {
+                let size = match bytes {
+                    Some(bytes) => format!("{bytes} bytes, over the {limit} byte image limit"),
+                    None => format!("over the {limit} byte image limit"),
+                };
+                Some(format!(
+                    "pasted {}: {size} — not attached as an image",
+                    path.display()
+                ))
+            }
+            Self::TimedOut { path } => Some(format!(
+                "pasted {}: image read timed out after {}s — not attached as an image",
                 path.display(),
-                kloop_core::image::MAX_IMAGE_BYTES
+                PASTE_READ_TIMEOUT.as_secs()
             )),
         }
     }
 }
 
-/// Read a pasted image path without trusting it. Unix opens with `O_NONBLOCK`
-/// before `fstat`, so a FIFO cannot park the blocking pool at `open(2)`;
-/// Windows checks metadata before opening. Either way the path must be a
-/// regular file within core's ingestion cap, and the read itself is bounded —
-/// an oversized file is never pulled into memory just to be rejected.
+/// Read a pasted image path without trusting it: the path must be a regular
+/// file within core's ingestion cap, and the read is bounded, so an oversized
+/// file is never pulled into memory just to be rejected.
 fn read_image_bytes(path: &std::path::Path) -> Result<Vec<u8>, ImagePasteError> {
-    use std::io::Read as _;
+    let limit = kloop_core::image::MAX_IMAGE_BYTES;
+    let (mut file, metadata) = open_image_file(path, limit)?;
+    // Unix can only classify the opened descriptor; Windows re-checks the
+    // handle too, narrowing the gap between its metadata check and the open.
+    check_image_file(path, &metadata, limit)?;
+    let capacity = metadata.len().saturating_add(1).min(limit as u64 + 1) as usize;
+    let bytes =
+        read_bounded(&mut file, limit, capacity).map_err(|_| ImagePasteError::NotAnImage)?;
+    if bytes.len() > limit {
+        // The file grew after the metadata check. Re-stat for the note, but a
+        // virtual file that stays at length 0 gets no exact (bogus) size.
+        let bytes = file
+            .metadata()
+            .ok()
+            .map(|metadata| metadata.len())
+            .filter(|bytes| *bytes > limit as u64);
+        return Err(ImagePasteError::TooLarge {
+            path: path.to_path_buf(),
+            bytes,
+        });
+    }
+    Ok(bytes)
+}
 
-    #[cfg(unix)]
-    let (mut file, metadata) = {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(path)
-            .map_err(|_| ImagePasteError::NotAnImage)?;
-        let metadata = file.metadata().map_err(|_| ImagePasteError::NotAnImage)?;
-        (file, metadata)
-    };
-    #[cfg(not(unix))]
-    let (mut file, metadata) = {
-        let metadata = std::fs::metadata(path).map_err(|_| ImagePasteError::NotAnImage)?;
-        let file = std::fs::File::open(path).map_err(|_| ImagePasteError::NotAnImage)?;
-        (file, metadata)
-    };
+/// Open the path in the way its platform can do without blocking on a FIFO:
+/// Unix opens with `O_NONBLOCK` first and `fstat`s the same descriptor, while
+/// Windows has no such flag and must reject from metadata before opening.
+#[cfg(unix)]
+fn open_image_file(
+    path: &std::path::Path,
+    _limit: usize,
+) -> Result<(std::fs::File, std::fs::Metadata), ImagePasteError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .map_err(|_| classify_unopenable(path))?;
+    let metadata = file.metadata().map_err(|_| ImagePasteError::NotAnImage)?;
+    Ok((file, metadata))
+}
 
+#[cfg(not(unix))]
+fn open_image_file(
+    path: &std::path::Path,
+    limit: usize,
+) -> Result<(std::fs::File, std::fs::Metadata), ImagePasteError> {
+    let metadata = std::fs::metadata(path).map_err(|_| ImagePasteError::NotAnImage)?;
+    check_image_file(path, &metadata, limit)?;
+    let file = std::fs::File::open(path).map_err(|_| classify_unopenable(path))?;
+    let metadata = file.metadata().map_err(|_| ImagePasteError::NotAnImage)?;
+    Ok((file, metadata))
+}
+
+/// Reject anything that is not a regular file, or is already over the cap from
+/// metadata alone.
+fn check_image_file(
+    path: &std::path::Path,
+    metadata: &std::fs::Metadata,
+    limit: usize,
+) -> Result<(), ImagePasteError> {
     if !metadata.is_file() {
         return Err(ImagePasteError::NotRegularFile {
             path: path.to_path_buf(),
         });
     }
-    let limit = kloop_core::image::MAX_IMAGE_BYTES;
     if metadata.len() > limit as u64 {
         return Err(ImagePasteError::TooLarge {
             path: path.to_path_buf(),
-            bytes: metadata.len(),
+            bytes: Some(metadata.len()),
         });
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    (&mut file)
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| ImagePasteError::NotAnImage)?;
-    if bytes.len() > limit {
-        return Err(ImagePasteError::TooLarge {
+    Ok(())
+}
+
+/// Classify a path whose `open` failed: a socket, device, or directory cannot
+/// be opened for reading on some platforms, but its metadata still says it is
+/// not a regular file, and that is what the user needs to hear.
+fn classify_unopenable(path: &std::path::Path) -> ImagePasteError {
+    match std::fs::metadata(path) {
+        Ok(metadata) if !metadata.is_file() => ImagePasteError::NotRegularFile {
             path: path.to_path_buf(),
-            bytes: bytes.len() as u64,
-        });
+        },
+        _ => ImagePasteError::NotAnImage,
     }
+}
+
+/// Read at most `limit` bytes plus one. The extra byte only detects overflow;
+/// the cursor therefore stops at `limit + 1` even for a much larger file.
+fn read_bounded(
+    file: &mut std::fs::File,
+    limit: usize,
+    capacity: usize,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::with_capacity(capacity);
+    (&mut *file)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+/// Run the blocking read under a deadline. The timeout abandons the wait, not
+/// the blocking call: its thread keeps running and the late result is dropped
+/// with the join handle, so the UI never sees it.
+async fn paste_read_with_timeout<F>(
+    work: F,
+    timeout: Duration,
+    on_timeout: ImagePasteError,
+) -> Result<ImageSource, ImagePasteError>
+where
+    F: FnOnce() -> Result<ImageSource, ImagePasteError> + Send + 'static,
+{
+    match tokio::time::timeout(timeout, tokio::task::spawn_blocking(work)).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err(ImagePasteError::NotAnImage),
+        Err(_) => Err(on_timeout),
+    }
 }
 
 /// Schedule one `@` completion walk for `target` and send its result to
@@ -1442,9 +1535,13 @@ impl UiState {
         self.pending_pastes += 1;
         let tasks = self.tasks.clone();
         tokio::spawn(async move {
-            let source = tokio::task::spawn_blocking(move || load_image_paste(&path))
-                .await
-                .unwrap_or(Err(ImagePasteError::NotAnImage));
+            let read_path = path.clone();
+            let source = paste_read_with_timeout(
+                move || load_image_paste(&read_path),
+                PASTE_READ_TIMEOUT,
+                ImagePasteError::TimedOut { path },
+            )
+            .await;
             let _ = tasks.send(UiTask::ImagePaste {
                 token,
                 generation,
@@ -1554,16 +1651,18 @@ impl UiState {
                     Ok(source) => self.land_paste(token, generation, source),
                     // Not an image after all: the paste is plain text, and it
                     // takes the place the label held — never the cursor of
-                    // whatever draft is current by then. A FIFO or an oversized
-                    // file also earns a note: the path alone does not say why it
-                    // was not attached.
+                    // whatever draft is current by then. A FIFO, an oversized
+                    // file, or a timed-out read also earns a note: the path
+                    // alone does not say why it was not attached. A draft that
+                    // moved on already gets its own note, not both.
                     Err(error) => {
-                        let note = error.note();
+                        let same_draft = self.app.draft_generation() == generation;
+                        let note = if same_draft { error.note() } else { None };
                         if let Command::SearchFiles(target) =
                             self.app.paste_text_at_reservation(token, &text)
                         {
                             self.search_files(target);
-                        } else if self.app.draft_generation() != generation {
+                        } else if !same_draft {
                             self.note(
                                 "paste arrived after that draft was sent or cleared — not inserted"
                                     .into(),
@@ -2239,28 +2338,109 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A file over core's ingestion cap is refused from metadata alone; the
-    /// bounded read is the second line of defense for a file that grows after
-    /// the check.
+    /// A file far over core's ingestion cap is refused from metadata alone. The
+    /// sparse file is much larger than `limit + 1`, so a regression that reads
+    /// first and rejects afterwards cannot pass by matching the sentinel size.
     #[test]
     fn an_oversized_image_file_is_rejected_before_reading() {
         let root = std::env::temp_dir().join(format!("kloop-tui-big-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("big.png");
-        let size = kloop_core::image::MAX_IMAGE_BYTES as u64 + 1;
+        let size = 100 * 1024 * 1024u64;
         let file = std::fs::File::create(&path).unwrap();
         file.set_len(size).unwrap();
 
         match load_image_paste(&path) {
             Err(error @ ImagePasteError::TooLarge { bytes, .. }) => {
-                assert_eq!(bytes, size);
+                assert_eq!(bytes, Some(size));
                 let note = error.note().expect("an oversized file explains itself");
                 assert!(note.contains(&size.to_string()), "{note}");
             }
             other => panic!("expected TooLarge, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The bounded read itself stops at `limit + 1` and the file cursor stops
+    /// there too — this is the byte-level guard against reading a whole file.
+    #[test]
+    fn read_bounded_stops_at_one_byte_past_the_limit() {
+        use std::io::Seek as _;
+
+        let root = std::env::temp_dir().join(format!("kloop-tui-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("data.png");
+        std::fs::write(&path, vec![0u8; 100]).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+
+        let bytes = read_bounded(&mut file, 8, 9).unwrap();
+        assert_eq!(bytes.len(), 9);
+        assert_eq!(file.stream_position().unwrap(), 9);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Open failures on directories and Unix sockets still classify the path,
+    /// so the user gets the agreed note rather than a silent text fallback.
+    #[test]
+    fn a_pasted_directory_is_rejected_as_non_regular() {
+        let root = std::env::temp_dir().join(format!("kloop-tui-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("x.png");
+        std::fs::create_dir(&path).unwrap();
+
+        match load_image_paste(&path) {
+            Err(error @ ImagePasteError::NotRegularFile { .. }) => {
+                assert!(error.note().is_some());
+            }
+            other => panic!("expected NotRegularFile, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pasted_unix_socket_is_rejected_as_non_regular() {
+        let root = std::env::temp_dir().join(format!("kloop-tui-sock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("x.png");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+
+        match load_image_paste(&path) {
+            Err(error @ ImagePasteError::NotRegularFile { .. }) => {
+                assert!(error.note().is_some());
+            }
+            other => panic!("expected NotRegularFile, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A read that never returns is abandoned at the deadline so the held
+    /// Enter is released; the late result is dropped with the join handle.
+    #[tokio::test]
+    async fn a_paste_read_that_outlives_the_deadline_falls_back() {
+        let path = std::path::PathBuf::from("/tmp/slow.png");
+        let started = Instant::now();
+        let result = paste_read_with_timeout(
+            || {
+                std::thread::sleep(Duration::from_millis(50));
+                Err(ImagePasteError::NotAnImage)
+            },
+            Duration::from_millis(10),
+            ImagePasteError::TimedOut { path },
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        match result {
+            Err(error @ ImagePasteError::TimedOut { .. }) => {
+                let note = error.note().expect("a timeout explains itself");
+                assert!(note.contains("timed out"), "{note}");
+            }
+            other => panic!("expected TimedOut, got {other:?}"),
+        }
     }
 
     /// A regular image file still takes the normal path, and a regular file

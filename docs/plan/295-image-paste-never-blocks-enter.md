@@ -46,3 +46,19 @@ TUI 粘贴一段文字时，`tui/src/lib.rs:1066` `image_paste_path` 只看扩�
 验证：`cargo test -p kloop-tui --lib paste`（21 项）、`oversized_image`、`regular_png` 三组局部用例通过；
 `cargo clippy -p kloop-tui --lib --tests -- -D warnings` 通过；`cargo fmt --package kloop-tui`。
 未跑 `make check`、parity、真实 API。
+
+## 复审修正（2026-12-02）
+
+- **打开顺序**：Windows 分支改成先 metadata 判普通文件与大小，再打开，打开后对同一句柄再 `fstat`
+  复核；Unix 的 `open` 失败时（域套接字、目录）再 stat 一次，能判定非普通文件就照常给 note。
+- **真实大小**：`TooLarge.bytes` 改为 `Option<u64>`；metadata 路径给精确值，读取兜底触发时重新
+  `fstat`，虚拟文件拿不到真实长度就只说“超过上限”。读取容量预留 `len + 1` 的 EOF 探测空间。
+- **测试**：超限稀疏文件改为 100 MiB，能区分 metadata 拒绝与“读到上限才发现”；新增
+  `read_bounded` 用小上限断言读取后游标只前进 `limit + 1`；新增目录、Unix 域套接字与超时用例。
+- **超时**：整个阻塞探测放在 10 秒 deadline 下。超时后路径当文本、给 note、`settle_paste` 放行回车；
+  迟到结果随 `JoinHandle` 丢弃。阻塞线程本身不能取消，DESIGN 已写明。
+- **NFS 之外的相邻缺口**：Ctrl+V 的 `file_list` 读取仍是 `std::fs::read`，另开后续处理。
+- **note 去重**：草稿 generation 已变化时只保留“未插入”的 note，不再叠加图片原因。
+
+验证：`cargo test -p kloop-tui --lib paste`（24 项）与 `oversized_image`、`read_bounded`、`regular_png`
+通过；clippy 与 fmt 见提交记录。未跑 `make check`、parity、真实 API。
