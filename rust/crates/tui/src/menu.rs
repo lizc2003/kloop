@@ -77,18 +77,23 @@ pub fn detect_trigger(
         .map(|(index, character)| index + character.len_utf8())
         .unwrap_or(0);
     let token = &text[start..cursor.get()];
-    if let Some(offset) = token.rfind('@') {
-        let at = start + offset;
-        if kloop_core::mention::starts_mention(text, at) {
-            // The range starts at `@`, so completing never rewrites CJK text
-            // immediately before it.
-            return Some(CompletionTarget {
-                kind: PopupKind::File,
-                query: text[at + 1..cursor.get()].to_string(),
-                range: TextRange::new(ByteOffset::new(at), cursor),
-                cursor,
-            });
-        }
+    let mention = token
+        .match_indices('@')
+        .map(|(offset, _)| start + offset)
+        .rev()
+        .find(|&at| {
+            kloop_core::mention::starts_mention(text, at)
+                && !text[at + 1..cursor.get()].chars().any(ends_mention)
+        });
+    if let Some(at) = mention {
+        // The range starts at `@`, so completing never rewrites CJK text
+        // immediately before it.
+        return Some(CompletionTarget {
+            kind: PopupKind::File,
+            query: text[at + 1..cursor.get()].to_string(),
+            range: TextRange::new(ByteOffset::new(at), cursor),
+            cursor,
+        });
     }
     if allow_slash
         && start == 0
@@ -102,6 +107,14 @@ pub fn detect_trigger(
         });
     }
     None
+}
+
+/// Characters that end a mention when they follow it. CJK prose has no spaces,
+/// so a closing bracket or sentence mark must close the menu exactly as
+/// whitespace would; CJK letters stay inside the query because file names use
+/// them (`@src/界`).
+fn ends_mention(character: char) -> bool {
+    "。，、；：！？…～）］｝〕〉》」』】”’".contains(character)
 }
 
 pub fn slash_items(commands: &[CommandInfo], query: &str) -> Vec<MenuItem> {
@@ -208,6 +221,61 @@ mod tests {
         // The `@` inside an email address is not a mention trigger.
         assert_eq!(detect_trigger("a@b.com", ByteOffset::new(7), true), None);
         assert_eq!(detect_trigger("x_y@host", ByteOffset::new(8), true), None);
+    }
+
+    #[test]
+    fn file_trigger_does_not_split_at_inside_a_path_or_filename() {
+        for (text, start, query) in [
+            ("@packages/@scope/p", 0, "packages/@scope/p"),
+            ("@docs/a@b", 0, "docs/a@b"),
+            ("see @icon@2x", "see ".len(), "icon@2x"),
+        ] {
+            assert_eq!(
+                detect_trigger(text, ByteOffset::new(text.len()), true),
+                Some(target(PopupKind::File, query, start, text.len())),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn closed_mentions_and_code_punctuation_do_not_trigger() {
+        // A closing mark ends the mention, so the menu closes instead of
+        // keeping a stale target that would swallow Enter.
+        for text in ["（@a.rs）", "（@a.rs）帮我看一下", "@a.rs）"] {
+            assert_eq!(
+                detect_trigger(text, ByteOffset::new(text.len()), true),
+                None,
+                "{text:?}"
+            );
+        }
+        // CJK letters are still path characters, unlike CJK punctuation.
+        let text = "请看@src/界";
+        assert_eq!(
+            detect_trigger(text, ByteOffset::new(text.len()), true),
+            Some(target(PopupKind::File, "src/界", "请看".len(), text.len()))
+        );
+
+        for text in [
+            "a@b.com",
+            "x_y@host",
+            "packages/@README.md",
+            r"\@src",
+            "$@src",
+        ] {
+            assert_eq!(
+                detect_trigger(text, ByteOffset::new(text.len()), true),
+                None,
+                "{text:?}"
+            );
+        }
+
+        // At line start `/@` remains a slash token; the file rule rejects its
+        // `@` because `/` is not prose punctuation.
+        assert_eq!(
+            detect_trigger("/@sr", ByteOffset::new(4), true),
+            Some(target(PopupKind::Slash, "@sr", 0, 4))
+        );
     }
 
     #[test]

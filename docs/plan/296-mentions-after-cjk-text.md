@@ -32,15 +32,18 @@
 
 ## 完成（2026-12-02）
 
-- 共用规则放在 `kloop_core::mention::starts_mention`：`@` 在文本开头，或前一个字符不在邮箱本地部分
-  字符集（ASCII 字母数字及 `.` `_` `-` `+`）内，就算提及开始。两边都调用它，范围仍从 `@` 起算。
-- `menu::detect_trigger` 先在光标前的非空白词里找最后一个 `@`，规则成立才弹文件补全；`a@b.com`、
-  `x_y@host` 不再触发。补全替换的范围从 `@` 开始，前面的中文原样保留。
+- 共用规则放在 `kloop_core::mention::starts_mention`：`@` 在文本开头、空白后、ASCII 开括号/引号
+  （`( [ { < " '`）后，或任意非 ASCII 字符后，才算提及开始。只放行这些“正文分隔符”，`/@`、`\@`、
+  `@@`、`$@`、`a@b.com`、`packages/@scope` 都不触发。函数先校验下标处确实是 `@`，越界或非字符边界
+  返回 false。
+- `menu::detect_trigger` 在光标前的非空白词里找最后一个满足该规则的 `@`，因此路径/文件名中间的 `@`
+  不会把 token 截成两段；补全范围从选中的 `@` 开始，前面的中文原样保留。`）`、`」`、`。` 等 CJK
+  闭括号/句读会结束提及，闭合后的 token 不再保持旧弹窗，避免吞掉 Enter 和重复扫盘。
 - `find_mentions` 用同一规则替代原来的“ASCII 空白”判断；`请看@src/main.rs`、`（@a.rs）`、
-  `「@a.rs」` 都能注入，路径字符扫描仍只取 `a.rs` 这一段。
+  `「@a.rs」` 都能注入，路径字符扫描仍只取 `a.rs` 这一段；URL、路径片段、转义/重复 `@` 不再被提取。
 
-验证：`cargo test -p kloop-core --lib mention::tests` 与 `tools::inject::tests::find_mentions` 通过；
-`cargo test -p kloop-tui --lib menu::tests`（9 项）与 `at_token`（3 项）通过；
+验证：`cargo test -p kloop-core --lib mention::tests`（3 项）与 `tools::inject::tests`（5 项）通过；
+`cargo test -p kloop-tui --lib`（372 项）通过；
 `cargo clippy -p kloop-tui --lib --tests -- -D warnings`、`cargo clippy -p kloop-core --lib -- -D warnings`
 与 `cargo fmt --all -- --check` 通过（`kloop-core --lib --tests` 的 clippy 在无关的
 `tools/tool_search.rs` 测试里另有 3 个既有告警）。未跑 `make check`、parity、真实 API。

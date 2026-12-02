@@ -2240,11 +2240,15 @@ and `@` lists files, searched from the project cwd off-thread with the same
 honors .gitignore and prunes `.git`/`.hg`/`.svn`/`.jj` — one predicate over all
 four, whether each is a directory or a worktree pointer file; otherwise an empty
 query in a git repo fills the scan cap with `.git/objects`). A mention starts at
-the beginning of the text or after any character that cannot be part of an email
-local part (ASCII letters/digits and `.` `_` `-` `+`), a rule shared with prompt
-injection (`kloop_core::mention`): CJK prose and full-width punctuation need no
-space before the `@`, while `a@b.com` stays plain text. The completion range
-starts at the `@`, so accepting an entry never rewrites text before it. **↑/↓**
+the beginning of the text, after whitespace, after an ASCII opening bracket or
+quote (`( [ { < " '`), or after any non-ASCII character — a rule shared with
+prompt injection (`kloop_core::mention`). CJK prose and full-width punctuation
+therefore need no space before the `@`, while `a@b.com`, `packages/@scope/pkg`,
+`\@`, and `$@` stay plain text. The trigger uses the last such `@` in the token,
+so path components that begin with `@` complete as one token; its range starts
+at that `@`, so accepting an entry never rewrites text before it. A CJK closing
+bracket or sentence mark (`）`, `」`, `。`, …) ends the mention, so a closed
+token closes the menu instead of keeping a stale target. **↑/↓**
 move the selection, **Tab / Enter** complete the highlighted entry into the
 composer (Enter completes rather than submits while the menu is open), **Esc**
 dismisses it, and every other key edits the query and re-filters. At most one
@@ -5866,10 +5870,11 @@ literal text.
   after whitespace (so `foo!`bar`` and `$!` don't).
 - **`@file`** — a `@path` mention that resolves to a readable file has its
   contents appended to the prompt (the mention stays in place). A mention starts
-  at the beginning of the text or after any character that cannot be part of an
-  email local part (ASCII letters/digits and `.` `_` `-` `+`), the same rule the
-  TUI trigger uses (`kloop_core::mention`), so CJK prose needs no space before
-  the `@` and `a@b.com` stays untouched. It honors the
+  at the beginning of the text, after whitespace, after an ASCII opening bracket
+  or quote, or after a non-ASCII character — the same rule the TUI trigger uses
+  (`kloop_core::mention`), so CJK prose needs no space before the `@`, while
+  `a@b.com`, URLs such as `https://x/@docs`, and escaped `\@` / `@@` / `$@`
+  stay untouched. It honors the
   **read-path gate** (`read_path_blocked`: deny rules + the sensitive-path list,
   plan 31) — a blocked file is noted, never inlined — and a mention that isn't an
   existing file is left alone (so `@someone` prose is untouched). The read is

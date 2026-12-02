@@ -466,6 +466,18 @@ mod tests {
         assert_eq!(find_mentions("请看@src/main.rs"), vec!["src/main.rs"]);
         assert_eq!(find_mentions("（@a.rs）"), vec!["a.rs"]);
         assert_eq!(find_mentions("「@a.rs」"), vec!["a.rs"]);
+        // ASCII prose brackets also open a mention, while punctuation inside a
+        // word or URL does not.
+        assert_eq!(find_mentions("(@a.rs)"), vec!["a.rs"]);
+        for text in [
+            "https://example.org/@docs/index.md",
+            "packages/@README.md",
+            r"\@src/main.rs",
+            "$@src",
+            "@@src/main.rs",
+        ] {
+            assert!(find_mentions(text).is_empty(), "{text:?}");
+        }
     }
 
     #[test]

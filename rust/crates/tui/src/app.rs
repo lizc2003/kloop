@@ -5629,6 +5629,39 @@ mod tests {
         assert_eq!(app.composer.text(), "请看@src/main.rs ");
     }
 
+    /// Closing a CJK-punctuated mention closes the menu, so the next Enter
+    /// submits instead of being consumed by a stale target.
+    #[test]
+    fn closing_a_mention_releases_enter() {
+        let mut app = app_with_commands();
+        type_str(&mut app, "（@a.rs");
+        let target = app.detect_trigger().expect("@ token");
+        app.set_file_results(target, vec!["a.rs".into()]);
+        assert!(app.popup.is_some());
+
+        type_str(&mut app, "）");
+        assert!(app.popup.is_none());
+        assert!(matches!(
+            app.on_key(80, key(KeyCode::Enter)),
+            Command::Submit(_)
+        ));
+    }
+
+    #[test]
+    fn at_inside_a_path_completes_the_whole_token_once() {
+        let mut app = app_with_commands();
+        let target = match app.paste_text("@packages/@scope/p") {
+            Command::SearchFiles(target) => target,
+            other => panic!("expected file search, got {other:?}"),
+        };
+        assert_eq!(target.query, "packages/@scope/p");
+        assert_eq!(target.range.start().get(), 0);
+
+        app.set_file_results(target, vec!["packages/@scope/pkg/README.md".into()]);
+        assert_eq!(app.on_key(80, key(KeyCode::Enter)), Command::None);
+        assert_eq!(app.composer.text(), "@packages/@scope/pkg/README.md ");
+    }
+
     #[test]
     fn bracketed_paste_at_token_requests_file_search() {
         let mut app = app_with_commands();
