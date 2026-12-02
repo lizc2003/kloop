@@ -45,6 +45,7 @@ use super::bash;
 use crate::config::Config;
 use crate::config::EffectiveWorkspace;
 use crate::event::Event;
+use crate::mention::starts_mention;
 use crate::permissions::Refusal;
 use crate::permissions::user_stop;
 use crate::skills::expand_body;
@@ -395,16 +396,16 @@ fn read_attachment(path: &Path) -> Option<(String, bool)> {
     Some((text, truncated))
 }
 
-/// Find `@path` mentions: an `@` at start-of-line or after whitespace, followed
-/// by a run of path characters. The path is resolved and existence-checked by
-/// the caller, so this over-matches on purpose (a non-file `@word` is dropped
-/// there) — an email `a@b.com` never matches (its `@` follows a non-space).
+/// Find `@path` mentions: an `@` that starts a mention (see
+/// [`starts_mention`]) followed by a run of path characters. The path is
+/// resolved and existence-checked by the caller, so this over-matches on purpose
+/// (a non-file `@word` is dropped there) — an email `a@b.com` never matches.
 fn find_mentions(body: &str) -> Vec<String> {
     let b = body.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
     while i < body.len() {
-        if b[i] == b'@' && (i == 0 || b[i - 1].is_ascii_whitespace()) {
+        if b[i] == b'@' && starts_mention(body, i) {
             let start = i + 1;
             let mut j = start;
             while j < body.len() && is_path_char(b[j]) {
@@ -455,11 +456,16 @@ mod tests {
             find_mentions("see @src/main.rs and @docs/x.md now"),
             vec!["src/main.rs", "docs/x.md"]
         );
-        // Email-like `@` (preceded by a letter) is not a mention; a bare `@` is
-        // skipped (no path chars follow).
+        // Email-like `@` (preceded by a local-part character) is not a mention;
+        // a bare `@` is skipped (no path chars follow).
         assert!(find_mentions("mail me at a@b.com or @ alone").is_empty());
+        assert!(find_mentions("x_y@host").is_empty());
         // Start-of-string mention is allowed.
         assert_eq!(find_mentions("@file.txt"), vec!["file.txt"]);
+        // CJK prose and full-width punctuation separate words without spaces.
+        assert_eq!(find_mentions("请看@src/main.rs"), vec!["src/main.rs"]);
+        assert_eq!(find_mentions("（@a.rs）"), vec!["a.rs"]);
+        assert_eq!(find_mentions("「@a.rs」"), vec!["a.rs"]);
     }
 
     #[test]

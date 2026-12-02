@@ -5615,6 +5615,21 @@ mod tests {
     }
 
     #[test]
+    fn at_token_after_cjk_completes_only_the_mention() {
+        let mut app = app_with_commands();
+        let target = match app.paste_text("请看@sr") {
+            Command::SearchFiles(target) => target,
+            other => panic!("expected file search, got {other:?}"),
+        };
+        assert_eq!(target.query, "sr");
+        assert_eq!(target.range.start().get(), "请看".len());
+
+        app.set_file_results(target, vec!["src/main.rs".into()]);
+        assert_eq!(app.on_key(80, key(KeyCode::Enter)), Command::None);
+        assert_eq!(app.composer.text(), "请看@src/main.rs ");
+    }
+
+    #[test]
     fn bracketed_paste_at_token_requests_file_search() {
         let mut app = app_with_commands();
         let target = match app.paste_text("see @src") {

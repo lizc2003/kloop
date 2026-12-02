@@ -30,6 +30,7 @@ pub mod hooks;
 pub mod image;
 pub mod inbox;
 pub mod interaction;
+pub mod mention;
 mod path_resolve;
 pub mod paths;
 pub mod permissions;

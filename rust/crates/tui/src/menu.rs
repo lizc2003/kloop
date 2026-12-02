@@ -77,14 +77,18 @@ pub fn detect_trigger(
         .map(|(index, character)| index + character.len_utf8())
         .unwrap_or(0);
     let token = &text[start..cursor.get()];
-    let range = TextRange::new(ByteOffset::new(start), cursor);
-    if let Some(query) = token.strip_prefix('@') {
-        return Some(CompletionTarget {
-            kind: PopupKind::File,
-            query: query.to_string(),
-            range,
-            cursor,
-        });
+    if let Some(offset) = token.rfind('@') {
+        let at = start + offset;
+        if kloop_core::mention::starts_mention(text, at) {
+            // The range starts at `@`, so completing never rewrites CJK text
+            // immediately before it.
+            return Some(CompletionTarget {
+                kind: PopupKind::File,
+                query: text[at + 1..cursor.get()].to_string(),
+                range: TextRange::new(ByteOffset::new(at), cursor),
+                cursor,
+            });
+        }
     }
     if allow_slash
         && start == 0
@@ -93,7 +97,7 @@ pub fn detect_trigger(
         return Some(CompletionTarget {
             kind: PopupKind::Slash,
             query: query.to_string(),
-            range,
+            range: TextRange::new(ByteOffset::new(start), cursor),
             cursor,
         });
     }
@@ -177,6 +181,33 @@ mod tests {
             detect_trigger("@", ByteOffset::new(1), true),
             Some(target(PopupKind::File, "", 0, 1))
         );
+    }
+
+    #[test]
+    fn file_trigger_starts_at_at_after_cjk_and_punctuation() {
+        let text = "请看@src/ma";
+        let start = "请看".len();
+        assert_eq!(
+            detect_trigger(text, ByteOffset::new(text.len()), true),
+            Some(target(PopupKind::File, "src/ma", start, text.len()))
+        );
+
+        let text = "（@a.rs）";
+        let cursor = ByteOffset::new("（@a.rs".len());
+        assert_eq!(
+            detect_trigger(text, cursor, true),
+            Some(target(PopupKind::File, "a.rs", "（".len(), cursor.get()))
+        );
+
+        let text = "中文@";
+        assert_eq!(
+            detect_trigger(text, ByteOffset::new(text.len()), true),
+            Some(target(PopupKind::File, "", text.len() - 1, text.len()))
+        );
+
+        // The `@` inside an email address is not a mention trigger.
+        assert_eq!(detect_trigger("a@b.com", ByteOffset::new(7), true), None);
+        assert_eq!(detect_trigger("x_y@host", ByteOffset::new(8), true), None);
     }
 
     #[test]
