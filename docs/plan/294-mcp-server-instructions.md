@@ -57,6 +57,9 @@ codewhale 两个客户端原来也丢，9 月补上并做了清洗。
   命中另一个重叠前缀两种情形。受影响的来源提示重搜，其他来源照常发布。两条新增回归在修复前均失败，
   修复后 `cargo test --locked -p kloop-core --lib tools::tool_search::tests` 通过 48 项，
   `cargo fmt -p kloop-core -- --check` 通过。
+- 复查修正 5（2026-12-02）：MCP 在同一份状态里区分已知工具与名称前缀匹配，路由优先报告已知工具所在
+  服务器的不可用原因。明确动态来源改变就绪状态时同步推进目录快照里的就绪版本。重叠前缀用例修复前报错
+  服务器，修复后 core 的 `tool_search` 48 项及 CLI 的 `mcp` 32 项通过。
 - 用例：`kloop-mcp` 的 `instructions_*` / `initialize_captures_sanitized_instructions`；CLI
   `ready_source_labels_server_instructions_as_untrusted`；core `inline_source_instructions_*`、
   `allowlisted_source_instructions_follow_the_surviving_tool`、

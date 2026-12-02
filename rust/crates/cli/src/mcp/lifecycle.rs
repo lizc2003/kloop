@@ -474,14 +474,14 @@ mod tests {
         assert_eq!(failed.failure, Some(McpFailureKind::Startup));
         assert_eq!(failed.readiness_revision, 2);
         match source.definition_state("secure__unknown") {
-            SourceDefinitionState::Unavailable { reason } => {
+            SourceDefinitionState::UnavailableByPrefix { reason } => {
                 assert!(reason.contains("unavailable, not missing"), "{reason}");
                 assert!(!reason.contains("URL_SECRET"), "{reason}");
             }
             state => panic!("unexpected route state: {state:?}"),
         }
         match source.definition_state("SECURE__UNKNOWN") {
-            SourceDefinitionState::Unavailable { .. } => {}
+            SourceDefinitionState::UnavailableByPrefix { .. } => {}
             state => panic!("case-insensitive unavailable route was {state:?}"),
         }
     }
@@ -534,7 +534,7 @@ mod tests {
         assert_eq!(closed.last_health, McpHealthResult::Closed);
         assert_eq!(closed.failure, Some(McpFailureKind::Shutdown));
         match source.definition_state("shutdown__echo") {
-            SourceDefinitionState::Unavailable { reason } => {
+            SourceDefinitionState::UnavailableByPrefix { reason } => {
                 assert!(reason.contains("shut the server down"), "{reason}");
             }
             state => panic!("shutdown route was exposed as {state:?}"),

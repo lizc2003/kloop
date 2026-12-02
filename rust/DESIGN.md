@@ -2780,7 +2780,8 @@ instructions never touch the request prefix until the model searches.
 
 `tool_search` 在解析匹配项前读取来源的目录与就绪版本，发布前按已解析定义记录的实际来源复核。
 同一来源的匹配版本不一致，或来源版本在两次读取间变化时，搜索丢弃该来源的匹配与说明，并提示重搜。
-其他来源仍可正常发布。不可用诊断仍按名称查找生成。调用门禁负责拒绝发布后失效的凭据。
+动态来源发布新目录或改变就绪状态时同步推进对应版本。工具不可用时，诊断优先采用其所属目录的状态，
+目录里找不到该工具时再用名称前缀。其他来源仍可正常发布。调用门禁负责拒绝发布后失效的凭据。
 
 Calls go out with the raw server-side tool name only after core has frozen both
 the source's catalog generation and readiness revision. Deferred discovery and a

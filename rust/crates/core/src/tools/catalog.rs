@@ -367,6 +367,7 @@ fn resolve_source(
         return SourceResolution::Missing;
     }
     let mut unavailable = None;
+    let mut unavailable_by_prefix = None;
     for (source_slot, source) in sources.iter().enumerate() {
         let state = match read {
             InstructionRead::Include => source.definition_state(name),
@@ -376,6 +377,9 @@ fn resolve_source(
             SourceDefinitionState::Missing => {}
             SourceDefinitionState::Unavailable { reason } => {
                 unavailable.get_or_insert(reason);
+            }
+            SourceDefinitionState::UnavailableByPrefix { reason } => {
+                unavailable_by_prefix.get_or_insert(reason);
             }
             SourceDefinitionState::Available {
                 definition,
@@ -391,7 +395,9 @@ fn resolve_source(
             }
         }
     }
-    unavailable.map_or(SourceResolution::Missing, SourceResolution::Unavailable)
+    unavailable
+        .or(unavailable_by_prefix)
+        .map_or(SourceResolution::Missing, SourceResolution::Unavailable)
 }
 
 fn snapshot(

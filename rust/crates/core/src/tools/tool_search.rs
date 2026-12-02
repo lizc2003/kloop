@@ -399,7 +399,7 @@ pub(super) async fn tool_search_tool(
             Err(reason) => notes.push(reason),
         }
     }
-    // 后续匹配可能已经消失，或不可用诊断来自名字前缀重叠的另一台服务器。
+    // 后续匹配可能已经消失，或只剩名称前缀给出的不可用诊断。
     // 用成功快照记录的来源槽位复核版本，调用门禁仍会检查发布后发生的变化。
     for source_slot in match_versions.into_keys() {
         if sources[source_slot].catalog_version() != catalog_versions[source_slot] {
@@ -862,6 +862,7 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Copy)]
     enum SearchRefresh {
         RemoveTool,
         Unavailable,
@@ -923,7 +924,7 @@ mod tests {
                     match self.change {
                         SearchRefresh::RemoveTool => SourceDefinitionState::Missing,
                         SearchRefresh::Unavailable => SourceDefinitionState::Unavailable {
-                            reason: "MCP server is refreshing".into(),
+                            reason: "MCP server srv__nested is refreshing".into(),
                         },
                     }
                 }
@@ -953,7 +954,7 @@ mod tests {
 
         fn definition_state(&self, tool: &str) -> SourceDefinitionState {
             if tool.starts_with("srv__") {
-                SourceDefinitionState::Unavailable {
+                SourceDefinitionState::UnavailableByPrefix {
                     reason: "MCP server srv is unavailable".into(),
                 }
             } else {
@@ -974,7 +975,7 @@ mod tests {
         }
     }
 
-    async fn assert_refresh_invalidates_earlier_matches(ctx: &ToolCtx, diagnostic: &str) {
+    async fn assert_refresh_invalidates_earlier_matches(ctx: &ToolCtx, diagnostic: &str) -> String {
         let (output, is_error) = run_tool(
             "tool_search",
             json!({"query": "select:srv__nested__old,srv__nested__new"}),
@@ -992,13 +993,15 @@ mod tests {
         assert!(!output.contains("## srv__nested__old"), "{output}");
         assert!(!output.contains("OLD NOTES"), "{output}");
         assert_eq!(ctx.cfg.unlocked_tools.receipts(), Vec::new());
+        output
     }
 
     #[tokio::test]
     async fn a_source_that_goes_unavailable_invalidates_earlier_matches() {
         let source = Arc::new(RefreshDuringSearchSrv::new(SearchRefresh::Unavailable));
         let ctx = deferred_ctx_with_source("refresh-during-search", source);
-        assert_refresh_invalidates_earlier_matches(&ctx, "MCP server is refreshing").await;
+        assert_refresh_invalidates_earlier_matches(&ctx, "MCP server srv__nested is refreshing")
+            .await;
     }
 
     #[tokio::test]
@@ -1019,7 +1022,15 @@ mod tests {
             ],
         );
         let ctx = with_defer_threshold(ctx, 0);
-        assert_refresh_invalidates_earlier_matches(&ctx, "MCP server srv is unavailable").await;
+        let output = assert_refresh_invalidates_earlier_matches(
+            &ctx,
+            "MCP server srv__nested is refreshing",
+        )
+        .await;
+        assert!(
+            !output.contains("MCP server srv is unavailable"),
+            "{output}"
+        );
     }
 
     #[test]

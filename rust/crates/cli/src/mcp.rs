@@ -573,7 +573,7 @@ mod tests {
 
         assert_eq!(connections.sources.len(), 2);
         match connections.sources[0].definition_state("broken__echo") {
-            SourceDefinitionState::Unavailable { reason } => {
+            SourceDefinitionState::UnavailableByPrefix { reason } => {
                 assert!(reason.contains("unavailable, not missing"), "{reason}");
             }
             state => panic!("failed source was not retained: {state:?}"),

@@ -226,11 +226,16 @@ impl McpToolSource {
                 None => SourceDefinitionState::Missing,
             };
         }
+        if state.catalog.raw_names.contains_key(tool) {
+            return SourceDefinitionState::Unavailable {
+                reason: self.unavailable_reason_from(&state.receipt),
+            };
+        }
         let prefix_matches = tool
             .get(..self.qualified_prefix.len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&self.qualified_prefix));
-        if state.catalog.raw_names.contains_key(tool) || prefix_matches {
-            SourceDefinitionState::Unavailable {
+        if prefix_matches {
+            SourceDefinitionState::UnavailableByPrefix {
                 reason: self.unavailable_reason_from(&state.receipt),
             }
         } else {
@@ -1210,6 +1215,7 @@ mod tests {
         assert_eq!(degraded.refresh, McpRefreshState::RetryExhausted);
         assert_eq!(degraded.failure, Some(McpFailureKind::Refresh));
         assert_eq!(degraded.catalog_generation, 0);
+        assert!(source.catalog_version().readiness_revision > discovered.readiness_revision);
         assert!(source.defs().is_empty());
         assert_eq!(
             source.state.read().unwrap().catalog.defs[0].name,
@@ -1222,6 +1228,10 @@ mod tests {
             }
             state => panic!("degraded catalog was exposed as {state:?}"),
         }
+        assert!(matches!(
+            source.definition_state("fixture__never_advertised"),
+            SourceDefinitionState::UnavailableByPrefix { .. }
+        ));
 
         let recovery_source = source.clone();
         let recovery = tokio::spawn(async move { recovery_source.refresh_with_delays(&[]).await });

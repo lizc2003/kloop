@@ -274,7 +274,12 @@ pub enum SourceDefinitionState {
         /// to keep these three consistent across a refresh.
         instructions: Option<String>,
     },
+    /// 已知工具所在的来源当前不可用。
     Unavailable {
+        reason: String,
+    },
+    /// 工具名只匹配了不可用来源的前缀。已知工具的诊断优先。
+    UnavailableByPrefix {
         reason: String,
     },
 }
@@ -344,6 +349,8 @@ pub trait ToolSource: Send + Sync {
     }
     /// Source-wide version used to prove that a provider request's generated
     /// Program API and callable manifest came from the same lifecycle snapshot.
+    /// 动态来源发布新目录时必须推进定义代际，就绪状态变化时必须推进就绪版本。
+    /// 目录版本与状态应一同发布，包括工具进入或离开 `Unavailable`。
     fn catalog_version(&self) -> SourceVersion {
         SourceVersion {
             definition_generation: self.definition_generation(""),
@@ -414,7 +421,8 @@ pub trait ToolSource: Send + Sync {
         Box::pin(async move {
             match self.definition_state_without_instructions(tool) {
                 SourceDefinitionState::Missing => bail!("unknown source tool: {tool}"),
-                SourceDefinitionState::Unavailable { reason } => bail!(reason),
+                SourceDefinitionState::Unavailable { reason }
+                | SourceDefinitionState::UnavailableByPrefix { reason } => bail!(reason),
                 SourceDefinitionState::Available {
                     version: current, ..
                 } if version.is_some_and(|expected| expected != current) => {
@@ -1558,7 +1566,7 @@ mod tests {
 
         fn definition_state(&self, tool: &str) -> SourceDefinitionState {
             if tool.starts_with("offline__") {
-                SourceDefinitionState::Unavailable {
+                SourceDefinitionState::UnavailableByPrefix {
                     reason: "MCP server \"offline\" is failed: configured tools are unavailable, not missing".into(),
                 }
             } else {
