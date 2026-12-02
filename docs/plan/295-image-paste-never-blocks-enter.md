@@ -1,7 +1,7 @@
 # Plan 295 — 粘贴图片路径不再卡住回车
 
 > 2026-11-20 立。来源：参考库近期提交复查（HANDOFF「〇⁶」节；codex 1cc3cf8060、opencode ae88eb6a7a）。
-> 状态：待实现。行号是 2026-11-20 的读数。与 plan 296、297 都改 `tui/src/lib.rs`，不要并行。
+> 状态：✅ 已完成（2026-12-02）。行号是 2026-11-20 的读数。与 plan 296、297 都改 `tui/src/lib.rs`，不要并行。
 
 ## 问题
 
@@ -30,3 +30,19 @@ TUI 粘贴一段文字时，`tui/src/lib.rs:1066` `image_paste_path` 只看扩�
 
 - 单测：FIFO 在超时断言内返回"非普通文件"；超限文件被拒且不整读（读取字节数有上限）；普通 PNG 照常载入。
 - TUI 库局部用例。
+
+## 完成（2026-12-02）
+
+用户确认呈现方式：不合规的路径照普通文本留在输入框，并给一条 note；**内容不是图片的普通文件仍静默当文本**。
+
+- 上限沿用 `kloop_core::image::MAX_IMAGE_BYTES`（5 MiB），不另立常量。
+- Unix 用 `O_NONBLOCK` 打开后对同一描述符 `fstat`，再检查普通文件与大小；Windows 先看 metadata 再打开。
+  读取本身也 `take(limit + 1)` 有界，文件在检查后长大也不会被整读。
+- `load_image_paste` 改为 `Result<ImageSource, ImagePasteError>`；`NotAnImage` 静默回退，`NotRegularFile`
+  与 `TooLarge` 各带一条 note 说明没当图片的原因。粘贴落地逻辑不变：文本仍替换原先预留的 `[Image #N]`，
+  任务返回后 `settle_paste` 让等待中的回车立即继续。
+- DESIGN「Image input」节补了这段约束。
+
+验证：`cargo test -p kloop-tui --lib paste`（21 项）、`oversized_image`、`regular_png` 三组局部用例通过；
+`cargo clippy -p kloop-tui --lib --tests -- -D warnings` 通过；`cargo fmt --package kloop-tui`。
+未跑 `make check`、parity、真实 API。

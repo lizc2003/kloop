@@ -2189,6 +2189,11 @@ accept — materializes its payload before editing.
 browser copy, or Finder-copied file); a pasted or dragged single-line
 **image-file path** attaches too, while ordinary bracketed paste remains text.
 Both reuse the `--image` ingestion in `crates/tui/src/clipboard.rs` via `arboard`.
+A pasted path is opened with `O_NONBLOCK` before `fstat` on Unix (Windows checks
+metadata first) and must be a regular file within the same 5 MiB cap; otherwise
+the path stays a text paste and a note says why — a FIFO must never park the
+blocking pool, and an oversized file is refused from metadata before any bytes
+are read (the read itself is bounded as well).
 
 **图片也是原子(plan 242,照 codex)**:粘贴时在光标处插入 `[Image #N]`,与文字
 随意混排;光标进不去、按词移动一步跨过、相邻 Backspace/Delete 整块删掉，与粘贴

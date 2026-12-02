@@ -1904,6 +1904,7 @@ dependencies = [
  "kloop-core",
  "kloop-process-spawn",
  "kloop-protocol",
+ "libc",
  "png",
  "pulldown-cmark",
  "ratatui",

@@ -32,6 +32,10 @@ unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
 synoptic = "2.2.9"
 
+[target.'cfg(unix)'.dependencies]
+# O_NONBLOCK when opening a pasted image path before checking it is regular.
+libc = { workspace = true }
+
 [dev-dependencies]
 # Whole-screen baselines for the resume picker (plan 162), the same tool the
 # PTY baselines use.

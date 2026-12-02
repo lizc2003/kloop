@@ -1075,9 +1075,96 @@ fn image_paste_path(s: &str) -> Option<std::path::PathBuf> {
 
 /// Read and validate an image file for a pasted path (blocking; the loop runs
 /// it on the blocking pool).
-fn load_image_paste(path: &std::path::Path) -> Option<ImageSource> {
-    let bytes = std::fs::read(path).ok()?;
-    clipboard::image_source_from_bytes(&bytes).ok()
+fn load_image_paste(path: &std::path::Path) -> Result<ImageSource, ImagePasteError> {
+    let bytes = read_image_bytes(path)?;
+    clipboard::image_source_from_bytes(&bytes).map_err(|_| ImagePasteError::NotAnImage)
+}
+
+/// Why a pasted `.png` did not become an image. Only the two conditions the
+/// user cannot see from the path — a FIFO/device and an oversized file — earn a
+/// note; a regular file that simply does not contain an image stays a silent
+/// text paste, as before.
+#[derive(Debug)]
+enum ImagePasteError {
+    NotAnImage,
+    NotRegularFile {
+        path: std::path::PathBuf,
+    },
+    TooLarge {
+        path: std::path::PathBuf,
+        bytes: u64,
+    },
+}
+
+impl ImagePasteError {
+    /// The transcript line shown after the path stays text, or `None` for the
+    /// ordinary not-an-image fallback.
+    fn note(&self) -> Option<String> {
+        match self {
+            Self::NotAnImage => None,
+            Self::NotRegularFile { path } => Some(format!(
+                "pasted {}: not a regular file — not attached as an image",
+                path.display()
+            )),
+            Self::TooLarge { path, bytes } => Some(format!(
+                "pasted {}: {bytes} bytes, over the {} byte image limit — not attached as an image",
+                path.display(),
+                kloop_core::image::MAX_IMAGE_BYTES
+            )),
+        }
+    }
+}
+
+/// Read a pasted image path without trusting it. Unix opens with `O_NONBLOCK`
+/// before `fstat`, so a FIFO cannot park the blocking pool at `open(2)`;
+/// Windows checks metadata before opening. Either way the path must be a
+/// regular file within core's ingestion cap, and the read itself is bounded —
+/// an oversized file is never pulled into memory just to be rejected.
+fn read_image_bytes(path: &std::path::Path) -> Result<Vec<u8>, ImagePasteError> {
+    use std::io::Read as _;
+
+    #[cfg(unix)]
+    let (mut file, metadata) = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|_| ImagePasteError::NotAnImage)?;
+        let metadata = file.metadata().map_err(|_| ImagePasteError::NotAnImage)?;
+        (file, metadata)
+    };
+    #[cfg(not(unix))]
+    let (mut file, metadata) = {
+        let metadata = std::fs::metadata(path).map_err(|_| ImagePasteError::NotAnImage)?;
+        let file = std::fs::File::open(path).map_err(|_| ImagePasteError::NotAnImage)?;
+        (file, metadata)
+    };
+
+    if !metadata.is_file() {
+        return Err(ImagePasteError::NotRegularFile {
+            path: path.to_path_buf(),
+        });
+    }
+    let limit = kloop_core::image::MAX_IMAGE_BYTES;
+    if metadata.len() > limit as u64 {
+        return Err(ImagePasteError::TooLarge {
+            path: path.to_path_buf(),
+            bytes: metadata.len(),
+        });
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    (&mut file)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ImagePasteError::NotAnImage)?;
+    if bytes.len() > limit {
+        return Err(ImagePasteError::TooLarge {
+            path: path.to_path_buf(),
+            bytes: bytes.len() as u64,
+        });
+    }
+    Ok(bytes)
 }
 
 /// Schedule one `@` completion walk for `target` and send its result to
@@ -1221,13 +1308,13 @@ enum UiTask {
         generation: u64,
         image: std::result::Result<ImageSource, String>,
     },
-    /// A pasted path: the attachment for reservation `token`, or None when it
-    /// did not read — then the paste's text takes the label's place.
+    /// A pasted path: the attachment for reservation `token`, or why it did not
+    /// become one — then the paste's text takes the label's place.
     ImagePaste {
         token: u64,
         generation: u64,
         text: String,
-        source: Option<ImageSource>,
+        source: Result<ImageSource, ImagePasteError>,
     },
     /// A cwd change that arrived without its branch.
     Branch { cwd: String, branch: Option<String> },
@@ -1357,8 +1444,7 @@ impl UiState {
         tokio::spawn(async move {
             let source = tokio::task::spawn_blocking(move || load_image_paste(&path))
                 .await
-                .ok()
-                .flatten();
+                .unwrap_or(Err(ImagePasteError::NotAnImage));
             let _ = tasks.send(UiTask::ImagePaste {
                 token,
                 generation,
@@ -1465,11 +1551,14 @@ impl UiState {
                 source,
             } => {
                 match source {
-                    Some(source) => self.land_paste(token, generation, source),
+                    Ok(source) => self.land_paste(token, generation, source),
                     // Not an image after all: the paste is plain text, and it
                     // takes the place the label held — never the cursor of
-                    // whatever draft is current by then.
-                    None => {
+                    // whatever draft is current by then. A FIFO or an oversized
+                    // file also earns a note: the path alone does not say why it
+                    // was not attached.
+                    Err(error) => {
+                        let note = error.note();
                         if let Command::SearchFiles(target) =
                             self.app.paste_text_at_reservation(token, &text)
                         {
@@ -1479,6 +1568,9 @@ impl UiState {
                                 "paste arrived after that draft was sent or cleared — not inserted"
                                     .into(),
                             );
+                        }
+                        if let Some(note) = note {
+                            self.note(note);
                         }
                     }
                 }
@@ -2113,6 +2205,86 @@ mod tests {
                 "{paste:?}"
             );
         }
+    }
+
+    /// A pasted FIFO must be refused by the type check, not entered: a plain
+    /// `read` would park forever and the held Enter would never fire.
+    #[cfg(unix)]
+    #[test]
+    fn a_pasted_fifo_is_rejected_without_blocking() {
+        let root = std::env::temp_dir().join(format!("kloop-tui-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("x.png");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo is part of POSIX");
+        assert!(status.success(), "mkfifo failed");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load_image_paste(&path));
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the FIFO paste read blocked");
+        match result {
+            Err(error @ ImagePasteError::NotRegularFile { .. }) => {
+                let note = error.note().expect("a FIFO explains itself");
+                assert!(note.contains("not a regular file"), "{note}");
+            }
+            other => panic!("expected NotRegularFile, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A file over core's ingestion cap is refused from metadata alone; the
+    /// bounded read is the second line of defense for a file that grows after
+    /// the check.
+    #[test]
+    fn an_oversized_image_file_is_rejected_before_reading() {
+        let root = std::env::temp_dir().join(format!("kloop-tui-big-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("big.png");
+        let size = kloop_core::image::MAX_IMAGE_BYTES as u64 + 1;
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(size).unwrap();
+
+        match load_image_paste(&path) {
+            Err(error @ ImagePasteError::TooLarge { bytes, .. }) => {
+                assert_eq!(bytes, size);
+                let note = error.note().expect("an oversized file explains itself");
+                assert!(note.contains(&size.to_string()), "{note}");
+            }
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A regular image file still takes the normal path, and a regular file
+    /// that is not an image keeps the silent text fallback.
+    #[test]
+    fn a_regular_png_loads_and_a_regular_non_image_stays_silent() {
+        let root = std::env::temp_dir().join(format!("kloop-tui-png-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let png = root.join("shot.png");
+        std::fs::write(&png, [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0]).unwrap();
+        match load_image_paste(&png) {
+            Ok(ImageSource::Base64 { media_type, .. }) => assert_eq!(media_type, "image/png"),
+            Err(error) => panic!("a regular PNG should load, got {error:?}"),
+        }
+
+        let text = root.join("notes.png");
+        std::fs::write(&text, b"not an image").unwrap();
+        match load_image_paste(&text) {
+            Err(error @ ImagePasteError::NotAnImage) => assert!(error.note().is_none()),
+            other => panic!("expected NotAnImage, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `@` typing used to await a full tree walk per key. Now the walk is
