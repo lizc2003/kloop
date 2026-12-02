@@ -33,17 +33,22 @@
 ## 完成（2026-12-02）
 
 - 共用规则放在 `kloop_core::mention::starts_mention`：`@` 在文本开头、空白后、ASCII 开括号/引号
-  （`( [ { < " '`）后，或任意非 ASCII 字符后，才算提及开始。只放行这些“正文分隔符”，`/@`、`\@`、
-  `@@`、`$@`、`a@b.com`、`packages/@scope` 都不触发。函数先校验下标处确实是 `@`，越界或非字符边界
-  返回 false。
-- `menu::detect_trigger` 在光标前的非空白词里找最后一个满足该规则的 `@`，因此路径/文件名中间的 `@`
-  不会把 token 截成两段；补全范围从选中的 `@` 开始，前面的中文原样保留。`）`、`」`、`。` 等 CJK
-  闭括号/句读会结束提及，闭合后的 token 不再保持旧弹窗，避免吞掉 Enter 和重复扫盘。
+  （`( [ { < " '`）后，或非 ASCII 字符后，才算提及开始。非 ASCII 分支还要求 `@` 前的同一个 token
+  只含非 ASCII 与开括号/引号，所以 `assets/图标@2x.png`、`@图标@2x` 不会被拆成新的提及。只放行这些
+  “正文分隔符”，注入路径里 `/@`、`\@`、`@@`、`$@`、`a@b.com`、`packages/@scope` 都不触发。
+  函数先校验下标处确实是 `@`，越界或非字符边界返回 false。
+- `menu::detect_trigger` 在光标前的非空白词里找满足规则的 `@`，路径/文件名中间的 `@` 不会把 token
+  截成两段；补全范围从选中的 `@` 开始，前面的中文原样保留。提及若紧跟在开括号/引号后，对应的闭符
+  才会结束它：`(@a.rs)`、`"@a.rs"`、`（@a.rs）` 闭合后关菜单，而 `@docs/部署说明（旧版）.md` 和
+  `@app/[id]/page.tsx` 里的全角/半角标点属于路径。括号按嵌套配对，`(@app/(auth)/login.tsx)` 只在
+  外层 `)` 结束。
 - `find_mentions` 用同一规则替代原来的“ASCII 空白”判断；`请看@src/main.rs`、`（@a.rs）`、
   `「@a.rs」` 都能注入，路径字符扫描仍只取 `a.rs` 这一段；URL、路径片段、转义/重复 `@` 不再被提取。
+  `@@` 在注入里始终不匹配；TUI 里 `@@src` 把第一个 `@` 当触发符、第二个留在查询里，用于补全以 `@`
+  开头的目录。
 
 验证：`cargo test -p kloop-core --lib mention::tests`（3 项）与 `tools::inject::tests`（5 项）通过；
-`cargo test -p kloop-tui --lib`（372 项）通过；
+`cargo test -p kloop-tui --lib`（375 项）通过；
 `cargo clippy -p kloop-tui --lib --tests -- -D warnings`、`cargo clippy -p kloop-core --lib -- -D warnings`
 与 `cargo fmt --all -- --check` 通过（`kloop-core --lib --tests` 的 clippy 在无关的
 `tools/tool_search.rs` 测试里另有 3 个既有告警）。未跑 `make check`、parity、真实 API。

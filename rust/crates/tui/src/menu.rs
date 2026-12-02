@@ -82,8 +82,7 @@ pub fn detect_trigger(
         .map(|(offset, _)| start + offset)
         .rev()
         .find(|&at| {
-            kloop_core::mention::starts_mention(text, at)
-                && !text[at + 1..cursor.get()].chars().any(ends_mention)
+            kloop_core::mention::starts_mention(text, at) && !mention_closed(text, at, cursor.get())
         });
     if let Some(at) = mention {
         // The range starts at `@`, so completing never rewrites CJK text
@@ -109,12 +108,55 @@ pub fn detect_trigger(
     None
 }
 
-/// Characters that end a mention when they follow it. CJK prose has no spaces,
-/// so a closing bracket or sentence mark must close the menu exactly as
-/// whitespace would; CJK letters stay inside the query because file names use
-/// them (`@src/界`).
-fn ends_mention(character: char) -> bool {
-    "。，、；：！？…～）］｝〕〉》」』】”’".contains(character)
+/// Whether the cursor has moved past the delimiter that closes a mention
+/// opened right after a bracket or quote. Inner balanced pairs stay part of the
+/// path, so `(@app/(auth)/login.tsx)` closes at the outer `)` and
+/// `@docs/部署说明（旧版）.md` never closes at its `）` (no opening bracket
+/// before the `@`).
+fn mention_closed(text: &str, at: usize, cursor: usize) -> bool {
+    let Some(opening) = text[..at].chars().next_back() else {
+        return false;
+    };
+    let Some((closing, nests)) = closing_delimiter(opening) else {
+        return false;
+    };
+    let mut depth = 0;
+    for character in text[at + 1..cursor].chars() {
+        if nests && character == opening {
+            depth += 1;
+        } else if character == closing {
+            if depth == 0 {
+                return true;
+            }
+            depth -= 1;
+        }
+    }
+    false
+}
+
+/// The delimiter that ends a mention opened after `opening`, and whether it
+/// nests. Quotes never nest; brackets do, so paths may carry balanced pairs.
+fn closing_delimiter(opening: char) -> Option<(char, bool)> {
+    match opening {
+        '(' => Some((')', true)),
+        '[' => Some((']', true)),
+        '{' => Some(('}', true)),
+        '（' => Some(('）', true)),
+        '［' => Some(('］', true)),
+        '｛' => Some(('｝', true)),
+        '<' => Some(('>', false)),
+        '"' => Some(('"', false)),
+        '\'' => Some(('\'', false)),
+        '“' => Some(('”', false)),
+        '‘' => Some(('’', false)),
+        '「' => Some(('」', false)),
+        '『' => Some(('』', false)),
+        '《' => Some(('》', false)),
+        '〈' => Some(('〉', false)),
+        '【' => Some(('】', false)),
+        '〔' => Some(('〕', false)),
+        _ => None,
+    }
 }
 
 pub fn slash_items(commands: &[CommandInfo], query: &str) -> Vec<MenuItem> {
@@ -229,6 +271,7 @@ mod tests {
             ("@packages/@scope/p", 0, "packages/@scope/p"),
             ("@docs/a@b", 0, "docs/a@b"),
             ("see @icon@2x", "see ".len(), "icon@2x"),
+            ("@图标@2x", 0, "图标@2x"),
         ] {
             assert_eq!(
                 detect_trigger(text, ByteOffset::new(text.len()), true),
@@ -239,16 +282,88 @@ mod tests {
     }
 
     #[test]
-    fn closed_mentions_and_code_punctuation_do_not_trigger() {
-        // A closing mark ends the mention, so the menu closes instead of
-        // keeping a stale target that would swallow Enter.
-        for text in ["（@a.rs）", "（@a.rs）帮我看一下", "@a.rs）"] {
+    fn paired_closing_marks_end_a_mention() {
+        for (text, inside) in [
+            ("（@a.rs）", "（@a.rs"),
+            ("(@a.rs)", "(@a.rs"),
+            ("[@a.rs]", "[@a.rs"),
+            ("{@a.rs}", "{@a.rs"),
+            ("<@a.rs>", "<@a.rs"),
+            ("\"@a.rs\"", "\"@a.rs"),
+            ("'@a.rs'", "'@a.rs"),
+        ] {
+            // While the cursor is inside the mention the trigger is live...
+            assert!(
+                detect_trigger(text, ByteOffset::new(inside.len()), true).is_some(),
+                "{text:?} before the close"
+            );
+            // ...and the matching close ends it.
             assert_eq!(
                 detect_trigger(text, ByteOffset::new(text.len()), true),
                 None,
-                "{text:?}"
+                "{text:?} after the close"
             );
         }
+        // Prose after the closing mark keeps the menu closed.
+        let text = "（@a.rs）帮我看一下";
+        assert_eq!(
+            detect_trigger(text, ByteOffset::new(text.len()), true),
+            None
+        );
+
+        // Balanced inner brackets stay in the path; only the unmatched outer
+        // close ends the mention.
+        let text = "(@app/(auth)/login.tsx)";
+        let cursor = ByteOffset::new(text.len() - 1);
+        assert_eq!(
+            detect_trigger(text, cursor, true),
+            Some(target(
+                PopupKind::File,
+                "app/(auth)/login.tsx",
+                "(".len(),
+                cursor.get()
+            ))
+        );
+        assert_eq!(
+            detect_trigger(text, ByteOffset::new(text.len()), true),
+            None
+        );
+    }
+
+    #[test]
+    fn full_width_punctuation_inside_a_path_does_not_close_it() {
+        let text = "@docs/部署说明（旧版）.md";
+        assert_eq!(
+            detect_trigger(text, ByteOffset::new(text.len()), true),
+            Some(target(
+                PopupKind::File,
+                "docs/部署说明（旧版）.md",
+                0,
+                text.len()
+            ))
+        );
+        // The query keeps growing after `）`, so completion can recover.
+        let partial = "@docs/部署说明（旧版）";
+        assert_eq!(
+            detect_trigger(partial, ByteOffset::new(partial.len()), true),
+            Some(target(
+                PopupKind::File,
+                "docs/部署说明（旧版）",
+                0,
+                partial.len()
+            ))
+        );
+        // Without an opening bracket before the `@`, a closing mark is just a
+        // path character.
+        let text = "@a.rs）";
+        assert_eq!(
+            detect_trigger(text, ByteOffset::new(text.len()), true),
+            Some(target(PopupKind::File, "a.rs）", 0, text.len()))
+        );
+    }
+
+    #[test]
+    fn closed_mentions_and_code_punctuation_do_not_trigger() {
         // CJK letters are still path characters, unlike CJK punctuation.
         let text = "请看@src/界";
         assert_eq!(
@@ -275,6 +390,14 @@ mod tests {
         assert_eq!(
             detect_trigger("/@sr", ByteOffset::new(4), true),
             Some(target(PopupKind::Slash, "@sr", 0, 4))
+        );
+    }
+
+    #[test]
+    fn double_at_keeps_the_second_at_in_the_query() {
+        assert_eq!(
+            detect_trigger("@@src", ByteOffset::new(5), true),
+            Some(target(PopupKind::File, "@src", 0, 5))
         );
     }
 

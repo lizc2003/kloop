@@ -2241,14 +2241,18 @@ honors .gitignore and prunes `.git`/`.hg`/`.svn`/`.jj` — one predicate over al
 four, whether each is a directory or a worktree pointer file; otherwise an empty
 query in a git repo fills the scan cap with `.git/objects`). A mention starts at
 the beginning of the text, after whitespace, after an ASCII opening bracket or
-quote (`( [ { < " '`), or after any non-ASCII character — a rule shared with
-prompt injection (`kloop_core::mention`). CJK prose and full-width punctuation
-therefore need no space before the `@`, while `a@b.com`, `packages/@scope/pkg`,
-`\@`, and `$@` stay plain text. The trigger uses the last such `@` in the token,
-so path components that begin with `@` complete as one token; its range starts
-at that `@`, so accepting an entry never rewrites text before it. A CJK closing
-bracket or sentence mark (`）`, `」`, `。`, …) ends the mention, so a closed
-token closes the menu instead of keeping a stale target. **↑/↓**
+quote (`( [ { < " '`), or after non-ASCII prose — a rule shared with prompt
+injection (`kloop_core::mention`). The non-ASCII branch also requires the token
+before the `@` to be prose rather than a mixed path, so `assets/图标@2x` and
+`@图标@2x` stay one token. CJK prose and full-width punctuation therefore need
+no space before the `@`, while `a@b.com`, `packages/@scope/pkg`, `\@`, and `$@`
+stay plain text. The trigger uses the last such `@` in the token, so path
+components that begin with `@` complete as one token; its range starts at that
+`@`, so accepting an entry never rewrites text before it. When the mention
+follows a bracket or quote, its matching closer ends the mention and closes the
+menu; brackets nest, so `(@app/(auth)/login.tsx)` closes only at the outer `)`,
+while punctuation inside a path such as `@docs/部署说明（旧版）.md` or
+`@app/[id]/page.tsx` stays in the query. **↑/↓**
 move the selection, **Tab / Enter** complete the highlighted entry into the
 composer (Enter completes rather than submits while the menu is open), **Esc**
 dismisses it, and every other key edits the query and re-filters. At most one
@@ -5871,10 +5875,11 @@ literal text.
 - **`@file`** — a `@path` mention that resolves to a readable file has its
   contents appended to the prompt (the mention stays in place). A mention starts
   at the beginning of the text, after whitespace, after an ASCII opening bracket
-  or quote, or after a non-ASCII character — the same rule the TUI trigger uses
-  (`kloop_core::mention`), so CJK prose needs no space before the `@`, while
-  `a@b.com`, URLs such as `https://x/@docs`, and escaped `\@` / `@@` / `$@`
-  stay untouched. It honors the
+  or quote, or after non-ASCII prose, where the token before the `@` must be
+  prose rather than a mixed path (`assets/图标@2x.png` stays whole) — the same
+  rule the TUI trigger uses (`kloop_core::mention`), so CJK prose needs no space
+  before the `@`, while `a@b.com`, URLs such as `https://x/@docs`, and escaped
+  `\@` / `@@` / `$@` stay untouched. It honors the
   **read-path gate** (`read_path_blocked`: deny rules + the sensitive-path list,
   plan 31) — a blocked file is noted, never inlined — and a mention that isn't an
   existing file is left alone (so `@someone` prose is untouched). The read is

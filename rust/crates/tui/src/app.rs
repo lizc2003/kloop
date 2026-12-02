@@ -5629,22 +5629,32 @@ mod tests {
         assert_eq!(app.composer.text(), "请看@src/main.rs ");
     }
 
-    /// Closing a CJK-punctuated mention closes the menu, so the next Enter
+    /// Closing a bracketed or quoted mention closes the menu, so the next Enter
     /// submits instead of being consumed by a stale target.
     #[test]
     fn closing_a_mention_releases_enter() {
-        let mut app = app_with_commands();
-        type_str(&mut app, "（@a.rs");
-        let target = app.detect_trigger().expect("@ token");
-        app.set_file_results(target, vec!["a.rs".into()]);
-        assert!(app.popup.is_some());
+        for (opening, closing) in [
+            ('（', '）'),
+            ('(', ')'),
+            ('[', ']'),
+            ('{', '}'),
+            ('<', '>'),
+            ('"', '"'),
+            ('\'', '\''),
+        ] {
+            let mut app = app_with_commands();
+            type_str(&mut app, &format!("{opening}@a.rs"));
+            let target = app.detect_trigger().expect("@ token");
+            app.set_file_results(target, vec!["a.rs".into()]);
+            assert!(app.popup.is_some(), "{opening:?}");
 
-        type_str(&mut app, "）");
-        assert!(app.popup.is_none());
-        assert!(matches!(
-            app.on_key(80, key(KeyCode::Enter)),
-            Command::Submit(_)
-        ));
+            type_str(&mut app, &closing.to_string());
+            assert!(app.popup.is_none(), "{opening:?}{closing:?}");
+            assert!(
+                matches!(app.on_key(80, key(KeyCode::Enter)), Command::Submit(_)),
+                "{opening:?}{closing:?}"
+            );
+        }
     }
 
     #[test]
