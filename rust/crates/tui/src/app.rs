@@ -5655,6 +5655,23 @@ mod tests {
                 "{opening:?}{closing:?}"
             );
         }
+
+        // A bracket separated from the `@` by prose, and sentence punctuation,
+        // also end the mention.
+        for (text, closing) in [("（请看@a.rs", "）"), ("请看@a.rs", "。")] {
+            let mut app = app_with_commands();
+            type_str(&mut app, text);
+            let target = app.detect_trigger().expect("@ token");
+            app.set_file_results(target, vec!["a.rs".into()]);
+            assert!(app.popup.is_some(), "{text:?}");
+
+            type_str(&mut app, closing);
+            assert!(app.popup.is_none(), "{text:?}{closing:?}");
+            assert!(
+                matches!(app.on_key(80, key(KeyCode::Enter)), Command::Submit(_)),
+                "{text:?}{closing:?}"
+            );
+        }
     }
 
     #[test]

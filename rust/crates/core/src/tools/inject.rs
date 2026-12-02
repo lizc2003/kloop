@@ -469,6 +469,12 @@ mod tests {
         // ASCII prose brackets also open a mention, while punctuation inside a
         // word or URL does not.
         assert_eq!(find_mentions("(@a.rs)"), vec!["a.rs"]);
+        // Mixed CJK/ASCII prose and several mentions in one unspaced sentence.
+        assert_eq!(find_mentions("请看@a.rs和@b.rs"), vec!["a.rs", "b.rs"]);
+        assert_eq!(find_mentions("请看@a.rs，再看@b.rs"), vec!["a.rs", "b.rs"]);
+        assert_eq!(find_mentions("用Rust写@src/main.rs"), vec!["src/main.rs"]);
+        assert_eq!(find_mentions("**请看@src/main.rs**"), vec!["src/main.rs"]);
+        assert_eq!(find_mentions("[Image #1]请看@sr"), vec!["sr"]);
         for text in [
             "https://example.org/@docs/index.md",
             "packages/@README.md",

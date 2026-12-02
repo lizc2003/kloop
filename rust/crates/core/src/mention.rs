@@ -12,24 +12,19 @@ fn is_opening(character: char) -> bool {
     matches!(character, '(' | '[' | '{' | '<' | '"' | '\'')
 }
 
-/// Non-ASCII prose (CJK text, full-width punctuation, Chinese quotes) or one of
-/// the ASCII opening characters. Used to reject an `@` embedded in a mixed token
-/// such as `assets/图标@2x.png`.
-fn is_prose_character(character: char) -> bool {
-    !character.is_ascii() || is_opening(character)
-}
-
 /// Whether the `@` at byte `index` in `text` starts a mention.
 ///
 /// A mention starts at the beginning of the text, after whitespace, after a
-/// common ASCII opening bracket or quote, or after a non-ASCII prose character.
-/// Every other ASCII character rejects: `/`, `\`, `@`, `$`, `:`, `=`, and the
-/// email local-part characters all keep `@` inside a word or address.
+/// common ASCII opening bracket or quote, after non-ASCII punctuation, or after
+/// a run of non-ASCII letters. Every other ASCII character rejects: `/`, `\`,
+/// `@`, `$`, `:`, `=`, and the email local-part characters all keep `@` inside
+/// a word or address.
 ///
-/// A non-ASCII character only starts a mention when the rest of its token is
-/// prose too. `请看@src` has no ASCII before the `@`, while `assets/图标@2x` and
-/// `@图标@2x` contain ASCII path or trigger characters and keep the whole token
-/// as one path.
+/// A CJK letter can end prose (`请看@a.rs和@b.rs`) but can also be the tail of a
+/// path or an earlier mention's query. To tell them apart, the letter's run is
+/// skipped backwards and the character before it is checked: `assets/图标@2x`
+/// and `@图标@2x` are rejected, while `用Rust写@src` and `请看@a.rs和@b.rs`
+/// are accepted.
 pub fn starts_mention(text: &str, index: usize) -> bool {
     if text.as_bytes().get(index) != Some(&b'@') {
         return false;
@@ -43,13 +38,14 @@ pub fn starts_mention(text: &str, index: usize) -> bool {
     if previous.is_ascii() {
         return is_opening(previous);
     }
-    let token_start = text[..index]
-        .char_indices()
+    if !previous.is_alphanumeric() {
+        return true;
+    }
+    let before_stem = text[..index]
+        .chars()
         .rev()
-        .find(|(_, character)| character.is_whitespace())
-        .map(|(index, character)| index + character.len_utf8())
-        .unwrap_or(0);
-    text[token_start..index].chars().all(is_prose_character)
+        .find(|character| character.is_ascii() || !character.is_alphanumeric());
+    !matches!(before_stem, Some('/' | '\\' | '@'))
 }
 
 #[cfg(test)]
@@ -62,11 +58,30 @@ mod tests {
         assert!(starts_mention("请看@a", "请看".len()));
         assert!(starts_mention("（@a", "（".len()));
         assert!(starts_mention("「@a", "「".len()));
+        assert!(starts_mention("、@a", "、".len()));
         assert!(starts_mention(" @a", 1));
-        assert!(starts_mention("“请看@a", "“请看".len()));
         for opening in ['(', '[', '{', '<', '"', '\''] {
             let text = format!("{opening}@a");
             assert!(starts_mention(&text, 1), "{opening:?} must start a mention");
+        }
+    }
+
+    #[test]
+    fn mention_starts_after_mixed_prose_and_later_mentions() {
+        for text in [
+            "请看@a.rs和@b.rs",
+            "对比@a.rs、@b.rs",
+            "请看@a.rs，再看@b.rs",
+            "（@a.rs）和（@b.rs）",
+            "foo（@a.rs）",
+            "用Rust写@src/main.rs",
+            "检查TUI的@menu.rs",
+            "1、@src/main.rs",
+            "**请看@src/main.rs**",
+            "[Image #1]请看@sr",
+            "my中文@src",
+        ] {
+            assert!(starts_mention(text, text.rfind('@').unwrap()), "{text:?}");
         }
     }
 
@@ -78,13 +93,12 @@ mod tests {
             let text = format!("{symbol}@a");
             assert!(!starts_mention(&text, 1), "{symbol:?} must block a mention");
         }
-        // A CJK letter can end prose, but not when the token before `@` is a
-        // mixed path or another mention's path.
+        // A CJK letter tail of a path or an earlier mention is not a boundary.
         for text in [
-            "assets/图标@2x",
+            "assets/图标@2x.png",
+            "docs\\图标@2x",
             "@图标@2x",
-            "my中文@src",
-            "foo@bar请看@src",
+            "请看@图标@2x",
         ] {
             assert!(!starts_mention(text, text.rfind('@').unwrap()), "{text:?}");
         }

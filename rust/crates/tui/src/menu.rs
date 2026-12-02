@@ -108,53 +108,78 @@ pub fn detect_trigger(
     None
 }
 
-/// Whether the cursor has moved past the delimiter that closes a mention
-/// opened right after a bracket or quote. Inner balanced pairs stay part of the
-/// path, so `(@app/(auth)/login.tsx)` closes at the outer `)` and
-/// `@docs/部署说明（旧版）.md` never closes at its `）` (no opening bracket
-/// before the `@`).
+/// Whether the cursor has moved past the end of the mention starting at `at`.
+///
+/// A CJK sentence mark always ends the mention. Brackets and quotes are tracked
+/// as a stack over the query, so balanced inner pairs stay in a path:
+/// `(@app/(auth)/login.tsx)` closes at the outer `)`,
+/// `@docs/部署说明（旧版）.md` never closes at its `）`, and `（请看@a.rs）`
+/// closes at the first unmatched `）`.
 fn mention_closed(text: &str, at: usize, cursor: usize) -> bool {
-    let Some(opening) = text[..at].chars().next_back() else {
-        return false;
-    };
-    let Some((closing, nests)) = closing_delimiter(opening) else {
-        return false;
-    };
-    let mut depth = 0;
+    let mut expected: Vec<char> = Vec::new();
     for character in text[at + 1..cursor].chars() {
-        if nests && character == opening {
-            depth += 1;
-        } else if character == closing {
-            if depth == 0 {
+        if is_sentence_mark(character) {
+            return true;
+        }
+        if let Some((opening, counterpart)) = delimiter(character) {
+            if opening {
+                expected.push(counterpart);
+            } else if expected.last() == Some(&character) {
+                expected.pop();
+            } else {
                 return true;
             }
-            depth -= 1;
+        } else if is_quote(character) {
+            return true;
         }
     }
     false
 }
 
-/// The delimiter that ends a mention opened after `opening`, and whether it
-/// nests. Quotes never nest; brackets do, so paths may carry balanced pairs.
-fn closing_delimiter(opening: char) -> Option<(char, bool)> {
-    match opening {
-        '(' => Some((')', true)),
-        '[' => Some((']', true)),
-        '{' => Some(('}', true)),
-        '（' => Some(('）', true)),
-        '［' => Some(('］', true)),
-        '｛' => Some(('｝', true)),
-        '<' => Some(('>', false)),
-        '"' => Some(('"', false)),
-        '\'' => Some(('\'', false)),
-        '“' => Some(('”', false)),
-        '‘' => Some(('’', false)),
-        '「' => Some(('」', false)),
-        '『' => Some(('』', false)),
-        '《' => Some(('》', false)),
-        '〈' => Some(('〉', false)),
-        '【' => Some(('】', false)),
-        '〔' => Some(('〕', false)),
+/// Non-bracket CJK punctuation that ends a mention regardless of pairing.
+fn is_sentence_mark(character: char) -> bool {
+    "。，、；：！？…～".contains(character)
+}
+
+/// Quotes whose opening and closing glyph is the same character. The first one
+/// after a mention ends it (a quote inside a path is not supported).
+fn is_quote(character: char) -> bool {
+    matches!(character, '"' | '\'')
+}
+
+/// `(is_opening, counterpart)` for brackets and directional quotes.
+fn delimiter(character: char) -> Option<(bool, char)> {
+    match character {
+        '(' => Some((true, ')')),
+        ')' => Some((false, '(')),
+        '[' => Some((true, ']')),
+        ']' => Some((false, '[')),
+        '{' => Some((true, '}')),
+        '}' => Some((false, '{')),
+        '<' => Some((true, '>')),
+        '>' => Some((false, '<')),
+        '（' => Some((true, '）')),
+        '）' => Some((false, '（')),
+        '［' => Some((true, '］')),
+        '］' => Some((false, '［')),
+        '｛' => Some((true, '｝')),
+        '｝' => Some((false, '｛')),
+        '“' => Some((true, '”')),
+        '”' => Some((false, '“')),
+        '‘' => Some((true, '’')),
+        '’' => Some((false, '‘')),
+        '「' => Some((true, '」')),
+        '」' => Some((false, '「')),
+        '『' => Some((true, '』')),
+        '』' => Some((false, '『')),
+        '《' => Some((true, '》')),
+        '》' => Some((false, '《')),
+        '〈' => Some((true, '〉')),
+        '〉' => Some((false, '〈')),
+        '【' => Some((true, '】')),
+        '】' => Some((false, '【')),
+        '〔' => Some((true, '〕')),
+        '〕' => Some((false, '〔')),
         _ => None,
     }
 }
@@ -311,6 +336,16 @@ mod tests {
             None
         );
 
+        // Sentence punctuation ends a mention even when the opening bracket is
+        // separated from the `@` by prose.
+        for text in ["（请看@a.rs）", "请看@a.rs。", "请看@a.rs，帮我看一下"] {
+            assert_eq!(
+                detect_trigger(text, ByteOffset::new(text.len()), true),
+                None,
+                "{text:?}"
+            );
+        }
+
         // Balanced inner brackets stay in the path; only the unmatched outer
         // close ends the mention.
         let text = "(@app/(auth)/login.tsx)";
@@ -353,13 +388,29 @@ mod tests {
                 partial.len()
             ))
         );
-        // Without an opening bracket before the `@`, a closing mark is just a
-        // path character.
+        // Without an opening bracket before the `@`, an unmatched closing mark
+        // still ends the mention.
         let text = "@a.rs）";
         assert_eq!(
             detect_trigger(text, ByteOffset::new(text.len()), true),
-            Some(target(PopupKind::File, "a.rs）", 0, text.len()))
+            None
         );
+    }
+
+    #[test]
+    fn cjk_prose_allows_mixed_ascii_and_later_mentions() {
+        for (text, start, query) in [
+            ("请看@a.rs和@b.rs", "请看@a.rs和".len(), "b.rs"),
+            ("对比@a.rs、@b.rs", "对比@a.rs、".len(), "b.rs"),
+            ("用Rust写@src/main.rs", "用Rust写".len(), "src/main.rs"),
+            ("1、@src/main.rs", "1、".len(), "src/main.rs"),
+        ] {
+            assert_eq!(
+                detect_trigger(text, ByteOffset::new(text.len()), true),
+                Some(target(PopupKind::File, query, start, text.len())),
+                "{text:?}"
+            );
+        }
     }
 
     #[test]
