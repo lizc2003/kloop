@@ -591,7 +591,24 @@ async fn background_agent_scheduler_report() -> Value {
         &context,
     )
     .await;
-    assert!(timeout_error && timed_out.contains("timed out"));
+    assert!(!timeout_error, "{timed_out}");
+    assert!(
+        timed_out.contains("continues in the background"),
+        "foreground timeout must promote: {timed_out}"
+    );
+    let timed_out_id = timed_out
+        .split("ID: ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("promoted shell id")
+        .trim_end_matches('.')
+        .to_string();
+    let (stopped_timeout, stopped_timeout_error) =
+        run_tool("stop_bash", json!({"bash_id": timed_out_id}), &context).await;
+    assert!(
+        !stopped_timeout_error && stopped_timeout.starts_with("Stopped "),
+        "{stopped_timeout}"
+    );
     let (live_shell, live_shell_error) = run_tool(
         "bash",
         json!({"command": "sleep 30", "background": true}),

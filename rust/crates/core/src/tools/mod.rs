@@ -2808,6 +2808,78 @@ mod tests {
         assert!(!marker.exists(), "pre-tool hook ran before the root gate");
     }
 
+    /// A promoted shell is already live when dispatch runs the post-tool hook.
+    /// Cancelling the turn then must not replace the receipt with `interrupted`
+    /// and strand a process the model can no longer name.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellation_during_post_tool_keeps_a_promoted_bash_receipt() {
+        let marker = std::env::temp_dir().join(format!(
+            "kloop-promoted-post-hook-{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let base = test_ctx(0, "promoted-post-hook");
+        let mut cfg = base.cfg.test_clone();
+        cfg.hooks = Arc::new(crate::hooks::Hooks {
+            defs: vec![crate::hooks::HookDef {
+                event: crate::hooks::HookEvent::PostTool,
+                command: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    format!("printf started > '{}'; sleep 0.5", marker.display()),
+                ],
+                matcher: Some("bash".into()),
+                timeout_ms: crate::hooks::DEFAULT_TIMEOUT_MS,
+            }],
+        });
+        let ctx = ToolCtx {
+            cfg: Arc::new(cfg),
+            ..base
+        };
+        let running = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                run_tool(
+                    "bash",
+                    json!({"command": "sleep 30", "timeout_ms": 100}),
+                    &ctx,
+                )
+                .await
+            }
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !marker.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "post_tool hook never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        ctx.cancel.cancel();
+        let (out, is_error) = tokio::time::timeout(std::time::Duration::from_secs(5), running)
+            .await
+            .expect("cancellation during the post hook lost the result")
+            .unwrap();
+        assert!(!is_error, "{out}");
+        assert!(out.contains("continues in the background"), "{out}");
+        let id = out
+            .split("ID: ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .expect("promoted shell id")
+            .trim_end_matches('.')
+            .to_string();
+        // The turn's token is already cancelled; cleanup needs a fresh one.
+        let cleanup = ToolCtx {
+            cancel: tokio_util::sync::CancellationToken::new(),
+            ..ctx.clone()
+        };
+        let _ = run_tool("stop_bash", json!({"bash_id": id}), &cleanup).await;
+        assert_eq!(cleanup.cfg.shutdown_background_work(&cleanup.ui).await, 0);
+        let _ = std::fs::remove_file(&marker);
+    }
+
     #[test]
     fn external_tools_are_serial_unless_marked_readonly() {
         let sources: Vec<Arc<dyn ToolSource>> = vec![StubSource::new("srv")];

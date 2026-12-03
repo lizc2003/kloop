@@ -280,7 +280,18 @@ async fn run_gated_bash(
             accept_permission(verdict, command, ctx)?
         }
     };
-    bash::bash_tool(&input, ctx, workspace, &verdict, facts.as_deref()).await
+    // The injected command's output is consumed synchronously; a background
+    // hand-off would return only the prefix and leave the rest unread.
+    bash::bash_tool_with_timeout(
+        &input,
+        ctx,
+        workspace,
+        &verdict,
+        facts.as_deref(),
+        bash::OnForegroundTimeout::Kill,
+    )
+    .await
+    .map(|output| output.text)
 }
 
 /// Apply the permission gate's verdict. `Stopped` must end the turn just as it

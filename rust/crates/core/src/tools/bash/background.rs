@@ -364,16 +364,46 @@ async fn write_forwarded(file: std::fs::File, mut chunks: Receiver<Vec<u8>>) -> 
     Ok(())
 }
 
-/// Join the inherited readers and let the writer flush. A descendant that left
-/// the process group can keep a pipe open, so the readers keep the same short
-/// bound foreground uses; aborting them drops the last sender and ends the
-/// writer.
-async fn finish_forwarded(forwarded: ForwardedIo) {
-    let _ = tokio::join!(
+/// Join the inherited readers and let the writer flush, returning why the
+/// promoted output may be incomplete. A descendant that left the process group
+/// can keep a pipe open, so the readers keep the same short bound foreground
+/// uses; aborting them drops the last sender and ends the writer. A writer that
+/// misses the bound is aborted before the terminal state is published, so it
+/// cannot keep appending after the model was told the shell finished.
+async fn finish_forwarded(forwarded: ForwardedIo) -> Option<String> {
+    let (stdout, stderr) = tokio::join!(
         super::finish_reader(forwarded.stdout_reader, "bash"),
         super::finish_reader(forwarded.stderr_reader, "bash"),
     );
-    let _ = tokio::time::timeout(FOREGROUND_REAP_TIMEOUT, forwarded.writer).await;
+    let mut problems = Vec::new();
+    for (stream, result) in [("stdout", stdout), ("stderr", stderr)] {
+        match result {
+            Ok(true) => problems.push(format!(
+                "{stream} pipe stayed open after exit; promoted output may be incomplete"
+            )),
+            Ok(false) => {}
+            Err(error) => problems.push(format!("{stream} reader failed: {error:#}")),
+        }
+    }
+    let mut writer = forwarded.writer;
+    match tokio::time::timeout(FOREGROUND_REAP_TIMEOUT, &mut writer).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(error))) => problems.push(format!("output writer failed: {error:#}")),
+        Ok(Err(error)) => problems.push(format!("output writer task failed: {error}")),
+        Err(_) => {
+            writer.abort();
+            let _ = writer.await;
+            problems.push(format!(
+                "output writer did not finish within {}s",
+                FOREGROUND_REAP_TIMEOUT.as_secs()
+            ));
+        }
+    }
+    if problems.is_empty() {
+        None
+    } else {
+        Some(problems.join("; "))
+    }
 }
 
 impl BackgroundShells {
@@ -963,16 +993,29 @@ async fn monitor(monitor: BackgroundMonitor) {
         }
     };
     let cleanup = child.cleanup_after_exit(FOREGROUND_REAP_TIMEOUT).await;
-    if let Some(forwarded) = forwarded {
-        // The output file must be complete before the terminal event names it.
-        finish_forwarded(forwarded).await;
-    }
+    let output_error = match forwarded {
+        Some(forwarded) => finish_forwarded(forwarded).await,
+        None => None,
+    };
     let observed = if let Some(reason) = failure_reason {
         let reason = match terminate_error {
             Some(error) => format!("{reason}; {error}"),
             None => reason,
         };
         BgStatus::Failed(reason)
+    } else if let Some(error) = output_error {
+        // The command may have exited 0, but the promoted output file is not
+        // the complete record: never report that as a clean completion.
+        match &exit {
+            Ok(status) => {
+                let code = status.code().map_or_else(
+                    || "was killed by signal".to_string(),
+                    |code| format!("exited {code}"),
+                );
+                BgStatus::Failed(format!("{error}; command {code}"))
+            }
+            Err(wait_error) => BgStatus::Failed(format!("{error}; wait failed: {wait_error}")),
+        }
     } else if let Err(error) = cleanup {
         BgStatus::Failed(format!("process-tree cleanup failed: {error}"))
     } else {
@@ -1974,6 +2017,31 @@ mod tests {
                 .iter()
                 .all(|byte| *byte == b'z')
         );
+    }
+
+    /// A writer that cannot persist the promoted output must surface as an error,
+    /// not as a clean completion based on the child's exit status.
+    #[tokio::test]
+    async fn a_failed_output_writer_is_reported_as_incomplete() {
+        let path = std::env::temp_dir().join(format!(
+            "kloop-promoted-readonly-{}.out",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"seed").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let (forward, chunks) = tokio::sync::mpsc::channel(1);
+        forward.send(b"more".to_vec()).await.unwrap();
+        drop(forward);
+        let forwarded = super::ForwardedIo {
+            stdout_reader: tokio::spawn(async { Ok::<(), anyhow::Error>(()) }),
+            stderr_reader: tokio::spawn(async { Ok::<(), anyhow::Error>(()) }),
+            writer: tokio::spawn(super::write_forwarded(file, chunks)),
+        };
+        let error = super::finish_forwarded(forwarded)
+            .await
+            .expect("writer failure must not be silent");
+        assert!(error.contains("output writer failed"), "{error}");
+        let _ = std::fs::remove_file(path);
     }
 
     /// If the registry closed between the timeout and the hand-off, the command

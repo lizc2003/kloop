@@ -75,6 +75,10 @@ struct ToolExecution {
         crate::file_state::FileStateUpdate,
     )>,
     path_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+    /// A foreground shell was promoted to the background registry. The result
+    /// carries the only handle to that live tree, so turn cancellation must not
+    /// replace it with `interrupted` while the post-tool hook runs.
+    handoff: bool,
 }
 
 struct PreparedExecution<'a> {
@@ -94,6 +98,7 @@ impl ToolExecution {
             result,
             file_state_update: None,
             path_lock: None,
+            handoff: false,
         }
     }
 }
@@ -611,7 +616,7 @@ async fn run_gated(
     // to release; `report_timeout` replaces this text with the honest one.
     let execution = executed
         .unwrap_or_else(|| ToolExecution::from_result(Err(anyhow!("{name}: did not stop"))));
-    if foreground_shell {
+    if foreground_shell && !execution.handoff {
         foreground_shell_started.store(false, Ordering::Release);
     }
     #[cfg(all(test, windows))]
@@ -709,6 +714,7 @@ fn settle_execution(id: &str, gated: Option<Result<ToolExecution>>) -> (ContentB
                 result,
                 file_state_update,
                 path_lock,
+                handoff: _,
             } = execution;
             let result = match result {
                 Ok(content) => ContentBlock::ToolResult {
@@ -816,9 +822,11 @@ pub(super) async fn run_one(
         },
     });
     // Once a foreground shell has spawned, its own cancellation branch must
-    // finish process-tree cleanup before we emit interrupted. Earlier
-    // cancellation (hooks/permission) still drops the gated future, so no
-    // process can appear after the turn was cancelled.
+    // finish process-tree cleanup before we emit interrupted. A promoted shell
+    // keeps this set through the post-tool hook too: its receipt is the only
+    // handle to a tree that is still running. Earlier cancellation
+    // (hooks/permission) still drops the gated future, so no process can appear
+    // after the turn was cancelled.
     let foreground_shell_started = AtomicBool::new(false);
     // Local send is an irreversible in-memory commit. If cancellation lands
     // during a post-hook, finish the paired queued result instead of reporting
@@ -960,6 +968,7 @@ fn execute_tool<'a>(
                         result: Ok(output.content),
                         file_state_update: Some((state, output.state_update)),
                         path_lock: None,
+                        handoff: false,
                     },
                     Err(error) => ToolExecution::from_result(Err(error)),
                 };
@@ -987,12 +996,29 @@ fn execute_tool<'a>(
                         result: Ok(ToolResultContent::Text(output.content)),
                         file_state_update: Some((state, output.state_update)),
                         path_lock: Some(output.path_lock),
+                        handoff: false,
                     },
                     Err(error) => ToolExecution::from_result(Err(error)),
                 };
             }
             Builtin::Bash => {
-                bash::bash_tool(input, ctx, workspace, prepared.verdict, prepared.facts).await
+                return match bash::bash_tool(
+                    input,
+                    ctx,
+                    workspace,
+                    prepared.verdict,
+                    prepared.facts,
+                )
+                .await
+                {
+                    Ok(output) => ToolExecution {
+                        result: Ok(ToolResultContent::Text(output.text)),
+                        file_state_update: None,
+                        path_lock: None,
+                        handoff: output.handoff,
+                    },
+                    Err(error) => ToolExecution::from_result(Err(error)),
+                };
             }
             Builtin::PowerShell => powershell::powershell_tool(input, ctx, workspace).await,
             Builtin::BashOutput => bash::bash_output_tool(input, ctx).await,

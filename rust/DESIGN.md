@@ -3532,15 +3532,21 @@ stream.
 The result then names the background ID and output path and gives the blocking
 `bash_output` example, instead of `[timed out after N ms]`. Promotion is the
 default only for model-issued foreground calls: plan-mode calls, scheduled
-checks, and PowerShell keep the old kill-and-report timeout (the scheduler has
-no model turn to use the ID, plan mode may not leave background work running,
-and PowerShell has no background registry). If the hand-off fails — the
-session's registry closed first, or the output file cannot be created — the
-tree is killed and the result carries `[timed out after N ms]` plus the reason
-it could not continue. Turn interruption keeps its exact `interrupted` text —
-the dispatcher and the transcript contract key on it — and deliberately drops
-the partial capture; cancellation is checked before the timeout branch, so an
-interrupt at the same instant never promotes.
+checks, PowerShell, Program-issued calls, and injected `!cmd` commands keep the
+old kill-and-report timeout. The scheduler has no model turn to use the ID; plan
+mode may not leave background work running, whether or not it has a workspace
+sandbox; PowerShell has no background registry; a Program cannot call
+`bash_output` or `stop_bash`; and an injected command's output is consumed
+synchronously. If the hand-off fails — the session's registry closed first, or
+the output file cannot be created — the tree is killed and the result carries
+`[timed out after N ms]` plus the reason it could not continue. Turn
+interruption keeps its exact `interrupted` text — the dispatcher and the
+transcript contract key on it — and deliberately drops the partial capture;
+cancellation is checked before the timeout branch, so an interrupt at the same
+instant never promotes. A successful hand-off is different: dispatch treats the
+receipt as an irreversible commit, so a turn cancellation that lands during the
+post-tool hook waits for the hook and keeps the result instead of replacing it
+with `interrupted` and stranding a shell the model can no longer name.
 
 `bash` also takes an optional `description` (Plan 156) under the same display-only
 contract as `run_agent`/`run_program`: at most 200 Unicode characters, nonblank,
@@ -3626,6 +3632,12 @@ reported), while everything after the hand-off is written in full until the
 registry's 1 GiB watchdog. Promoted shells publish the same lifecycle and
 completion notification, accept `stop_bash`, and have the same lack of a total
 duration cap as `background: true`; only their output plumbing differs.
+Completion is not reported until the readers and writer have finished. A reader
+or writer error, a pipe that stays open past the reap bound, or a writer that
+cannot flush in time makes the shell `failed` rather than `completed`, even if
+the child exited 0: the output file is then not the complete record. A writer
+that misses the bound is aborted before the terminal state is published, so it
+cannot keep appending after the model was told the shell finished.
 
 Companions:
 

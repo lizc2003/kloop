@@ -41,5 +41,20 @@ opencode 这段时间先加了"超时后转后台"，随后改为默认行为。
   `promoted_output_keeps_forwarding_more_than_the_channel_buffer`（超过通道缓冲的输出完整落盘）、
   `a_closed_registry_keeps_a_timed_out_foreground_command_killed`（回退）与原有
   `foreground_cancellation_reaps_term_ignoring_child_and_grandchild`（Ctrl+C 仍按 `interrupted` 杀树）。
-  `cargo test -p kloop-core --locked tools::bash::` 91 项通过；真实 seatbelt 用例按既有规则在 kloop 沙箱内跳过。
+  `cargo test -p kloop-core --locked tools::bash::` 94 项通过；真实 seatbelt 用例按既有规则在 kloop 沙箱内跳过。
 - 未跑 `make check`、parity、真实 API、Windows 目标检查。
+
+## 审查修正（2026-12-03）
+
+- **plan59 验收**：`emit_plan59_acceptance_report` 的前台超时用例改为断言转后台回执、提取 ID 并
+  `stop_bash`，不再期待错误结果。
+- **无沙箱计划模式**：`run_foreground_bash` 直接看 `workspace.permissions.mode()`；Plan 模式不论
+  `SandboxPlan` 是 `PlanReadOnly` 还是 `None` 都禁用转后台。新增 executor 级回归。
+- **Program 与注入命令**：Program 没有 `bash_output`/`stop_bash`，注入的 `!cmd` 要同步消费完整输出，
+  两者都走 `Kill`。`bash_tool` 按 `ctx.from_program` 选择；新增 `bash_tool_with_timeout` 给注入路径。
+- **输出丢失不得报成功**：`finish_forwarded` 返回 reader/writer 的失败或未按时收尾；monitor 以
+  `Failed` 报告，并在超时后中止 writer，避免完成通知之后继续写文件。新增 writer 失败回归。
+- **post_tool hook 取消**：`BashToolOutput.handoff` 经 `ToolExecution` 传给 dispatch；handoff 为真时
+  不在 hook 前清 `foreground_shell_started`，取消会等 hook 结束并保留回执。新增 hook 期间取消回归。
+- 验证：`tools::bash::` 94 项、`tools::tests::` 44 项、`tools::scheduler::` 4 项、`tools::builtin::`
+  6 项、`emit_plan59_acceptance_report` 通过；fmt 与 clippy（豁免 tool_search 既有 lint）通过。

@@ -281,13 +281,40 @@ pub(super) fn replayed_home(login_env: &ShellLoginEnv) -> Option<&str> {
     login_env.get("HOME")
 }
 
+#[derive(Debug)]
+pub(super) struct BashToolOutput {
+    pub(super) text: String,
+    /// The foreground process outlived its budget and is now owned by the
+    /// background registry. Dispatch must not discard this result on turn
+    /// cancellation: the receipt is the only handle to a still-running tree.
+    pub(super) handoff: bool,
+}
+
 pub(super) async fn bash_tool(
     input: &Value,
     ctx: &ToolCtx,
     workspace: &EffectiveWorkspace,
     verdict: &crate::permissions::Verdict,
     facts: Option<&crate::shell::BashFacts>,
-) -> Result<String> {
+) -> Result<BashToolOutput> {
+    // A Program has no bash_output/stop_bash, so a promoted shell would be
+    // unobservable after the JavaScript call returned.
+    let on_timeout = if ctx.from_program {
+        OnForegroundTimeout::Kill
+    } else {
+        OnForegroundTimeout::MoveToBackground
+    };
+    bash_tool_with_timeout(input, ctx, workspace, verdict, facts, on_timeout).await
+}
+
+pub(in crate::tools) async fn bash_tool_with_timeout(
+    input: &Value,
+    ctx: &ToolCtx,
+    workspace: &EffectiveWorkspace,
+    verdict: &crate::permissions::Verdict,
+    facts: Option<&crate::shell::BashFacts>,
+    on_timeout: OnForegroundTimeout,
+) -> Result<BashToolOutput> {
     let parsed = parse_bash_input(input)?;
     let command = parsed.command.as_str();
     let bash = ctx
@@ -308,16 +335,23 @@ pub(super) async fn bash_tool(
         }
         // No timeout in background mode; the watchdog and stop_bash are the
         // safety net.
-        return ctx.cfg.background_shells.spawn_background(
-            &parsed,
-            &cwd,
-            sandbox.as_deref(),
-            bash,
-            ctx,
-            workspace,
-            verdict,
-            facts,
-        );
+        return ctx
+            .cfg
+            .background_shells
+            .spawn_background(
+                &parsed,
+                &cwd,
+                sandbox.as_deref(),
+                bash,
+                ctx,
+                workspace,
+                verdict,
+                facts,
+            )
+            .map(|text| BashToolOutput {
+                text,
+                handoff: false,
+            });
     }
     run_foreground_bash(
         command,
@@ -328,10 +362,13 @@ pub(super) async fn bash_tool(
         workspace,
         verdict,
         facts,
-        OnForegroundTimeout::MoveToBackground,
+        on_timeout,
     )
     .await
-    .map(|run| run.text)
+    .map(|run| BashToolOutput {
+        text: run.text,
+        handoff: run.promoted,
+    })
 }
 
 /// The executor's whole sandbox decision: the gate's plan, read verbatim.
@@ -449,6 +486,9 @@ fn judge_denial(
 pub(crate) struct ForegroundRun {
     pub(crate) text: String,
     pub(crate) success: bool,
+    /// The command was promoted to the background registry; `text` is the
+    /// receipt that dispatch must preserve across cancellation.
+    pub(crate) promoted: bool,
 }
 
 /// Everything a timeout needs to hand a live foreground run to the background
@@ -510,6 +550,14 @@ pub(crate) async fn run_foreground_bash(
     }
     let timeout_ms = timeout_ms.unwrap_or(DEFAULT_FOREGROUND_TIMEOUT_MS);
     let description = description.unwrap_or("");
+    // Plan mode may allow a statically read-only command with no workspace
+    // sandbox at all (SandboxPlan::None), so the PlanReadOnly branch below is
+    // not enough: plan mode must never leave background work running.
+    let on_timeout = if workspace.permissions.mode() == crate::permissions::Mode::Plan {
+        OnForegroundTimeout::Kill
+    } else {
+        on_timeout
+    };
     if verdict.sandbox == crate::permissions::SandboxPlan::PlanReadOnly {
         let policy = workspace
             .sandbox
@@ -534,7 +582,11 @@ pub(crate) async fn run_foreground_bash(
         if attempt.denial.is_some() {
             text.push_str(sandbox::PLAN_SANDBOX_HINT);
         }
-        return Ok(ForegroundRun { text, success });
+        return Ok(ForegroundRun {
+            text,
+            success,
+            promoted: attempt.output.promoted.is_some(),
+        });
     }
     // A remembered escalation is consent to run this command uncontained, so
     // the contained attempt is skipped rather than run and thrown away. The
@@ -584,6 +636,7 @@ pub(crate) async fn run_foreground_bash(
                 format_output(&attempt.output, Some(&ctx.cfg.offload_dir))
             ),
             success: attempt.output.success(),
+            promoted: attempt.output.promoted.is_some(),
         });
     }
 
@@ -665,6 +718,7 @@ pub(crate) async fn run_foreground_bash(
                         format_output(&raw, Some(&ctx.cfg.offload_dir))
                     ),
                     success: raw.success(),
+                    promoted: raw.promoted.is_some(),
                 });
             }
             EscalationOutcome::Declined => hint = Some(sandbox::ESCALATION_DECLINED),
@@ -684,7 +738,12 @@ pub(crate) async fn run_foreground_bash(
     if let Some(hint) = hint {
         text.push_str(hint);
     }
-    Ok(ForegroundRun { text, success })
+    let promoted = attempt.output.promoted.is_some();
+    Ok(ForegroundRun {
+        text,
+        success,
+        promoted,
+    })
 }
 
 /// How many times one call may widen its sandbox before a further refusal goes
@@ -1483,6 +1542,53 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.to_string().contains("read-only sandbox"), "{error}");
+        assert_eq!(ctx.cfg.background_shells.running_count(), 0);
+    }
+
+    /// Plan mode can allow a statically read-only command with no workspace
+    /// sandbox (`SandboxPlan::None`), so the PlanReadOnly branch is not the
+    /// only place promotion must be disabled.
+    #[tokio::test]
+    async fn plan_mode_without_a_workspace_sandbox_still_kills_at_the_budget() {
+        let ctx = test_ctx(0, "plan-no-sandbox");
+        let mut workspace = ctx.cfg.effective_workspace();
+        workspace.sandbox = None;
+        assert!(workspace.permissions.enter_plan());
+        let error = super::run_foreground_bash(
+            "sleep 30",
+            None,
+            Some(100),
+            None,
+            &ctx,
+            &workspace,
+            &crate::permissions::Verdict::default(),
+            None,
+            super::OnForegroundTimeout::MoveToBackground,
+        )
+        .await
+        .err()
+        .expect("plan mode must not promote");
+        assert!(
+            format!("{error:#}").contains("timed out after 100ms"),
+            "{error:#}"
+        );
+        assert_eq!(ctx.cfg.background_shells.running_count(), 0);
+    }
+
+    /// A Program has no bash_output/stop_bash, so a promoted shell would be
+    /// unobservable. Program bash calls keep the kill-and-report timeout.
+    #[tokio::test]
+    async fn a_program_bash_timeout_stays_a_failure() {
+        let mut ctx = test_ctx(0, "program-bash-timeout");
+        ctx.from_program = true;
+        let (out, is_error) = run_tool(
+            "bash",
+            json!({"command": "sleep 30", "timeout_ms": 100}),
+            &ctx,
+        )
+        .await;
+        assert!(is_error, "{out}");
+        assert!(out.contains("timed out after 100ms"), "{out}");
         assert_eq!(ctx.cfg.background_shells.running_count(), 0);
     }
 
