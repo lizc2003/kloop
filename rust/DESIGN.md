@@ -2877,9 +2877,10 @@ trailing CR until the next byte or stream end. Blank lines are dropped before
 the next frame, and the unfinished-frame cap counts frame content, excluding a
 trailing run of line terminators that may be the separator, so neither a split
 CRLF nor a separator straddling a chunk can change the verdict. The SSE cap
-counts `data` bytes and each unfinished frame, not keep-alive comments: a long-running call may
-receive comments for as long as it runs without eating the budget its actual
-messages need. Tool/resource pagination then rejects repeated cursors and
+counts `data` bytes, and each frame's content is capped on its own whether it is
+complete or unfinished; keep-alive comments are not `data` bytes, so a
+long-running call may receive separate comment frames for as long as it runs
+without eating the budget its actual messages need. Tool/resource pagination then rejects repeated cursors and
 adds page/item/byte budgets; resource reads also cap content count/bytes, while
 tools/call validates content count and supported image base64/decoded size before
 an image can enter history. Large text within those wire budgets still uses the

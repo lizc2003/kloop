@@ -27,6 +27,12 @@ provider 的帧间空行跳过同步认单独 CR，扫描回退 2 字节仍够�
 跨块被判超限；HTTP 检查与解析器导出同一口径。验证：`kloop-provider --lib` 69 项、
 `kloop-mcp --lib` 85 项、fmt 通过；未跑 `make check`、parity、真实 API。教训 455。
 
+**Plan 299 复审修正（第三轮，2026-12-03）**：MCP 的完整帧也要在消费前按内容验 8 MiB，否则
+内容 8 MiB+1、data 在预算内的帧会因分隔符是否同块到达而一边通过一边被拒。`SseParser::feed`
+改为 `Result<Vec<String>, usize>`，完整帧按 `content_end - consumed` 判上限；HTTP 把 `Err`
+映射成同一条 wire-limit 错误，未完成帧仍用 `buffered_content_len`。验证：`kloop-provider --lib`
+69 项、`kloop-mcp --lib` 86 项、fmt 通过；未跑 `make check`、parity、真实 API。
+
 **Plan 296 ✅：中文后面的 @ 也算文件提及（2026-12-02）**：补全与正文注入共用
 `kloop_core::mention::starts_mention`。紧邻 `@` 的非 ASCII 字母数字触发线性回扫。紧接 ASCII 字母数字的
 常见连接词和「的」字短语按正文分隔，因此 `请看@Makefile和@b.rs` 和 `macOS/Linux的@a.rs` 能识别。

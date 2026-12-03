@@ -59,3 +59,11 @@ kloop 有两份同构的 SSE 解析器：`provider/src/sse.rs`（`frame_end` `:1
   块停在第一个 `\r` 后时会被判超限，而同一帧整块到达不会。改为 `buffered_content_len`，
   剔除末尾行结束符，与 provider 的完整帧/未完成帧规则一致；回归覆盖 8 MiB 内容加半个分隔符。
 - 两个 crate 的 `--lib` 全量（69 / 85 项）与 fmt 通过；未跑 `make check`、parity、真实 API。
+
+### 复审修正（第三轮，2026-12-03）
+
+- MCP 的完整帧在消费前仍没有按内容验 8 MiB：内容 8 MiB+1 而 data 在预算内时，分隔符同块
+  到达会被接受，晚一块到达则被未完成帧检查拒绝。`SseParser::feed` 改为返回
+  `Result<Vec<String>, usize>`，完整帧消费前按 `content_end - consumed` 判上限；HTTP 层把
+  `Err` 映射成同一条 wire-limit 错误。回归覆盖整块/拆块两种送法。
+- 两个 crate 的 `--lib` 全量（69 / 86 项）与 fmt 通过；未跑 `make check`、parity、真实 API。
