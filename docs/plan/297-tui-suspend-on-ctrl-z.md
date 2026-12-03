@@ -1,7 +1,7 @@
 # Plan 297 — TUI 支持 Ctrl+Z 挂起与外部 SIGTSTP
 
 > 2026-11-20 立。来源：参考库近期提交复查（HANDOFF「〇⁶」节；pi e4f50d76d、f8ab362cc）。
-> 状态：待实现。仅 Unix。行号是 2026-11-20 的读数。与 plan 295、296 都改 TUI，不要并行。
+> 状态：不做（2026-12-03 用户定，理由见文末）。仅 Unix。行号是 2026-11-20 的读数。
 
 ## 问题
 
@@ -33,3 +33,20 @@ pi 两条相关修复：外部 SIGTSTP 与 Ctrl+Z 走同一条路径；剪贴板
 - PTY harness（沿用教训 38 的做法，harness 自己应答 CPR）：发 `^Z` 后断言输出了恢复终端的序列、进程处于 stopped；
   发 SIGCONT 后断言重新进入 raw mode 并重绘；外部 `kill -TSTP` 同样。
 - 真实终端人工验收一次：挂起、`fg` 回来后输入框与滚动历史正常。
+
+## 结论（2026-12-03 用户定：不做）
+
+读当前代码核对后，前半条成立、后半条要收窄：
+
+- Ctrl+Z 确实被吞：raw mode 关掉 `ISIG`，`^Z` 只是 `Char('z')`+CONTROL；`app.rs:1602` 的
+  `on_key` 没有这个分支，未识别键静默消费，用户无法从 TUI 挂起。
+- 但「外部 SIGTSTP 让 shell 无法输入」不成立：带作业控制的 shell 在 job 停下时恢复自己的
+  termios，`fg` 时再把 job 的 raw 设置还回来。真正的问题是恢复后 kloop 不重绘、也不重新探测
+  inline viewport 的 CPR，屏幕上残留 shell 的 suspended/continued 文本并局部错位；另外
+  bracketed paste 与 keyboard enhancement 这两个 DEC 模式在挂起期间仍然开着。
+- 做法第 3 条基本已满足：工具子进程已各自成组（`process-spawn/src/process_tree/unix.rs:50`、
+  `core/src/shell_env.rs:406`），挂起 kloop 不会停后台 bash。
+
+判为不做的理由：能挂起 TUI 只算终端礼仪，收益低频；实现却要把信号处理 defer 到主循环、恢复时
+重建 terminal / 重探 CPR / 恢复 DEC 模式并整屏重绘，验收还要在 PTY 里探测 stopped 状态，风险
+恰好落在 TUI 最脆的 inline viewport 定位上。用户 2026-12-03 定：不做。
