@@ -2245,11 +2245,10 @@ query in a git repo fills the scan cap with `.git/objects`).
 紧接 ASCII 字母数字的「和」「与」「與」「及」「或」「と」「や」和以「的」结尾的文字段按正文分隔，
 例如 `请看@Makefile和@b.rs` 和 `macOS/Linux的@a.rs`。其余字母数字段连同 `-`、`_`、`+` 一起回看，
 段前遇到 `/`、`\` 或 `@` 时保留为原路径，例如 `assets/logo-图标@2x` 和 `@logo图标@2x`。
-TUI 从光标前最后一个合法 `@` 开始替换，闭合后直接结束查询。CJK 句读（`。，、；：！？…～`）结束提及，
-`请看@a.rs。详见v1.2` 会保持菜单关闭。模糊查询可跳过文件名中的句读，例如 `@docs/你好世界` 可选中
-`docs/你好，世界.md`，插入完整路径；直接输入这些标点会关闭菜单，且标点留在查询里，继续输入不会重开，
-所以补全带句读的文件名要在查询里省略标点。连接词/「的」规则与路径同形时按正文优先，例如
-`assets/Makefile和@2x.md`、`@logo和@2x` 可能被拆成提及；彻底区分需要显式转义，当前规则不提供。
+TUI 从光标前最后一个合法 `@` 开始替换，闭合后直接结束查询。CJK 句读（`。，、；：！？…～`）结束当前提及。
+例如 `请看@a.rs。详见v1.2` 会保持菜单关闭，新的合法 `@` 仍能开启补全。模糊查询时跳过文件名中的这些句读，
+例如 `@docs/你好世界` 可选中 `docs/你好，世界.md` 并插入完整路径。连接词/「的」规则与路径同形时按正文优先，
+例如 `assets/Makefile和@2x.md`、`@logo和@2x` 可能被拆成提及。
 括号和方向引号按栈配对，`(@app/(auth)/login.tsx)` 到最外层 `)` 才闭合。普通引号只闭合同种引号开头的
 提及，`@docs/O'Brien.md` 的撇号参与查询。
 
@@ -5875,11 +5874,11 @@ literal text.
 - **`@file`** — 解析到可读文件后，将内容附在提示末尾，原文保留。起点使用与 TUI 相同的
   `kloop_core::mention::starts_mention`，所以 `请看@docs/README和@b.rs` 能扫描到两个路径，
   `assets/logo-图标@2x.png`、`a@b.com`、`https://x/@docs`、`\@`、`@@`、`$@` 保留为普通文本。
-  连接词/「的」规则与路径同形时按正文优先，例如 `assets/Makefile和@2x.md` 会被提取为 `2x.md`；这是
-  已知歧义，调用方仍按文件存在性过滤。正文仍按 ASCII 路径字符提取。`read_path_blocked` 执行拒绝规则和
-  敏感路径检查（plan 31）。被阻止的文件只附提示，找不到对应文件的提及保持原样。读取在线程池中进行，
-  最多读取 100 KB 加几个字节用于检查 UTF-8 边界，附加内容最多 100 KB。上限以后的二进制字节不会使前面
-  的文本失效。
+  连接词/「的」规则与路径同形时按正文优先。例如 `assets/Makefile和@2x.md` 会被提取为 `2x.md`，并在
+  工作目录下查找。若该文件存在、权限允许且能读出文本，内容会误附进提示。正文仍按 ASCII 路径字符提取。
+  `read_path_blocked` 执行拒绝规则和敏感路径检查（plan 31）。被阻止的文件只附提示，找不到对应文件的
+  提及保持原样。读取在线程池中进行，最多读取 100 KB 加几个字节用于检查 UTF-8 边界，附加内容最多
+  100 KB。上限以后的二进制字节不会使前面的文本失效。
 
 Both trigger paths expand injections on the same body: the user's `/name` and a
 model-activated skill (the `skill` tool). Because a `!cmd` always faces the bash
