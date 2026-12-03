@@ -2873,10 +2873,11 @@ behind `tool_search`, even when the ordinary tool count is below the threshold:
 Both stdio frames and HTTP JSON/SSE response bodies have an 8 MiB wire cap
 before JSON parsing. The SSE parser accepts CRLF, LF, and lone-CR line endings
 both inside a frame and as the blank-line separator, and holds an ambiguous
-trailing CR until the next byte or stream end. Separators and blank lines are
-dropped before the next frame, so a CRLF split across chunks cannot inflate the
-next frame's unfinished-frame count. The SSE cap counts `data` bytes and each
-unfinished frame, not keep-alive comments: a long-running call may
+trailing CR until the next byte or stream end. Blank lines are dropped before
+the next frame, and the unfinished-frame cap counts frame content, excluding a
+trailing run of line terminators that may be the separator, so neither a split
+CRLF nor a separator straddling a chunk can change the verdict. The SSE cap
+counts `data` bytes and each unfinished frame, not keep-alive comments: a long-running call may
 receive comments for as long as it runs without eating the budget its actual
 messages need. Tool/resource pagination then rejects repeated cursors and
 adds page/item/byte budgets; resource reads also cap content count/bytes, while

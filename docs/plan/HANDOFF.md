@@ -22,6 +22,11 @@ provider 的帧间空行跳过同步认单独 CR，扫描回退 2 字节仍够�
 `drain`，重扫下标夹在游标之后，避免重复识别已消费的分隔符。验证：两个 crate `--lib` 全量
 （69 / 84 项）与 fmt 通过；未跑 `make check`、parity、真实 API。教训 455。
 
+**Plan 299 复审修正（第二轮，2026-12-03）**：MCP 的 8 MiB 未完成帧检查也改为按内容计：
+`buffered_len` 换成 `buffered_content_len`，剔除末尾行结束符，避免帧内容恰好 8 MiB 时因分隔符
+跨块被判超限；HTTP 检查与解析器导出同一口径。验证：`kloop-provider --lib` 69 项、
+`kloop-mcp --lib` 85 项、fmt 通过；未跑 `make check`、parity、真实 API。教训 455。
+
 **Plan 296 ✅：中文后面的 @ 也算文件提及（2026-12-02）**：补全与正文注入共用
 `kloop_core::mention::starts_mention`。紧邻 `@` 的非 ASCII 字母数字触发线性回扫。紧接 ASCII 字母数字的
 常见连接词和「的」字短语按正文分隔，因此 `请看@Makefile和@b.rs` 和 `macOS/Linux的@a.rs` 能识别。

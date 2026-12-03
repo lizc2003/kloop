@@ -900,7 +900,7 @@ async fn read_sse_message(
         let chunk = chunk
             .map_err(|e| Attempt::Fatal(anyhow!("mcp http: reading event stream failed: {e}")))?;
         let payloads = parser.feed(&chunk);
-        if parser.buffered_len() > crate::MAX_WIRE_MESSAGE_BYTES {
+        if parser.buffered_content_len() > crate::MAX_WIRE_MESSAGE_BYTES {
             return Err(Attempt::Fatal(anyhow!(
                 "mcp http: event stream frame exceeds the {}-byte wire limit",
                 crate::MAX_WIRE_MESSAGE_BYTES

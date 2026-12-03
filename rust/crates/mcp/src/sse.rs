@@ -79,9 +79,15 @@ impl SseParser {
         out
     }
 
-    /// Bytes buffered for an unfinished frame.
-    pub(crate) fn buffered_len(&self) -> usize {
-        self.buf.len()
+    /// Content bytes buffered for an unfinished frame, excluding the trailing
+    /// run of line terminators that may be the start of the blank-line
+    /// separator. The wire cap counts this so the same frame gets the same
+    /// verdict whatever chunk boundary its separator lands on.
+    pub(crate) fn buffered_content_len(&self) -> usize {
+        self.buf
+            .iter()
+            .rposition(|byte| !matches!(byte, b'\r' | b'\n'))
+            .map_or(0, |last| last + 1)
     }
 }
 
@@ -157,7 +163,7 @@ mod tests {
             p.feed(b"event: one\rdata: a\rdata: b\r\r"),
             vec!["a\nb".to_string()]
         );
-        assert_eq!(p.buffered_len(), 0);
+        assert_eq!(p.buffered_content_len(), 0);
     }
 
     #[test]
@@ -167,7 +173,7 @@ mod tests {
             p.feed(b"data: one\r\n\rdata: two\n\r\ndata: three\r\r"),
             vec!["one".to_string(), "two".to_string(), "three".to_string(),]
         );
-        assert_eq!(p.buffered_len(), 0);
+        assert_eq!(p.buffered_content_len(), 0);
     }
 
     #[test]
@@ -179,7 +185,7 @@ mod tests {
         // The LF turns that CR into one CRLF terminator, still not a blank line.
         assert_eq!(p.feed(b"\n"), Vec::<String>::new());
         assert_eq!(p.feed(b"\n"), vec!["ok".to_string()]);
-        assert_eq!(p.buffered_len(), 0);
+        assert_eq!(p.buffered_content_len(), 0);
     }
 
     #[test]
@@ -188,7 +194,7 @@ mod tests {
         assert_eq!(p.feed(b"data: ok\r\r"), vec!["ok".to_string()]);
         // A later LF is only the leading blank line of the next frame.
         assert_eq!(p.feed(b"\ndata: next\r\r"), vec!["next".to_string()]);
-        assert_eq!(p.buffered_len(), 0);
+        assert_eq!(p.buffered_content_len(), 0);
     }
 
     #[test]
@@ -198,7 +204,7 @@ mod tests {
             p.feed(b"data: one\r\r\rdata: two\r\r"),
             vec!["one".to_string(), "two".to_string()]
         );
-        assert_eq!(p.buffered_len(), 0);
+        assert_eq!(p.buffered_content_len(), 0);
     }
 
     #[test]
@@ -208,8 +214,23 @@ mod tests {
         // The CR closed the frame, so this LF only completes that separator
         // and must not sit in front of the next frame's bytes.
         assert_eq!(p.feed(b"\ndata: two"), Vec::<String>::new());
-        assert_eq!(p.buffered_len(), "data: two".len());
+        assert_eq!(p.buffered_content_len(), "data: two".len());
         assert_eq!(p.feed(b"\r\r"), vec!["two".to_string()]);
+    }
+
+    #[test]
+    fn unfinished_frame_budget_counts_content_not_separator() {
+        const MAX: usize = crate::MAX_WIRE_MESSAGE_BYTES;
+        let mut p = SseParser::default();
+        p.feed(&vec![b'x'; MAX]);
+        assert_eq!(p.buffered_content_len(), MAX);
+        // The first CR of a separator must not push the count past the cap;
+        // the same frame in one chunk is accepted after the frame is consumed.
+        p.feed(b"\r");
+        assert_eq!(p.buffered_content_len(), MAX);
+        assert!(p.buffered_content_len() <= MAX);
+        p.feed(b"\n\r\n");
+        assert_eq!(p.buffered_content_len(), 0);
     }
 
     /// One chunk with many frames is not drained per frame.
@@ -224,7 +245,7 @@ mod tests {
         assert_eq!(frames.len(), 5_000);
         assert_eq!(frames.first().unwrap(), "0");
         assert_eq!(frames.last().unwrap(), "4999");
-        assert_eq!(p.buffered_len(), 0);
+        assert_eq!(p.buffered_content_len(), 0);
     }
 
     /// A frame split across many chunks is scanned once, not once per chunk.
@@ -236,7 +257,7 @@ mod tests {
         for _ in 0..CHUNKS {
             assert!(p.feed(&vec![b'x'; CHUNK]).is_empty());
         }
-        assert_eq!(p.buffered_len(), CHUNK * CHUNKS);
+        assert_eq!(p.buffered_content_len(), CHUNK * CHUNKS);
         // The old parser examined the whole buffer every feed (CHUNKS/2 × the
         // buffer size, ~32 MiB); the resuming scan touches each byte about once.
         assert!(
@@ -247,6 +268,6 @@ mod tests {
 
         // A separator that straddles the boundary still closes the frame.
         assert!(p.feed(b"\n\n").is_empty());
-        assert_eq!(p.buffered_len(), 0);
+        assert_eq!(p.buffered_content_len(), 0);
     }
 }
