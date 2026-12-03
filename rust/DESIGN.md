@@ -3332,7 +3332,7 @@ What carries one:
 
 | tool | budget | why |
 |---|---|---|
-| `bash` | its own `timeout_ms` (default 60 s) + 30 s | the inner bound kills the process tree, which a cancellation cannot, so the outer one only catches a `bash` that failed to stop itself — and never overrides the value the model asked for |
+| `bash` | its own `timeout_ms` (default 60 s) + 30 s | the inner bound ends the call at the requested budget (handing the tree to the background), so the outer one only catches a `bash` that failed to return — and never overrides the value the model asked for |
 | `read_file` / `grep` / `glob` | 60 s | a floor under a wedged mount, not a budget real work meets: across 742 calls that had a round to themselves these peaked at 0.03 s, 4.65 s and 0.05 s |
 | any external source tool | 300 s, source-overridable | the hole this exists for — before it, an MCP server that stopped answering hung the session with no bound at all |
 | everything else | none | `run_agent`, `run_program`, `workflow`, `ask_user_question`, plan mode and the local state tools |
@@ -3522,12 +3522,25 @@ returns `(no output)`.
 `timeout_ms` is bounded to 1..=600,000 on both `bash` and `powershell` through
 one shared check, and a value outside it is rejected before anything is spawned;
 `bash`'s background form ignores the field, so it is not validated there. A
-timeout that fires is still an error result, but it now carries what the command
-had printed (formatted exactly as a normal result, including the spilling rule)
-followed by `[timed out after N ms]`, so the model can see which test or build
-step hung. Turn interruption keeps its exact `interrupted` text — the dispatcher
-and the transcript contract key on it — and deliberately drops the partial
-capture.
+foreground `bash` call whose budget expires is not killed: the live process
+tree, its sandbox, and its pipes are handed to the background registry (Plan
+300). The bytes captured so far form the inline result (formatted exactly as a
+normal result, including the spilling rule) and the beginning of the new
+`bg-*.out`; both capture locks are held while the prefixes are queued ahead of
+the readers switching to forwarding, so no byte is lost or reordered within a
+stream.
+The result then names the background ID and output path and gives the blocking
+`bash_output` example, instead of `[timed out after N ms]`. Promotion is the
+default only for model-issued foreground calls: plan-mode calls, scheduled
+checks, and PowerShell keep the old kill-and-report timeout (the scheduler has
+no model turn to use the ID, plan mode may not leave background work running,
+and PowerShell has no background registry). If the hand-off fails — the
+session's registry closed first, or the output file cannot be created — the
+tree is killed and the result carries `[timed out after N ms]` plus the reason
+it could not continue. Turn interruption keeps its exact `interrupted` text —
+the dispatcher and the transcript contract key on it — and deliberately drops
+the partial capture; cancellation is checked before the timeout branch, so an
+interrupt at the same instant never promotes.
 
 `bash` also takes an optional `description` (Plan 156) under the same display-only
 contract as `run_agent`/`run_program`: at most 200 Unicode characters, nonblank,
@@ -3581,11 +3594,16 @@ Bash has spawned, dispatch waits for cleanup rather than dropping the future and
 returning early. Concurrent read-only Bash calls each finish their own cleanup
 before paired interrupted results are returned.
 
-These are intentional safety differences from the pinned Claude Code 2.1.220 behavior: its
-stubborn timeout is promoted to a background task and its running SIGINT path reports a user
-rejection/abort; the isolated fixtures observe TERM-ignoring descendants still alive after both
-results. kloop keeps no-survivor foreground semantics, its native `timeout_ms`/result envelope,
-and the stricter permission/sandbox pipeline. Both implementations do agree on input-dependent
+These are intentional safety differences from the pinned Claude Code 2.1.220
+behavior. Both implementations promote a stubborn timeout to background work
+now, but by different contracts: kloop promotes only when its own foreground
+budget expires, hands the same process tree over, and leaves plan-mode,
+scheduled, and PowerShell runs on kill-and-report. Its running SIGINT path
+reports `interrupted` and reaps the tree, where cc reports a user
+rejection/abort; the isolated fixtures observe TERM-ignoring descendants still
+alive after both of cc's results. kloop keeps no-survivor foreground
+cancellation, its native `timeout_ms`/result envelope, and the stricter
+permission/sandbox pipeline. Both implementations do agree on input-dependent
 batching: read-only calls may overlap, while opaque calls execute serially.
 
 ## Background bash (Phase 2, tenth slice)
@@ -3594,7 +3612,22 @@ batching: read-only calls may overlap, while opaque calls execute serially.
 tree (Unix process group or Windows Job), stdout/stderr interleave straight into
 a file under the session store's `offload/`
 (`bg-*.out`, fd-level — no reader tasks, no pipe deadlock), and the tool
-returns immediately with the ID and the output path. Companions:
+returns immediately with the ID and the output path.
+
+A foreground call promoted at its budget joins this same registry without a
+restart (Plan 300): the output file starts with the bytes already captured
+(stdout prefix, then stderr prefix), the two foreground pipe readers switch to
+forwarding their chunks to that file, and the monitor then owns the child
+exactly as it would after a native background launch. Each stream keeps its
+own order; cross-stream order after the hand-off is chunk-arrival order, since
+the separate pipes never exposed the original interleaving. The captured
+prefix is capped by the foreground buffer (1 MiB per stream, with dropped bytes
+reported), while everything after the hand-off is written in full until the
+registry's 1 GiB watchdog. Promoted shells publish the same lifecycle and
+completion notification, accept `stop_bash`, and have the same lack of a total
+duration cap as `background: true`; only their output plumbing differs.
+
+Companions:
 
 - **bash_output** `{bash_id, block=true, timeout_ms=30000}` — blocks until
   the specified command finishes (or the timeout), or peeks with `block=false`.
@@ -3683,8 +3716,10 @@ natural-completion race cannot reinject or notify twice. The shell registry
 remains separate from the agent/program/workflow registry because it owns an output file
 and reinjects only a pointer, while the other executions reinject result bodies.
 
-Deliberately not ported: cc's automatic foreground→background promotion, stall
-policy, and model-visible `Monitor`. Exact 2.1.220 evidence shows Monitor is a
+Deliberately not ported: cc's stall policy and model-visible `Monitor`. kloop's
+timeout promotion (Plan 300) is narrower: it is triggered only by the
+foreground budget, never by a stall heuristic, and it hands the process over
+as-is. Exact 2.1.220 evidence shows Monitor is a
 different, server-flagged (`tengu_amber_sentinel`, default off) tool for
 streaming every command stdout line or WebSocket frame; the clean CLI profile
 does not expose it. See `docs/plan/51-background-monitor-parity.md`.

@@ -21,6 +21,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
+use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 
 use super::ToolCtx;
@@ -72,7 +73,7 @@ struct BashInput {
 /// gave one, else 60s. The one place that number is decided, because the outer
 /// per-call deadline has to sit strictly above it — a bound derived from a
 /// second reading of the same field would drift away from the one that actually
-/// kills the process tree.
+/// ends the foreground call (by promoting or killing the tree).
 ///
 /// A malformed input parses as the default; the executor rejects it a moment
 /// later with a real message, and a deadline is not where that gets reported.
@@ -85,6 +86,16 @@ pub(super) fn foreground_timeout(input: &Value) -> Duration {
 }
 
 const DEFAULT_FOREGROUND_TIMEOUT_MS: u64 = 60_000;
+
+/// What a foreground run does when its budget expires. `bash` moves the still
+/// running tree into the background registry; plan-mode and scheduled runs keep
+/// the old kill semantics, because neither has a model turn that could use the
+/// returned background ID.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnForegroundTimeout {
+    Kill,
+    MoveToBackground,
+}
 
 /// The longest foreground budget any tool accepts. Ten minutes is long enough
 /// for a slow build and short enough that a stuck command still gives the model
@@ -310,12 +321,14 @@ pub(super) async fn bash_tool(
     }
     run_foreground_bash(
         command,
+        parsed.description.as_deref(),
         parsed.timeout_ms,
         sandbox,
         ctx,
         workspace,
         verdict,
         facts,
+        OnForegroundTimeout::MoveToBackground,
     )
     .await
     .map(|run| run.text)
@@ -419,14 +432,14 @@ fn judge_denial(
     if let Some(nested) = sandbox::nested_sandbox_denial(&text) {
         return Some(nested);
     }
-    if output.status.success() {
+    if output.success() {
         let shown = sandbox::classify_masked_denial(&text, network_disabled)?;
         return Some(logged.and_then(sandbox::classify_logged).unwrap_or(shown));
     }
     match logged {
         Some(events) => sandbox::classify_logged(events)
             .or_else(|| sandbox::classify_masked_denial(&text, network_disabled)),
-        None => sandbox::classify_sandbox_denial(output.status.code(), &text, network_disabled),
+        None => sandbox::classify_sandbox_denial(output.code(), &text, network_disabled),
     }
 }
 
@@ -438,16 +451,52 @@ pub(crate) struct ForegroundRun {
     pub(crate) success: bool,
 }
 
+/// Everything a timeout needs to hand a live foreground run to the background
+/// registry. The shell process, its pipes, and its sandbox are unchanged; only
+/// the output sink and the completion watcher move.
+pub(super) struct Promotion<'a> {
+    pub(super) shells: &'a Arc<BackgroundShells>,
+    pub(super) ctx: &'a ToolCtx,
+    pub(super) workspace: &'a EffectiveWorkspace,
+    pub(super) sandbox: Option<&'a SandboxPolicy>,
+    pub(super) protection: crate::permissions::Protection,
+    pub(super) facts: Option<&'a crate::shell::BashFacts>,
+    pub(super) command: &'a str,
+    pub(super) description: &'a str,
+    pub(super) timeout_ms: u64,
+}
+
+/// A foreground command that outlived its budget and now belongs to the
+/// background registry. `id` and `path` are what the model uses to wait for it.
+#[derive(Debug)]
+pub(super) struct PromotedShell {
+    pub(super) id: String,
+    pub(super) path: std::path::PathBuf,
+    pub(super) timeout_ms: u64,
+}
+
+/// The captured prefix of a promoted run, plus the receipt. The prefix is what
+/// the model sees inline; the same bytes begin the background output file.
+pub(super) struct PromotionSnapshot {
+    pub(super) stdout: Vec<u8>,
+    pub(super) stderr: Vec<u8>,
+    pub(super) omitted_bytes: usize,
+    pub(super) shell: PromotedShell,
+}
+
 /// The foreground half of [`bash_tool`], after input parsing and the sandbox
 /// choice: run, then handle a sandbox denial (escalate or annotate).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_foreground_bash(
     command: &str,
+    description: Option<&str>,
     timeout_ms: Option<u64>,
     sandbox: Option<Arc<SandboxPolicy>>,
     ctx: &ToolCtx,
     workspace: &EffectiveWorkspace,
     verdict: &crate::permissions::Verdict,
     facts: Option<&crate::shell::BashFacts>,
+    on_timeout: OnForegroundTimeout,
 ) -> Result<ForegroundRun> {
     let cwd = workspace.cwd.clone();
     let bash = ctx
@@ -460,6 +509,7 @@ pub(crate) async fn run_foreground_bash(
         bail!("interrupted");
     }
     let timeout_ms = timeout_ms.unwrap_or(DEFAULT_FOREGROUND_TIMEOUT_MS);
+    let description = description.unwrap_or("");
     if verdict.sandbox == crate::permissions::SandboxPlan::PlanReadOnly {
         let policy = workspace
             .sandbox
@@ -474,10 +524,11 @@ pub(crate) async fn run_foreground_bash(
             ctx,
             verdict.protection,
             facts,
+            None,
         )
         .await?;
         let mut text = format_output(&attempt.output, Some(&ctx.cfg.offload_dir));
-        let success = attempt.output.status.success() && attempt.denial.is_none();
+        let success = attempt.output.success() && attempt.denial.is_none();
         // The hint explains a refusal the sandbox actually made; an ordinary
         // non-zero exit (no matches, a false test) is the command's own result.
         if attempt.denial.is_some() {
@@ -497,6 +548,18 @@ pub(crate) async fn run_foreground_bash(
     let run = |policy: Option<Arc<SandboxPolicy>>| {
         let cwd = cwd.clone();
         async move {
+            let promotion =
+                (on_timeout == OnForegroundTimeout::MoveToBackground).then(|| Promotion {
+                    shells: &ctx.cfg.background_shells,
+                    ctx,
+                    workspace,
+                    sandbox: policy.as_deref(),
+                    protection: verdict.protection,
+                    facts,
+                    command,
+                    description,
+                    timeout_ms,
+                });
             contained_attempt(
                 command,
                 &cwd,
@@ -506,6 +569,7 @@ pub(crate) async fn run_foreground_bash(
                 ctx,
                 verdict.protection,
                 facts,
+                promotion.as_ref(),
             )
             .await
         }
@@ -519,7 +583,7 @@ pub(crate) async fn run_foreground_bash(
                 sandbox::REMEMBERED_ESCALATION_PREFIX,
                 format_output(&attempt.output, Some(&ctx.cfg.offload_dir))
             ),
-            success: attempt.output.status.success(),
+            success: attempt.output.success(),
         });
     }
 
@@ -600,7 +664,7 @@ pub(crate) async fn run_foreground_bash(
                         sandbox::escalated_prefix(&denial, approval),
                         format_output(&raw, Some(&ctx.cfg.offload_dir))
                     ),
-                    success: raw.status.success(),
+                    success: raw.success(),
                 });
             }
             EscalationOutcome::Declined => hint = Some(sandbox::ESCALATION_DECLINED),
@@ -612,7 +676,7 @@ pub(crate) async fn run_foreground_bash(
         }
         break;
     }
-    let success = attempt.output.status.success();
+    let success = attempt.output.success();
     let mut text = format!(
         "{widened}{}",
         format_output(&attempt.output, Some(&ctx.cfg.offload_dir))
@@ -644,6 +708,7 @@ async fn contained_attempt(
     ctx: &ToolCtx,
     protection: crate::permissions::Protection,
     facts: Option<&crate::shell::BashFacts>,
+    promotion: Option<&Promotion<'_>>,
 ) -> Result<Attempt> {
     // A contained run marks its refusals and the system log is watched for
     // them while it runs: what was refused, and on which path, is read from
@@ -662,14 +727,26 @@ async fn contained_attempt(
         timeout_ms,
         ctx,
         protection,
+        promotion,
     )
     .await?;
+    if output.promoted.is_some() {
+        // The process is alive and no longer this call's to judge: there is no
+        // exit status to classify and a denial may still arrive later. Stop the
+        // log watch so it does not outlive the attempt.
+        if let Some(watch) = watch {
+            let _ = watch.finish().await;
+        }
+        return Ok(Attempt {
+            output,
+            denial: None,
+        });
+    }
     fail_if_timed_out(&output, Some(&ctx.cfg.offload_dir))?;
     // Only a failure — or a zero a pipe or `;` may have masked — is judged; a
     // success that logged a refusal coped with it on its own. 判定看完整捕获的
     // 输出而不是内联文本：stdout 超过内联上限时，stderr 里的拒绝行会被截掉。
-    let candidate =
-        !output.status.success() || (policy.is_some() && status_may_be_masked(command, facts));
+    let candidate = !output.success() || (policy.is_some() && status_may_be_masked(command, facts));
     let logged = match watch {
         Some(watch) if candidate => Some(watch.finish().await),
         _ => None,
@@ -758,6 +835,7 @@ async fn run_foreground(
     timeout_ms: u64,
     ctx: &ToolCtx,
     protection: crate::permissions::Protection,
+    promotion: Option<&Promotion<'_>>,
 ) -> Result<ForegroundOutput> {
     // Per-launch invariant: the one protection judgment came from the gate, and
     // an uncontained launch may not be the way around it.
@@ -773,14 +851,26 @@ async fn run_foreground(
         &ctx.cfg.shell_login_env,
         ctx.ui.as_ref(),
     );
-    run_process_foreground(spec, timeout_ms, &ctx.cancel, "bash").await
+    run_process_foreground_inner(spec, timeout_ms, &ctx.cancel, "bash", promotion).await
 }
 
+/// The non-promoting entry point: PowerShell and tests keep the old semantics,
+/// where the budget expiring kills the tree.
 pub(super) async fn run_process_foreground(
+    spec: ProcessSpec,
+    timeout_ms: u64,
+    cancel: &CancellationToken,
+    tool: &'static str,
+) -> Result<ForegroundOutput> {
+    run_process_foreground_inner(spec, timeout_ms, cancel, tool, None).await
+}
+
+async fn run_process_foreground_inner(
     mut spec: ProcessSpec,
     timeout_ms: u64,
     cancel: &CancellationToken,
     tool: &'static str,
+    promotion: Option<&Promotion<'_>>,
 ) -> Result<ForegroundOutput> {
     // 审批与 spawn 之间也可能收到取消；此时进程还没出现，不能再 spawn 后再杀。
     if cancel.is_cancelled() {
@@ -791,6 +881,7 @@ pub(super) async fn run_process_foreground(
     spec.stderr = ProcessStdio::Pipe;
     let mut child = kloop_process_spawn::spawn_process_tree(spec)
         .with_context(|| format!("{tool}: failed to spawn shell"))?;
+    let killer = child.killer();
     let stdout = child
         .take_stdout()
         .with_context(|| format!("{tool}: stdout pipe missing"))?;
@@ -841,6 +932,39 @@ pub(super) async fn run_process_foreground(
             ))
         }
         Completion::TimedOut => {
+            // A foreground command that outlived its budget is not a failure
+            // when it can keep running: hand the live tree to the background
+            // registry so the model can wait for the result it already paid
+            // for. The process, its sandbox, and its pipes are unchanged.
+            let mut promotion_error = None;
+            if let Some(promotion) = promotion {
+                match promotion.shells.prepare_promotion(
+                    promotion,
+                    &stdout_capture,
+                    &stderr_capture,
+                    &killer,
+                ) {
+                    Ok(prepared) => {
+                        let snapshot = promotion.shells.commit_promotion(
+                            prepared,
+                            child,
+                            stdout_task,
+                            stderr_task,
+                        );
+                        return Ok(ForegroundOutput {
+                            status: None,
+                            stdout: snapshot.stdout,
+                            stderr: snapshot.stderr,
+                            omitted_bytes: snapshot.omitted_bytes,
+                            timed_out: None,
+                            promoted: Some(snapshot.shell),
+                            promotion_error: None,
+                            pipe_stalled: false,
+                        });
+                    }
+                    Err(error) => promotion_error = Some(format!("{error:#}")),
+                }
+            }
             let cleanup = child
                 .terminate_and_wait(FOREGROUND_REAP_TIMEOUT)
                 .await
@@ -849,13 +973,15 @@ pub(super) async fn run_process_foreground(
             let status = cleanup?;
             // What the command printed before it was killed is the only clue to
             // where it got stuck; the caller renders it next to the timeout.
-            Ok(assemble_output(
+            let mut output = assemble_output(
                 status,
                 Some(timeout_ms),
                 &stdout_capture,
                 &stderr_capture,
                 drained?,
-            ))
+            );
+            output.promotion_error = promotion_error;
+            Ok(output)
         }
         Completion::Cancelled => {
             let cleanup = child
@@ -874,12 +1000,20 @@ pub(super) async fn run_process_foreground(
 
 #[derive(Debug)]
 pub(super) struct ForegroundOutput {
-    status: ProcessExit,
+    /// None only when the live tree was moved to the background; there is no
+    /// exit status to report and none should be invented.
+    status: Option<ProcessExit>,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     omitted_bytes: usize,
     /// The command was killed at its budget; `status` is the kill, not an exit.
     timed_out: Option<u64>,
+    /// The tree outlived its budget and continues under the background
+    /// registry, which owns its output and completion from here.
+    promoted: Option<PromotedShell>,
+    /// Moving the tree failed and it was killed as before. The error is shown
+    /// next to the timeout so the model knows the work did not continue.
+    promotion_error: Option<String>,
     /// The tree was cleaned up but a pipe writer outside it kept the readers
     /// from reaching EOF inside the reap bound.
     pipe_stalled: bool,
@@ -889,12 +1023,25 @@ impl ForegroundOutput {
     pub(super) fn timed_out(&self) -> bool {
         self.timed_out.is_some()
     }
+
+    pub(super) fn success(&self) -> bool {
+        self.status.is_some_and(ProcessExit::success)
+    }
+
+    pub(super) fn code(&self) -> Option<i32> {
+        self.status.and_then(ProcessExit::code)
+    }
 }
 
 #[derive(Default)]
 struct BoundedStream {
     bytes: Vec<u8>,
     total_bytes: usize,
+    /// Set once the run was promoted: later chunks bypass the bounded buffer
+    /// and are sent to the background output writer. The channel is bounded so
+    /// a fast producer is held back by the file writer instead of growing
+    /// memory until the registry's size watchdog notices.
+    forward: Option<Sender<Vec<u8>>>,
     /// The cap was reached. Trimming an incomplete character opens a couple of
     /// bytes of room again; without this flag the next chunks would refill them
     /// and the capture would no longer be the stream's prefix.
@@ -921,6 +1068,31 @@ impl BoundedStream {
     }
 }
 
+/// Take both captured prefixes and switch the readers to the background
+/// writer. Both locks are held while the prefix messages are reserved, so no
+/// reader can slip a later chunk in front of the bytes it already captured.
+/// The channel is freshly created for this transfer, so two messages cannot
+/// fill it; `try_send` keeps the switch synchronous.
+fn forward_captures(
+    stdout: &Arc<Mutex<BoundedStream>>,
+    stderr: &Arc<Mutex<BoundedStream>>,
+    forward: &Sender<Vec<u8>>,
+) -> (Vec<u8>, Vec<u8>, usize) {
+    let mut stdout = stdout.lock().unwrap();
+    let mut stderr = stderr.lock().unwrap();
+    let stdout_bytes = std::mem::take(&mut stdout.bytes);
+    let stderr_bytes = std::mem::take(&mut stderr.bytes);
+    let omitted_bytes = stdout
+        .total_bytes
+        .saturating_sub(stdout_bytes.len())
+        .saturating_add(stderr.total_bytes.saturating_sub(stderr_bytes.len()));
+    let _ = forward.try_send(stdout_bytes.clone());
+    let _ = forward.try_send(stderr_bytes.clone());
+    stdout.forward = Some(forward.clone());
+    stderr.forward = Some(forward.clone());
+    (stdout_bytes, stderr_bytes, omitted_bytes)
+}
+
 fn take_capture(capture: &Arc<Mutex<BoundedStream>>) -> BoundedStream {
     std::mem::take(&mut *capture.lock().unwrap())
 }
@@ -939,11 +1111,13 @@ fn assemble_output(
         .saturating_sub(stdout.bytes.len())
         .saturating_add(stderr.total_bytes.saturating_sub(stderr.bytes.len()));
     ForegroundOutput {
-        status,
+        status: Some(status),
         stdout: stdout.bytes,
         stderr: stderr.bytes,
         omitted_bytes,
         timed_out,
+        promoted: None,
+        promotion_error: None,
         pipe_stalled,
     }
 }
@@ -1001,7 +1175,22 @@ async fn read_bounded_stream(
         if count == 0 {
             return Ok(());
         }
-        capture.lock().unwrap().push(&chunk[..count]);
+        let forward = {
+            let mut capture = capture.lock().unwrap();
+            match capture.forward.clone() {
+                Some(forward) => Some(forward),
+                None => {
+                    capture.push(&chunk[..count]);
+                    None
+                }
+            }
+        };
+        if let Some(forward) = forward {
+            // Bounded on purpose: the writer's file IO is what paces a fast
+            // producer. A closed receiver means the writer failed; keep
+            // draining so the child cannot block forever on a full pipe.
+            let _ = forward.send(chunk[..count].to_vec()).await;
+        }
     }
 }
 
@@ -1121,14 +1310,22 @@ pub(super) fn format_output(output: &ForegroundOutput, spill_dir: Option<&Path>)
              the process group still holds it, so the output above is what had arrived]",
         );
     }
-    if let Some(timeout_ms) = output.timed_out {
+    if let Some(promoted) = &output.promoted {
+        text.push_str(&background::promoted_receipt(promoted));
+    } else if let Some(timeout_ms) = output.timed_out {
         text.push_str(&format!("\n[timed out after {timeout_ms}ms]"));
-    } else if !output.status.success() {
-        let code = output
-            .status
+    } else if let Some(status) = output.status
+        && !status.success()
+    {
+        let code = status
             .code()
             .map_or_else(|| "killed by signal".into(), |c| format!("exit status {c}"));
         text.push_str(&format!("\n[{code}]"));
+    }
+    if let Some(error) = &output.promotion_error {
+        text.push_str(&format!(
+            "\n[the command could not continue in the background: {error}]"
+        ));
     }
     if text.is_empty() {
         text = "(no output)".into();
@@ -1161,6 +1358,33 @@ mod tests {
     use std::path::Path;
     #[cfg(unix)]
     use std::sync::Arc;
+
+    /// The kill path still exists for plan mode and scheduled checks. Call the
+    /// executor directly so these tests do not depend on the gate choosing it;
+    /// `run_tool` exercises the default promote path instead.
+    async fn run_foreground_killing(
+        command: &str,
+        timeout_ms: Option<u64>,
+        ctx: &crate::tools::ToolCtx,
+    ) -> (String, bool) {
+        let workspace = ctx.cfg.effective_workspace();
+        match super::run_foreground_bash(
+            command,
+            None,
+            timeout_ms,
+            None,
+            ctx,
+            &workspace,
+            &crate::permissions::Verdict::default(),
+            None,
+            super::OnForegroundTimeout::Kill,
+        )
+        .await
+        {
+            Ok(run) => (run.text, !run.success),
+            Err(error) => (format!("{error:#}"), true),
+        }
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1536,7 +1760,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                assert!(output.status.success(), "{output:?}");
+                assert!(output.success(), "{output:?}");
                 assert_eq!(output.stdout, b"checked:0|unset||", "{output:?}");
             }
         }
@@ -1575,7 +1799,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(output.status.success(), "{output:?}");
+        assert!(output.success(), "{output:?}");
         assert_eq!(output.stdout, b"errexit|ok", "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
     }
@@ -1608,7 +1832,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(output.status.success(), "{output:?}");
+        assert!(output.success(), "{output:?}");
         assert_eq!(output.stdout, b"50000|50000|50000", "{output:?}");
     }
 
@@ -1643,7 +1867,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(output.status.success(), "{output:?}");
+        assert!(output.success(), "{output:?}");
         assert_eq!(
             output.stdout, b"/configured/bin|http://configured",
             "{output:?}"
@@ -1824,7 +2048,7 @@ mod tests {
             )
             .await
             .unwrap();
-            assert!(output.status.success(), "{output:?}");
+            assert!(output.success(), "{output:?}");
             assert_eq!(output.stdout, b"from-login|0", "{output:?}");
             if expected_flag == "-lc" {
                 std::fs::remove_file(&directory).unwrap();
@@ -2020,12 +2244,7 @@ mod tests {
     async fn bash_times_out_and_kills_the_child() {
         let ctx = test_ctx(0, "bash-timeout");
         let started = std::time::Instant::now();
-        let (out, is_error) = run_tool(
-            "bash",
-            json!({"command": "sleep 30", "timeout_ms": 100}),
-            &ctx,
-        )
-        .await;
+        let (out, is_error) = run_foreground_killing("sleep 30", Some(100), &ctx).await;
         assert!(is_error);
         assert!(out.contains("timed out"));
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
@@ -2036,12 +2255,8 @@ mod tests {
     #[tokio::test]
     async fn foreground_timeout_keeps_what_the_command_printed() {
         let ctx = test_ctx(0, "bash-timeout-output");
-        let (out, is_error) = run_tool(
-            "bash",
-            json!({"command": "echo stuck-here; sleep 30", "timeout_ms": 500}),
-            &ctx,
-        )
-        .await;
+        let (out, is_error) =
+            run_foreground_killing("echo stuck-here; sleep 30", Some(500), &ctx).await;
         assert!(is_error, "{out}");
         assert!(out.contains("stuck-here"), "{out}");
         assert!(out.contains("timed out after 500ms"), "{out}");
@@ -2202,8 +2417,7 @@ mod tests {
         // Background a long sleeper (the grandchild), record its pid, then
         // block on `wait`; the timeout has to take the sleeper down with sh.
         let cmd = format!("sleep 60 & echo $! > {}; wait", pidfile.display());
-        let (out, is_error) =
-            run_tool("bash", json!({"command": cmd, "timeout_ms": 500}), &ctx).await;
+        let (out, is_error) = run_foreground_killing(&cmd, Some(500), &ctx).await;
         assert!(is_error && out.contains("timed out"), "{out}");
 
         // Let the group kill land, then check the sleeper is gone (`kill -0`
@@ -2230,7 +2444,7 @@ mod tests {
         let tree = ForegroundTree::new("stubborn-timeout");
         let ctx = test_ctx(0, "stubborn-timeout");
         let command = tree.command();
-        let execution = run_tool("bash", json!({"command": command, "timeout_ms": 500}), &ctx);
+        let execution = run_foreground_killing(&command, Some(500), &ctx);
         let (result, pids) = tokio::join!(execution, wait_for_tree_pids(&tree));
         let (out, is_error) = result;
         assert!(is_error && out.contains("timed out"), "{out}");
@@ -2891,10 +3105,11 @@ mod tests {
                     &ctx,
                     crate::permissions::Protection::Clear,
                     None,
+                    None,
                 )
                 .await
                 .unwrap();
-                assert!(!attempt.output.status.success());
+                assert!(!attempt.output.success());
                 let denial = attempt.denial.unwrap();
                 if command == mixed {
                     let write = denial

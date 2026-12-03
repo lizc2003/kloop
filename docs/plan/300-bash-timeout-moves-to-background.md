@@ -1,7 +1,7 @@
 # Plan 300 — 前台 bash 超时后转后台，而不是杀掉
 
 > 2026-11-20 立。来源：参考库近期提交复查（HANDOFF「〇⁶」节；opencode 966168800c、b80a3891a4）。
-> 状态：待实现，行为变化，开工前要用户拍板。行号是 2026-11-20 的读数。
+> 状态：✅ 已实现（2026-12-03）。行为变化，三个开工问题已由用户拍板。
 
 ## 问题
 
@@ -15,23 +15,31 @@ opencode 这段时间先加了"超时后转后台"，随后改为默认行为。
 难点在启动方式不同：前台经管道由 reader task 捕获输出，后台一开始就把 fd 接到文件。超时转后台意味着把一个
 已经在跑、输出走管道的进程接管过来，要有一个转运 task 把管道内容续写进后台输出文件，并在 registry 里登记。
 
-## 开工先问用户（一次问一个）
+## 开工已定（2026-12-03）
 
-1. 默认就转后台，还是给 `bash` 加一个参数让模型自己选（推荐默认转，opencode 的经验是模型很少主动选）。
-2. 转后台后给模型的结果：超时前的输出（照现有格式与 spill 规则）、后台任务 ID、`bash_output` 的用法示例。
-3. 转后台的任务要不要有总时长上限，到了再杀（推荐有，沿用后台任务现有的上限设置；没有就新定一个）。
+1. **默认转后台**，不加参数。`timeout_ms` 从此是转后台的阈值，不再是杀进程的期限。
+2. 结果复用现有格式：超时前捕获的输出（含 30k 内联上限与 spill 规则）、一行说明、后台 ID、输出文件
+   路径，以及阻塞 `bash_output` 的示例；不再报 `[timed out after N ms]`。
+3. **与普通后台一致，不设总时长上限**。安全网仍是 `stop_bash`、1 GiB 输出文件 watchdog 和会话关闭。
 
 ## 做法
 
-1. 核对前台进程的进程树归属（进程组或 Job）是否已与后台一致；不一致就先统一启动方式，这一步可能是主要工作量。
-2. 超时时不杀进程：已捕获的输出写入新的 `bg-*.out` 作为开头，起转运 task 把管道后续内容续写进去，在后台
-   registry 登记，完成时照常发后台完成通知。
-3. 沙箱与审批不变：进程继续在原来的沙箱里运行。
-4. PowerShell 前台（plan 62）同步处理，或在本 plan 里明确不支持并写明原因。
-5. DESIGN 两节（前台生命周期、后台）改写超时那一段。
+1. 核对结果：前后台都用 `spawn_process_tree`，已经是完整的独立进程组 / Windows Job，不需要统一启动方式。
+2. 超时时不杀进程：先创建 `bg-*.out` 并登记 registry，再把两个前台 capture 的已捕获前缀写到文件开头，
+   并把 reader 从有界捕获切换到有界转发通道（8 KiB chunk、16 个槽位，给子进程反压）；随后 monitor 接管
+   `ProcessTreeChild` 与 reader/writer，完成时等输出写完再发后台完成通知。
+3. 沙箱与审批不变：进程继续在原来的沙箱里运行，`BgSandbox` 元数据按超时那次 attempt 的策略记录。
+4. PowerShell 不同步：后台 registry 只有 bash，PowerShell 没有 `background` 工具；plan 模式也不能留下
+   后台工作，调度检查没有模型 turn 使用返回值。三者保持原来的 kill + `[timed out after N ms]`。
+5. DESIGN「Foreground bash lifecycle」「Background bash」已改写；工具描述说明 `timeout_ms` 到期转后台。
 
-## 验收
+## 完成记录（2026-12-03）
 
-- 单测：超时后进程仍存活；`bash_output` 能读到超时前后的完整输出，顺序不乱；完成通知照常；总时长上限到了按 killed 报告。
-- 前台中断（Ctrl+C）不受影响：仍按现有 `interrupted` 契约杀掉。
-- core 的 bash、background 局部用例；涉及真实进程组的用例在外部执行器沙箱之外运行。
+- 前台超时现在默认 `OnForegroundTimeout::MoveToBackground`；plan 模式、scheduler、PowerShell 走
+  `Kill`。转后台失败（registry 已关闭、文件创建失败）时回退到 kill，并在结果里说明没能继续。
+- 验收：`a_foreground_timeout_moves_the_command_to_the_background`（超时前后的输出、顺序、完成生命周期）、
+  `promoted_output_keeps_forwarding_more_than_the_channel_buffer`（超过通道缓冲的输出完整落盘）、
+  `a_closed_registry_keeps_a_timed_out_foreground_command_killed`（回退）与原有
+  `foreground_cancellation_reaps_term_ignoring_child_and_grandchild`（Ctrl+C 仍按 `interrupted` 杀树）。
+  `cargo test -p kloop-core --locked tools::bash::` 91 项通过；真实 seatbelt 用例按既有规则在 kloop 沙箱内跳过。
+- 未跑 `make check`、parity、真实 API、Windows 目标检查。

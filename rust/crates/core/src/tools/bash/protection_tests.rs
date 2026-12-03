@@ -226,6 +226,7 @@ async fn plan239_direct_executor_and_remembered_escalation_cannot_drop_protectio
         &probe.command("compare"),
         None,
         None,
+        None,
         &probe.ctx,
         &workspace,
         &crate::permissions::Verdict {
@@ -233,6 +234,7 @@ async fn plan239_direct_executor_and_remembered_escalation_cannot_drop_protectio
             ..Default::default()
         },
         None,
+        super::super::OnForegroundTimeout::Kill,
     )
     .await
     .err()

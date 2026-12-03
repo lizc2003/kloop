@@ -294,11 +294,13 @@ impl CheckRunner for GatedCheck {
             match super::bash::run_foreground_bash(
                 command,
                 None,
+                None,
                 sandbox,
                 &ctx,
                 &workspace,
                 &verdict,
                 facts.as_deref(),
+                super::bash::OnForegroundTimeout::Kill,
             )
             .await
             {

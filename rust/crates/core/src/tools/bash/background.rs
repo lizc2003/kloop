@@ -21,7 +21,9 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 use serde_json::Value;
+use tokio::sync::mpsc::Receiver;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::BashInput;
@@ -66,6 +68,10 @@ const OUTPUT_TAIL_BYTES: u64 = 30_000;
 /// stingier).
 const OUTPUT_FILE_CAP: u64 = 1 << 30;
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
+/// Promoted output moves through a bounded channel; two slots hold the captured
+/// prefixes and the rest bound how far a fast producer can run ahead of the
+/// file writer.
+const FORWARD_CHUNKS: usize = 16;
 /// bash_output blocking defaults, straight from cc's TaskOutput.
 const BLOCK_TIMEOUT_DEFAULT_MS: u64 = 30_000;
 const BLOCK_TIMEOUT_MAX_MS: u64 = 600_000;
@@ -213,6 +219,33 @@ fn status_text(status: &BgStatus) -> String {
     }
 }
 
+/// The one operational sentence shared by both ways a shell becomes
+/// background work: an explicit `background: true` call, and a foreground call
+/// whose budget expired.
+pub(super) fn wait_instructions(id: &str) -> String {
+    format!(
+        "If your next step depends on this command, wait with bash_output \
+         {{\"bash_id\":\"{id}\",\"block\":true,\"timeout_ms\":{BLOCK_TIMEOUT_MAX_MS}}}. \
+         It returns as soon as the command finishes; timeout_ms is only a maximum wait. \
+         Do not use sleep or shell polling to wait for it. Use block=false to peek \
+         without waiting; stop it with stop_bash."
+    )
+}
+
+/// The receipt appended to a foreground result whose command kept running.
+/// It replaces the failed-call marker: the work was not lost, only moved.
+pub(super) fn promoted_receipt(promoted: &super::PromotedShell) -> String {
+    format!(
+        "\n[the foreground budget of {}ms expired; the command continues in the background \
+         with ID: {}. Output is being written to: {}. You will be notified when it changes \
+         state.]\n{}",
+        promoted.timeout_ms,
+        promoted.id,
+        promoted.path.display(),
+        wait_instructions(&promoted.id)
+    )
+}
+
 /// What bash_output needs to know about the sandbox a background shell ran
 /// in, captured at spawn time for denial annotation.
 #[derive(Clone, Copy)]
@@ -261,6 +294,88 @@ impl Default for BackgroundShells {
     }
 }
 
+/// The provenance receipt shared by a native background call and a foreground
+/// run that timed out into the same registry.
+fn mint_receipt(
+    id: &str,
+    ctx: &ToolCtx,
+    workspace: &EffectiveWorkspace,
+) -> Result<Arc<ExecutionProvenanceReceipt>> {
+    ExecutionProvenanceReceipt::mint(ResolvedExecutionAdmission {
+        session_id: &ctx.cfg.session_id,
+        parent: ctx.enclosing_execution.clone(),
+        execution: TransientExecutionId::Shell(BackgroundShellId::parse(id)?),
+        durable: None,
+        mailbox: MailboxRoute::NotMailboxPeer,
+        authority: AdmissionAuthority::new(
+            ctx.cfg.local_agent.context_id(),
+            ctx.cfg.agent_id().clone(),
+            ctx.depth,
+        ),
+        parent_rollout_id: ctx.parent_rollout_id.as_deref(),
+        workspace: WorkspaceProvenance::capture_current(workspace),
+        origin: AdmissionOrigin::BackgroundShell,
+        terminal: TerminalRoute::new(
+            TerminalOwner::BackgroundShells,
+            DeliveryRoute::ShellOutputPointer,
+        ),
+    })
+}
+
+/// A promoted shell that is registered and whose readers already write to the
+/// output file. Committing starts the monitor that owns the child; the two
+/// steps are split so every fallible operation happens while the foreground
+/// caller still owns the child and can fall back to killing it.
+pub(super) struct PreparedPromotion {
+    registration: ExecutionRegistration,
+    snapshot: super::PromotionSnapshot,
+    kill: CancellationToken,
+    killer: ProcessTreeKiller,
+    writer: JoinHandle<Result<()>>,
+    command: String,
+    description: String,
+    ui: Arc<dyn Ui>,
+    inbox: Arc<Inbox>,
+}
+
+/// The pipe readers and file writer a promoted shell brings with it.
+struct ForwardedIo {
+    stdout_reader: JoinHandle<Result<()>>,
+    stderr_reader: JoinHandle<Result<()>>,
+    writer: JoinHandle<Result<()>>,
+}
+
+/// Drain forwarded chunks into the background output file. The writer owns the
+/// file until both readers have ended, so completion can wait for it before
+/// publishing the terminal state.
+async fn write_forwarded(file: std::fs::File, mut chunks: Receiver<Vec<u8>>) -> Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    let mut file = tokio::fs::File::from_std(file);
+    while let Some(chunk) = chunks.recv().await {
+        if !chunk.is_empty() {
+            file.write_all(&chunk)
+                .await
+                .context("bash: cannot write promoted output")?;
+        }
+    }
+    file.flush()
+        .await
+        .context("bash: cannot flush promoted output")?;
+    Ok(())
+}
+
+/// Join the inherited readers and let the writer flush. A descendant that left
+/// the process group can keep a pipe open, so the readers keep the same short
+/// bound foreground uses; aborting them drops the last sender and ends the
+/// writer.
+async fn finish_forwarded(forwarded: ForwardedIo) {
+    let _ = tokio::join!(
+        super::finish_reader(forwarded.stdout_reader, "bash"),
+        super::finish_reader(forwarded.stderr_reader, "bash"),
+    );
+    let _ = tokio::time::timeout(FOREGROUND_REAP_TIMEOUT, forwarded.writer).await;
+}
+
 impl BackgroundShells {
     pub fn new() -> Arc<Self> {
         Arc::default()
@@ -304,25 +419,7 @@ impl BackgroundShells {
         // takes it (mint, clone, spawn, a closed registry) must remove it, or
         // the offload dir fills with empty `bg-*.out` that no tool can reach.
         let mut output_guard = crate::cleanup::RemoveFileOnDrop::new(path.clone());
-        let receipt = ExecutionProvenanceReceipt::mint(ResolvedExecutionAdmission {
-            session_id: &ctx.cfg.session_id,
-            parent: ctx.enclosing_execution.clone(),
-            execution: TransientExecutionId::Shell(BackgroundShellId::parse(&id)?),
-            durable: None,
-            mailbox: MailboxRoute::NotMailboxPeer,
-            authority: AdmissionAuthority::new(
-                ctx.cfg.local_agent.context_id(),
-                ctx.cfg.agent_id().clone(),
-                ctx.depth,
-            ),
-            parent_rollout_id: ctx.parent_rollout_id.as_deref(),
-            workspace: WorkspaceProvenance::capture_current(workspace),
-            origin: AdmissionOrigin::BackgroundShell,
-            terminal: TerminalRoute::new(
-                TerminalOwner::BackgroundShells,
-                DeliveryRoute::ShellOutputPointer,
-            ),
-        })?;
+        let receipt = mint_receipt(&id, ctx, workspace)?;
         let registration = ExecutionRegistration::new(Arc::clone(&receipt));
         let stderr = stdout
             .try_clone()
@@ -404,16 +501,151 @@ impl BackgroundShells {
             output_path: path.clone(),
             ui: ctx.ui.clone(),
             inbox: ctx.cfg.inbox.clone(),
+            forwarded: None,
         }));
         Ok(format!(
             "Command running in background with ID: {id}. Output is being written to: {}. \
-             You will be notified when it changes state. If your next step depends on this \
-             command, wait with bash_output {{\"bash_id\":\"{id}\",\"block\":true,\"timeout_ms\":{BLOCK_TIMEOUT_MAX_MS}}}. \
-             It returns as soon as the command finishes; timeout_ms is only a maximum wait. \
-             Do not use sleep or shell polling to wait for it. Use block=false to peek \
-             without waiting; stop it with stop_bash.",
-            path.display()
+             You will be notified when it changes state. {}",
+            path.display(),
+            wait_instructions(&id)
         ))
+    }
+
+    /// Take over a foreground run that outlived its budget. The child is still
+    /// alive and its pipes are still drained by the foreground readers; this
+    /// creates the output file, registers the shell, and switches both readers
+    /// to the file writer. [`Self::commit_promotion`] then starts the monitor
+    /// that owns the child.
+    pub(super) fn prepare_promotion(
+        self: &Arc<Self>,
+        promotion: &super::Promotion<'_>,
+        stdout_capture: &Arc<Mutex<super::BoundedStream>>,
+        stderr_capture: &Arc<Mutex<super::BoundedStream>>,
+        killer: &ProcessTreeKiller,
+    ) -> Result<PreparedPromotion> {
+        let ctx = promotion.ctx;
+        let workspace = promotion.workspace;
+        const CLOSED: &str = "bash: the session is closing; the command was stopped instead of \
+                               moved to the background";
+        if self.state.lock().unwrap().closed {
+            bail!(CLOSED);
+        }
+        let offload_dir = &ctx.cfg.offload_dir;
+        std::fs::create_dir_all(offload_dir)
+            .with_context(|| format!("bash: cannot create {}", offload_dir.display()))?;
+        let (id, path, file) = crate::resource_id::create_file(offload_dir, "bg-", ".out")
+            .context("bash: cannot allocate output file")?;
+        // Every failure before the registry takes the file must remove it; the
+        // registry and its monitor own it from the insert onward.
+        let mut output_guard = crate::cleanup::RemoveFileOnDrop::new(path.clone());
+        let receipt = mint_receipt(&id, ctx, workspace)?;
+        let registration = ExecutionRegistration::new(Arc::clone(&receipt));
+        let (forward, chunks) = tokio::sync::mpsc::channel(FORWARD_CHUNKS);
+        let writer = tokio::spawn(write_forwarded(file, chunks));
+        let command = promotion.command.to_string();
+        let description = promotion.description.to_string();
+        let kill = CancellationToken::new();
+        let sandbox = promotion.sandbox.map(|policy| BgSandbox {
+            network_disabled: !policy.allow_network,
+            requires_protection: promotion.protection == crate::permissions::Protection::Required,
+            status_may_be_masked: super::status_may_be_masked(promotion.command, promotion.facts),
+        });
+        {
+            let mut registry = self.state.lock().unwrap();
+            if registry.closed {
+                drop(registry);
+                bail!(CLOSED);
+            }
+            registry.shells.insert(
+                id.clone(),
+                BgShell {
+                    receipt,
+                    command: command.clone(),
+                    output_path: path.clone(),
+                    status: BgStatus::Running,
+                    kill: kill.clone(),
+                    stop_reason: Arc::new(Mutex::new(None)),
+                    killer: Some(killer.clone()),
+                    sandbox,
+                },
+            );
+        }
+        // Registered before the switch, so a stop or shutdown that lands right
+        // here already owns a shell whose output file and kill token exist.
+        let (stdout, stderr, omitted_bytes) =
+            super::forward_captures(stdout_capture, stderr_capture, &forward);
+        ctx.ui.emit(&Event::BackgroundTaskUpdated(BackgroundTask {
+            id: id.clone(),
+            run_id: None,
+            kind: BackgroundTaskKind::Bash,
+            description: description.clone(),
+            command: Some(command.clone()),
+            status: BackgroundTaskStatus::Running,
+            output_path: Some(path.to_string_lossy().to_string()),
+            detail: None,
+        }));
+        output_guard.disarm();
+        Ok(PreparedPromotion {
+            registration,
+            snapshot: super::PromotionSnapshot {
+                stdout,
+                stderr,
+                omitted_bytes,
+                shell: super::PromotedShell {
+                    id,
+                    path,
+                    timeout_ms: promotion.timeout_ms,
+                },
+            },
+            kill,
+            killer: killer.clone(),
+            writer,
+            command,
+            description,
+            ui: ctx.ui.clone(),
+            inbox: ctx.cfg.inbox.clone(),
+        })
+    }
+
+    /// Start the monitor for a prepared promotion. The child, the two pipe
+    /// readers, and the file writer all move into it; from here the shell is
+    /// indistinguishable from one started with `background: true`.
+    pub(super) fn commit_promotion(
+        self: &Arc<Self>,
+        prepared: PreparedPromotion,
+        child: ProcessTreeChild,
+        stdout_reader: JoinHandle<Result<()>>,
+        stderr_reader: JoinHandle<Result<()>>,
+    ) -> super::PromotionSnapshot {
+        let PreparedPromotion {
+            registration,
+            snapshot,
+            kill,
+            killer,
+            writer,
+            command,
+            description,
+            ui,
+            inbox,
+        } = prepared;
+        tokio::spawn(monitor(BackgroundMonitor {
+            shells: Arc::downgrade(self),
+            registration,
+            command,
+            description,
+            child,
+            killer,
+            kill,
+            output_path: snapshot.shell.path.clone(),
+            ui,
+            inbox,
+            forwarded: Some(ForwardedIo {
+                stdout_reader,
+                stderr_reader,
+                writer,
+            }),
+        }));
+        snapshot
     }
 
     /// Outstanding shells in one lock: every active one, and how many of those
@@ -662,6 +894,9 @@ struct BackgroundMonitor {
     output_path: PathBuf,
     ui: Arc<dyn Ui>,
     inbox: Arc<Inbox>,
+    /// Present only when a foreground run was promoted: its pipes are owned by
+    /// reader tasks that now forward into the same output file.
+    forwarded: Option<ForwardedIo>,
 }
 
 /// Ask the tree to die; the failure text comes back so the watchdog can retry.
@@ -687,6 +922,7 @@ async fn monitor(monitor: BackgroundMonitor) {
         output_path,
         ui,
         inbox,
+        forwarded,
     } = monitor;
     let id = registration.id().to_string();
     let mut watchdog = tokio::time::interval(WATCHDOG_INTERVAL);
@@ -727,6 +963,10 @@ async fn monitor(monitor: BackgroundMonitor) {
         }
     };
     let cleanup = child.cleanup_after_exit(FOREGROUND_REAP_TIMEOUT).await;
+    if let Some(forwarded) = forwarded {
+        // The output file must be complete before the terminal event names it.
+        finish_forwarded(forwarded).await;
+    }
     let observed = if let Some(reason) = failure_reason {
         let reason = match terminate_error {
             Some(error) => format!("{reason}; {error}"),
@@ -1613,5 +1853,153 @@ mod tests {
         let id = bg_id(&output);
         let _ = run_tool("stop_bash", json!({"bash_id": id}), &ctx).await;
         assert_eq!(ctx.cfg.shutdown_background_work(&ctx.ui).await, 0);
+    }
+
+    /// A foreground command that outlives `timeout_ms` is not killed: the same
+    /// process tree keeps running under the registry, the captured prefix stays
+    /// inline, and `bash_output` sees the bytes printed on both sides of the
+    /// hand-off in order.
+    #[tokio::test]
+    async fn a_foreground_timeout_moves_the_command_to_the_background() {
+        let (ctx, ui) = recording_ctx("bg-promoted");
+        let (out, is_error) = run_tool(
+            "bash",
+            json!({
+                "command": "printf 'promoted-before\\n'; printf 'err-before\\n' 1>&2; \
+                            sleep 1; printf 'promoted-after\\n'; printf 'err-after\\n' 1>&2",
+                "timeout_ms": 500
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(!is_error, "{out}");
+        assert!(!out.contains("[timed out after"), "{out}");
+        assert!(out.contains("promoted-before"), "{out}");
+        assert!(out.contains("err-before"), "{out}");
+        assert!(out.contains("continues in the background"), "{out}");
+        let id = bg_id(&out);
+        {
+            let registry = ctx.cfg.background_shells.state.lock().unwrap();
+            let shell = registry
+                .shells
+                .get(&id)
+                .expect("promoted shell is registered");
+            assert!(matches!(shell.status, BgStatus::Running));
+        }
+
+        let (waited, is_error) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_tool(
+                "bash_output",
+                json!({"bash_id": id, "block": true, "timeout_ms": 5000}),
+                &ctx,
+            ),
+        )
+        .await
+        .expect("bash_output did not return when the promoted command finished");
+        assert!(!is_error, "{waited}");
+        assert!(
+            waited.contains(&format!("{id}: completed (exit 0)")),
+            "{waited}"
+        );
+        for needle in [
+            "promoted-before",
+            "err-before",
+            "promoted-after",
+            "err-after",
+        ] {
+            assert!(waited.contains(needle), "missing {needle}: {waited}");
+        }
+        assert!(
+            waited.find("promoted-before").unwrap() < waited.find("promoted-after").unwrap(),
+            "output order changed: {waited}"
+        );
+
+        let updates: Vec<_> = ui
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                Event::BackgroundTaskUpdated(task) if task.id == id => Some(task.status),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            updates,
+            vec![
+                BackgroundTaskStatus::Running,
+                BackgroundTaskStatus::Completed
+            ],
+            "promotion must publish the same lifecycle as a native background call"
+        );
+    }
+
+    /// Everything the promoted process prints after the hand-off goes through
+    /// the bounded forwarding channel into the file; more than one channel's
+    /// worth of chunks must all arrive, in order.
+    #[tokio::test]
+    async fn promoted_output_keeps_forwarding_more_than_the_channel_buffer() {
+        let ctx = test_ctx(0, "bg-promoted-large");
+        let (out, is_error) = run_tool(
+            "bash",
+            json!({
+                "command": "printf 'large-before\\n'; sleep 1; head -c 262144 /dev/zero | tr '\\0' z",
+                "timeout_ms": 500
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(!is_error, "{out}");
+        let id = bg_id(&out);
+        let path = out
+            .split("Output is being written to: ")
+            .nth(1)
+            .and_then(|rest| rest.split(". You will be").next())
+            .expect("promoted receipt names the output file")
+            .to_string();
+        let (waited, is_error) = run_tool(
+            "bash_output",
+            json!({"bash_id": id, "block": true, "timeout_ms": 5000}),
+            &ctx,
+        )
+        .await;
+        assert!(!is_error, "{waited}");
+        assert!(waited.contains("completed (exit 0)"), "{waited}");
+        let bytes = std::fs::read(&path).expect("promoted output file");
+        assert!(bytes.starts_with(b"large-before\n"), "{}", bytes.len());
+        assert_eq!(bytes.len(), b"large-before\n".len() + 262_144);
+        assert!(
+            bytes[b"large-before\n".len()..]
+                .iter()
+                .all(|byte| *byte == b'z')
+        );
+    }
+
+    /// If the registry closed between the timeout and the hand-off, the command
+    /// is killed as before and the model is told it did not continue.
+    #[tokio::test]
+    async fn a_closed_registry_keeps_a_timed_out_foreground_command_killed() {
+        let ctx = test_ctx(0, "bg-promote-closed");
+        assert_eq!(
+            ctx.cfg
+                .background_shells
+                .shutdown(std::time::Duration::from_millis(100))
+                .await,
+            0
+        );
+        let (out, is_error) = run_tool(
+            "bash",
+            json!({"command": "printf 'closed-before\\n'; sleep 30", "timeout_ms": 100}),
+            &ctx,
+        )
+        .await;
+        assert!(is_error, "{out}");
+        assert!(out.contains("closed-before"), "{out}");
+        assert!(out.contains("[timed out after 100ms]"), "{out}");
+        assert!(
+            out.contains("could not continue in the background"),
+            "{out}"
+        );
     }
 }
