@@ -37,6 +37,18 @@ kloop 有两份同构的 SSE 解析器：`provider/src/sse.rs`（`frame_end` `:1
   UTF-8/不完整帧错误——末尾的单个 `\r` 只能到 EOF 才能由“可能补成 CRLF”落定为单独 CR。
 - 两份解析器各加 5 个同名向量：单独 CR 分行分帧、混合结束符、`\r` 落在块边界（先等 LF 再收帧）、
   尾部 `\r` 直接收帧、CR 空行；provider 另加 EOF 下尾部 CR 空行与未完成 CR 帧两项。
-- 验证：`cargo test -p kloop-provider --lib sse`（19 项）、`cargo test -p kloop-mcp --lib sse`、
-  两个 crate 的 `--lib` 全量（68 / 82 项）、`cargo fmt --all -- --check` 通过；
+- 验证：`cargo test -p kloop-provider --lib sse`、`cargo test -p kloop-mcp --lib sse`、
+  两个 crate 的 `--lib` 全量（69 / 84 项）、`cargo fmt --all -- --check` 通过；
   未跑 `make check`、parity、真实 API。
+
+### 复审修正（2026-12-03）
+
+- `provider` 的 1 MiB 帧上限原来按 `end - consumed` 计，把空行分隔符也算进去，而分隔符
+  在分块边界处可能只被消费 3 字节而不是 4 字节，同一帧因此可能通过也可能被拒。`frame_end`
+  现在同时返回帧内容结束位置，上限只计帧内容；未完成帧的残留上限也同样剔除末尾的行结束符，
+  否则内容恰好 1 MiB 时，分隔符一到就会被提前拒绝。回归覆盖 1 MiB−3 内容、恰好 1 MiB 内容
+  与超限帧在整块/拆块两种送法下的判定。
+- `mcp` 在 `\r` 处收帧后，补来的 `\n` 会留在下一帧前面，按未完成帧计入 8 MiB 预算。
+  解析器现在先丢弃帧前空行（LF/CRLF/单独 CR），这个 `\n` 不再算进下一帧。
+- `mcp` 原来每收一帧 `drain` 一次、搬移剩余缓冲，大量小帧时二次增长。改为消费游标，
+  每块只 `drain` 一次；重扫下标夹在游标之后，避免把已消费的分隔符又当成新帧。

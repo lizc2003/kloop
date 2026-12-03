@@ -158,7 +158,8 @@ the five architectural bets below; it is now ten crates, and every bet held.
 Provider 采样有界且保留错误类型：每次尝试有一个终态，三条协议都受连接打开（300s）、
 块空闲（15m）、总时长（30m）、响应体（10 MiB）和 SSE 帧（1 MiB）的限制。SSE 的行结束符
 按规范认 LF、CRLF 和单独 CR，两个连续结束符即空行分帧；块边界上的 CR 先不判定，等下一
-字节确认是单独 CR 还是 CRLF 的前半。可安全重试的传输、打开、读取、HTTP 和不完整 EOF
+字节确认是单独 CR 还是 CRLF 的前半。帧上限按帧内容计、不含空行分隔符，所以同一字节流不会
+因为分块位置不同而一边通过一边被拒。可安全重试的传输、打开、读取、HTTP 和不完整 EOF
 失败，普通采样请求最多尝试 10 次（含首次）；
 已有可回放输出时仍走既有的续传边界。没有服务端等待提示时，指数退避从 250ms 开始
 逐次翻倍，附加 0–249ms 抖动，单次等待最多 60s；等待可被用户取消。 Whether an HTTP
@@ -2872,8 +2873,10 @@ behind `tool_search`, even when the ordinary tool count is below the threshold:
 Both stdio frames and HTTP JSON/SSE response bodies have an 8 MiB wire cap
 before JSON parsing. The SSE parser accepts CRLF, LF, and lone-CR line endings
 both inside a frame and as the blank-line separator, and holds an ambiguous
-trailing CR until the next byte or stream end. The SSE cap counts `data` bytes
-and each unfinished frame, not keep-alive comments: a long-running call may
+trailing CR until the next byte or stream end. Separators and blank lines are
+dropped before the next frame, so a CRLF split across chunks cannot inflate the
+next frame's unfinished-frame count. The SSE cap counts `data` bytes and each
+unfinished frame, not keep-alive comments: a long-running call may
 receive comments for as long as it runs without eating the budget its actual
 messages need. Tool/resource pagination then rejects repeated cursors and
 adds page/item/byte budgets; resource reads also cap content count/bytes, while

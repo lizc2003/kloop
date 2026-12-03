@@ -42,10 +42,14 @@ impl SseParser {
                 };
             }
             scan_from = scan_from.max(consumed);
-            let Some(end) = frame_end(&self.buf, scan_from) else {
+            let Some((content_end, end)) = frame_end(&self.buf, scan_from) else {
                 break;
             };
-            if end - consumed > crate::stream::STREAM_MAX_FRAME_BYTES {
+            // Count the frame, not the blank-line separator: the separator's
+            // byte length depends on which line ending the server used and on
+            // where the chunk boundary fell, and the same frame must get the
+            // same verdict either way.
+            if content_end - consumed > crate::stream::STREAM_MAX_FRAME_BYTES {
                 error = Some(crate::ProviderFailure::response_too_large(format!(
                     "SSE frame exceeded {} bytes",
                     crate::stream::STREAM_MAX_FRAME_BYTES
@@ -71,7 +75,11 @@ impl SseParser {
         if let Some(error) = error {
             return Err(error);
         }
-        if self.buf.len() > crate::stream::STREAM_MAX_FRAME_BYTES {
+        // Same rule as a complete frame: trailing line terminators may be the
+        // start of the blank-line separator, so the unfinished frame is capped
+        // by its content too. Otherwise the verdict would depend on how many
+        // separator bytes happened to arrive with the last chunk.
+        if buffered_content_len(&self.buf) > crate::stream::STREAM_MAX_FRAME_BYTES {
             return Err(crate::ProviderFailure::response_too_large(format!(
                 "unterminated SSE frame exceeded {} bytes",
                 crate::stream::STREAM_MAX_FRAME_BYTES
@@ -123,6 +131,14 @@ fn parse_frame(raw: &str) -> Option<SseFrame> {
     data.map(|data| SseFrame { event, data })
 }
 
+/// Length of an unfinished frame's content: everything before its trailing run
+/// of line terminators, which may be the start of the blank-line separator.
+fn buffered_content_len(buf: &[u8]) -> usize {
+    buf.iter()
+        .rposition(|byte| !matches!(byte, b'\r' | b'\n'))
+        .map_or(0, |last| last + 1)
+}
+
 /// Split a frame into lines, treating CRLF, LF, and a lone CR as terminators
 /// (the SSE spec's three line endings). Blank lines are dropped: inside a
 /// complete frame the only blank lines are the separator already split on.
@@ -130,34 +146,38 @@ fn frame_lines(raw: &str) -> impl Iterator<Item = &str> {
     raw.split(['\r', '\n']).filter(|line| !line.is_empty())
 }
 
-/// Byte index just past the first blank-line frame separator, or None if no
-/// complete frame is buffered yet. A blank line is any two consecutive line
-/// terminators, so besides `\n\n` and `\r\n\r\n` this covers `\r\r`,
-/// `\r\n\n`, `\n\r\n`, `\r\n\r`, and the rest.
+/// `(content_end, frame_end)` for the first blank-line frame separator at or
+/// after `scan_from`, or None if no complete frame is buffered yet.
+/// `content_end` is where the separator's first terminator starts (so it
+/// measures the frame itself), and `frame_end` is just past the separator.
+///
+/// A blank line is any two consecutive line terminators, so besides `\n\n`
+/// and `\r\n\r\n` this covers `\r\r`, `\r\n\n`, `\n\r\n`, `\r\n\r`,
+/// and the rest.
 ///
 /// A CR at the end of the buffer is ambiguous: it is a lone CR terminator, or
 /// the first half of a CRLF that the next chunk completes. As the first
 /// terminator that cannot finish a frame, the scan simply stops; as the second
 /// it ends the frame either way, and any later LF is a leading blank line of
 /// the next frame.
-fn frame_end(buf: &[u8], scan_from: usize) -> Option<usize> {
+fn frame_end(buf: &[u8], scan_from: usize) -> Option<(usize, usize)> {
     let mut i = scan_from;
-    let mut after_terminator = false;
+    let mut first_terminator = None;
     while i < buf.len() {
         let terminator = match buf[i] {
             b'\n' => 1,
             b'\r' if buf.get(i + 1) == Some(&b'\n') => 2,
             b'\r' => 1,
             _ => {
-                after_terminator = false;
+                first_terminator = None;
                 i += 1;
                 continue;
             }
         };
-        if after_terminator {
-            return Some(i + terminator);
+        if let Some(content_end) = first_terminator {
+            return Some((content_end, i + terminator));
         }
-        after_terminator = true;
+        first_terminator = Some(i);
         i += terminator;
     }
     None
@@ -450,6 +470,42 @@ mod tests {
             ]
         );
         parser.finish().unwrap();
+    }
+
+    #[test]
+    fn frame_cap_counts_content_not_separator_bytes() {
+        const MAX: usize = crate::stream::STREAM_MAX_FRAME_BYTES;
+        // Content is MAX - 3 bytes; with `\r\n\r\n` the raw frame is MAX + 1.
+        let frame = format!("data: {}\r\n\r\n", "x".repeat(MAX - 9));
+
+        let mut whole = SseParser::default();
+        assert_eq!(whole.feed(frame.as_bytes()).unwrap().len(), 1);
+        whole.finish().unwrap();
+
+        // The same bytes with the final LF in the next chunk: the frame closes
+        // on the trailing CR, so the verdict must not change.
+        let split = frame.len() - 1;
+        let mut chunked = SseParser::default();
+        assert_eq!(chunked.feed(&frame.as_bytes()[..split]).unwrap().len(), 1);
+        assert_eq!(chunked.feed(b"\n").unwrap(), vec![]);
+        chunked.finish().unwrap();
+
+        // Content exactly at the cap whose separator arrives separately: the
+        // unfinished-frame check must not count those separator bytes either.
+        let at_cap = format!("data: {}\r\n\r\n", "x".repeat(MAX - 6));
+        let mut chunked = SseParser::default();
+        assert_eq!(chunked.feed(&at_cap.as_bytes()[..MAX + 1]).unwrap(), vec![]);
+        assert_eq!(chunked.feed("\n\r\n".as_bytes()).unwrap().len(), 1);
+        chunked.finish().unwrap();
+
+        // Over the cap regardless of where the chunk boundary falls.
+        let oversized = format!("data: {}\r\n\r\n", "x".repeat(MAX));
+        let error = SseParser::default().feed(oversized.as_bytes()).unwrap_err();
+        assert_eq!(error.kind(), &crate::ProviderFailureKind::ResponseTooLarge);
+        let split = oversized.len() - 1;
+        let mut chunked = SseParser::default();
+        let error = chunked.feed(&oversized.as_bytes()[..split]).unwrap_err();
+        assert_eq!(error.kind(), &crate::ProviderFailureKind::ResponseTooLarge);
     }
 
     #[test]

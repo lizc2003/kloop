@@ -18,7 +18,8 @@
 #[derive(Default)]
 pub(crate) struct SseParser {
     buf: Vec<u8>,
-    /// Bytes of `buf` already searched for a frame separator.
+    /// Rescan start from the previous feed: the last two bytes are examined
+    /// again so a separator split across the boundary is not missed.
     scanned: usize,
     #[cfg(test)]
     pub(crate) examined: usize,
@@ -29,21 +30,37 @@ impl SseParser {
     pub(crate) fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
+        // Frames are parsed in place and the consumed prefix is dropped once at
+        // the end: draining per frame memmoves the whole remainder, which goes
+        // quadratic when one chunk carries thousands of small frames.
+        let mut consumed = 0;
+        let mut scan_from = self.scanned;
         loop {
+            // Line terminators before a frame are blank lines. Dropping them
+            // also removes the LF that may complete a CRLF whose CR already
+            // ended the previous frame, so it cannot inflate the next frame's
+            // wire budget.
+            while consumed < self.buf.len() {
+                consumed += match self.buf[consumed] {
+                    b'\n' => 1,
+                    b'\r' if self.buf.get(consumed + 1) == Some(&b'\n') => 2,
+                    b'\r' => 1,
+                    _ => break,
+                };
+            }
+            scan_from = scan_from.max(consumed);
             // A terminator and the CR/LF pair it may extend may straddle the
-            // previous scan point.
-            let start = self.scanned.saturating_sub(2);
+            // previous scan point. Never look behind `consumed`: the separator
+            // that closed the previous frame is not evidence of another one.
+            let start = scan_from.saturating_sub(2).max(consumed);
             #[cfg(test)]
             {
                 self.examined += self.buf.len().saturating_sub(start);
             }
             let Some(end) = frame_end(&self.buf, start) else {
-                self.scanned = self.buf.len();
                 break;
             };
-            let raw: Vec<u8> = self.buf.drain(..end).collect();
-            self.scanned = self.scanned.saturating_sub(end);
-            let raw = String::from_utf8_lossy(&raw);
+            let raw = String::from_utf8_lossy(&self.buf[consumed..end]);
             let mut data_lines = Vec::new();
             for line in frame_lines(&raw) {
                 if let Some(rest) = line.strip_prefix("data:") {
@@ -54,7 +71,11 @@ impl SseParser {
             if !data_lines.is_empty() {
                 out.push(data_lines.join("\n"));
             }
+            consumed = end;
+            scan_from = end;
         }
+        self.buf.drain(..consumed);
+        self.scanned = self.buf.len().saturating_sub(2);
         out
     }
 
@@ -177,6 +198,32 @@ mod tests {
             p.feed(b"data: one\r\r\rdata: two\r\r"),
             vec!["one".to_string(), "two".to_string()]
         );
+        assert_eq!(p.buffered_len(), 0);
+    }
+
+    #[test]
+    fn lf_completing_a_split_crlf_is_not_buffered_into_the_next_frame() {
+        let mut p = SseParser::default();
+        assert_eq!(p.feed(b"data: one\r\r"), vec!["one".to_string()]);
+        // The CR closed the frame, so this LF only completes that separator
+        // and must not sit in front of the next frame's bytes.
+        assert_eq!(p.feed(b"\ndata: two"), Vec::<String>::new());
+        assert_eq!(p.buffered_len(), "data: two".len());
+        assert_eq!(p.feed(b"\r\r"), vec!["two".to_string()]);
+    }
+
+    /// One chunk with many frames is not drained per frame.
+    #[test]
+    fn parses_many_frames_in_one_chunk() {
+        let mut p = SseParser::default();
+        let mut chunk = String::new();
+        for index in 0..5_000 {
+            chunk.push_str(&format!("data: {index}\r\r"));
+        }
+        let frames = p.feed(chunk.as_bytes());
+        assert_eq!(frames.len(), 5_000);
+        assert_eq!(frames.first().unwrap(), "0");
+        assert_eq!(frames.last().unwrap(), "4999");
         assert_eq!(p.buffered_len(), 0);
     }
 
