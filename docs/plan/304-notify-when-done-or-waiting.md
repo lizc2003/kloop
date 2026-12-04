@@ -44,7 +44,7 @@ kloop 碰到沙箱升级、写授权这类情形会停下来等用户批准，�
 
 - `tui/src/notify.rs`：终端识别（`TERM_PROGRAM`、`LC_TERMINAL`、`TERM`、tmux/screen、VTE 版本）、
   BEL/OSC 9/OSC 99/OSC 777 编码与 tmux DCS passthrough、OSC 7501 与 iTerm2 OSC 21337 状态编码及去重缓存。
-- `tui/src/app.rs`：记录焦点（未报告焦点按失焦处理）；只在终端失焦时排队提醒；提醒文本只带类别
+- `tui/src/app.rs`：按发送时的焦点决定是否提醒（未报告焦点按失焦处理）；提醒文本只带类别
   （审批标题、问题、完成、失败、轮数上限），不带命令原文或文件内容；用户主动中断或按 No 不提醒。
   tab 状态按“等待面板 > 运行中 > 上一轮结果”推导，完成/失败保留到下一轮。
 - `tui/src/lib.rs`：启用/关闭焦点上报；事件循环写出提醒并刷新 tab 状态，退出前清除 tab 状态；
@@ -56,14 +56,15 @@ kloop 碰到沙箱升级、写授权这类情形会停下来等用户批准，�
 
 ## 复审修正
 
-- 焦点与 agent 事件分属两条队列，审批先被消费时旧的焦点状态会压掉提醒。现在面板提醒先挂起，
-  只在确认失焦后发出；失焦事件后到也会补发一次。`select!` 加 `biased`，已入队的输入事件优先。
-- `TurnEnded(Completed)` 同时用于清除 slash、rewind 和空 autowake 的忙碌状态；只有
-  `InFlight::Turn` 的真实模型轮次才记 `Done` 并提醒，其余只清状态。
-- tmux 会把 `TERM_PROGRAM` 设成自己的名字；识别时先退回 `LC_TERMINAL` 再退回 `TERM`。
-  隐藏 pane 的 DCS 需要 `allow-passthrough all`，文档已改。
+- 输入线程单独发布最新焦点，UI 在 agent 事件批处理后、发送提醒前读取。等待提醒取当前队首的有效面板，
+  一批只发一次。回复通道关闭的请求在入队时和发送前都检查。
+- 普通 slash 命令、rewind 和空 autowake 用 `OperationFinished` 清除忙碌状态。真实模型轮次仍用
+  `TurnEnded`，覆盖运行了模型的 autowake 和 slash skill。
+- tmux 把 `TERM_PROGRAM` 设为自己的名字时，识别回退到 `LC_TERMINAL` 再到 `TERM`。
+  `auto` 在启动时查询当前 pane 的有效设置，查到 `allow-passthrough all` 才自动选 OSC，其他情况响铃。
+  显式指定的 OSC 仍由 DCS passthrough 转发。
 - kitty OSC 99 的分组 id 改用进程 id，避免同机多个 kloop 会话互相覆盖通知。
-- 消费审批/提问事件前先检查回复通道是否已关闭，撤回的请求不再入队或提醒。
+- CLI 全局配置入口接受 `[tui]`，PTY 回归从配置文件启用并检查 OSC 通知。
 
 ## 验收
 
@@ -71,3 +72,5 @@ kloop 碰到沙箱升级、写授权这类情形会停下来等用户批准，�
 - 真实终端人工验收一次（iTerm2 或你常用的终端）：切走后等审批能收到系统通知。
   实现时验证了 `kloop-tui --lib` 400 项、CLI `startup::tests` 26 项与 fmt/clippy；
   真实终端人工验收未做。
+- 第二轮复审修正通过 `kloop-tui --lib` 404 项和两条 CLI PTY 回归，覆盖失焦后的 slash skill
+  完成提醒、普通 slash 命令及计划任务真正唤醒后的完成状态。tmux 回退由单测覆盖，真实 tmux 和桌面通知待验收。

@@ -279,6 +279,7 @@ pub async fn run(
     let shutdown_ui: Arc<dyn Ui> = channel_ui.clone();
     let (msg_tx, msg_rx) = mpsc::unbounded_channel();
     let current_cfg = || Arc::clone(&current.lock().unwrap());
+    let terminal_env = TerminalEnv::capture(settings.notification).await;
 
     // Setup can fail AFTER raw mode is enabled (e.g. an intermediate write
     // fails; the inline viewport's construction probe falls back to the origin
@@ -293,10 +294,6 @@ pub async fn run(
             return Err(e);
         }
     };
-    let terminal_env = TerminalEnv::capture();
-    if terminal_env.reports_focus() {
-        app.set_terminal_focused(true);
-    }
     let notifier = Notifier::new(settings.notification, &terminal_env);
     let status = ProgramStatusWriter::from_env(settings.tab_status, &terminal_env);
 
@@ -341,6 +338,7 @@ pub async fn run(
         UiBoot {
             app,
             startup_line: startup_line_rx,
+            initial_focus: terminal_env.reports_focus().then_some(true),
             notifier,
             status,
         },
@@ -567,10 +565,7 @@ async fn agent_worker(
                     // or stop_agent left nothing. Nothing to sample — just clear
                     // the busy state the UI loop set when it dispatched the wake.
                     Report::Turn(None) => {
-                        if events
-                            .send(AgentEvent::Core(CoreEvent::TurnEnded(EndReason::Completed)))
-                            .is_err()
-                        {
+                        if events.send(AgentEvent::OperationFinished).is_err() {
                             return;
                         }
                     }
@@ -647,11 +642,7 @@ async fn agent_worker(
                     let _ = events.send(AgentEvent::Quit);
                     return;
                 }
-                // TurnEnded clears the busy state the key handler set on submit.
-                if events
-                    .send(AgentEvent::Core(CoreEvent::TurnEnded(EndReason::Completed)))
-                    .is_err()
-                {
+                if events.send(AgentEvent::OperationFinished).is_err() {
                     return;
                 }
                 driver.reannounce_if_owed(drained);
@@ -704,11 +695,7 @@ async fn agent_worker(
                     return;
                 }
                 driver.reannounce_if_owed(false);
-                if busy
-                    && events
-                        .send(AgentEvent::Core(CoreEvent::TurnEnded(EndReason::Completed)))
-                        .is_err()
-                {
+                if busy && events.send(AgentEvent::OperationFinished).is_err() {
                     return;
                 }
             }
@@ -887,12 +874,19 @@ fn restore_terminal(keyboard_enhancement: &mut KeyboardEnhancementGuard) {
 /// polling stays cheap.
 fn spawn_input_thread(
     tx: mpsc::UnboundedSender<Event>,
+    focus: watch::Sender<Option<bool>>,
     stop: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         while !stop.load(Ordering::Relaxed) {
             match crossterm::event::poll(Duration::from_millis(200)) {
                 Ok(true) => match crossterm::event::read() {
+                    Ok(Event::FocusGained) => {
+                        focus.send_replace(Some(true));
+                    }
+                    Ok(Event::FocusLost) => {
+                        focus.send_replace(Some(false));
+                    }
                     Ok(ev) => {
                         if tx.send(ev).is_err() {
                             break;
@@ -1512,6 +1506,7 @@ const FILE_SEARCH_DEBOUNCE_MS: u64 = 60;
 struct UiBoot {
     app: App,
     startup_line: watch::Receiver<Option<String>>,
+    initial_focus: Option<bool>,
     /// Writes attention signals queued by the App (plan 304).
     notifier: Notifier,
     /// Owns the tab-status cache; cleared when the loop ends.
@@ -1782,19 +1777,6 @@ impl UiState {
 
     /// One terminal input event. `Break` ends the loop (the input channel died).
     fn on_input(&mut self, input: Option<Event>, viewport_width: usize) -> ControlFlow<()> {
-        // Focus is tracked even while a startup task owns the keyboard: it says
-        // whether a later completion is being watched, not what the keyboard does.
-        match &input {
-            Some(Event::FocusGained) => {
-                self.app.set_terminal_focused(true);
-                return ControlFlow::Continue(());
-            }
-            Some(Event::FocusLost) => {
-                self.app.set_terminal_focused(false);
-                return ControlFlow::Continue(());
-            }
-            _ => {}
-        }
         // A startup task (MCP handshakes) owns the keyboard until it settles:
         // no turn and no slash command may run against a half-known tool
         // catalog. The quit chords stay live so a hung server is escapable.
@@ -1960,11 +1942,8 @@ impl UiState {
         ControlFlow::Continue(())
     }
 
-    /// Write every attention signal the App is ready to send. Called after
-    /// events and at the top of each iteration, so a FocusLost that arrived
-    /// after the prompt still releases the panel's held alert.
-    fn flush_notifications(&mut self) {
-        while let Some(notification) = self.app.take_notification() {
+    fn flush_notifications(&mut self, focused: Option<bool>) {
+        while let Some(notification) = self.app.take_notification(focused) {
             self.notifier.notify(&notification);
         }
     }
@@ -1994,7 +1973,6 @@ impl UiState {
             self.cwd = next_cwd;
         }
         self.app.apply(event);
-        self.flush_notifications();
         false
     }
 
@@ -2054,6 +2032,7 @@ async fn ui_loop(
     let UiBoot {
         mut app,
         mut startup_line,
+        initial_focus,
         notifier,
         status,
     } = boot;
@@ -2067,8 +2046,9 @@ async fn ui_loop(
     // Started after `setup_terminal`, so nothing raced the viewport's
     // construction CPR — the only cursor query that reaches the terminal.
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Event>();
+    let (focus_tx, mut focus_rx) = watch::channel(initial_focus);
     let stop = Arc::new(AtomicBool::new(false));
-    let input_thread = spawn_input_thread(input_tx, stop.clone());
+    let input_thread = spawn_input_thread(input_tx, focus_tx, stop.clone());
 
     let mut inbox_activity = inbox.subscribe_activity();
     // Rendered cells carried across frames, so a sealed answer above the
@@ -2102,9 +2082,10 @@ async fn ui_loop(
         {
             break Err(error);
         }
-        // Focus changes (and a panel alert held for them) land here without
-        // an agent event to flush them.
-        state.flush_notifications();
+        // Sample focus after the agent batch, including changes the input
+        // thread read while the UI was draining that batch.
+        let focused = *focus_rx.borrow_and_update();
+        state.flush_notifications(focused);
         // The tab follows state transitions produced by the previous iteration
         // (a turn starting, a panel opening, a turn ending). Runs before the
         // draw so a redraw-only wake writes nothing (the writer caches).
@@ -2127,11 +2108,11 @@ async fn ui_loop(
             && state.app.popup.is_none();
         let tick_ms = if reduced_motion { 1000 } else { anim::STEP_MS };
         let flow = tokio::select! {
-            // Focus and other input events go first when both queues are ready:
-            // a FocusLost already queued must not be overtaken by the approval
-            // it would suppress the alert for.
-            biased;
             input = input_rx.recv() => state.on_input(input, usize::from(viewport.width)),
+            focus = focus_rx.changed() => match focus {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(_) => ControlFlow::Break(()),
+            },
             task = task_rx.recv() => match task {
                 Some(task) => state.on_task(task),
                 // The sender lives on `state`, so this never closes.

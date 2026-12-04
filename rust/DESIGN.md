@@ -1895,23 +1895,26 @@ dropped (the body of an HTTP error is only bounded at 64 KiB upstream).
 between draws, and never carry the subject of a prompt: only a category
 (`Waiting for approval: Bash command`, `Turn completed`, `Turn failed`,
 `Stopped: max rounds reached`). The TUI enables focus reporting (CSI 1004) and
-treats a terminal that never reports it as unfocused: a turn ending (completed,
-failed, max rounds) or the first approval/question panel of a batch writes one
-signal only while the terminal is unfocused, and a turn the user ended with Esc,
-Ctrl+C, or a No stays silent. A panel's alert is held until focus is known, so a
-`FocusLost` that races the prompt still releases exactly one notification.
-`TurnEnded(Completed)` also clears busy state for slash commands, rewinds, and an
-autowake that found nothing to run; only a real model turn turns that into
-`Done` and a completion alert. `[tui] notification` picks the transport —
+treats a terminal that never reports it as unfocused. The input thread publishes
+the latest focus independently of key events. The UI reads it just before
+delivering alerts, after processing the agent event batch. A turn ending
+(completed, failed, max rounds) or a live approval/question at the front of a
+batch triggers one alert while unfocused. A turn the user ended with Esc,
+Ctrl+C, or a No stays silent. If the user leaves while a batch still needs its
+first alert, the notification describes the panel currently waiting for input.
+The worker reports a turn outcome for model turns, including an autowake or a
+slash skill that ran the model. Ordinary slash commands, rewinds, and empty
+autowakes clear the busy state with `OperationFinished`. `[tui] notification` picks the transport —
 `auto` (default), `bell`, `osc9`, `osc99`, `osc777`, or `off`. `auto` uses
 OSC 9 for iTerm2/WezTerm/Warp, kitty's OSC 99 (title chunk, body chunk, focus
 close, grouped by the process id so sessions do not replace each other), OSC
 777 for Ghostty/foot/urxvt, and BEL everywhere else. Detection reads
 `TERM_PROGRAM`, falls back to `LC_TERMINAL` when a multiplexer overwrites it with
-its own name, then `TERM`. Inside tmux, OSC forms are wrapped in DCS passthrough,
-which reaches the outer terminal only with `set -g allow-passthrough all` (`on`
-forwards just the visible pane, so a kloop pane hidden behind another tmux window
-is dropped).
+its own name, then `TERM`. Inside tmux, `auto` checks the pane's effective
+`allow-passthrough` at startup. It uses OSC with DCS passthrough if the setting
+is `all` and the outer terminal is recognized. A value of `on` covers only
+visible panes, so it uses BEL, as it does when the setting is `off` or the query
+fails. Explicit OSC settings use DCS passthrough inside tmux.
 
 The tab carries the same lifecycle separately from the desktop signal:
 `Working` (orange), `Waiting` for an approval or question (blue), `Done`

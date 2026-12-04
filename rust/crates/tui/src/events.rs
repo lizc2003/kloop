@@ -29,6 +29,8 @@ pub enum AgentEvent {
     /// A core [`Event`] — from the `Ui::emit` seam during a turn, or constructed
     /// by the worker for the turn bracket (`TurnStarted`/`Usage`/`TurnEnded`).
     Core(Event),
+    /// Clears busy state for an operation that did not run a model turn.
+    OperationFinished,
     /// Output of a slash command (`/help`, `/cost`, …). Rendered as a wrapped
     /// system block, not a one-line note — emitted by the worker directly.
     System(String),

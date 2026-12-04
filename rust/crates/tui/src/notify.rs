@@ -124,18 +124,29 @@ pub(crate) struct TerminalEnv {
     lc_terminal: Option<String>,
     term: Option<String>,
     tmux: bool,
+    tmux_passthrough_all: bool,
     screen: bool,
     vte_version: Option<u32>,
 }
 
 impl TerminalEnv {
-    pub(crate) fn capture() -> Self {
+    pub(crate) async fn capture(notification: NotificationMethod) -> Self {
         let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
         let term = var("TERM");
+        let tmux = var("TMUX").is_some();
+        let tmux_passthrough_all = if tmux && notification == NotificationMethod::Auto {
+            match var("TMUX_PANE") {
+                Some(pane) => tmux_allows_hidden_passthrough(&pane).await,
+                None => false,
+            }
+        } else {
+            false
+        };
         Self {
             term_program: var("TERM_PROGRAM"),
             lc_terminal: var("LC_TERMINAL"),
-            tmux: var("TMUX").is_some(),
+            tmux,
+            tmux_passthrough_all,
             screen: var("STY").is_some()
                 || term
                     .as_deref()
@@ -199,6 +210,19 @@ impl TerminalEnv {
     }
 }
 
+async fn tmux_allows_hidden_passthrough(pane: &str) -> bool {
+    // Query the pane's effective option, including inherited settings. Only
+    // `all` works when the user has switched to another tmux window.
+    let mut command = tokio::process::Command::new("tmux");
+    command
+        .args(["show-options", "-Apv", "-t", pane, "allow-passthrough"])
+        .kill_on_drop(true);
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_millis(250), command.output()).await,
+        Ok(Ok(output)) if output.status.success() && output.stdout.trim_ascii() == b"all"
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TerminalName {
     Iterm2,
@@ -224,6 +248,7 @@ enum Method {
 
 fn resolve_method(method: NotificationMethod, env: &TerminalEnv) -> Method {
     match method {
+        NotificationMethod::Auto if env.tmux && !env.tmux_passthrough_all => Method::Bell,
         NotificationMethod::Auto => match env.name() {
             TerminalName::Iterm2 | TerminalName::WezTerm | TerminalName::Warp => Method::Osc9,
             TerminalName::Kitty => Method::Osc99,
@@ -290,8 +315,7 @@ fn encode_notification(method: Method, message: &str, tmux: bool, id: u32) -> St
         ),
     };
     if tmux && method != Method::Bell {
-        // tmux only forwards DCS passthrough when `allow-passthrough` is on; the
-        // nested ESC is escaped as tmux requires.
+        // tmux requires doubled ESC bytes inside DCS passthrough.
         format!("\x1bPtmux;{}\x1b\\", sequence.replace('\x1b', "\x1b\x1b"))
     } else {
         sequence
@@ -501,13 +525,16 @@ mod tests {
     }
 
     #[test]
-    fn tmux_term_program_falls_back_to_lc_terminal() {
-        let env = TerminalEnv {
+    fn tmux_auto_uses_bell_until_hidden_panes_can_pass_osc() {
+        let mut env = TerminalEnv {
             term_program: Some("tmux".into()),
             lc_terminal: Some("iTerm.app".into()),
             tmux: true,
             ..TerminalEnv::default()
         };
+        assert_eq!(resolve_method(NotificationMethod::Auto, &env), Method::Bell);
+        assert_eq!(resolve_method(NotificationMethod::Osc9, &env), Method::Osc9);
+        env.tmux_passthrough_all = true;
         assert_eq!(resolve_method(NotificationMethod::Auto, &env), Method::Osc9);
     }
 

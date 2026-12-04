@@ -6,18 +6,19 @@
 验证记录保留为当时事实，不代表当前提交要求。配置文件注释使用英文。教训 351。
 
 **Plan 304 ✅：任务结束或等审批时提醒（2026-12-04）**。TUI 启用焦点上报（CSI 1004），
-未报告焦点按失焦处理；只有终端失焦时，turn 结束（完成/失败/轮数上限）或审批、提问面板第一次
-打开才发提醒，用户 Esc/Ctrl+C 中断或按 No 结束的不发。文本只带类别，不带命令原文。
+未报告焦点按失焦处理。终端失焦时，真实模型轮次结束（完成/失败/轮数上限）或出现待处理的审批、提问
+会发提醒。用户 Esc/Ctrl+C 中断或按 No 结束的不发。文本只带类别，不带命令原文。
 `[tui] notification` 支持 `auto`/`bell`/`osc9`/`osc99`/`osc777`/`off`：auto 对 iTerm2/WezTerm/Warp
 用 OSC 9，kitty 用 OSC 99，Ghostty/foot/urxvt 用 OSC 777，其余 BEL；tmux 里的 OSC 走 DCS
-passthrough（外层需 `allow-passthrough all`；`on` 只覆盖可见 pane）。tab 状态用 iTerm2 OSC 21337 + 跨终端 OSC 7501，
-显示 Working/Waiting/Done/Error，退出时清除；`[tui] tab_status = false` 可关。复审后：面板提醒先挂起、
-失焦后到也会补发，输入事件在 `select!` 里优先；只有真实模型轮次才把 `TurnEnded(Completed)` 当 Done；
-tmux 的 `TERM_PROGRAM` 退回 `LC_TERMINAL`，隐藏 pane 需要 `allow-passthrough all`；kitty 通知 id 用进程 id；
-回复通道已关闭的请求不再入队或提醒。验证：
+passthrough。`auto` 启动时检查当前 pane 的有效 `allow-passthrough`，只有 `all` 才自动选 OSC，其余回退 BEL。
+tab 状态用 iTerm2 OSC 21337 + 跨终端 OSC 7501，显示 Working/Waiting/Done/Error，退出时清除。
+`[tui] tab_status = false` 可关。焦点由输入线程单独发布，UI 在批量处理 agent 事件后读取。等待提醒取
+当前有效队首，一批一次。worker 区分真实模型轮次与只清除忙碌状态的操作，自动唤醒和 slash skill 的真实轮次也会报完成。
+kitty 通知 id 用进程 id。首次实现及第一轮修正通过
 `cargo test -p kloop-tui --lib` 400 项（其中 notify 14 项）、CLI `startup::tests` 26 项、
 `cargo fmt --check`、两个 crate 的 clippy 通过（只余 core/mcp 既有 warning）；未跑 `make check`、
-parity、真实 API，真实终端人工验收未做。教训 463。
+parity、真实 API，真实终端人工验收未做。第二轮修正通过 TUI 单测 404 项和 CLI PTY 两项，并修正全局配置入口
+对 `[tui]` 的识别。真实 tmux 和桌面通知待验收。教训 463。
 
 **Plan 302 ✅：Responses 推理回放丢弃诊断（2026-12-04）**。从已验证的 completed/incomplete 终态按原因计数，
 跳过 `turn_boundary` 和格式错误的条目，未知原因记 `other`。有计数时只写会话 JSONL 的
@@ -2252,7 +2253,7 @@ server），core 从不写进 `History`；plan 219 曾把它记成「模型面�
 | **301** 后台压缩 | 先量用户等压缩的时间，再定做不做 | 大 | 已度量并写设计，用户决定暂缓（2026-12-04） |
 | **302** ✅ Responses reasoning 丢弃诊断 | 从 `input_transformations` 按原因计数并写入会话诊断 | 小 | 已实现（2026-12-04） |
 | **303** MCP `readOnlyHint` | annotations 全部丢弃；只读工具要不要免审批 | 小中 | 先由用户定信任边界 |
-| **304** 结束或等审批时提醒 | turn 结束、弹审批或提问时既不响铃也不发终端通知 | 小 | 读代码确认 |
+| **304** ✅ 结束或等审批时提醒 | turn 结束、弹审批或提问时既不响铃也不发终端通知 | 小 | 已实现（2026-12-04） |
 | **305** 压缩后补回 skill 正文 | 文件已由 plan 203 补回；inline skill 的正文随工具结果被折叠 | 小中 | 读代码确认，先量频率 |
 | **306** 子目录 `AGENTS.md` 按需加载 | 只加载 git 根到 cwd 的链；接 plan 32 片 3 挂账 | 中 | 读代码确认；本机有项目在用 |
 | **307** 跨会话记忆 | 完全没有；先定形态（模型显式写 / 后台抽取） | 大 | 新功能，开工先问 |
@@ -6029,10 +6030,11 @@ stdio 在收到 `tools/list_changed` 时就推进通知版本。每次 `tools/li
 463. **终端提醒协议是逐端的，别把一种 OSC 当通用通知。** Plan 304 的 `auto` 按 `TERM_PROGRAM`/
 `LC_TERMINAL`/`TERM` 选 OSC 9、OSC 99、OSC 777 或 BEL；tmux 会把 `TERM_PROGRAM` 改成自己，
 所以要退回 `LC_TERMINAL`。tmux 里 OSC 要包 DCS passthrough，且外层要开 `allow-passthrough all`，
-只开 `on` 时隐藏 pane 的通知会被丢掉。kitty 的 OSC 99 靠 id 分组并跨 pane 替换，固定 id 会让多个
+只开 `on` 时隐藏 pane 的通知会被丢掉。按 pane 查询实际设置，未确认 `all` 的 `auto` 路径保留响铃。
+kitty 的 OSC 99 靠 id 分组并跨 pane 替换，固定 id 会让多个
 会话互相覆盖，用进程 id。焦点上报（CSI 1004）不是所有终端都发，未报告焦点应按失焦处理，否则
-最容易错过提醒；但面板提醒不能只按“打开时的焦点”决定——失焦事件可能晚于审批事件到达，先挂起、
-确认失焦后再发。tab 状态与桌面提醒是两条独立通道：iTerm2 走 OSC 21337，其余走 OSC 7501，
+最容易错过提醒。焦点和 agent 输出会交错，等事件批处理结束再按最新焦点决定是否发送。审批等待时，
+从当前队首取得类别，并先剔除回复通道已关闭的请求。tab 状态与桌面提醒是两条独立通道：iTerm2 走 OSC 21337，其余走 OSC 7501，
 在 tmux/screen 里只保留后者。提醒文本只放类别，不放命令或路径；用户主动中断的那一轮也不该再追。
-`TurnEnded(Completed)` 不只代表模型轮次，slash、rewind、空 autowake 也用它清忙碌状态，不能一律
-记成 Done；消费请求前还要看回复通道是否已经关闭。
+忙碌状态和模型终态由知道执行结果的 worker 分别报告。TUI 的输入草稿只用于恢复输入，无法据此判断
+一次自动唤醒或 slash 命令是否实际执行了模型轮次。

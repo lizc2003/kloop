@@ -170,6 +170,7 @@ fn validate_root(table: &toml::Table) -> Result<()> {
                 | "agents"
                 | "program"
                 | "context"
+                | "tui"
         ) {
             bail!("~/.kloop/config.toml has unknown top-level key '{key}'");
         }

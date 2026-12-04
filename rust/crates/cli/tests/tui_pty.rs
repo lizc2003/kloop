@@ -133,6 +133,61 @@ async fn boot_answers_cpr_without_alternate_screen() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completion_alert_respects_focus_and_includes_slash_skills() -> Result<()> {
+    let _guard = PTY_TEST_LOCK.lock().await;
+    let fixture =
+        ChatFixture::start(vec![sse_text("focused reply"), sse_text("skill reply")]).await;
+    let provider_config = format!(
+        "provider = \"openai-compat\"\n\n\
+         [providers.openai-compat]\n\
+         wire_api = \"chat\"\n\
+         base_url = \"{}\"\n\
+         auth_header = {{ Authorization = \"Bearer synthetic-tui-pty-key\" }}\n\
+         model = \"tui-pty-model\"\n\n\
+         [tui]\n\
+         notification = \"osc9\"\n",
+        fixture.uri(),
+    );
+    let mut harness = PtyHarness::spawn_with_options(
+        Path::new(env!("CARGO_BIN_EXE_kloop")),
+        &fixture.uri(),
+        30,
+        100,
+        &PtyOptions {
+            provider_config: Some(&provider_config),
+            files: &[(
+                ".kloop/skills/pty-notify/SKILL.md",
+                "---\nname: pty-notify\ndescription: Exercise skill completion.\n---\nDeliver the skill reply.\n",
+            )],
+            ..PtyOptions::default()
+        },
+    )?;
+    wait_for_boot(&mut harness)?;
+    let completion = b"\x1b]9;Turn completed\x07";
+
+    harness.write(b"\x1b[Ifocused prompt\r")?;
+    harness.wait_for("focused turn finished", Duration::from_secs(10), |frame| {
+        frame.contains("focused reply") && frame.contains("Worked for")
+    })?;
+    assert!(!contains_bytes(&harness.raw(), completion));
+
+    harness.write(b"\x1b[O/pty-notify \r")?;
+    harness.wait_for("skill turn finished", Duration::from_secs(10), |frame| {
+        frame.contains("skill reply") && frame.count("Worked for") >= 2
+    })?;
+    assert!(contains_bytes(&harness.raw(), completion));
+    let mark = harness.raw_mark();
+
+    harness.write(b"/help \r")?;
+    harness.wait_for_quiescent("help output", Duration::from_secs(10), QUIET, |frame| {
+        frame.contains("/help") && frame.contains("/context")
+    })?;
+    graceful_exit(&mut harness)?;
+    assert!(!contains_bytes(&harness.raw_since(mark), completion));
+    Ok(())
+}
+
 /// The TUI paints before the MCP handshake and shows the pending server in its
 /// footer; input during that window must not start a turn, so the first turn
 /// still sees the full catalog.
@@ -335,7 +390,7 @@ async fn restored_scheduled_wake_waits_for_the_mcp_startup() -> Result<()> {
     mcp.release_handshake();
 
     harness.wait_for("timer reply", Duration::from_secs(20), |frame| {
-        frame.contains("timer delivered")
+        frame.contains("timer delivered") && frame.contains("Worked for")
     })?;
     let requests = fixture.requests();
     assert_eq!(requests.len(), 1, "{requests:?}");
@@ -357,6 +412,10 @@ async fn restored_scheduled_wake_waits_for_the_mcp_startup() -> Result<()> {
     );
 
     graceful_exit(&mut harness)?;
+    assert!(contains_bytes(
+        &harness.raw(),
+        b"\x1b]7501;state=done:app=kloop\x1b\\"
+    ));
     Ok(())
 }
 
