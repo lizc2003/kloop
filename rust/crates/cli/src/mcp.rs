@@ -70,6 +70,49 @@ async fn initial_tool_catalog(
     }
 }
 
+/// The first catalog plus any `tools/list_changed` already queued while it was
+/// fetched. The receiver must exist before that first `tools/list`; a change
+/// that raced it means the list may predate the change, so re-list until the
+/// queue is empty (bounded — the refresh listener handles later changes).
+async fn initial_tool_catalog_with_notifications(
+    client: &McpClient,
+    capabilities: &mut McpServerCapabilities,
+    notifications: &mut Option<tokio::sync::broadcast::Receiver<McpNotification>>,
+) -> Result<Vec<McpToolDefinition>> {
+    let mut advertised = initial_tool_catalog(client, capabilities).await?;
+    // A session reinitialized during the list can gain the capability.
+    if notifications.is_none() && capabilities.tools_list_changed {
+        *notifications = client.subscribe_notifications();
+    }
+    if let Some(notifications) = notifications.as_mut() {
+        for _ in 0..2 {
+            if !drain_catalog_changes(notifications) {
+                break;
+            }
+            advertised = initial_tool_catalog(client, capabilities).await?;
+        }
+    }
+    Ok(advertised)
+}
+
+/// Drain queued transport notifications and report whether any invalidated
+/// the tool catalog. A lagged receiver also means "something changed".
+fn drain_catalog_changes(
+    notifications: &mut tokio::sync::broadcast::Receiver<McpNotification>,
+) -> bool {
+    use tokio::sync::broadcast::error::TryRecvError;
+    let mut changed = false;
+    loop {
+        match notifications.try_recv() {
+            Ok(McpNotification::ToolsListChanged) => changed = true,
+            Ok(McpNotification::ResourcesListChanged | McpNotification::ResourceUpdated { .. }) => {
+            }
+            Err(TryRecvError::Lagged(_)) => changed = true,
+            Err(TryRecvError::Empty | TryRecvError::Closed) => return changed,
+        }
+    }
+}
+
 fn classify_startup_failure(
     server: &McpServerConfig,
     error: &anyhow::Error,
@@ -219,11 +262,16 @@ async fn connect_one(plan: ServerPlan, progress: Option<&ProgressSink<'_>>) -> S
         let client = Arc::new(client);
         let health = client.subscribe_health();
         let mut capabilities = client.initialize().await?;
-        let advertised = initial_tool_catalog(&client, &mut capabilities).await?;
-        let notifications = capabilities
+        // Subscribe before the first list: a list_changed emitted while that
+        // list is in flight would otherwise be dropped, leaving the published
+        // catalog (and its read-only hints) stale until the next change.
+        let mut notifications = capabilities
             .tools_list_changed
             .then(|| client.subscribe_notifications())
             .flatten();
+        let advertised =
+            initial_tool_catalog_with_notifications(&client, &mut capabilities, &mut notifications)
+                .await?;
         anyhow::Ok(ConnectedServer {
             client,
             oauth,
@@ -696,6 +744,92 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].def.name, "echo");
         assert!(capabilities.resources);
+    }
+
+    /// A `tools/list_changed` emitted while the first list is in flight must not
+    /// be lost: the queued change means that list may predate it, so startup
+    /// re-lists before publishing the catalog (and its read-only hints).
+    #[tokio::test]
+    async fn startup_catalog_relistens_after_a_notification_that_raced_the_first_list() {
+        use serde_json::json;
+        use tokio::io::AsyncBufReadExt;
+        use tokio::io::AsyncWriteExt;
+        use tokio::io::BufReader;
+
+        let (client_io, server_io) = tokio::io::duplex(1 << 16);
+        let (client_reader, client_writer) = tokio::io::split(client_io);
+        let client = McpClient::over(client_reader, client_writer, None);
+        let (server_reader, mut server_writer) = tokio::io::split(server_io);
+        let mut lines = BufReader::new(server_reader).lines();
+        async fn send(
+            writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+            value: serde_json::Value,
+        ) {
+            writer
+                .write_all(format!("{value}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+
+        let server_task = tokio::spawn(async move {
+            let init = lines.next_line().await.unwrap().unwrap();
+            let init: serde_json::Value = serde_json::from_str(&init).unwrap();
+            send(
+                &mut server_writer,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": {
+                        "protocolVersion": kloop_mcp::PROTOCOL_VERSION,
+                        "capabilities": {"tools": {"listChanged": true}},
+                        "serverInfo": {"name": "fixture", "version": "1"}
+                    }
+                }),
+            )
+            .await;
+            let _ = lines.next_line().await.unwrap().unwrap();
+
+            let first = lines.next_line().await.unwrap().unwrap();
+            let first: serde_json::Value = serde_json::from_str(&first).unwrap();
+            send(
+                &mut server_writer,
+                json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}),
+            )
+            .await;
+            send(
+                &mut server_writer,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": first["id"],
+                    "result": {"tools": [{"name": "old", "inputSchema": {"type": "object"}}]}
+                }),
+            )
+            .await;
+
+            let second = lines.next_line().await.unwrap().unwrap();
+            let second: serde_json::Value = serde_json::from_str(&second).unwrap();
+            send(
+                &mut server_writer,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": second["id"],
+                    "result": {"tools": [{"name": "new", "inputSchema": {"type": "object"}}]}
+                }),
+            )
+            .await;
+        });
+
+        let mut capabilities = client.initialize().await.unwrap();
+        // connect_one subscribes here: after initialize, before the first list.
+        let mut notifications = Some(client.subscribe_notifications().unwrap());
+
+        let advertised =
+            initial_tool_catalog_with_notifications(&client, &mut capabilities, &mut notifications)
+                .await
+                .unwrap();
+        server_task.await.unwrap();
+        assert_eq!(advertised.len(), 1);
+        assert_eq!(advertised[0].def.name, "new");
     }
 
     #[cfg(unix)]

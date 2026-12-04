@@ -383,11 +383,12 @@ pub(super) fn clipped_detail(name: &str, input: &Value) -> String {
     clip(&call_detail(name, input))
 }
 
-/// The server's own hints, as tags for the prompt. Only explicit `true`
-/// values are shown: an absent hint is not a claim either way.
-fn annotation_tags(source: Option<SourceApproval>) -> Vec<&'static str> {
+/// The server's own hints, as a prompt notice. Only explicit `true` values
+/// are shown, and they are attributed to the server: an untrusted annotation
+/// must not read like kloop's own verdict (plan 303 review).
+fn annotation_notice(source: Option<SourceApproval>) -> Option<String> {
     let Some(source) = source else {
-        return Vec::new();
+        return None;
     };
     let mut tags = Vec::new();
     if source.read_only {
@@ -399,15 +400,11 @@ fn annotation_tags(source: Option<SourceApproval>) -> Vec<&'static str> {
     if source.open_world {
         tags.push("open world");
     }
-    tags
+    (!tags.is_empty()).then(|| format!("server declares: {}", tags.join(" · ")))
 }
 
-fn annotation_prefix(tags: &[&str]) -> String {
-    if tags.is_empty() {
-        String::new()
-    } else {
-        format!("[{}] ", tags.join(" · "))
-    }
+fn annotation_prefix(notice: Option<&str>) -> String {
+    notice.map_or(String::new(), |notice| format!("[{notice}] "))
 }
 
 pub(super) fn describe(
@@ -419,7 +416,7 @@ pub(super) fn describe(
 ) -> String {
     let agent = if depth > 0 { "[sub-agent] " } else { "" };
     let hazard = hazard_tag.map_or(String::new(), |t| format!("[{t}] "));
-    let annotations = annotation_prefix(&annotation_tags(source));
+    let annotations = annotation_prefix(annotation_notice(source).as_deref());
     let detail = clip(&call_detail(name, input));
     let shell_class = if name == "powershell" {
         "[unclassified PowerShell] "
@@ -446,7 +443,9 @@ pub(super) fn describe_parts(
     if let Some(tag) = hazard_tag {
         notices.push(tag.to_string());
     }
-    notices.extend(annotation_tags(source).into_iter().map(str::to_string));
+    if let Some(notice) = annotation_notice(source) {
+        notices.push(notice);
+    }
     if name == "powershell" {
         notices.push("unclassified PowerShell".to_string());
     }

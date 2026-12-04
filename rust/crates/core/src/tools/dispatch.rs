@@ -354,6 +354,23 @@ fn classify_source(
     })
 }
 
+/// Approval metadata for one call, read from the source and snapshot frozen by
+/// [`classify_source`]. The name is only used as a key inside that owner's
+/// catalog: never resolve the owner again here, because two servers can
+/// register the same qualified name and a later publisher must not lend its
+/// hints to the source this call will actually reach (plan 303 review).
+pub(super) fn source_approval(
+    ctx: &ToolCtx,
+    name: &str,
+    binding: Option<SourceCallBinding>,
+) -> Option<crate::permissions::SourceApproval> {
+    let binding = binding?;
+    ctx.cfg
+        .tool_sources
+        .get(binding.source_slot)?
+        .approval_metadata(name, binding.version)
+}
+
 /// Let the owning source inspect the call before it runs. Asked twice — once on
 /// the frozen binding, once after the pre-tool hook — because a hook may have
 /// changed what the source would say.
@@ -472,18 +489,13 @@ impl PreparedCall {
         ctx: &ToolCtx,
         workspace: &EffectiveWorkspace,
         facts: Option<&crate::shell::BashFacts>,
+        source: Option<crate::permissions::SourceApproval>,
     ) -> Result<crate::permissions::Verdict> {
         let preview_context = self
             .mutation
             .as_ref()
             .and_then(fs::PreparedMutation::preview_context);
         let sandbox_auto_allow = bash::execution_context(name, workspace, &ctx.cfg.shell_login_env);
-        // The source is the only one that knows its own annotations; a source
-        // that changes catalog between this read and execution fails the
-        // version check in `call_at_version`, so an old hint never authorizes
-        // a new catalog.
-        let source = find_source(&ctx.cfg.tool_sources, name)
-            .and_then(|source| source.approval_metadata(name));
         let gated = unless_stopped(
             &ctx.stop,
             workspace.permissions.gate_call_with_source(
@@ -575,8 +587,13 @@ async fn run_gated(
     recheck_source_after_hook(&gate, name, ctx, &workspace)?;
     preflight_source(&gate, name, input, ctx)?;
     let prepared = PreparedCall::resolve(name, input, &workspace).await?;
+    // Approval metadata comes from the frozen owner and version, never from a
+    // fresh name lookup: two servers can register the same qualified name, and
+    // a higher-priority one publishing it after routing must not lend its
+    // read-only hint to the source this call will actually reach.
+    let source = source_approval(ctx, name, gate.expected);
     let verdict = prepared
-        .authorize(name, input, ctx, &workspace, facts)
+        .authorize(name, input, ctx, &workspace, facts, source)
         .await?;
     let powershell_guard = if name == "powershell" {
         Some(ctx.cfg.powershell_execution_gate.lock().await)

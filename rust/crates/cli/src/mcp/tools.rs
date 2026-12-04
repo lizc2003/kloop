@@ -610,9 +610,16 @@ impl ToolSource for McpToolSource {
         state.receipt.is_ready() && state.catalog.readonly.contains(tool)
     }
 
-    fn approval_metadata(&self, tool: &str) -> Option<SourceApproval> {
+    fn approval_metadata(&self, tool: &str, version: SourceVersion) -> Option<SourceApproval> {
         let state = self.state.read().unwrap();
         if !state.receipt.is_ready() {
+            return None;
+        }
+        let current = SourceVersion {
+            definition_generation: state.catalog.generation,
+            readiness_revision: state.receipt.readiness_revision,
+        };
+        if current != version {
             return None;
         }
         state.catalog.approvals.get(tool).copied()
@@ -1115,9 +1122,13 @@ mod tests {
         let client = Arc::new(McpClient::over(reader, writer, None));
         let server = source_server(true);
 
+        let version = SourceVersion {
+            definition_generation: 0,
+            readiness_revision: 0,
+        };
         let planned = McpToolSource::planned(&server);
         assert_eq!(
-            planned.approval_metadata("fixture__reader"),
+            planned.approval_metadata("fixture__reader", version),
             None,
             "a planned source has no published catalog yet"
         );
@@ -1135,10 +1146,20 @@ mod tests {
             )],
             &|_| {},
         );
-        let approval = source.approval_metadata("fixture__reader").unwrap();
+        let version = source.catalog_version();
+        let approval = source
+            .approval_metadata("fixture__reader", version)
+            .unwrap();
         assert!(approval.read_only);
         assert!(approval.trusted_readonly);
-        assert_eq!(source.approval_metadata("fixture__other"), None);
+        assert_eq!(source.approval_metadata("fixture__other", version), None);
+        // A binding frozen at another generation must not read this catalog's
+        // hints; execution would reject it anyway, and approval must agree.
+        let stale = SourceVersion {
+            definition_generation: version.definition_generation + 1,
+            ..version
+        };
+        assert_eq!(source.approval_metadata("fixture__reader", stale), None);
         // Concurrency eligibility still follows `readonly_tools`, not hints.
         assert!(!source.is_readonly("fixture__reader"));
     }

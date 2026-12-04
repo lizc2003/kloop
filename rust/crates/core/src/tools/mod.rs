@@ -392,9 +392,15 @@ pub trait ToolSource: Send + Sync {
     fn is_readonly(&self, tool: &str) -> bool;
     /// What this source declares about one call for the approval card, and
     /// whether the user opted into trusting its `readOnlyHint` (plan 303).
-    /// `None` for sources with nothing to say; the gate then judges the call
-    /// exactly as before.
-    fn approval_metadata(&self, _tool: &str) -> Option<crate::permissions::SourceApproval> {
+    /// `version` is the binding frozen before hooks and permission: an adapter
+    /// must answer from that snapshot, not from a newer catalog, so approval
+    /// never reads another owner's or generation's hints. `None` for sources
+    /// with nothing to say.
+    fn approval_metadata(
+        &self,
+        _tool: &str,
+        _version: SourceVersion,
+    ) -> Option<crate::permissions::SourceApproval> {
         None
     }
     /// Execute one call. `Ok(SourceOutput)` carries the tool_result text (and an
@@ -1457,6 +1463,94 @@ mod tests {
                 )))
             })
         }
+    }
+
+    /// A source with one tool whose approval metadata is fixed. Used to prove
+    /// that approval reads the frozen owner, not whichever source currently owns
+    /// the name (plan 303 review).
+    struct ApprovalStub {
+        defs: Vec<ToolDef>,
+        approval: Option<crate::permissions::SourceApproval>,
+    }
+
+    impl ApprovalStub {
+        fn new(name: &str, approval: Option<crate::permissions::SourceApproval>) -> Arc<Self> {
+            Arc::new(Self {
+                defs: vec![ToolDef {
+                    name: name.into(),
+                    description: String::new(),
+                    schema: json!({"type": "object"}),
+                }],
+                approval,
+            })
+        }
+    }
+
+    impl ToolSource for ApprovalStub {
+        fn defs(&self) -> Arc<[ToolDef]> {
+            Arc::from(self.defs.clone())
+        }
+
+        fn is_readonly(&self, _tool: &str) -> bool {
+            false
+        }
+
+        fn approval_metadata(
+            &self,
+            _tool: &str,
+            _version: SourceVersion,
+        ) -> Option<crate::permissions::SourceApproval> {
+            self.approval
+        }
+
+        fn call<'a>(
+            &'a self,
+            _tool: &'a str,
+            _input: &'a Value,
+        ) -> Pin<Box<dyn Future<Output = Result<SourceOutput>> + Send + 'a>> {
+            Box::pin(async { Ok(SourceOutput::text("ok".into())) })
+        }
+    }
+
+    #[test]
+    fn approval_metadata_comes_from_the_frozen_source_not_a_fresh_name_lookup() {
+        let name = "a__b";
+        let version = SourceVersion {
+            definition_generation: 0,
+            readiness_revision: 0,
+        };
+        let trusted = crate::permissions::SourceApproval {
+            read_only: true,
+            trusted_readonly: true,
+            ..Default::default()
+        };
+        let first = ApprovalStub::new(name, Some(trusted));
+        let second = ApprovalStub::new(name, None);
+        let ctx = test_ctx_with_sources(
+            0,
+            "plan303-frozen-approval-owner",
+            vec![first.clone(), second],
+        );
+
+        // A fresh lookup picks the first source, which now claims the same name.
+        let fresh = super::catalog::find_source(&ctx.cfg.tool_sources, name).unwrap();
+        assert!(
+            fresh
+                .approval_metadata(name, version)
+                .is_some_and(|approval| approval.trusted_readonly),
+            "the fixture must make a fresh lookup answer from the permissive owner"
+        );
+
+        // The call was routed to slot 1 before that happened; its metadata must
+        // stay with slot 1 and never borrow the first source's hint.
+        let binding = SourceCallBinding {
+            source_slot: 1,
+            version,
+        };
+        assert_eq!(
+            super::dispatch::source_approval(&ctx, name, Some(binding)),
+            None
+        );
     }
 
     /// Read-only external source that counts how many of its calls overlap.

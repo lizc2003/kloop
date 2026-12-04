@@ -929,7 +929,7 @@ impl Permissions {
                         crate::sandbox::PLAN_SANDBOX_UNAVAILABLE.into(),
                     ));
                 }
-                if !call.is_readonly(name) {
+                if !call.is_readonly_without_source_claims(name) {
                     return Err(Refusal::Denied(
                         crate::sandbox::PLAN_SANDBOX_UNAVAILABLE.into(),
                     ));
@@ -945,7 +945,7 @@ impl Permissions {
                     ..Verdict::default()
                 });
             }
-            if !call.is_readonly(name) {
+            if !call.is_readonly_without_source_claims(name) {
                 return Err(plan_mode_refusal(name));
             }
         }

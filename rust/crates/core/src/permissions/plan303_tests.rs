@@ -61,7 +61,9 @@ async fn untrusted_read_only_still_asks_and_shows_its_hints() {
     assert!(notice.contains("read-only"), "{notice}");
     assert!(notice.contains("open world"), "{notice}");
     assert!(
-        asked[0].description.contains("[read-only · open world]"),
+        asked[0]
+            .description
+            .contains("[server declares: read-only · open world]"),
         "{}",
         asked[0].description
     );
@@ -103,22 +105,17 @@ async fn deny_and_ask_rules_keep_their_say_over_a_trusted_hint() {
 }
 
 #[tokio::test]
-async fn plan_mode_accepts_only_the_trusted_hint() {
-    let (trusted, approver) = gate_with(
-        Mode::Plan,
-        rules(&[], &[], &[]),
-        Some(approval(true, false, false, true)),
-    )
-    .await;
-    assert!(trusted.is_ok());
-    assert_eq!(approver.ask_count(), 0);
-
-    let (untrusted, approver) = gate_with(
-        Mode::Plan,
-        rules(&[], &[], &[]),
-        Some(approval(true, false, false, false)),
-    )
-    .await;
-    assert!(matches!(untrusted, Err(Refusal::Denied(_))));
-    assert_eq!(approver.ask_count(), 0);
+async fn plan_mode_ignores_server_read_only_claims() {
+    // Plan mode's admission is kloop's own verdict. Opting into a server's
+    // annotation only spares the question at the later self-verdict layer.
+    for trusted in [true, false] {
+        let (result, approver) = gate_with(
+            Mode::Plan,
+            rules(&[], &[], &[]),
+            Some(approval(true, false, false, trusted)),
+        )
+        .await;
+        assert!(matches!(result, Err(Refusal::Denied(_))), "trusted={trusted}");
+        assert_eq!(approver.ask_count(), 0);
+    }
 }

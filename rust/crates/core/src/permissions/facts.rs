@@ -424,14 +424,15 @@ impl CallFacts {
     /// off on. Built-ins answer for themselves ([`Builtin::readonly`]) — the
     /// verdict is one of the facts a built-in owns, not a second table here.
     pub(super) fn is_readonly(&self, name: &str) -> bool {
+        self.is_readonly_without_source_claims(name) || self.trusted_readonly
+    }
+
+    /// The read-only verdict Plan mode uses: a source's own claim is not
+    /// enough there. Plan mode admits only what kloop can prove without
+    /// trusting a server's annotations (plan 303).
+    pub(super) fn is_readonly_without_source_claims(&self, name: &str) -> bool {
         if let Some(builtin) = Builtin::from_name(name) {
             return builtin.readonly(self);
-        }
-        // A source's own claim governs batching; it decides the permission
-        // question only when the user opted into trusting that server's
-        // `readOnlyHint` (plan 303, carried in `trusted_readonly`).
-        if self.trusted_readonly {
-            return true;
         }
         // Listing only discloses the catalog a configured MCP server
         // advertises. Reading a model-selected URI still requires the normal

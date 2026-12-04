@@ -1205,9 +1205,11 @@ shell、路径和危险特征，`argv_roles.rs` 持有各命令的参数角色�
 `SourceApproval` 交给门：标注只用于审批卡提示；只有服务器配置了
 `trust_readonly_hint = true`、工具声明 `readOnlyHint: true` 且没有声明
 `destructiveHint: true` 时，`CallFacts::trusted_readonly` 才让第 9 层只读自判回答这次
-调用。deny 规则、敏感路径、hazard、显式 ask 与 plan 模式仍在它之前判定；标注冲突时按
-destructive 保守处理，仍然询问。标注随工具目录 generation 重建，分发时冻结的版本在
-审批等待之后仍会复核，旧标注不能给新目录授权。
+调用。deny 规则、敏感路径、hazard、显式 ask 与 plan 模式仍在它之前判定：plan 模式只认
+kloop 自己判定的只读集合，不采用服务器声明；标注冲突时按 destructive 保守处理，仍然询问。
+审批读取的是分发时冻结的来源槽位与版本，不按名称重新解析来源；标准化的全名可能被多台
+服务器拼成同一个，重新解析会把别家的标注借给这次调用。标注随工具目录 generation 重建，
+执行在审批等待之后仍复核同一个版本。
 
 **门判定一次，执行照单执行**（plan 266）。分发入口把一条 bash 命令解析一次
 （`BashFacts`，随调用下传），并发分批、权限门和执行读同一份事实；门对每一次放行
@@ -2580,16 +2582,21 @@ url = "https://api.githubcopilot.com/mcp/"
 
 Annotations from `tools/list` are advisory (plan 303). kloop parses
 `readOnlyHint`, `destructiveHint` and `openWorldHint`, and the approval card
-shows the hints a server explicitly set to `true`; by default they do not
-change who gets asked. `trust_readonly_hint = true` opts one server into the
-only relaxation: a tool that declares `readOnlyHint: true` and does **not**
-declare `destructiveHint: true` reaches the gate's read-only self-verdict, so it
-runs without a question unless a deny/ask rule, hazard, sensitive path or plan
-mode already decided otherwise. A contradictory pair (`readOnlyHint` and
+attributes the hints a server explicitly set to `true` to the server
+(`server declares: …`); by default they do not change who gets asked.
+`trust_readonly_hint = true` opts one server into the only relaxation: a tool
+that declares `readOnlyHint: true` and does **not** declare
+`destructiveHint: true` reaches the gate's read-only self-verdict, so it runs
+without a question unless a deny/ask rule, hazard or sensitive path already
+decided otherwise. Plan mode does not use this claim: it still admits only
+kloop's own read-only verdict. A contradictory pair (`readOnlyHint` and
 `destructiveHint` both true) keeps the destructive half and still asks. The
-metadata is rebuilt with every catalog generation, so a refresh cannot keep an
-old relaxation, and execution still checks the frozen definition generation
-after any approval wait.
+metadata is rebuilt with every catalog generation; approval reads it from the
+source and version frozen before hooks and permission, never by re-resolving
+the qualified name, and execution still checks that same version after any
+approval wait. Startup subscribes to `tools/list_changed` before its first
+`tools/list`, so a change that races discovery re-lists before the catalog is
+published.
 
 `bearer_token` is spelled into `Authorization: Bearer <token>` at connect
 time. It is written in the config like every other credential kloop uses — no
