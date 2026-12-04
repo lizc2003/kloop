@@ -12,7 +12,9 @@ use tokio::io::ReadHalf;
 use tokio::io::WriteHalf;
 
 use kloop_mcp::McpClient;
+use kloop_mcp::McpToolDefinition;
 use kloop_mcp::McpTransportFailure;
+use kloop_mcp::ToolAnnotations;
 use kloop_protocol::ToolDef;
 
 /// The server end of the pipe: reads one JSON message per line, writes
@@ -221,17 +223,88 @@ async fn list_tools_paginates_and_passes_schema_through() {
     assert_eq!(
         tools,
         vec![
-            ToolDef {
-                name: "bare".into(),
-                description: "".into(),
-                schema: json!({"type": "object"}),
+            McpToolDefinition {
+                def: ToolDef {
+                    name: "bare".into(),
+                    description: "".into(),
+                    schema: json!({"type": "object"}),
+                },
+                annotations: ToolAnnotations::default(),
             },
-            ToolDef {
-                name: "echo".into(),
-                description: "Echo the input back.".into(),
-                schema: echo_schema,
+            McpToolDefinition {
+                def: ToolDef {
+                    name: "echo".into(),
+                    description: "Echo the input back.".into(),
+                    schema: echo_schema,
+                },
+                annotations: ToolAnnotations::default(),
             },
         ]
+    );
+}
+
+#[tokio::test]
+async fn list_tools_parses_boolean_hints_and_ignores_malformed_annotations() {
+    let (client, mut server) = pair();
+    let server_task = tokio::spawn(async move {
+        let request = server.recv().await;
+        server
+            .respond(
+                &request["id"],
+                json!({
+                    "tools": [
+                        {
+                            "name": "reader",
+                            "inputSchema": {"type": "object"},
+                            "annotations": {
+                                "readOnlyHint": true,
+                                "destructiveHint": false,
+                                "openWorldHint": true,
+                                "title": "ignored display title",
+                                "idempotentHint": true,
+                            },
+                        },
+                        {
+                            "name": "malformed",
+                            "inputSchema": {"type": "object"},
+                            "annotations": {
+                                "readOnlyHint": "yes",
+                                "destructiveHint": null,
+                                "openWorldHint": 1,
+                            },
+                        },
+                        {
+                            "name": "annotations_not_an_object",
+                            "inputSchema": {"type": "object"},
+                            "annotations": "read-only",
+                        },
+                    ],
+                }),
+            )
+            .await;
+    });
+
+    let tools = client.list_tools().await.unwrap();
+    server_task.await.unwrap();
+    let annotations = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool.def.name == name)
+            .unwrap()
+            .annotations
+    };
+    assert_eq!(
+        annotations("reader"),
+        ToolAnnotations {
+            read_only: Some(true),
+            destructive: Some(false),
+            open_world: Some(true),
+        }
+    );
+    assert_eq!(annotations("malformed"), ToolAnnotations::default());
+    assert_eq!(
+        annotations("annotations_not_an_object"),
+        ToolAnnotations::default()
     );
 }
 

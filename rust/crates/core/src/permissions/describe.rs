@@ -4,6 +4,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use super::SourceApproval;
 use super::facts::CallFacts;
 use super::facts::PathFacts;
 use super::facts::ShellFacts;
@@ -382,16 +383,50 @@ pub(super) fn clipped_detail(name: &str, input: &Value) -> String {
     clip(&call_detail(name, input))
 }
 
-pub(super) fn describe(name: &str, input: &Value, depth: u8, hazard_tag: Option<&str>) -> String {
+/// The server's own hints, as tags for the prompt. Only explicit `true`
+/// values are shown: an absent hint is not a claim either way.
+fn annotation_tags(source: Option<SourceApproval>) -> Vec<&'static str> {
+    let Some(source) = source else {
+        return Vec::new();
+    };
+    let mut tags = Vec::new();
+    if source.read_only {
+        tags.push("read-only");
+    }
+    if source.destructive {
+        tags.push("destructive");
+    }
+    if source.open_world {
+        tags.push("open world");
+    }
+    tags
+}
+
+fn annotation_prefix(tags: &[&str]) -> String {
+    if tags.is_empty() {
+        String::new()
+    } else {
+        format!("[{}] ", tags.join(" · "))
+    }
+}
+
+pub(super) fn describe(
+    name: &str,
+    input: &Value,
+    depth: u8,
+    hazard_tag: Option<&str>,
+    source: Option<SourceApproval>,
+) -> String {
     let agent = if depth > 0 { "[sub-agent] " } else { "" };
     let hazard = hazard_tag.map_or(String::new(), |t| format!("[{t}] "));
+    let annotations = annotation_prefix(&annotation_tags(source));
     let detail = clip(&call_detail(name, input));
     let shell_class = if name == "powershell" {
         "[unclassified PowerShell] "
     } else {
         ""
     };
-    format!("{agent}{hazard}{shell_class}{name}: {detail}")
+    format!("{agent}{hazard}{annotations}{shell_class}{name}: {detail}")
 }
 
 /// [`describe`] pulled apart for a multi-line frontend: the kind of action, the
@@ -402,6 +437,7 @@ pub(super) fn describe_parts(
     input: &Value,
     depth: u8,
     hazard_tag: Option<&str>,
+    source: Option<SourceApproval>,
 ) -> (String, String, Option<String>) {
     let mut notices: Vec<String> = Vec::new();
     if depth > 0 {
@@ -410,6 +446,7 @@ pub(super) fn describe_parts(
     if let Some(tag) = hazard_tag {
         notices.push(tag.to_string());
     }
+    notices.extend(annotation_tags(source).into_iter().map(str::to_string));
     if name == "powershell" {
         notices.push("unclassified PowerShell".to_string());
     }

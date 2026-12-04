@@ -17,9 +17,9 @@ use kloop_mcp::McpClient;
 use kloop_mcp::McpNotification;
 use kloop_mcp::McpServerCapabilities;
 use kloop_mcp::McpSessionReinitialized;
+use kloop_mcp::McpToolDefinition;
 use kloop_mcp::McpTransportHealth;
 use kloop_mcp::oauth::OAuthSession;
-use kloop_protocol::ToolDef;
 use kloop_server::McpServerState;
 use kloop_server::McpServerStatus;
 use kloop_server::McpToolInfo;
@@ -57,7 +57,7 @@ fn dynamic_catalog_message(
 async fn initial_tool_catalog(
     client: &McpClient,
     capabilities: &mut McpServerCapabilities,
-) -> Result<Vec<ToolDef>> {
+) -> Result<Vec<McpToolDefinition>> {
     match client.list_tools().await {
         Ok(advertised) => Ok(advertised),
         Err(error) => match error.downcast_ref::<McpSessionReinitialized>() {
@@ -181,7 +181,7 @@ struct ConnectedServer {
     capabilities: McpServerCapabilities,
     notifications: Option<tokio::sync::broadcast::Receiver<McpNotification>>,
     health: Option<tokio::sync::watch::Receiver<McpTransportHealth>>,
-    advertised: Vec<ToolDef>,
+    advertised: Vec<McpToolDefinition>,
 }
 
 /// Shared progress sink for concurrently polled connects: completion order is
@@ -564,6 +564,7 @@ mod tests {
                     env: BTreeMap::from([("TOKEN".into(), "SUPER-SECRET".into())]),
                 },
                 readonly_tools: Vec::new(),
+                trust_readonly_hint: false,
             }],
             &warn,
             NoteSink::default(),
@@ -693,7 +694,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].name, "echo");
+        assert_eq!(tools[0].def.name, "echo");
         assert!(capabilities.resources);
     }
 
@@ -761,6 +762,7 @@ mod tests {
                 oauth_scopes: Vec::new(),
             },
             readonly_tools: Vec::new(),
+            trust_readonly_hint: false,
         }
     }
 

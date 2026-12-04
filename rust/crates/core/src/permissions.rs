@@ -208,6 +208,23 @@ pub struct ConfirmRequest {
     pub preview: Option<ConfirmPreview>,
 }
 
+/// What the owning tool source says about a call (plan 303). Only MCP servers
+/// supply it today: the three hints are shown on the approval card, and
+/// `trusted_readonly` lets the gate's read-only self-verdict answer without a
+/// question. The source never decides deny/ask/hazard/sensitive checks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceApproval {
+    /// The server explicitly declared `readOnlyHint: true`.
+    pub read_only: bool,
+    /// The server explicitly declared `destructiveHint: true`.
+    pub destructive: bool,
+    /// The server explicitly declared `openWorldHint: true`.
+    pub open_world: bool,
+    /// The user opted into trusting this server's `readOnlyHint`, the tool
+    /// declared it, and the server did not also declare it destructive.
+    pub trusted_readonly: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EscalationApproval {
     User,
@@ -745,6 +762,33 @@ impl Permissions {
         execution: crate::sandbox::ExecutionContext<'_>,
         facts: Option<&BashFacts>,
     ) -> GateOutcome {
+        self.gate_call_with_source(
+            name,
+            input,
+            resolved_path,
+            preview_context,
+            depth,
+            execution,
+            facts,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::gate_call`] with the owning source's advisory metadata. MCP
+    /// dispatch passes what the server declared; every other caller has none.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn gate_call_with_source(
+        &self,
+        name: &str,
+        input: &Value,
+        resolved_path: Option<&Path>,
+        preview_context: Option<&crate::diff::MutationPreviewContext>,
+        depth: u8,
+        execution: crate::sandbox::ExecutionContext<'_>,
+        facts: Option<&BashFacts>,
+        source: Option<SourceApproval>,
+    ) -> GateOutcome {
         let mut approval = None;
         let result = self
             .decide(
@@ -755,6 +799,7 @@ impl Permissions {
                 depth,
                 execution,
                 facts,
+                source,
                 &mut approval,
             )
             .await;
@@ -803,6 +848,7 @@ impl Permissions {
         depth: u8,
         execution: crate::sandbox::ExecutionContext<'_>,
         facts: Option<&BashFacts>,
+        source: Option<SourceApproval>,
         approval: &mut Option<ApprovalRecord>,
     ) -> Result<Verdict, Refusal> {
         if self.allow_everything {
@@ -815,7 +861,7 @@ impl Permissions {
                 ..Verdict::default()
             });
         }
-        let call = CallFacts::gather_with_execution(
+        let mut call = CallFacts::gather_with_execution(
             name,
             input,
             self.identity.cwd(),
@@ -823,6 +869,8 @@ impl Permissions {
             execution,
             facts,
         );
+        call.trusted_readonly =
+            source.is_some_and(|source| source.trusted_readonly && !source.destructive);
         let resolved_input = call
             .path
             .as_ref()
@@ -943,7 +991,15 @@ impl Permissions {
                 tag: hazard.tag.to_string(),
             };
             return self
-                .ask_user(name, approval_input, preview_context, depth, reason, None)
+                .ask_user(
+                    name,
+                    approval_input,
+                    preview_context,
+                    depth,
+                    reason,
+                    source,
+                    None,
+                )
                 .await
                 .settle(approval)
                 .map(allow);
@@ -958,6 +1014,7 @@ impl Permissions {
                     preview_context,
                     depth,
                     AskReason::AskRule,
+                    source,
                     None,
                 )
                 .await
@@ -1048,6 +1105,7 @@ impl Permissions {
             preview_context,
             depth,
             reason,
+            source,
             remember,
         )
         .await
@@ -1166,6 +1224,7 @@ impl Permissions {
         preview_context: Option<&crate::diff::MutationPreviewContext>,
         depth: u8,
         reason: AskReason,
+        source: Option<SourceApproval>,
         remember: Option<Remember>,
     ) -> Asked {
         let mut record = ApprovalRecord {
@@ -1185,17 +1244,27 @@ impl Permissions {
             answer: ApprovalAnswer::NoApprover,
         };
         let result = self
-            .ask_user_answer(name, input, preview_context, depth, remember, &mut record)
+            .ask_user_answer(
+                name,
+                input,
+                preview_context,
+                depth,
+                source,
+                remember,
+                &mut record,
+            )
             .await;
         Asked { result, record }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn ask_user_answer(
         &self,
         name: &str,
         input: &Value,
         preview_context: Option<&crate::diff::MutationPreviewContext>,
         depth: u8,
+        source: Option<SourceApproval>,
         remember: Option<Remember>,
         record: &mut ApprovalRecord,
     ) -> Result<Option<PermissionNotice>, Refusal> {
@@ -1221,9 +1290,9 @@ impl Permissions {
                 approval_scopes.push(ApprovalScope::Project);
             }
         }
-        let (title, detail, notice) = describe_parts(name, input, depth, hazard_tag);
+        let (title, detail, notice) = describe_parts(name, input, depth, hazard_tag, source);
         let req = ConfirmRequest {
-            description: describe(name, input, depth, hazard_tag),
+            description: describe(name, input, depth, hazard_tag, source),
             title: Some(title),
             detail: Some(detail),
             notice,
@@ -1586,6 +1655,7 @@ mod tests {
     include!("permissions/plan285_tests.rs");
     include!("permissions/plan286_tests.rs");
     include!("permissions/plan287_tests.rs");
+    include!("permissions/plan303_tests.rs");
     use super::rule::parse_rule;
     use super::testutil::ScriptedWriter;
     use super::testutil::test_cwd;

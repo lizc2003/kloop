@@ -478,9 +478,15 @@ impl PreparedCall {
             .as_ref()
             .and_then(fs::PreparedMutation::preview_context);
         let sandbox_auto_allow = bash::execution_context(name, workspace, &ctx.cfg.shell_login_env);
+        // The source is the only one that knows its own annotations; a source
+        // that changes catalog between this read and execution fails the
+        // version check in `call_at_version`, so an old hint never authorizes
+        // a new catalog.
+        let source = find_source(&ctx.cfg.tool_sources, name)
+            .and_then(|source| source.approval_metadata(name));
         let gated = unless_stopped(
             &ctx.stop,
-            workspace.permissions.gate_call(
+            workspace.permissions.gate_call_with_source(
                 name,
                 input,
                 self.mutation
@@ -491,6 +497,7 @@ impl PreparedCall {
                 ctx.depth,
                 sandbox_auto_allow,
                 facts,
+                source,
             ),
         )
         .await;

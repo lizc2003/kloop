@@ -662,6 +662,7 @@ mod tests {
                 env: BTreeMap::new(),
             },
             readonly_tools: Vec::new(),
+            trust_readonly_hint: false,
         };
         let source = McpToolSource::planned(&server);
         source.starting();

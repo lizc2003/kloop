@@ -387,9 +387,16 @@ pub trait ToolSource: Send + Sync {
     }
     /// Whether this tool was explicitly marked read-only in config, making
     /// it eligible for concurrent dispatch. External tools default to NOT
-    /// read-only — serial. (The permission gate is independent: external
-    /// tools always ask unless covered by an allow rule or session cache.)
+    /// read-only — serial. (The permission gate is a different question; see
+    /// [`Self::approval_metadata`].)
     fn is_readonly(&self, tool: &str) -> bool;
+    /// What this source declares about one call for the approval card, and
+    /// whether the user opted into trusting its `readOnlyHint` (plan 303).
+    /// `None` for sources with nothing to say; the gate then judges the call
+    /// exactly as before.
+    fn approval_metadata(&self, _tool: &str) -> Option<crate::permissions::SourceApproval> {
+        None
+    }
     /// Execute one call. `Ok(SourceOutput)` carries the tool_result text (and an
     /// optional structured form for programs); `Err(reason)` becomes is_error.
     /// Type-erased future for object safety, same shape as `execute_tool`.

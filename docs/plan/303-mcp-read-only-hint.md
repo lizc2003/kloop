@@ -1,7 +1,7 @@
 # Plan 303 — MCP 工具的 readOnlyHint 要不要免审批
 
 > 2026-11-20 立。来源：参考库近期提交复查（HANDOFF「〇⁶」节；codex 057d9140a8、4bc746c94f）。
-> 状态：待实现，先由用户定信任边界。行号是 2026-11-20 的读数。
+> 状态：✅ 已实现（2026-12-04）。信任边界取 (c)：每服务器 `trust_readonly_hint`，默认关。
 
 ## 问题
 
@@ -21,6 +21,10 @@ MCP 规范的立场：annotations 只是提示，来自不受信任的服务器�
   - (a) 不信：维持现在的审批，只把 annotations 显示在审批卡上，帮用户判断；
   - (b) 用户配置的服务器，其 `readOnlyHint: true` 的工具免审批；
   - (c) 按服务器配置开关，默认关。
+
+> 结论：(c)。配置键 `trust_readonly_hint`，默认 `false`。开关打开后，`readOnlyHint: true`
+> 且未声明 `destructiveHint: true` 的工具才免问；标注冲突时按 destructive 保守处理。
+> annotations 始终显示在审批卡上。
 
 ## 做法
 

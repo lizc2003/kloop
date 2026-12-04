@@ -64,6 +64,7 @@ pub(super) fn resource_pair(name: &str) -> (McpResourceServer, ResourceServerEnd
             env: BTreeMap::new(),
         },
         readonly_tools: Vec::new(),
+        trust_readonly_hint: false,
     };
     let source = McpToolSource::planned(&server);
     source.starting();

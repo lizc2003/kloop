@@ -51,6 +51,10 @@ pub(crate) struct CallFacts {
     /// 保护无关）。plan 284 前这类调用整条硬拒，deny/ask 不必看未知词；现在它们按
     /// “可能命中”保守匹配。
     pub(super) unresolved_read: bool,
+    /// The owning source's `readOnlyHint` was declared and the user opted to
+    /// trust that server (plan 303). Deny/ask rules, hazards and sensitive
+    /// paths still judge the call before this fact is consulted.
+    pub(super) trusted_readonly: bool,
     pub(super) sensitive_write: bool,
     pub(super) risk_commands: Vec<CommandFact>,
     pub(super) risk_writes: Vec<WriteTarget>,
@@ -271,6 +275,7 @@ impl CallFacts {
             path_key,
             sensitive_read,
             unresolved_read,
+            trusted_readonly: false,
             sensitive_write,
             risk_commands: bash_facts
                 .as_ref()
@@ -422,11 +427,16 @@ impl CallFacts {
         if let Some(builtin) = Builtin::from_name(name) {
             return builtin.readonly(self);
         }
+        // A source's own claim governs batching; it decides the permission
+        // question only when the user opted into trusting that server's
+        // `readOnlyHint` (plan 303, carried in `trusted_readonly`).
+        if self.trusted_readonly {
+            return true;
+        }
         // Listing only discloses the catalog a configured MCP server
         // advertises. Reading a model-selected URI still requires the normal
         // external-tool approval; read-only here would bypass it. Every other
-        // source tool is judged not read-only: its source's own claim governs
-        // batching, never whether the user is asked.
+        // source tool is judged not read-only.
         name == "list_mcp_resources"
     }
 }

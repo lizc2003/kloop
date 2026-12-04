@@ -6003,3 +6003,5 @@ Seatbelt 探针失败静默降级为静态只读判定，导致已要求沙箱�
 461. **响应诊断和 token 用量各自有写入条件。** Plan 302 的 Responses 终态可以回报推理条目被丢弃，
 即使没有 `usage`，或者这个终态无法用于生成压缩摘要。把诊断随经过验证的终态一起交给消费方，按有限的原因类别
 计数后独立落盘，才覆盖这些情况。格式错误的附加条目单独跳过，后续仍可统计同一响应里的有效条目。
+
+462. **外部工具自报的 annotations 只能当提示；放行捷径要在门里再复核冲突，并绑定到目录代际。** Plan 303 给 MCP `readOnlyHint` 加每服务器开关：目录把 `readOnlyHint`/`destructiveHint`/`openWorldHint` 收成 `SourceApproval`，审批卡只显示显式 `true` 的项；默认开关关，开了也只让 `readOnlyHint: true` 且未声明 `destructiveHint: true` 的工具走只读自判。冲突判定不要只放在 catalog 的 `trusted_readonly` 计算里——门在 `CallFacts` 里再要求 `!destructive`，否则一个算错或别的 source 实现就能把矛盾声明变成免问。标注随工具目录 generation 重建，执行仍用分发时冻结的版本复核，旧目录的标注不能给新目录授权。测试要同时覆盖开关开/关、冲突、deny/ask 规则和 plan 模式，证明免问只跳过只读自判那一层。

@@ -1200,6 +1200,15 @@ shell、路径和危险特征，`argv_roles.rs` 持有各命令的参数角色�
 调用事实，项目策略复用规则匹配；事实模块不依赖 `Permissions`。所有原有公开路径
 由父模块保留，内部状态与帮助项仅向实际调用者开放。
 
+**只读判定的第二个来源**（plan 303）：外部 source 工具默认不因自己的声明免问。MCP
+目录把服务器声明的 `readOnlyHint`/`destructiveHint`/`openWorldHint` 作为
+`SourceApproval` 交给门：标注只用于审批卡提示；只有服务器配置了
+`trust_readonly_hint = true`、工具声明 `readOnlyHint: true` 且没有声明
+`destructiveHint: true` 时，`CallFacts::trusted_readonly` 才让第 9 层只读自判回答这次
+调用。deny 规则、敏感路径、hazard、显式 ask 与 plan 模式仍在它之前判定；标注冲突时按
+destructive 保守处理，仍然询问。标注随工具目录 generation 重建，分发时冻结的版本在
+审批等待之后仍会复核，旧标注不能给新目录授权。
+
 **门判定一次，执行照单执行**（plan 266）。分发入口把一条 bash 命令解析一次
 （`BashFacts`，随调用下传），并发分批、权限门和执行读同一份事实；门对每一次放行
 同时产出一份 `Verdict`：进不进沙箱（`Contained`/`Escalated`/`None`）、是否依赖沙箱
@@ -2555,6 +2564,7 @@ selects stdio, `url` selects HTTP (exactly one, or it's a config error):
 command = ["npx", "-y", "@modelcontextprotocol/server-filesystem", "sandbox"]
 env = { }                                          # merged onto the process env
 readonly_tools = ["read_text_file", "list_directory"]   # concurrent-dispatch eligible
+trust_readonly_hint = true                         # opt in: server-declared readOnlyHint may skip approval
 
 [mcp.servers.remote]                               # streamable HTTP: static bearer
 url = "https://mcp.example.com/mcp"
@@ -2567,6 +2577,19 @@ url = "https://api.githubcopilot.com/mcp/"
 # oauth_client_id = "..."                          # optional: skip dynamic registration
 # oauth_scopes = ["repo", "read:user"]             # optional: override discovered scopes
 ```
+
+Annotations from `tools/list` are advisory (plan 303). kloop parses
+`readOnlyHint`, `destructiveHint` and `openWorldHint`, and the approval card
+shows the hints a server explicitly set to `true`; by default they do not
+change who gets asked. `trust_readonly_hint = true` opts one server into the
+only relaxation: a tool that declares `readOnlyHint: true` and does **not**
+declare `destructiveHint: true` reaches the gate's read-only self-verdict, so it
+runs without a question unless a deny/ask rule, hazard, sensitive path or plan
+mode already decided otherwise. A contradictory pair (`readOnlyHint` and
+`destructiveHint` both true) keeps the destructive half and still asks. The
+metadata is rebuilt with every catalog generation, so a refresh cannot keep an
+old relaxation, and execution still checks the frozen definition generation
+after any approval wait.
 
 `bearer_token` is spelled into `Authorization: Bearer <token>` at connect
 time. It is written in the config like every other credential kloop uses — no

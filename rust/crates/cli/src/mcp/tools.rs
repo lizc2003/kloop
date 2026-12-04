@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
+use kloop_core::permissions::SourceApproval;
 use kloop_core::tools::SourceDefinitionState;
 use kloop_core::tools::SourceOutput;
 use kloop_core::tools::SourceVersion;
@@ -22,6 +23,7 @@ use kloop_mcp::McpRpcError;
 use kloop_mcp::McpServerCapabilities;
 use kloop_mcp::McpSessionReinitialized;
 use kloop_mcp::McpToolCallError;
+use kloop_mcp::McpToolDefinition;
 use kloop_mcp::McpTransportState;
 use kloop_mcp::oauth::OAuthSession;
 use kloop_protocol::ToolDef;
@@ -57,6 +59,9 @@ pub(super) struct McpToolCatalog {
     pub(super) defs: Arc<[ToolDef]>,
     raw_names: HashMap<String, String>,
     readonly: HashSet<String>,
+    /// Per qualified tool name, what the server declared and whether the user
+    /// opted into trusting its read-only hint (plan 303).
+    approvals: HashMap<String, SourceApproval>,
 }
 
 pub(super) struct McpRuntimeState {
@@ -127,7 +132,7 @@ impl McpToolSource {
         client: Arc<McpClient>,
         oauth: Option<Arc<OAuthSession>>,
         capabilities: McpServerCapabilities,
-        advertised: Vec<ToolDef>,
+        advertised: Vec<McpToolDefinition>,
         has_notifications: bool,
         warn: &dyn Fn(&str),
     ) {
@@ -605,6 +610,14 @@ impl ToolSource for McpToolSource {
         state.receipt.is_ready() && state.catalog.readonly.contains(tool)
     }
 
+    fn approval_metadata(&self, tool: &str) -> Option<SourceApproval> {
+        let state = self.state.read().unwrap();
+        if !state.receipt.is_ready() {
+            return None;
+        }
+        state.catalog.approvals.get(tool).copied()
+    }
+
     fn call<'a>(
         &'a self,
         tool: &'a str,
@@ -678,14 +691,16 @@ impl ToolSource for McpToolSource {
 fn build_catalog(
     server: &McpServerConfig,
     generation: u64,
-    advertised: Vec<ToolDef>,
+    advertised: Vec<McpToolDefinition>,
     warn: &dyn Fn(&str),
 ) -> McpToolCatalog {
     let readonly_raw: HashSet<&str> = server.readonly_tools.iter().map(String::as_str).collect();
     let mut defs = Vec::new();
     let mut raw_names = HashMap::new();
     let mut readonly = HashSet::new();
-    for mut def in advertised {
+    let mut approvals = HashMap::new();
+    for tool in advertised {
+        let mut def = tool.def;
         let qualified = qualified_name(&server.name, &def.name);
         if qualified.len() > MAX_TOOL_NAME_LEN {
             warn(&format!(
@@ -705,6 +720,20 @@ fn build_catalog(
         if readonly_raw.contains(def.name.as_str()) {
             readonly.insert(qualified.clone());
         }
+        // An explicit destructive hint withholds the read-only relaxation even
+        // when the server also declares readOnlyHint: a contradictory claim is
+        // not proof, so the conservative half wins (plan 303).
+        let read_only = tool.annotations.read_only == Some(true);
+        let destructive = tool.annotations.destructive == Some(true);
+        approvals.insert(
+            qualified.clone(),
+            SourceApproval {
+                read_only,
+                destructive,
+                open_world: tool.annotations.open_world == Some(true),
+                trusted_readonly: server.trust_readonly_hint && read_only && !destructive,
+            },
+        );
         raw_names.insert(qualified.clone(), std::mem::take(&mut def.name));
         def.name = qualified;
         defs.push(def);
@@ -714,6 +743,7 @@ fn build_catalog(
         defs: Arc::from(defs),
         raw_names,
         readonly,
+        approvals,
     }
 }
 
@@ -721,7 +751,7 @@ fn build_catalog(
 fn build_source(
     server: &McpServerConfig,
     client: Arc<McpClient>,
-    advertised: Vec<ToolDef>,
+    advertised: Vec<McpToolDefinition>,
     warn: &dyn Fn(&str),
 ) -> Arc<McpToolSource> {
     let source = McpToolSource::planned(server);
@@ -735,6 +765,14 @@ fn build_source(
         warn,
     );
     source
+}
+
+#[cfg(test)]
+fn advertised(def: ToolDef) -> McpToolDefinition {
+    McpToolDefinition {
+        def,
+        annotations: Default::default(),
+    }
 }
 
 #[cfg(test)]
@@ -816,6 +854,8 @@ mod tests {
 
     use serde_json::json;
 
+    use kloop_mcp::ToolAnnotations;
+
     use super::super::classify_startup_failure;
     use super::super::config::McpTransport;
     use super::super::testutil::resource_pair;
@@ -832,6 +872,7 @@ mod tests {
                 oauth_scopes: Vec::new(),
             },
             readonly_tools: Vec::new(),
+            trust_readonly_hint: false,
         };
         // A configured token is always present, so `Unavailable` now has one
         // cause left: the server turned it down.
@@ -903,6 +944,7 @@ mod tests {
                 oauth_scopes: Vec::new(),
             },
             readonly_tools: Vec::new(),
+            trust_readonly_hint: false,
         };
         let source = McpToolSource::planned(&server);
         source.starting();
@@ -910,11 +952,11 @@ mod tests {
             Arc::new(McpClient::over(reader, writer, None)),
             None,
             McpServerCapabilities::default(),
-            vec![ToolDef {
+            vec![advertised(ToolDef {
                 name: "echo".into(),
                 description: "echo".into(),
                 schema: json!({"type": "object"}),
-            }],
+            })],
             /*has_notifications=*/ false,
             &|_| {},
         );
@@ -944,6 +986,7 @@ mod tests {
                 env: BTreeMap::new(),
             },
             readonly_tools: Vec::new(),
+            trust_readonly_hint: false,
         };
         let planned = McpToolSource::planned(&server);
         assert_eq!(planned.instructions(), None, "not ready yet");
@@ -959,11 +1002,11 @@ mod tests {
                 instructions: Some("read before write".into()),
                 ..Default::default()
             },
-            vec![ToolDef {
+            vec![advertised(ToolDef {
                 name: "read".into(),
                 description: "Read a file".into(),
                 schema: json!({"type": "object"}),
-            }],
+            })],
             /*has_notifications=*/ false,
             &|_| {},
         );
@@ -995,6 +1038,111 @@ mod tests {
         assert_eq!(instructions, None, "routing callers skip the formatting");
     }
 
+    fn annotated(name: &str, annotations: ToolAnnotations) -> McpToolDefinition {
+        McpToolDefinition {
+            def: ToolDef {
+                name: name.into(),
+                description: String::new(),
+                schema: json!({"type": "object"}),
+            },
+            annotations,
+        }
+    }
+
+    fn source_server(trust_readonly_hint: bool) -> McpServerConfig {
+        McpServerConfig {
+            name: "fixture".into(),
+            transport: McpTransport::Stdio {
+                command: vec!["unused".into()],
+                env: BTreeMap::new(),
+            },
+            readonly_tools: Vec::new(),
+            trust_readonly_hint,
+        }
+    }
+
+    #[test]
+    fn read_only_trust_needs_the_server_opt_in_and_ignores_conflicting_hints() {
+        let advertised = || {
+            vec![
+                annotated(
+                    "reader",
+                    ToolAnnotations {
+                        read_only: Some(true),
+                        destructive: None,
+                        open_world: Some(true),
+                    },
+                ),
+                annotated(
+                    "writer",
+                    ToolAnnotations {
+                        read_only: Some(true),
+                        destructive: Some(true),
+                        open_world: None,
+                    },
+                ),
+                annotated("plain", ToolAnnotations::default()),
+            ]
+        };
+
+        let untrusted = build_catalog(&source_server(false), 0, advertised(), &|_| {});
+        assert_eq!(
+            untrusted.approvals["fixture__reader"],
+            SourceApproval {
+                read_only: true,
+                destructive: false,
+                open_world: true,
+                trusted_readonly: false,
+            }
+        );
+        assert!(!untrusted.approvals["fixture__writer"].trusted_readonly);
+        assert_eq!(
+            untrusted.approvals["fixture__plain"],
+            SourceApproval::default()
+        );
+
+        let trusted = build_catalog(&source_server(true), 1, advertised(), &|_| {});
+        assert!(trusted.approvals["fixture__reader"].trusted_readonly);
+        // A contradictory destructive declaration is the conservative half.
+        assert!(!trusted.approvals["fixture__writer"].trusted_readonly);
+        assert!(!trusted.approvals["fixture__plain"].trusted_readonly);
+    }
+
+    #[tokio::test]
+    async fn approval_metadata_follows_the_published_catalog() {
+        let (client_io, _server_io) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(client_io);
+        let client = Arc::new(McpClient::over(reader, writer, None));
+        let server = source_server(true);
+
+        let planned = McpToolSource::planned(&server);
+        assert_eq!(
+            planned.approval_metadata("fixture__reader"),
+            None,
+            "a planned source has no published catalog yet"
+        );
+
+        let source = build_source(
+            &server,
+            client,
+            vec![annotated(
+                "reader",
+                ToolAnnotations {
+                    read_only: Some(true),
+                    destructive: None,
+                    open_world: None,
+                },
+            )],
+            &|_| {},
+        );
+        let approval = source.approval_metadata("fixture__reader").unwrap();
+        assert!(approval.read_only);
+        assert!(approval.trusted_readonly);
+        assert_eq!(source.approval_metadata("fixture__other"), None);
+        // Concurrency eligibility still follows `readonly_tools`, not hints.
+        assert!(!source.is_readonly("fixture__reader"));
+    }
+
     #[tokio::test]
     async fn mcp_source_rejects_calls_against_a_stale_definition_generation() {
         let (client_io, _server_io) = tokio::io::duplex(4096);
@@ -1007,15 +1155,16 @@ mod tests {
                 env: BTreeMap::new(),
             },
             readonly_tools: Vec::new(),
+            trust_readonly_hint: false,
         };
         let source = build_source(
             &server,
             client,
-            vec![ToolDef {
+            vec![advertised(ToolDef {
                 name: "echo".into(),
                 description: "echo".into(),
                 schema: json!({"type": "object"}),
-            }],
+            })],
             &|_| {},
         );
 
@@ -1043,6 +1192,7 @@ mod tests {
                 env: BTreeMap::new(),
             },
             readonly_tools: Vec::new(),
+            trust_readonly_hint: false,
         };
         let client = resource_server
             .source
@@ -1055,11 +1205,11 @@ mod tests {
         let source = build_source(
             &server,
             client,
-            vec![ToolDef {
+            vec![advertised(ToolDef {
                 name: "echo".into(),
                 description: "old".into(),
                 schema: json!({"type": "object", "properties": {"old": {"type": "string"}}}),
-            }],
+            })],
             &|_| {},
         );
 
@@ -1127,15 +1277,16 @@ mod tests {
                 env: BTreeMap::new(),
             },
             readonly_tools: Vec::new(),
+            trust_readonly_hint: false,
         };
         let source = build_source(
             &server,
             client,
-            vec![ToolDef {
+            vec![advertised(ToolDef {
                 name: "echo".into(),
                 description: "old".into(),
                 schema: json!({"type": "object"}),
-            }],
+            })],
             &|_| {},
         );
         let refresh_source = source.clone();
@@ -1181,15 +1332,16 @@ mod tests {
                 env: BTreeMap::new(),
             },
             readonly_tools: Vec::new(),
+            trust_readonly_hint: false,
         };
         let source = build_source(
             &server,
             client,
-            vec![ToolDef {
+            vec![advertised(ToolDef {
                 name: "echo".into(),
                 description: "old".into(),
                 schema: json!({"type": "object"}),
-            }],
+            })],
             &|_| {},
         );
         let discovered = match source.definition_state("fixture__echo") {

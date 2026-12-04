@@ -1069,8 +1069,8 @@ mod tests {
         client.initialize().await.unwrap();
         let tools = client.list_tools().await.unwrap();
         assert_eq!(tools.len(), 2);
-        assert_eq!(tools[0].name, "bare");
-        assert_eq!(tools[1].name, "echo");
+        assert_eq!(tools[0].def.name, "bare");
+        assert_eq!(tools[1].def.name, "echo");
     }
 
     /// tools/call over an SSE response: the JSON-RPC response arrives as an

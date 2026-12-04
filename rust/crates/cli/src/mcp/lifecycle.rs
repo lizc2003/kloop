@@ -417,6 +417,7 @@ mod tests {
                 oauth_scopes: Vec::new(),
             },
             readonly_tools: Vec::new(),
+            trust_readonly_hint: false,
         };
         let source = McpToolSource::planned(&server);
         let planned = source.receipt();
@@ -452,6 +453,7 @@ mod tests {
                 env: BTreeMap::from([("TOKEN".into(), "SECRET_A".into())]),
             },
             readonly_tools: Vec::new(),
+            trust_readonly_hint: false,
         };
         let mut stdio_b = stdio_a.clone();
         if let McpTransport::Stdio { command, env } = &mut stdio_b.transport {

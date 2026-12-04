@@ -16,6 +16,11 @@ pub struct McpServerConfig {
     /// Raw (un-prefixed) tool names the user vouches are read-only: eligible
     /// for concurrent dispatch. Everything else runs serial.
     pub readonly_tools: Vec<String>,
+    /// Trust this server's `readOnlyHint: true` as a reason to skip the call
+    /// approval question. Off by default: annotations are server claims, not
+    /// host proof. A tool that also declares `destructiveHint: true` still
+    /// asks.
+    pub trust_readonly_hint: bool,
 }
 
 /// How to reach a server: a local child over stdio, or a remote endpoint over
@@ -145,6 +150,14 @@ pub fn load_mcp_servers(root: &toml::Table) -> Result<Vec<McpServerConfig>> {
 }
 
 fn parse_server(name: &str, spec: &toml::Table) -> Result<McpServerConfig> {
+    let bool_value = |key: &str| -> Result<bool> {
+        match spec.get(key) {
+            Some(value) => value
+                .as_bool()
+                .with_context(|| format!("[mcp.servers.{name}].{key} must be a boolean")),
+            None => Ok(false),
+        }
+    };
     let str_list = |key: &str| -> Result<Vec<String>> {
         let Some(entries) = spec.get(key) else {
             return Ok(Vec::new());
@@ -251,7 +264,7 @@ fn parse_server(name: &str, spec: &toml::Table) -> Result<McpServerConfig> {
         }
         let known = STDIO_ONLY_KEYS.contains(&key.as_str())
             || HTTP_ONLY_KEYS.contains(&key.as_str())
-            || key == "readonly_tools";
+            || matches!(key.as_str(), "readonly_tools" | "trust_readonly_hint");
         if !known {
             bail!("[mcp.servers.{name}] has unknown key '{key}'");
         }
@@ -261,6 +274,7 @@ fn parse_server(name: &str, spec: &toml::Table) -> Result<McpServerConfig> {
         name: name.to_string(),
         transport,
         readonly_tools: str_list("readonly_tools")?,
+        trust_readonly_hint: bool_value("trust_readonly_hint")?,
     })
 }
 
@@ -342,6 +356,7 @@ allow = ["bash(ls *)"]
 command = ["npx", "-y", "@modelcontextprotocol/server-memory"]
 env = { NODE_ENV = "production" }
 readonly_tools = ["read_graph", "search_nodes"]
+trust_readonly_hint = true
 
 [mcp.servers.fs]
 command = ["mcp-fs"]
@@ -369,6 +384,7 @@ oauth_scopes = ["mcp.read", "mcp.write"]
                         env: BTreeMap::new(),
                     },
                     readonly_tools: vec![],
+                    trust_readonly_hint: false,
                 },
                 McpServerConfig {
                     name: "memory".into(),
@@ -381,6 +397,7 @@ oauth_scopes = ["mcp.read", "mcp.write"]
                         env: BTreeMap::from([("NODE_ENV".into(), "production".into())]),
                     },
                     readonly_tools: vec!["read_graph".into(), "search_nodes".into()],
+                    trust_readonly_hint: true,
                 },
                 McpServerConfig {
                     name: "oauthy".into(),
@@ -392,6 +409,7 @@ oauth_scopes = ["mcp.read", "mcp.write"]
                         oauth_scopes: vec!["mcp.read".into(), "mcp.write".into()],
                     },
                     readonly_tools: vec![],
+                    trust_readonly_hint: false,
                 },
                 McpServerConfig {
                     name: "remote".into(),
@@ -403,6 +421,7 @@ oauth_scopes = ["mcp.read", "mcp.write"]
                         oauth_scopes: vec![],
                     },
                     readonly_tools: vec!["search".into()],
+                    trust_readonly_hint: false,
                 },
             ]
         );
@@ -456,6 +475,11 @@ oauth_scopes = ["mcp.read", "mcp.write"]
             (
                 "tokentype",
                 "[mcp.servers.x]\nurl = \"https://h/mcp\"\nbearer_token = 3\n",
+            ),
+            // The read-only trust switch is a boolean or it is a typo.
+            (
+                "trustreadonlytype",
+                "[mcp.servers.x]\ncommand = [\"a\"]\ntrust_readonly_hint = \"yes\"\n",
             ),
             // The retired env-var spelling is simply unknown now.
             (

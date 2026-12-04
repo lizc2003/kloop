@@ -67,6 +67,41 @@ const MAX_CALL_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_READ_CONTENTS: usize = 256;
 const MAX_READ_BYTES: usize = 4 * 1024 * 1024;
 
+/// Advisory tool annotations from `tools/list`. Only the hints kloop can act
+/// on or display are kept: a missing value, a non-boolean value, or any other
+/// annotation (including the server's own display title) is ignored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ToolAnnotations {
+    pub read_only: Option<bool>,
+    pub destructive: Option<bool>,
+    pub open_world: Option<bool>,
+}
+
+impl ToolAnnotations {
+    fn parse(value: &Value) -> Self {
+        let annotations = value.as_object();
+        let hint = |key: &str| {
+            annotations
+                .and_then(|annotations| annotations.get(key))
+                .and_then(Value::as_bool)
+        };
+        Self {
+            read_only: hint("readOnlyHint"),
+            destructive: hint("destructiveHint"),
+            open_world: hint("openWorldHint"),
+        }
+    }
+}
+
+/// One `tools/list` entry: the provider-facing definition plus the server's
+/// advisory annotations. Annotations never reach a provider request; the CLI
+/// catalog consumes them for approval display and the opt-in read-only path.
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpToolDefinition {
+    pub def: kloop_protocol::ToolDef,
+    pub annotations: ToolAnnotations,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct McpServerCapabilities {
     pub tools_list_changed: bool,
@@ -469,8 +504,9 @@ impl McpClient {
 
     /// Full tool list (follows `nextCursor` pagination). Names are the raw
     /// server-side names — namespacing is the caller's concern. The
-    /// inputSchema passes through verbatim as the ToolDef schema.
-    pub async fn list_tools(&self) -> Result<Vec<kloop_protocol::ToolDef>> {
+    /// inputSchema passes through verbatim as the ToolDef schema; annotations
+    /// ride alongside it and never enter the definition.
+    pub async fn list_tools(&self) -> Result<Vec<McpToolDefinition>> {
         let mut tools = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors = HashSet::new();
@@ -505,10 +541,13 @@ impl McpClient {
                     Value::Null => json!({"type": "object"}),
                     other => other.clone(),
                 };
-                tools.push(kloop_protocol::ToolDef {
-                    name: name.to_string(),
-                    description,
-                    schema,
+                tools.push(McpToolDefinition {
+                    def: kloop_protocol::ToolDef {
+                        name: name.to_string(),
+                        description,
+                        schema,
+                    },
+                    annotations: ToolAnnotations::parse(&tool["annotations"]),
                 });
             }
             let Some(next) = result["nextCursor"].as_str() else {
