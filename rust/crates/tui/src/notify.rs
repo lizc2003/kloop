@@ -146,7 +146,12 @@ impl TerminalEnv {
     }
 
     fn name(&self) -> TerminalName {
-        let program = self.term_program.as_deref().or(self.lc_terminal.as_deref());
+        // tmux sets TERM_PROGRAM to itself while LC_TERMINAL still names the
+        // outer terminal; treat the multiplexer's value as "no program".
+        let program = match self.term_program.as_deref() {
+            Some("tmux" | "screen") | None => self.lc_terminal.as_deref(),
+            Some(program) => Some(program),
+        };
         match program {
             Some("iTerm.app" | "iTerm2") => TerminalName::Iterm2,
             Some("WezTerm") => TerminalName::WezTerm,
@@ -241,6 +246,9 @@ fn resolve_method(method: NotificationMethod, env: &TerminalEnv) -> Method {
 pub(crate) struct Notifier {
     method: Method,
     tmux: bool,
+    /// Kitty groups one notification's chunks by id and replaces a notification
+    /// with the same id across panes, so two kloop sessions must not share one.
+    id: u32,
 }
 
 impl Notifier {
@@ -248,11 +256,13 @@ impl Notifier {
         Self {
             method: resolve_method(method, env),
             tmux: env.tmux,
+            id: std::process::id(),
         }
     }
 
     pub(crate) fn notify(&self, notification: &Notification) {
-        let sequence = encode_notification(self.method, &notification.message(), self.tmux);
+        let sequence =
+            encode_notification(self.method, &notification.message(), self.tmux, self.id);
         if !sequence.is_empty() {
             write_stdout(&sequence);
         }
@@ -261,7 +271,7 @@ impl Notifier {
 
 /// The exact bytes for one notification, including the tmux wrapper. Kept
 /// separate from the writer so the wire format is testable.
-fn encode_notification(method: Method, message: &str, tmux: bool) -> String {
+fn encode_notification(method: Method, message: &str, tmux: bool, id: u32) -> String {
     let sequence = match method {
         Method::Off => return String::new(),
         Method::Bell => "\x07".to_string(),
@@ -269,9 +279,9 @@ fn encode_notification(method: Method, message: &str, tmux: bool) -> String {
         // Kitty splits one notification into chunks sharing an id; `d=0`
         // opens the title, `d=1:a=focus` closes the group and focuses on click.
         Method::Osc99 => format!(
-            "\x1b]99;i=1:d=0:p=title;kloop\x1b\\\
-             \x1b]99;i=1:p=body;{}\x1b\\\
-             \x1b]99;i=1:d=1:a=focus;\x1b\\",
+            "\x1b]99;i={id}:d=0:p=title;kloop\x1b\\\
+             \x1b]99;i={id}:p=body;{}\x1b\\\
+             \x1b]99;i={id}:d=1:a=focus;\x1b\\",
             sanitize(message, /*osc777*/ false)
         ),
         Method::Osc777 => format!(
@@ -491,6 +501,17 @@ mod tests {
     }
 
     #[test]
+    fn tmux_term_program_falls_back_to_lc_terminal() {
+        let env = TerminalEnv {
+            term_program: Some("tmux".into()),
+            lc_terminal: Some("iTerm.app".into()),
+            tmux: true,
+            ..TerminalEnv::default()
+        };
+        assert_eq!(resolve_method(NotificationMethod::Auto, &env), Method::Osc9);
+    }
+
+    #[test]
     fn explicit_methods_win_over_detection_and_off_emits_nothing() {
         let iterm = env(Some("iTerm.app"), None);
         assert_eq!(
@@ -501,45 +522,52 @@ mod tests {
             resolve_method(NotificationMethod::Osc777, &iterm),
             Method::Osc777
         );
-        assert_eq!(encode_notification(Method::Off, "done", false), "");
+        assert_eq!(encode_notification(Method::Off, "done", false, 1), "");
     }
 
     #[test]
     fn osc_sequences_match_the_wire_format_and_tmux_wraps_the_esc() {
         assert_eq!(
-            encode_notification(Method::Osc9, "Turn completed", false),
+            encode_notification(Method::Osc9, "Turn completed", false, 1),
             "\x1b]9;Turn completed\x07"
         );
         assert_eq!(
-            encode_notification(Method::Osc99, "Turn completed", false),
+            encode_notification(Method::Osc99, "Turn completed", false, 1),
             "\x1b]99;i=1:d=0:p=title;kloop\x1b\\\
              \x1b]99;i=1:p=body;Turn completed\x1b\\\
              \x1b]99;i=1:d=1:a=focus;\x1b\\"
         );
+        assert!(
+            encode_notification(Method::Osc99, "x", false, 4242).contains("i=4242:"),
+            "kitty id comes from the caller, not a constant"
+        );
         assert_eq!(
-            encode_notification(Method::Osc777, "Turn completed", false),
+            encode_notification(Method::Osc777, "Turn completed", false, 1),
             "\x1b]777;notify;kloop;Turn completed\x1b\\"
         );
         assert_eq!(
-            encode_notification(Method::Osc9, "Turn completed", true),
+            encode_notification(Method::Osc9, "Turn completed", true, 1),
             "\x1bPtmux;\x1b\x1b]9;Turn completed\x07\x1b\\"
         );
         assert_eq!(
-            encode_notification(Method::Osc777, "Turn completed", true),
+            encode_notification(Method::Osc777, "Turn completed", true, 1),
             "\x1bPtmux;\x1b\x1b]777;notify;kloop;Turn completed\x1b\x1b\\\x1b\\"
         );
         // BEL is a single control byte the multiplexer forwards by itself.
-        assert_eq!(encode_notification(Method::Bell, "ignored", true), "\x07");
+        assert_eq!(
+            encode_notification(Method::Bell, "ignored", true, 1),
+            "\x07"
+        );
     }
 
     #[test]
     fn notification_text_keeps_control_bytes_out() {
         assert_eq!(
-            encode_notification(Method::Osc9, "done\x07\x1b[31m", false),
+            encode_notification(Method::Osc9, "done\x07\x1b[31m", false, 1),
             "\x1b]9;done  [31m\x07"
         );
         assert_eq!(
-            encode_notification(Method::Osc777, "a;b", false),
+            encode_notification(Method::Osc777, "a;b", false, 1),
             "\x1b]777;notify;kloop;a；b\x1b\\"
         );
     }

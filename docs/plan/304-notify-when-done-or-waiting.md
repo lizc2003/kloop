@@ -51,12 +51,23 @@ kloop 碰到沙箱升级、写授权这类情形会停下来等用户批准，�
   `run` 接收 `TuiSettings`。
 - `cli/src/startup.rs`：解析 `[tui] notification` 与 `[tui] tab_status`，`tui.notification` 取值非法时启动报错。
 - 与其他参考实现对齐：kitty 用 OSC 99（标题块、正文块、focus 收尾），Ghostty/foot/urxvt 用 OSC 777，
-  iTerm2/WezTerm/Warp 用 OSC 9，其余回退 BEL；tmux 里 OSC 需要 `allow-passthrough on`。
+  iTerm2/WezTerm/Warp 用 OSC 9，其余回退 BEL；tmux 里 OSC 需要 `allow-passthrough all`（`on` 只覆盖可见 pane）。
 - `DESIGN.md` 的 TUI 节补了这一段。
+
+## 复审修正
+
+- 焦点与 agent 事件分属两条队列，审批先被消费时旧的焦点状态会压掉提醒。现在面板提醒先挂起，
+  只在确认失焦后发出；失焦事件后到也会补发一次。`select!` 加 `biased`，已入队的输入事件优先。
+- `TurnEnded(Completed)` 同时用于清除 slash、rewind 和空 autowake 的忙碌状态；只有
+  `InFlight::Turn` 的真实模型轮次才记 `Done` 并提醒，其余只清状态。
+- tmux 会把 `TERM_PROGRAM` 设成自己的名字；识别时先退回 `LC_TERMINAL` 再退回 `TERM`。
+  隐藏 pane 的 DCS 需要 `allow-passthrough all`，文档已改。
+- kitty OSC 99 的分组 id 改用进程 id，避免同机多个 kloop 会话互相覆盖通知。
+- 消费审批/提问事件前先检查回复通道是否已关闭，撤回的请求不再入队或提醒。
 
 ## 验收
 
 - 单测：终端识别到序列的映射；tmux 包装；终端在前台时不发；主动中断不发；提醒文本不含命令原文。
 - 真实终端人工验收一次（iTerm2 或你常用的终端）：切走后等审批能收到系统通知。
-  实现时验证了 `kloop-tui --lib` 396 项、CLI `startup::tests` 26 项与 fmt/clippy；
+  实现时验证了 `kloop-tui --lib` 400 项、CLI `startup::tests` 26 项与 fmt/clippy；
   真实终端人工验收未做。

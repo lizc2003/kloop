@@ -1898,12 +1898,20 @@ between draws, and never carry the subject of a prompt: only a category
 treats a terminal that never reports it as unfocused: a turn ending (completed,
 failed, max rounds) or the first approval/question panel of a batch writes one
 signal only while the terminal is unfocused, and a turn the user ended with Esc,
-Ctrl+C, or a No stays silent. `[tui] notification` picks the transport —
+Ctrl+C, or a No stays silent. A panel's alert is held until focus is known, so a
+`FocusLost` that races the prompt still releases exactly one notification.
+`TurnEnded(Completed)` also clears busy state for slash commands, rewinds, and an
+autowake that found nothing to run; only a real model turn turns that into
+`Done` and a completion alert. `[tui] notification` picks the transport —
 `auto` (default), `bell`, `osc9`, `osc99`, `osc777`, or `off`. `auto` uses
 OSC 9 for iTerm2/WezTerm/Warp, kitty's OSC 99 (title chunk, body chunk, focus
-close), OSC 777 for Ghostty/foot/urxvt, and BEL everywhere else. Inside tmux,
-OSC forms are wrapped in DCS passthrough, which reaches the outer terminal only
-with `set -g allow-passthrough on`.
+close, grouped by the process id so sessions do not replace each other), OSC
+777 for Ghostty/foot/urxvt, and BEL everywhere else. Detection reads
+`TERM_PROGRAM`, falls back to `LC_TERMINAL` when a multiplexer overwrites it with
+its own name, then `TERM`. Inside tmux, OSC forms are wrapped in DCS passthrough,
+which reaches the outer terminal only with `set -g allow-passthrough all` (`on`
+forwards just the visible pane, so a kloop pane hidden behind another tmux window
+is dropped).
 
 The tab carries the same lifecycle separately from the desktop signal:
 `Working` (orange), `Waiting` for an approval or question (blue), `Done`

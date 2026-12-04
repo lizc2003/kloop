@@ -620,6 +620,9 @@ pub struct App {
     terminal_focused: Option<bool>,
     /// Attention signals waiting for the event loop to write to the terminal.
     notifications: VecDeque<Notification>,
+    /// The alert for the panel at the front, held until the terminal is known
+    /// to be unfocused. A focus loss that raced the prompt still releases it.
+    pending_waiting: Option<Notification>,
     /// What the tab shows between turns: Done or Error after the last one, Idle
     /// after a turn the user ended. A new turn overrides it with Working.
     turn_outcome: ProgramStatus,
@@ -730,6 +733,7 @@ impl App {
             interactions: VecDeque::new(),
             terminal_focused: None,
             notifications: VecDeque::new(),
+            pending_waiting: None,
             turn_outcome: ProgramStatus::Idle,
             panel_scroll: 0,
             last_note: None,
@@ -993,6 +997,12 @@ impl App {
                 self.fork_picker = None;
             }
             AgentEvent::Confirm { req, reply } => {
+                // The requester may be gone before the event is consumed (a
+                // sibling prompt failed and core withdrew the batch). Alerting
+                // for it would announce a panel the next apply drops.
+                if reply.is_closed() {
+                    return;
+                }
                 // The plan goes in at the moment it was proposed, not when its
                 // turn at the front of the queue comes: prompts can stack up
                 // behind one another, and a plan that appeared third would read
@@ -1008,17 +1018,20 @@ impl App {
                     cursor: 0,
                 });
                 if opens {
-                    self.queue_notification(Notification::Approval { title });
+                    self.hold_waiting_notification(Notification::Approval { title });
                 }
             }
             AgentEvent::Question { req, reply } => {
+                if reply.is_closed() {
+                    return;
+                }
                 let opens = self.interactions.is_empty();
                 self.interactions
                     .push_back(PendingInteraction::Question(PendingQuestion::new(
                         req, reply,
                     )));
                 if opens {
-                    self.queue_notification(Notification::Question);
+                    self.hold_waiting_notification(Notification::Question);
                 }
             }
         }
@@ -1363,6 +1376,10 @@ impl App {
 
     /// The turn closed: drop everything that belonged to it, then note why.
     fn apply_turn_ended(&mut self, reason: EndReason) {
+        // `TurnEnded(Completed)` also clears busy state for slash commands,
+        // rewinds, and an autowake that found nothing to run. Only a real model
+        // turn earns Done and a "Turn completed" alert.
+        let model_turn = matches!(self.in_flight, Some(InFlight::Turn(_))) && !self.rewinding;
         self.running = false;
         self.rewinding = false;
         self.clear_frozen_route();
@@ -1400,10 +1417,11 @@ impl App {
             }
         }
         match reason {
-            EndReason::Completed => {
+            EndReason::Completed if model_turn => {
                 self.turn_outcome = ProgramStatus::Done;
                 self.queue_notification(Notification::TurnCompleted);
             }
+            EndReason::Completed => self.turn_outcome = ProgramStatus::Idle,
             EndReason::MaxRounds => {
                 self.cells.push(Cell::Note("stopped: max rounds".into()));
                 self.turn_outcome = ProgramStatus::Error;
@@ -1429,6 +1447,7 @@ impl App {
                 self.queue_notification(Notification::TurnFailed);
             }
         }
+        self.in_flight = None;
     }
 
     /// Record what the terminal last told us about focus. Focus events are
@@ -1436,11 +1455,37 @@ impl App {
     /// the notifications stay on rather than silently disappear.
     pub fn set_terminal_focused(&mut self, focused: bool) {
         self.terminal_focused = Some(focused);
+        if !focused {
+            self.release_waiting_notification();
+        }
     }
 
     /// The next attention signal the event loop should write to the terminal.
+    /// A held panel alert is released only while the terminal is unfocused;
+    /// once the panel is answered, it is forgotten instead of going stale.
     pub fn take_notification(&mut self) -> Option<Notification> {
+        if self.interactions.is_empty() {
+            self.pending_waiting = None;
+        } else {
+            self.release_waiting_notification();
+        }
         self.notifications.pop_front()
+    }
+
+    /// Hold the first open panel's alert so a FocusLost that arrives just after
+    /// the prompt still produces exactly one notification.
+    fn hold_waiting_notification(&mut self, notification: Notification) {
+        self.pending_waiting = Some(notification);
+        self.release_waiting_notification();
+    }
+
+    fn release_waiting_notification(&mut self) {
+        if self.interactions.is_empty() || self.terminal_focused == Some(true) {
+            return;
+        }
+        if let Some(notification) = self.pending_waiting.take() {
+            self.notifications.push_back(notification);
+        }
     }
 
     /// What the tab should show: a pending panel outranks a running turn (that
@@ -1613,6 +1658,9 @@ impl App {
         });
         if self.interactions.len() != before {
             self.panel_scroll = 0;
+        }
+        if self.interactions.is_empty() {
+            self.pending_waiting = None;
         }
     }
 
@@ -6202,6 +6250,10 @@ mod tests {
         app.apply(turn_ended(EndReason::Stopped));
         assert!(app.take_notification().is_none());
 
+        // A real model turn: the same event from a slash command or a no-op
+        // autowake only clears busy state (covered below).
+        type_str(&mut app, "hello");
+        assert!(matches!(app.submit_draft(), Command::Submit(_)));
         app.apply(turn_ended(EndReason::Completed));
         assert_eq!(app.take_notification(), Some(Notification::TurnCompleted));
         app.apply(turn_ended(EndReason::Error("boom".into())));
@@ -6214,7 +6266,8 @@ mod tests {
     fn tab_status_follows_turns_panels_and_outcomes() {
         let mut app = App::new("s".into());
         assert_eq!(app.program_status(), ProgramStatus::Idle);
-        app.running = true;
+        type_str(&mut app, "hello");
+        assert!(matches!(app.submit_draft(), Command::Submit(_)));
         assert_eq!(app.program_status(), ProgramStatus::Working);
 
         let (reply, _rx) = oneshot::channel();
@@ -6239,6 +6292,63 @@ mod tests {
         assert_eq!(app.program_status(), ProgramStatus::Error);
         app.apply(turn_ended(EndReason::Aborted));
         assert_eq!(app.program_status(), ProgramStatus::Idle);
+    }
+
+    #[test]
+    fn a_focus_loss_after_the_panel_opens_releases_exactly_one_alert() {
+        let mut app = App::new("s".into());
+        app.set_terminal_focused(true);
+        app.running = true;
+        approval_alert(&mut app, Some("Bash command"), "bash: ls");
+        assert!(
+            app.take_notification().is_none(),
+            "the focused user saw the panel"
+        );
+        app.set_terminal_focused(false);
+        assert_eq!(
+            app.take_notification(),
+            Some(Notification::Approval {
+                title: Some("Bash command".into())
+            })
+        );
+        assert!(app.take_notification().is_none());
+    }
+
+    #[test]
+    fn completed_without_a_model_turn_is_not_reported_done() {
+        // Slash command: TurnEnded(Completed) only clears busy state.
+        let mut slash = App::new("s".into());
+        type_str(&mut slash, "/help");
+        assert!(matches!(slash.submit_draft(), Command::Slash(_)));
+        slash.apply(turn_ended(EndReason::Completed));
+        assert_eq!(slash.program_status(), ProgramStatus::Idle);
+        assert!(slash.take_notification().is_none());
+
+        // An autowake that found the inbox already drained runs no turn either.
+        let mut wake = App::new("s".into());
+        wake.running = true;
+        wake.apply(turn_ended(EndReason::Completed));
+        assert_eq!(wake.program_status(), ProgramStatus::Idle);
+        assert!(wake.take_notification().is_none());
+    }
+
+    #[test]
+    fn a_prompt_whose_reply_already_closed_never_alerts() {
+        let mut app = App::new("s".into());
+        let (reply, receiver) = oneshot::channel();
+        drop(receiver);
+        app.apply(AgentEvent::Confirm {
+            req: ConfirmRequest {
+                description: "bash: ls".into(),
+                approval_scopes: vec![kloop_core::permissions::ApprovalScope::Once],
+                remember_rules: None,
+                preview: None,
+                ..Default::default()
+            },
+            reply,
+        });
+        assert!(app.interactions.is_empty());
+        assert!(app.take_notification().is_none());
     }
 
     /// Movement chords run through `after_edit` like any other edit, so an open

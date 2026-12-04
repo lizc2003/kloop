@@ -1960,6 +1960,15 @@ impl UiState {
         ControlFlow::Continue(())
     }
 
+    /// Write every attention signal the App is ready to send. Called after
+    /// events and at the top of each iteration, so a FocusLost that arrived
+    /// after the prompt still releases the panel's held alert.
+    fn flush_notifications(&mut self) {
+        while let Some(notification) = self.app.take_notification() {
+            self.notifier.notify(&notification);
+        }
+    }
+
     /// Project one agent event onto the app. `true` means it was `/exit`'s quit
     /// marker, which ends the loop and is never applied — the caller restores
     /// the terminal.
@@ -1985,9 +1994,7 @@ impl UiState {
             self.cwd = next_cwd;
         }
         self.app.apply(event);
-        while let Some(notification) = self.app.take_notification() {
-            self.notifier.notify(&notification);
-        }
+        self.flush_notifications();
         false
     }
 
@@ -2095,6 +2102,9 @@ async fn ui_loop(
         {
             break Err(error);
         }
+        // Focus changes (and a panel alert held for them) land here without
+        // an agent event to flush them.
+        state.flush_notifications();
         // The tab follows state transitions produced by the previous iteration
         // (a turn starting, a panel opening, a turn ending). Runs before the
         // draw so a redraw-only wake writes nothing (the writer caches).
@@ -2117,6 +2127,10 @@ async fn ui_loop(
             && state.app.popup.is_none();
         let tick_ms = if reduced_motion { 1000 } else { anim::STEP_MS };
         let flow = tokio::select! {
+            // Focus and other input events go first when both queues are ready:
+            // a FocusLost already queued must not be overtaken by the approval
+            // it would suppress the alert for.
+            biased;
             input = input_rx.recv() => state.on_input(input, usize::from(viewport.width)),
             task = task_rx.recv() => match task {
                 Some(task) => state.on_task(task),
