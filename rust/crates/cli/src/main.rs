@@ -736,6 +736,7 @@ async fn run_tui(
     // setup error), so post-UI MCP shutdown warnings do not hit a closed TUI
     // event channel.
     let _oauth_notes_reset = oauth_notes.reset_on_drop();
+    let tui_settings = runtime.tui_settings();
     kloop_tui::run(
         move |approver, questioner, notify| {
             // Before the MCP startup task runs its handshakes, route background
@@ -765,6 +766,7 @@ async fn run_tui(
         pending_images,
         worktree,
         &version_string(),
+        tui_settings,
     )
     .await?;
     Ok(ExitCode::SUCCESS)

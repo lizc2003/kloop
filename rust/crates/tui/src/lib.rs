@@ -17,6 +17,7 @@ mod composer;
 mod events;
 mod markdown;
 mod menu;
+mod notify;
 mod render;
 mod session_picker;
 mod terminal;
@@ -71,6 +72,8 @@ use kloop_core::rollout::fork_points;
 use kloop_protocol::ContentBlock;
 use kloop_protocol::ImageSource;
 use kloop_protocol::Message;
+pub use notify::NotificationMethod;
+pub use notify::TuiSettings;
 pub use session_picker::SessionEntry;
 pub use session_picker::pick_session;
 
@@ -79,6 +82,9 @@ use crate::app::Cell;
 use crate::app::Command;
 use crate::events::AgentEvent;
 use crate::events::ChannelUi;
+use crate::notify::Notifier;
+use crate::notify::ProgramStatusWriter;
+use crate::notify::TerminalEnv;
 use crate::terminal::FrameWriter;
 use crate::terminal::PinnedBackend;
 use crate::terminal::insert_scrollback_blocks;
@@ -190,6 +196,7 @@ async fn teardown(cfg: &Config, ui: &Arc<dyn Ui>, worker: Option<&tokio::task::J
 /// for MCP handshakes); it runs against the already-painted UI and gates input.
 /// `version` is the caller's build stamp for the banner (plan 161) — the binary
 /// knows which commit it came from, this crate does not.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     make_config: impl FnOnce(Arc<dyn Approver>, Arc<dyn Questioner>, NoteFn) -> Result<Config>,
     startup: Option<StartupTask>,
@@ -198,6 +205,7 @@ pub async fn run(
     pending_images: Vec<ContentBlock>,
     worktree: Option<String>,
     version: &str,
+    settings: TuiSettings,
 ) -> Result<()> {
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let channel_ui = Arc::new(ChannelUi::new(event_tx.clone()));
@@ -285,6 +293,12 @@ pub async fn run(
             return Err(e);
         }
     };
+    let terminal_env = TerminalEnv::capture();
+    if terminal_env.reports_focus() {
+        app.set_terminal_focused(true);
+    }
+    let notifier = Notifier::new(settings.notification, &terminal_env);
+    let status = ProgramStatusWriter::from_env(settings.tab_status, &terminal_env);
 
     // A panic in the worker task is otherwise absorbed by JoinHandle and leaves
     // the UI reading/drawing against a terminal whose owner is still alive. Ask
@@ -327,6 +341,8 @@ pub async fn run(
         UiBoot {
             app,
             startup_line: startup_line_rx,
+            notifier,
+            status,
         },
         cwd,
     )
@@ -795,6 +811,10 @@ fn setup_terminal() -> Result<TerminalSession> {
         let _ = crossterm::terminal::disable_raw_mode();
         return Err(error.into());
     }
+    // Focus reporting (plan 304) is what tells us whether a finished turn or a
+    // pending approval is being watched; terminals that do not support it simply
+    // send nothing, and alerts then stay on. Best-effort like the key push below.
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableFocusChange);
     // Ask compatible Unix terminals to report modified keys through CSI-u, so
     // Shift+Enter reaches App as Enter+SHIFT instead of the same CR as Enter.
     // This is best-effort: legacy terminals ignore the push. Do not use
@@ -849,6 +869,7 @@ fn restore_terminal(keyboard_enhancement: &mut KeyboardEnhancementGuard) {
     let _ = crossterm::execute!(
         out,
         crossterm::event::DisableBracketedPaste,
+        crossterm::event::DisableFocusChange,
         crossterm::cursor::Show,
         crossterm::cursor::MoveTo(0, bottom),
         crossterm::style::Print("\r\n"),
@@ -1491,6 +1512,10 @@ const FILE_SEARCH_DEBOUNCE_MS: u64 = 60;
 struct UiBoot {
     app: App,
     startup_line: watch::Receiver<Option<String>>,
+    /// Writes attention signals queued by the App (plan 304).
+    notifier: Notifier,
+    /// Owns the tab-status cache; cleared when the loop ends.
+    status: ProgramStatusWriter,
 }
 
 /// What the event loop owns next to the pure [`App`]: the handles a key command
@@ -1522,6 +1547,11 @@ struct UiState {
     /// The submit happens once that paste lands, but only if this is still the
     /// draft in front of the user and no panel has taken over.
     deferred_submit: Option<u64>,
+    /// Writes the attention signals the App queues (plan 304).
+    notifier: Notifier,
+    /// Tab status; the cache lives for the whole loop so a redraw-only wake
+    /// writes nothing, and the loop clears it before returning.
+    status: ProgramStatusWriter,
 }
 
 impl UiState {
@@ -1752,6 +1782,19 @@ impl UiState {
 
     /// One terminal input event. `Break` ends the loop (the input channel died).
     fn on_input(&mut self, input: Option<Event>, viewport_width: usize) -> ControlFlow<()> {
+        // Focus is tracked even while a startup task owns the keyboard: it says
+        // whether a later completion is being watched, not what the keyboard does.
+        match &input {
+            Some(Event::FocusGained) => {
+                self.app.set_terminal_focused(true);
+                return ControlFlow::Continue(());
+            }
+            Some(Event::FocusLost) => {
+                self.app.set_terminal_focused(false);
+                return ControlFlow::Continue(());
+            }
+            _ => {}
+        }
         // A startup task (MCP handshakes) owns the keyboard until it settles:
         // no turn and no slash command may run against a half-known tool
         // catalog. The quit chords stay live so a hung server is escapable.
@@ -1942,6 +1985,9 @@ impl UiState {
             self.cwd = next_cwd;
         }
         self.app.apply(event);
+        while let Some(notification) = self.app.take_notification() {
+            self.notifier.notify(&notification);
+        }
         false
     }
 
@@ -2001,6 +2047,8 @@ async fn ui_loop(
     let UiBoot {
         mut app,
         mut startup_line,
+        notifier,
+        status,
     } = boot;
     let inbox = Arc::clone(&session.lock().unwrap().inbox);
     // Seed the status-bar badge from the real starting mode (e.g. plan). The
@@ -2038,6 +2086,8 @@ async fn ui_loop(
         file_search_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         pending_pastes: 0,
         deferred_submit: None,
+        notifier,
+        status,
     };
     let outcome = loop {
         if std::mem::take(&mut state.clear_terminal)
@@ -2045,6 +2095,10 @@ async fn ui_loop(
         {
             break Err(error);
         }
+        // The tab follows state transitions produced by the previous iteration
+        // (a turn starting, a panel opening, a turn ending). Runs before the
+        // draw so a redraw-only wake writes nothing (the writer caches).
+        state.status.set(state.app.program_status());
         let hud = state.hud(reduced_motion);
         // Ratatui's draw owns autoresize. Commit only from the viewport of that
         // completed frame; if a commit clears it, `draw_frame` immediately
@@ -2110,6 +2164,10 @@ async fn ui_loop(
             inbox_activity = state.inbox.subscribe_activity();
         }
     };
+    // Clear the tab before teardown: the loop's last state may say Working or
+    // Waiting, and a stale dot would outlive the process. The last frame has
+    // already been committed, so this direct write cannot reorder a frame.
+    state.status.clear();
     // Stop the input thread (it wakes within one poll interval) before the
     // caller restores the terminal, so no stray read lands after teardown.
     stop.store(true, Ordering::Relaxed);
@@ -2535,6 +2593,8 @@ mod tests {
             file_search_seq: Default::default(),
             pending_pastes: 0,
             deferred_submit: None,
+            notifier: Notifier::new(NotificationMethod::Off, &TerminalEnv::default()),
+            status: ProgramStatusWriter::from_env(false, &TerminalEnv::default()),
         };
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();

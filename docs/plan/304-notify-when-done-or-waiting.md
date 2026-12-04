@@ -1,7 +1,7 @@
 # Plan 304 — 任务结束或等审批时提醒用户
 
 > 2026-11-20 立。来源：功能缺口核对（HANDOFF「〇⁶」节；codex d582332d03 等）。
-> 状态：待实现。行号是 2026-11-20 的读数。与 plan 295–297 都改 TUI，不要并行。
+> 状态：✅ 已实现（2026-12-04）。行号是 2026-11-20 的读数。与 plan 295–297 都改 TUI，不要并行。
 
 ## 问题
 
@@ -34,7 +34,29 @@ kloop 碰到沙箱升级、写授权这类情形会停下来等用户批准，�
 4. 配置：`[tui]` 下加一个通知开关（auto/bell/osc9/osc777/off，名字开工定），配置文件注释用英文。
 5. DESIGN「TUI」节补一段。
 
+## 开工结论
+
+- 通知默认开，只在终端失焦时发；配置可关。
+- 方法按终端自动选择，也可强制指定：`auto`、`bell`、`osc9`、`osc99`、`osc777`、`off`。
+- 同时做 iTerm2 tab 状态（OSC 21337）与跨终端 OSC 7501，兼容其他终端；tab 状态默认开。
+
+## 实现结果
+
+- `tui/src/notify.rs`：终端识别（`TERM_PROGRAM`、`LC_TERMINAL`、`TERM`、tmux/screen、VTE 版本）、
+  BEL/OSC 9/OSC 99/OSC 777 编码与 tmux DCS passthrough、OSC 7501 与 iTerm2 OSC 21337 状态编码及去重缓存。
+- `tui/src/app.rs`：记录焦点（未报告焦点按失焦处理）；只在终端失焦时排队提醒；提醒文本只带类别
+  （审批标题、问题、完成、失败、轮数上限），不带命令原文或文件内容；用户主动中断或按 No 不提醒。
+  tab 状态按“等待面板 > 运行中 > 上一轮结果”推导，完成/失败保留到下一轮。
+- `tui/src/lib.rs`：启用/关闭焦点上报；事件循环写出提醒并刷新 tab 状态，退出前清除 tab 状态；
+  `run` 接收 `TuiSettings`。
+- `cli/src/startup.rs`：解析 `[tui] notification` 与 `[tui] tab_status`，`tui.notification` 取值非法时启动报错。
+- 与其他参考实现对齐：kitty 用 OSC 99（标题块、正文块、focus 收尾），Ghostty/foot/urxvt 用 OSC 777，
+  iTerm2/WezTerm/Warp 用 OSC 9，其余回退 BEL；tmux 里 OSC 需要 `allow-passthrough on`。
+- `DESIGN.md` 的 TUI 节补了这一段。
+
 ## 验收
 
 - 单测：终端识别到序列的映射；tmux 包装；终端在前台时不发；主动中断不发；提醒文本不含命令原文。
 - 真实终端人工验收一次（iTerm2 或你常用的终端）：切走后等审批能收到系统通知。
+  实现时验证了 `kloop-tui --lib` 396 项、CLI `startup::tests` 26 项与 fmt/clippy；
+  真实终端人工验收未做。

@@ -64,6 +64,8 @@ pub(crate) struct RuntimeSettings {
     program_limits: kloop_core::ProgramLimits,
     request_reduction: bool,
     defer_threshold: usize,
+    /// `[tui]` attention and tab-status settings (plan 304).
+    tui: kloop_tui::TuiSettings,
     shell_programs: Arc<ShellPrograms>,
     /// The user's login environment captured once, empty when it could not be
     /// (or `[shells].login_env = false`). Shared by every session this process
@@ -88,6 +90,7 @@ impl RuntimeSettings {
                 program_limits: kloop_core::ProgramLimits::default(),
                 request_reduction: true,
                 defer_threshold: kloop_core::tools::TOOL_DEFER_THRESHOLD,
+                tui: kloop_tui::TuiSettings::default(),
                 shell_programs: Arc::new(shell_programs),
                 shell_login_env: Arc::new(ShellLoginEnv::none()),
                 shell_warnings,
@@ -132,6 +135,7 @@ impl RuntimeSettings {
             program_limits: load_program_limits(table)?,
             request_reduction: load_request_reduction(table)?,
             defer_threshold: crate::mcp::load_defer_threshold(table)?,
+            tui: load_tui_settings(table)?,
             shell_programs: Arc::new(shell_programs),
             shell_login_env,
             shell_warnings,
@@ -152,6 +156,10 @@ impl RuntimeSettings {
         self.defer_threshold
     }
 
+    pub(crate) fn tui_settings(&self) -> kloop_tui::TuiSettings {
+        self.tui
+    }
+
     pub(crate) fn shell_programs(&self) -> &Arc<ShellPrograms> {
         &self.shell_programs
     }
@@ -159,6 +167,36 @@ impl RuntimeSettings {
     pub(crate) fn shell_warnings(&self) -> &[String] {
         &self.shell_warnings
     }
+}
+
+/// `[tui]` settings (plan 304). Both keys are optional; an unknown notification
+/// method is a configuration error rather than a silent fallback, because the
+/// user asked for a specific terminal behavior and should not wonder why it
+/// did not happen.
+fn load_tui_settings(root: &toml::Table) -> Result<kloop_tui::TuiSettings> {
+    let mut settings = kloop_tui::TuiSettings::default();
+    let Some(value) = root.get("tui") else {
+        return Ok(settings);
+    };
+    let table = value
+        .as_table()
+        .context("tui must be a table such as [tui]")?;
+    if let Some(value) = table.get("notification") {
+        let name = value
+            .as_str()
+            .context("tui.notification must be one of auto, bell, osc9, osc99, osc777, off")?;
+        settings.notification = kloop_tui::NotificationMethod::parse(name).with_context(|| {
+            format!(
+                "tui.notification = {name:?} is not one of auto, bell, osc9, osc99, osc777, off"
+            )
+        })?;
+    }
+    if let Some(value) = table.get("tab_status") {
+        settings.tab_status = value
+            .as_bool()
+            .context("tui.tab_status must be a boolean")?;
+    }
+    Ok(settings)
 }
 
 fn load_system_prompt(root: &toml::Table, config_path: &Path) -> Result<String> {
@@ -1275,6 +1313,40 @@ powershell = 'C:\Program Files\PowerShell\7\pwsh.exe'
             &ShellPrograms::test_fixture()
         );
         assert!(runtime.shell_warnings().is_empty());
+    }
+
+    #[test]
+    fn tui_settings_default_to_auto_notifications_and_tab_status() {
+        assert_eq!(
+            load_tui_settings(&config("")).unwrap(),
+            kloop_tui::TuiSettings::default()
+        );
+        assert_eq!(
+            load_tui_settings(&config(
+                "[tui]\nnotification = \"osc99\"\ntab_status = false"
+            ))
+            .unwrap(),
+            kloop_tui::TuiSettings {
+                notification: kloop_tui::NotificationMethod::Osc99,
+                tab_status: false,
+            }
+        );
+    }
+
+    #[test]
+    fn tui_settings_reject_unknown_methods_and_non_boolean_tab_status() {
+        assert_eq!(
+            load_tui_settings(&config("[tui]\nnotification = \"osascript\""))
+                .unwrap_err()
+                .to_string(),
+            "tui.notification = \"osascript\" is not one of auto, bell, osc9, osc99, osc777, off"
+        );
+        assert_eq!(
+            load_tui_settings(&config("[tui]\ntab_status = \"yes\""))
+                .unwrap_err()
+                .to_string(),
+            "tui.tab_status must be a boolean"
+        );
     }
 
     #[test]

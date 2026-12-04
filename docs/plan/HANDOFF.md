@@ -5,6 +5,17 @@
 完整检查只在明确要求或有具体覆盖缺口时执行，详见根 `AGENTS.md`。历史条目中的全量
 验证记录保留为当时事实，不代表当前提交要求。配置文件注释使用英文。教训 351。
 
+**Plan 304 ✅：任务结束或等审批时提醒（2026-12-04）**。TUI 启用焦点上报（CSI 1004），
+未报告焦点按失焦处理；只有终端失焦时，turn 结束（完成/失败/轮数上限）或审批、提问面板第一次
+打开才发提醒，用户 Esc/Ctrl+C 中断或按 No 结束的不发。文本只带类别，不带命令原文。
+`[tui] notification` 支持 `auto`/`bell`/`osc9`/`osc99`/`osc777`/`off`：auto 对 iTerm2/WezTerm/Warp
+用 OSC 9，kitty 用 OSC 99，Ghostty/foot/urxvt 用 OSC 777，其余 BEL；tmux 里的 OSC 走 DCS
+passthrough（外层需 `allow-passthrough on`）。tab 状态用 iTerm2 OSC 21337 + 跨终端 OSC 7501，
+显示 Working/Waiting/Done/Error，退出时清除；`[tui] tab_status = false` 可关。验证：
+`cargo test -p kloop-tui --lib` 396 项（其中 notify 13 项）、CLI `startup::tests` 26 项、
+`cargo fmt --check`、两个 crate 的 clippy 通过（只余 core/mcp 既有 warning）；未跑 `make check`、
+parity、真实 API，真实终端人工验收未做。教训 463。
+
 **Plan 302 ✅：Responses 推理回放丢弃诊断（2026-12-04）**。从已验证的 completed/incomplete 终态按原因计数，
 跳过 `turn_boundary` 和格式错误的条目，未知原因记 `other`。有计数时只写会话 JSONL 的
 `responses_reasoning_removals` 行。采样、压缩和回退摘要都覆盖，缺少用量也能记录。教训 461。
@@ -6011,3 +6022,9 @@ Seatbelt 探针失败静默降级为静态只读判定，导致已要求沙箱�
 stdio 在收到 `tools/list_changed` 时就推进通知版本。每次 `tools/list` 前采样，该版本直到目录发布、
 审批和执行都必须匹配。单靠发布前清空通知队列，会漏掉等待其他服务器启动期间或刷新任务排队时收到的变更。
 首份目录已取得但失效时保留连接，交给既有刷新任务重试，目录不可用直到取得当前版本。
+
+463. **终端提醒协议是逐端的，别把一种 OSC 当通用通知。** Plan 304 的 `auto` 按 `TERM_PROGRAM`/
+`LC_TERMINAL`/`TERM` 选 OSC 9、OSC 99、OSC 777 或 BEL；tmux 里 OSC 要包 DCS passthrough，且外层
+还要开 `allow-passthrough`。焦点上报（CSI 1004）不是所有终端都发，未报告焦点应按失焦处理，否则
+最容易错过提醒。tab 状态与桌面提醒是两条独立通道：iTerm2 走 OSC 21337，其余走 OSC 7501，
+在 tmux/screen 里只保留后者。提醒文本只放类别，不放命令或路径；用户主动中断的那一轮也不该再追。

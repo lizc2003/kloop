@@ -44,6 +44,9 @@ use crate::composer::Draft;
 use crate::composer::ReservationPaste;
 use crate::events::AgentEvent;
 use crate::menu;
+use crate::notify::Notification;
+use crate::notify::ProgramStatus;
+use crate::notify::WaitingKind;
 
 /// Tab stop for pasted text. A raw `\t` is one column to `UnicodeWidthStr` but
 /// ratatui drops any grapheme holding a control char, so it would vanish on
@@ -611,6 +614,15 @@ pub struct App {
     /// instead of the idle hints, and input is ignored except for quitting.
     pub startup: Option<String>,
     pub interactions: VecDeque<PendingInteraction>,
+    /// The terminal's focus as last reported by crossterm. `None` means it never
+    /// reported focus (or does not support focus events); notifications are then
+    /// sent, because a missed one is worse than an extra.
+    terminal_focused: Option<bool>,
+    /// Attention signals waiting for the event loop to write to the terminal.
+    notifications: VecDeque<Notification>,
+    /// What the tab shows between turns: Done or Error after the last one, Idle
+    /// after a turn the user ended. A new turn overrides it with Working.
+    turn_outcome: ProgramStatus,
     /// Scroll offset (in display lines) into the active choice panel's body, so
     /// a diff or plan taller than the panel can be read in full. Reset to 0 when
     /// the front panel changes; clamped to a valid range at render time.
@@ -716,6 +728,9 @@ impl App {
             running: false,
             startup: None,
             interactions: VecDeque::new(),
+            terminal_focused: None,
+            notifications: VecDeque::new(),
+            turn_outcome: ProgramStatus::Idle,
             panel_scroll: 0,
             last_note: None,
             assistant_open: false,
@@ -880,6 +895,9 @@ impl App {
         self.assistant_open = false;
         self.thinking_open = false;
         self.last_note = None;
+        // Tab and desktop state belonged to the old session too.
+        self.turn_outcome = ProgramStatus::Idle;
+        self.notifications.clear();
     }
 
     pub fn apply(&mut self, event: AgentEvent) {
@@ -982,17 +1000,26 @@ impl App {
                 if let Some(ConfirmPreview::Plan(plan)) = &req.preview {
                     self.post_plan(plan.clone());
                 }
+                let opens = self.interactions.is_empty();
+                let title = req.title.clone();
                 self.interactions.push_back(PendingInteraction::Confirm {
                     req,
                     reply,
                     cursor: 0,
                 });
+                if opens {
+                    self.queue_notification(Notification::Approval { title });
+                }
             }
             AgentEvent::Question { req, reply } => {
+                let opens = self.interactions.is_empty();
                 self.interactions
                     .push_back(PendingInteraction::Question(PendingQuestion::new(
                         req, reply,
                     )));
+                if opens {
+                    self.queue_notification(Notification::Question);
+                }
             }
         }
     }
@@ -1373,15 +1400,68 @@ impl App {
             }
         }
         match reason {
-            EndReason::Completed => {}
-            EndReason::MaxRounds => self.cells.push(Cell::Note("stopped: max rounds".into())),
-            EndReason::Aborted => self.cells.push(Cell::Note("interrupted".into())),
+            EndReason::Completed => {
+                self.turn_outcome = ProgramStatus::Done;
+                self.queue_notification(Notification::TurnCompleted);
+            }
+            EndReason::MaxRounds => {
+                self.cells.push(Cell::Note("stopped: max rounds".into()));
+                self.turn_outcome = ProgramStatus::Error;
+                self.queue_notification(Notification::MaxRounds);
+            }
+            // The user ended it: the transcript note is enough, and no tab or
+            // desktop alert should chase someone who just pressed the key.
+            EndReason::Aborted => {
+                self.cells.push(Cell::Note("interrupted".into()));
+                self.turn_outcome = ProgramStatus::Idle;
+            }
             // The turn is over because the user said No; the note says whose
             // move it is, since nothing else on screen does.
-            EndReason::Stopped => self.cells.push(Cell::Note(
-                "stopped — tell kloop what to do differently".into(),
-            )),
-            EndReason::Error(e) => self.cells.push(Cell::Note(format!("error: {e}"))),
+            EndReason::Stopped => {
+                self.cells.push(Cell::Note(
+                    "stopped — tell kloop what to do differently".into(),
+                ));
+                self.turn_outcome = ProgramStatus::Idle;
+            }
+            EndReason::Error(e) => {
+                self.cells.push(Cell::Note(format!("error: {e}")));
+                self.turn_outcome = ProgramStatus::Error;
+                self.queue_notification(Notification::TurnFailed);
+            }
+        }
+    }
+
+    /// Record what the terminal last told us about focus. Focus events are
+    /// best-effort: a terminal that never reports them leaves this `None`, and
+    /// the notifications stay on rather than silently disappear.
+    pub fn set_terminal_focused(&mut self, focused: bool) {
+        self.terminal_focused = Some(focused);
+    }
+
+    /// The next attention signal the event loop should write to the terminal.
+    pub fn take_notification(&mut self) -> Option<Notification> {
+        self.notifications.pop_front()
+    }
+
+    /// What the tab should show: a pending panel outranks a running turn (that
+    /// is exactly what the user must come back for), and the last outcome fills
+    /// the idle gap until the next turn starts.
+    pub(crate) fn program_status(&self) -> ProgramStatus {
+        match self.interactions.front() {
+            Some(PendingInteraction::Confirm { .. }) => {
+                ProgramStatus::Waiting(WaitingKind::Approval)
+            }
+            Some(PendingInteraction::Question(_)) => ProgramStatus::Waiting(WaitingKind::Question),
+            None if self.running => ProgramStatus::Working,
+            None => self.turn_outcome,
+        }
+    }
+
+    /// Keep the alert only while the user is looking elsewhere. `None` (the
+    /// terminal does not report focus) counts as elsewhere.
+    fn queue_notification(&mut self, notification: Notification) {
+        if self.terminal_focused != Some(true) {
+            self.notifications.push_back(notification);
         }
     }
 
@@ -6026,6 +6106,139 @@ mod tests {
         );
         assert_eq!(app.composer.cursor().get(), 8);
         assert_eq!(app.composer.text(), "foo  bar.baz");
+    }
+
+    fn approval_alert(app: &mut App, title: Option<&str>, description: &str) {
+        let (reply, _rx) = oneshot::channel();
+        app.apply(AgentEvent::Confirm {
+            req: ConfirmRequest {
+                title: title.map(str::to_string),
+                description: description.to_string(),
+                approval_scopes: vec![kloop_core::permissions::ApprovalScope::Once],
+                preview: None,
+                ..Default::default()
+            },
+            reply,
+        });
+    }
+
+    #[test]
+    fn waiting_alert_names_the_panel_category_not_the_command() {
+        let mut app = App::new("s".into());
+        app.running = true;
+        approval_alert(&mut app, Some("Bash command"), "bash: rm -rf /secret");
+        let alert = app.take_notification().expect("unfocused terminal alerts");
+        assert_eq!(
+            alert,
+            Notification::Approval {
+                title: Some("Bash command".into())
+            }
+        );
+        assert!(!alert.message().contains("rm -rf"));
+        assert!(app.take_notification().is_none());
+    }
+
+    #[test]
+    fn a_focused_terminal_gets_no_alert_and_unknown_focus_does() {
+        let mut focused = App::new("s".into());
+        focused.set_terminal_focused(true);
+        approval_alert(&mut focused, None, "bash: ls");
+        assert!(focused.take_notification().is_none());
+
+        let mut unfocused = App::new("s".into());
+        unfocused.set_terminal_focused(false);
+        approval_alert(&mut unfocused, None, "bash: ls");
+        assert_eq!(
+            unfocused.take_notification(),
+            Some(Notification::Approval { title: None })
+        );
+
+        // A terminal that never reports focus is treated as unfocused.
+        let mut unknown = App::new("s".into());
+        approval_alert(&mut unknown, None, "bash: ls");
+        assert_eq!(
+            unknown.take_notification(),
+            Some(Notification::Approval { title: None })
+        );
+    }
+
+    #[test]
+    fn only_the_panel_that_opens_gets_an_alert() {
+        let mut app = App::new("s".into());
+        let (first, _rx1) = oneshot::channel();
+        let (second, _rx2) = oneshot::channel();
+        for reply in [first, second] {
+            app.apply(AgentEvent::Confirm {
+                req: ConfirmRequest {
+                    description: "bash: ls".into(),
+                    approval_scopes: vec![kloop_core::permissions::ApprovalScope::Once],
+                    remember_rules: None,
+                    preview: None,
+                    ..Default::default()
+                },
+                reply,
+            });
+        }
+        assert!(app.take_notification().is_some());
+        assert!(app.take_notification().is_none());
+
+        let (reply, _rx) = oneshot::channel();
+        app.apply(AgentEvent::Question {
+            req: question_request(false, None),
+            reply,
+        });
+        assert_eq!(
+            app.take_notification(),
+            None,
+            "a queued question stays quiet"
+        );
+    }
+
+    #[test]
+    fn turn_end_alerts_name_the_outcome_and_skip_user_ended_turns() {
+        let mut app = App::new("s".into());
+        app.apply(turn_ended(EndReason::Aborted));
+        assert!(app.take_notification().is_none());
+        app.apply(turn_ended(EndReason::Stopped));
+        assert!(app.take_notification().is_none());
+
+        app.apply(turn_ended(EndReason::Completed));
+        assert_eq!(app.take_notification(), Some(Notification::TurnCompleted));
+        app.apply(turn_ended(EndReason::Error("boom".into())));
+        assert_eq!(app.take_notification(), Some(Notification::TurnFailed));
+        app.apply(turn_ended(EndReason::MaxRounds));
+        assert_eq!(app.take_notification(), Some(Notification::MaxRounds));
+    }
+
+    #[test]
+    fn tab_status_follows_turns_panels_and_outcomes() {
+        let mut app = App::new("s".into());
+        assert_eq!(app.program_status(), ProgramStatus::Idle);
+        app.running = true;
+        assert_eq!(app.program_status(), ProgramStatus::Working);
+
+        let (reply, _rx) = oneshot::channel();
+        app.apply(AgentEvent::Confirm {
+            req: ConfirmRequest {
+                description: "bash: ls".into(),
+                approval_scopes: vec![kloop_core::permissions::ApprovalScope::Once],
+                remember_rules: None,
+                preview: None,
+                ..Default::default()
+            },
+            reply,
+        });
+        assert_eq!(
+            app.program_status(),
+            ProgramStatus::Waiting(WaitingKind::Approval)
+        );
+
+        app.apply(turn_ended(EndReason::Completed));
+        assert_eq!(app.program_status(), ProgramStatus::Done);
+        app.apply(turn_ended(EndReason::Error("boom".into())));
+        assert_eq!(app.program_status(), ProgramStatus::Error);
+        app.apply(turn_ended(EndReason::Aborted));
+        assert_eq!(app.program_status(), ProgramStatus::Idle);
     }
 
     /// Movement chords run through `after_edit` like any other edit, so an open

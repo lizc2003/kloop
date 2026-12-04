@@ -1891,6 +1891,28 @@ column under the bracket, so a provider's error body reads to its end instead of
 being cut at the right edge; past 10 rows it stops and says how many lines it
 dropped (the body of an HTTP error is only bounded at 64 KiB upstream).
 
+**Terminal attention signals (plan 304)** travel outside the frame writer,
+between draws, and never carry the subject of a prompt: only a category
+(`Waiting for approval: Bash command`, `Turn completed`, `Turn failed`,
+`Stopped: max rounds reached`). The TUI enables focus reporting (CSI 1004) and
+treats a terminal that never reports it as unfocused: a turn ending (completed,
+failed, max rounds) or the first approval/question panel of a batch writes one
+signal only while the terminal is unfocused, and a turn the user ended with Esc,
+Ctrl+C, or a No stays silent. `[tui] notification` picks the transport —
+`auto` (default), `bell`, `osc9`, `osc99`, `osc777`, or `off`. `auto` uses
+OSC 9 for iTerm2/WezTerm/Warp, kitty's OSC 99 (title chunk, body chunk, focus
+close), OSC 777 for Ghostty/foot/urxvt, and BEL everywhere else. Inside tmux,
+OSC forms are wrapped in DCS passthrough, which reaches the outer terminal only
+with `set -g allow-passthrough on`.
+
+The tab carries the same lifecycle separately from the desktop signal:
+`Working` (orange), `Waiting` for an approval or question (blue), `Done`
+(green), and `Error` (red), cleared when the process exits or the user ends a
+turn. Direct iTerm2 3.7+ sessions get OSC 21337 (`status`, `indicator`,
+`detail`); every terminal gets OSC 7501 (`state=working|blocked|done|error|
+clear:app=kloop`, with `kind=permission|question` while blocked), which unknown
+terminals ignore. `[tui] tab_status = false` turns both off.
+
 The session opens with a **banner** (plan 38 slice 6, a rounded brand-coloured
 box): `>_ kloop` — with the build stamp dim beside the title, `v0.1.0 (2319ea3)`
 (plan 161) — over the model, cwd, git branch, and starting mode, then it
