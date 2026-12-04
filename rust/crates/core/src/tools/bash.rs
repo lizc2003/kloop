@@ -475,9 +475,10 @@ fn status_command(commands: &[crate::shell::CommandFact]) -> Option<(usize, Vec<
 /// watched, says precisely what was refused. A nested `sandbox-exec` is read
 /// off the output either way: its refusal is a built-in one the per-call marker
 /// does not reach. Without a watch a failure gets the keyword classifier.
+/// `Some(None)` means the watch ran and found no relevant evidence.
 fn judge_denial(
     output: &ForegroundOutput,
-    logged: Option<&[sandbox::LoggedDenial]>,
+    logged: Option<Option<sandbox::SandboxDenial>>,
     network_disabled: bool,
 ) -> Option<sandbox::SandboxDenial> {
     let text = captured_text(output);
@@ -486,11 +487,12 @@ fn judge_denial(
     }
     if output.success() {
         let shown = sandbox::classify_masked_denial(&text, network_disabled)?;
-        return Some(logged.and_then(sandbox::classify_logged).unwrap_or(shown));
+        return Some(logged.flatten().unwrap_or(shown));
     }
     match logged {
-        Some(events) => sandbox::classify_logged(events)
-            .or_else(|| sandbox::classify_masked_denial(&text, network_disabled)),
+        Some(evidence) => {
+            evidence.or_else(|| sandbox::classify_masked_denial(&text, network_disabled))
+        }
         None => sandbox::classify_sandbox_denial(output.code(), &text, network_disabled),
     }
 }
@@ -827,7 +829,7 @@ async fn contained_attempt(
     };
     let denial = policy
         .filter(|_| candidate)
-        .and_then(|policy| judge_denial(&output, logged.as_deref(), policy.network_disabled()));
+        .and_then(|policy| judge_denial(&output, logged, policy.network_disabled()));
     Ok(Attempt { output, denial })
 }
 

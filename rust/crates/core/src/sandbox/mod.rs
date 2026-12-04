@@ -22,8 +22,6 @@ use crate::permissions::EscalationApproval;
 
 mod denials;
 pub(crate) use denials::DenialWatch;
-pub(crate) use denials::LoggedDenial;
-pub(crate) use denials::classify_logged;
 pub(crate) use denials::fresh_tag;
 
 /// Hardcoded absolute path (codex does the same): resolving `sandbox-exec`
@@ -1198,11 +1196,11 @@ impl DenialKind {
 pub struct SandboxDenial {
     pub kind: DenialKind,
     pub evidence: String,
-    /// The refused operations and their paths from the system log.
+    /// The refused operations and paths when the full set is available.
     pub writes: Vec<WriteDenial>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WriteDenial {
     pub operation: String,
     pub path: PathBuf,

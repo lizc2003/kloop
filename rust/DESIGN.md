@@ -4480,16 +4480,16 @@ kloop asks what the sandbox refused, and **the system log is the witness**
 (plan 283 stage 2a). Every deny rule in the profile carries a per-call marker
 (`(with message "kloop-deny-…")`), and a `log stream` filtered on it runs
 alongside the command (ready in about 6 ms; the command starts only once it
-is), so the kernel's own record of each refusal — `file-write-create <path>`,
-`network-outbound …`, `file-read-data <path>` — is collected for this call
+is), so the kernel's records — `file-write-create <path>`,
+`network-outbound …`, `file-read-data <path>` — are processed for this call
 alone, concurrent calls notwithstanding. The events are not persisted (`log
 show` finds none, `--info --debug` included), so they can only be caught live.
-Startup noise every process logs (`sysctl-read`, `mach-lookup` of the log
-daemon, writes to `/dev/dtracehelper` and `/dev/tty`) is ignored; a write
-outside `/dev` is a `file write` denial carrying its paths, a network operation
-a `network` one, and a read a `protected read` — the profile reads the whole
-disk otherwise, so that is a credential or kloop's own state, never offered for
-an escalation. A failure the log shows nothing relevant for was not the
+收集任务逐行解析，忽略进程启动的噪声（`sysctl-read`、日志服务的 `mach-lookup`、
+对 `/dev/dtracehelper` 和 `/dev/tty` 的写入）。`/dev` 以外的写入按操作和路径去重，
+保留首次出现顺序，归为 `file write`。网络和受保护路径的读取只保留首条证据，
+依次排在写入之后。受保护的读取不提供升级。收到第 257 条不同的写入拒绝时结束收集，
+提示证据超限并保留首条写入证据。
+A failure the log shows nothing relevant for was not the
 sandbox's doing, whatever its output says (a test named `sandbox_…`, a failed
 `echo ===`). A masked zero is the other way round: a run can be refused on
 purpose and still succeed (a test that expects `PermissionError` and catches
@@ -4574,8 +4574,9 @@ next command that needs it is covered whatever its text.
   `$CARGO_HOME` or `~/.cargo`, `~/.m2/repository`, and `caches` under
   `$GRADLE_USER_HOME` or `~/.gradle`. The variables are kloop's own (bash
   inherits them), only absolute values count, and a root that fails the checks
-  below falls back to the parent. A directory offer must cover every write
-  refusal from the same run. The command goes to full escalation if any
+  below falls back to the parent. 目录授权必须覆盖同一次运行中全部写入拒绝。
+  日志证据超限时，沿用无法提议目录的脱沙箱审批流程。
+  The command also goes to full escalation if any
   refused path or its parent — as spelled or at its resolved entry — is
   already decided by the policy, a refusal lacks a path, a logged
   `file-write-unlink` targets a guarded entry (spelled or resolved), or

@@ -13,7 +13,8 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::AsyncBufReadExt;
+use indexmap::IndexSet;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, Lines};
 
 use super::DenialKind;
 use super::SandboxDenial;
@@ -26,6 +27,9 @@ const READY_TIMEOUT: Duration = Duration::from_millis(500);
 /// Measured delivery is under a millisecond; this only covers a busy machine.
 const DELIVERY_GRACE: Duration = Duration::from_millis(50);
 
+// 目录提议必须覆盖整批拒绝。超过上限后只保留拒绝类型和首条证据。
+const MAX_WRITE_DENIALS: usize = 256;
+
 /// A fresh per-call marker for the profile's deny rules. Base58, so it needs no
 /// quoting inside an SBPL string or a log predicate.
 pub(crate) fn fresh_tag() -> Option<String> {
@@ -34,17 +38,17 @@ pub(crate) fn fresh_tag() -> Option<String> {
 
 /// One sandbox refusal the kernel logged for this call.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LoggedDenial {
+struct LoggedDenial {
     /// The sandbox operation, e.g. `file-write-create`, `network-outbound`.
-    pub(crate) operation: String,
+    operation: String,
     /// What it was refused on: a path, a socket, a sysctl name. May be empty.
-    pub(crate) target: String,
+    target: String,
 }
 
 impl LoggedDenial {
     /// `Sandbox: touch(123) deny(1) file-write-create /path` — the first line
     /// of the event; the second is the call's marker.
-    pub(crate) fn parse(message: &str) -> Option<Self> {
+    fn parse(message: &str) -> Option<Self> {
         let line = message.lines().next()?;
         let rest = line.strip_prefix("Sandbox: ")?;
         let (_, after) = rest.split_once(") deny(")?;
@@ -70,60 +74,55 @@ impl LoggedDenial {
     }
 }
 
-/// What the logged refusals say the command was stopped from doing. Every
-/// process start under the profile also logs harmless refusals — `sysctl-read`,
-/// `mach-lookup` of the log and notification daemons, writes to
-/// `/dev/dtracehelper` and `/dev/tty` — so only writes outside `/dev`, network
-/// operations and reads count. A write is the actionable one (2b grants a
-/// directory), so it wins; then the network; then a read, which is always a
-/// protected path (the profile reads the whole disk otherwise).
-pub(crate) fn classify_logged(denials: &[LoggedDenial]) -> Option<SandboxDenial> {
-    let writes: Vec<&LoggedDenial> = denials
-        .iter()
-        .filter(|denial| {
-            denial.operation.starts_with("file-write") && !denial.target.starts_with("/dev/")
-        })
-        .collect();
-    if let Some(first) = writes.first() {
-        let mut targets = Vec::new();
-        for denial in &writes {
-            let write = WriteDenial {
-                operation: denial.operation.clone(),
-                path: PathBuf::from(&denial.target),
-            };
-            if !targets.contains(&write) {
-                targets.push(write);
+/// 跳过进程启动产生的拒绝噪声。写优先于网络，网络优先于受保护路径的读。
+async fn collect_denials(mut lines: Lines<impl AsyncBufRead + Unpin>) -> Option<SandboxDenial> {
+    let mut writes = IndexSet::new();
+    let mut write_evidence = None;
+    let mut network_evidence = None;
+    let mut read_evidence = None;
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Some(denial) = LoggedDenial::from_ndjson(&line) else {
+            continue;
+        };
+        if denial.operation.starts_with("file-write") && !denial.target.starts_with("/dev/") {
+            let first =
+                write_evidence.get_or_insert_with(|| super::clip_evidence(&denial.evidence()));
+            writes.insert(WriteDenial {
+                operation: denial.operation,
+                path: PathBuf::from(denial.target),
+            });
+            if writes.len() > MAX_WRITE_DENIALS {
+                return Some(SandboxDenial {
+                    kind: DenialKind::Write,
+                    evidence: super::clip_evidence(&format!(
+                        "More than {MAX_WRITE_DENIALS} distinct write denials. First refusal was {first}"
+                    )),
+                    writes: Vec::new(),
+                });
             }
+        } else if denial.operation.starts_with("network-") {
+            network_evidence.get_or_insert_with(|| super::clip_evidence(&denial.evidence()));
+        } else if denial.operation.starts_with("file-read") {
+            read_evidence.get_or_insert_with(|| super::clip_evidence(&denial.evidence()));
         }
-        return Some(SandboxDenial {
-            kind: DenialKind::Write,
-            evidence: super::clip_evidence(&first.evidence()),
-            writes: targets,
-        });
     }
-    let first_of = |prefix: &str| {
-        denials
-            .iter()
-            .find(|denial| denial.operation.starts_with(prefix))
+    let (kind, evidence) = match (write_evidence, network_evidence, read_evidence) {
+        (Some(evidence), _, _) => (DenialKind::Write, evidence),
+        (None, Some(evidence), _) => (DenialKind::Network, evidence),
+        (None, None, Some(evidence)) => (DenialKind::Read, evidence),
+        (None, None, None) => return None,
     };
-    if let Some(network) = first_of("network-") {
-        return Some(SandboxDenial {
-            kind: DenialKind::Network,
-            evidence: super::clip_evidence(&network.evidence()),
-            writes: Vec::new(),
-        });
-    }
-    first_of("file-read").map(|read| SandboxDenial {
-        kind: DenialKind::Read,
-        evidence: super::clip_evidence(&read.evidence()),
-        writes: Vec::new(),
+    Some(SandboxDenial {
+        kind,
+        evidence,
+        writes: writes.into_iter().collect(),
     })
 }
 
 /// A `log stream` subscribed to one call's marker.
 pub(crate) struct DenialWatch {
     child: tokio::process::Child,
-    lines: tokio::task::JoinHandle<Vec<String>>,
+    evidence: tokio::task::JoinHandle<Option<SandboxDenial>>,
 }
 
 impl DenialWatch {
@@ -154,36 +153,33 @@ impl DenialWatch {
             .await
             .ok()?
             .ok()??;
-        let lines = tokio::spawn(async move {
-            let mut lines = Vec::new();
-            while let Ok(Some(line)) = reader.next_line().await {
-                lines.push(line);
-            }
-            lines
-        });
-        Some(Self { child, lines })
+        let evidence = tokio::spawn(collect_denials(reader));
+        Some(Self { child, evidence })
     }
 
-    /// Everything logged for the call, once the command has exited.
-    pub(crate) async fn finish(mut self) -> Vec<LoggedDenial> {
+    pub(crate) async fn finish(mut self) -> Option<SandboxDenial> {
         tokio::time::sleep(DELIVERY_GRACE).await;
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
-        self.lines
-            .await
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|line| LoggedDenial::from_ndjson(line))
-            .collect()
+        self.evidence.await.unwrap_or_default()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncWriteExt, BufReader};
 
     fn logged(message: &str) -> LoggedDenial {
         LoggedDenial::parse(message).expect(message)
+    }
+
+    fn event(message: &str) -> String {
+        format!("{}\n", serde_json::json!({ "eventMessage": message }))
+    }
+
+    async fn collect_events(events: &str) -> Option<SandboxDenial> {
+        collect_denials(BufReader::new(events.as_bytes()).lines()).await
     }
 
     /// The event's own shape, marker line included (measured on Darwin 25.4).
@@ -211,42 +207,54 @@ mod tests {
     /// Startup noise every process logs is no denial; a write outside `/dev`
     /// wins over the network, which wins over a read, and every written path is
     /// kept for the directory grant.
-    #[test]
-    fn classifies_what_the_command_was_stopped_from_doing() {
+    #[tokio::test]
+    async fn classifies_what_the_command_was_stopped_from_doing() {
         let noise = [
             "Sandbox: zsh(1) deny(1) sysctl-read kern.bootargs",
             "Sandbox: zsh(1) deny(1) file-write-data /dev/dtracehelper",
             "Sandbox: zsh(1) deny(1) file-write-data /dev/tty",
             "Sandbox: zsh(1) deny(1) mach-lookup com.apple.logd",
         ]
-        .map(logged);
-        assert_eq!(classify_logged(&noise), None);
+        .map(event)
+        .concat();
+        assert_eq!(collect_events(&noise).await, None);
 
-        let mut events = noise.to_vec();
-        events.push(logged(
+        let mut events = noise;
+        events.push_str(&event(
+            "Sandbox: cat(4) deny(1) file-read-data /Users/me/.ssh/id_ed25519",
+        ));
+        assert_eq!(
+            collect_events(&events).await,
+            Some(SandboxDenial {
+                kind: DenialKind::Read,
+                evidence: "file-read-data /Users/me/.ssh/id_ed25519".into(),
+                writes: Vec::new(),
+            })
+        );
+        events.push_str(&event(
             "Sandbox: curl(2) deny(1) network-outbound /private/var/run/mDNSResponder",
         ));
         assert_eq!(
-            classify_logged(&events),
+            collect_events(&events).await,
             Some(SandboxDenial {
                 kind: DenialKind::Network,
                 evidence: "network-outbound /private/var/run/mDNSResponder".into(),
                 writes: Vec::new(),
             })
         );
-        events.push(logged(
-            "Sandbox: cp(3) deny(1) file-write-create /opt/out/a",
-        ));
-        events.push(logged("Sandbox: cp(3) deny(1) file-write-data /opt/out/b"));
-        events.push(logged(
-            "Sandbox: cp(3) deny(1) file-write-unlink /opt/out/b",
-        ));
-        events.push(logged(
-            "Sandbox: cp(3) deny(1) file-write-create /opt/out/a",
-        ));
-        events.push(logged("Sandbox: cp(3) deny(1) file-write-data"));
+        events.push_str(
+            &[
+                "Sandbox: cp(3) deny(1) file-write-create /opt/out/a",
+                "Sandbox: cp(3) deny(1) file-write-data /opt/out/b",
+                "Sandbox: cp(3) deny(1) file-write-unlink /opt/out/b",
+                "Sandbox: cp(3) deny(1) file-write-create /opt/out/a",
+                "Sandbox: cp(3) deny(1) file-write-data",
+            ]
+            .map(event)
+            .concat(),
+        );
         assert_eq!(
-            classify_logged(&events),
+            collect_events(&events).await,
             Some(SandboxDenial {
                 kind: DenialKind::Write,
                 evidence: "file-write-create /opt/out/a".into(),
@@ -270,12 +278,61 @@ mod tests {
                 ],
             })
         );
+    }
+
+    #[tokio::test]
+    async fn returns_complete_write_evidence_at_the_limit() {
+        let writes: Vec<_> = (0..MAX_WRITE_DENIALS)
+            .map(|index| WriteDenial {
+                operation: "file-write-unlink".into(),
+                path: format!("/opt/out/{index}").into(),
+            })
+            .collect();
+        let mut events = String::new();
+        for write in &writes {
+            let path = write.path.display();
+            events.push_str(&event(&format!(
+                "Sandbox: rm(3) deny(1) file-write-unlink {path}"
+            )));
+            events.push_str(&event(
+                "Sandbox: rm(3) deny(1) file-write-unlink /opt/out/./0",
+            ));
+        }
         assert_eq!(
-            classify_logged(&[logged(
-                "Sandbox: cat(4) deny(1) file-read-data /Users/me/.ssh/id_ed25519"
-            )])
-            .map(|denial| denial.kind),
-            Some(DenialKind::Read)
+            collect_events(&events).await,
+            Some(SandboxDenial {
+                kind: DenialKind::Write,
+                evidence: "file-write-unlink /opt/out/0".into(),
+                writes,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn stops_reading_a_flood_before_eof_and_discards_partial_paths() {
+        let mut events = String::new();
+        for index in 0..=MAX_WRITE_DENIALS {
+            events.push_str(&event(&format!(
+                "Sandbox: rm(3) deny(1) file-write-unlink /opt/out/{index}"
+            )));
+        }
+        let (mut writer, reader) = tokio::io::duplex(events.len());
+        writer.write_all(events.as_bytes()).await.unwrap();
+        let denial = tokio::time::timeout(
+            Duration::from_secs(5),
+            collect_denials(BufReader::new(reader).lines()),
+        )
+        .await
+        .expect("写端仍打开，超过上限后应直接给出结果");
+        assert_eq!(
+            denial,
+            Some(SandboxDenial {
+                kind: DenialKind::Write,
+                evidence: format!(
+                    "More than {MAX_WRITE_DENIALS} distinct write denials. First refusal was file-write-unlink /opt/out/0"
+                ),
+                writes: Vec::new(),
+            })
         );
     }
 }
