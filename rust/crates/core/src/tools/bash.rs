@@ -297,14 +297,28 @@ pub(super) async fn bash_tool(
     verdict: &crate::permissions::Verdict,
     facts: Option<&crate::shell::BashFacts>,
 ) -> Result<BashToolOutput> {
-    // A Program has no bash_output/stop_bash, so a promoted shell would be
-    // unobservable after the JavaScript call returned.
-    let on_timeout = if ctx.from_program {
+    // A Program has no bash_output/stop_bash, and a restricted sub-agent may
+    // have `bash` without them. A promoted shell would then be unobservable.
+    let on_timeout = if ctx.from_program || !background_controls_available(ctx) {
         OnForegroundTimeout::Kill
     } else {
         OnForegroundTimeout::MoveToBackground
     };
     bash_tool_with_timeout(input, ctx, workspace, verdict, facts, on_timeout).await
+}
+
+/// Whether this caller can actually use the two tools that observe and stop a
+/// background shell. The allowlist is the sub-agent capability gate; the
+/// catalogue/surface check matches what dispatch would accept.
+fn background_controls_available(ctx: &ToolCtx) -> bool {
+    ["bash_output", "stop_bash"].iter().all(|name| {
+        crate::agent_type::tool_available(ctx.cfg.tool_allowlist.as_deref(), name)
+            && super::Builtin::from_name(name)
+                .and_then(|tool| {
+                    tool.unoffered(ctx.depth, ctx.cfg.surface, &ctx.cfg.shell_programs)
+                })
+                .is_none()
+    })
 }
 
 pub(in crate::tools) async fn bash_tool_with_timeout(
@@ -1590,6 +1604,65 @@ mod tests {
         assert!(is_error, "{out}");
         assert!(out.contains("timed out after 100ms"), "{out}");
         assert_eq!(ctx.cfg.background_shells.running_count(), 0);
+    }
+
+    /// A restricted sub-agent may be allowed `bash` without `bash_output` or
+    /// `stop_bash`; promotion would hand it an ID it cannot use.
+    #[tokio::test]
+    async fn a_caller_without_background_controls_stays_on_the_kill_timeout() {
+        let mut ctx = test_ctx(0, "restricted-bash-only");
+        let mut cfg = ctx.cfg.test_clone();
+        cfg.tool_allowlist = Some(std::sync::Arc::new(
+            ["bash".to_string()].into_iter().collect(),
+        ));
+        ctx = crate::tools::ToolCtx {
+            cfg: std::sync::Arc::new(cfg),
+            ..ctx
+        };
+        let (out, is_error) = run_tool(
+            "bash",
+            json!({"command": "sleep 30", "timeout_ms": 100}),
+            &ctx,
+        )
+        .await;
+        assert!(is_error, "{out}");
+        assert!(out.contains("timed out after 100ms"), "{out}");
+        assert_eq!(ctx.cfg.background_shells.running_count(), 0);
+    }
+
+    /// The same allowlist check must not disable promotion for an agent that
+    /// was given both controls.
+    #[tokio::test]
+    async fn a_caller_with_background_controls_can_still_promote() {
+        let mut ctx = test_ctx(0, "restricted-bash-controls");
+        let mut cfg = ctx.cfg.test_clone();
+        cfg.tool_allowlist = Some(std::sync::Arc::new(
+            ["bash", "bash_output", "stop_bash"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        ));
+        ctx = crate::tools::ToolCtx {
+            cfg: std::sync::Arc::new(cfg),
+            ..ctx
+        };
+        let (out, is_error) = run_tool(
+            "bash",
+            json!({"command": "sleep 30", "timeout_ms": 100}),
+            &ctx,
+        )
+        .await;
+        assert!(!is_error, "{out}");
+        assert!(out.contains("continues in the background"), "{out}");
+        let id = out
+            .split("ID: ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .expect("promoted shell id")
+            .trim_end_matches('.')
+            .to_string();
+        let (stopped, stop_error) = run_tool("stop_bash", json!({"bash_id": id}), &ctx).await;
+        assert!(!stop_error && stopped.starts_with("Stopped "), "{stopped}");
     }
 
     #[cfg(windows)]

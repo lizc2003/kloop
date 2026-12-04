@@ -347,29 +347,43 @@ struct ForwardedIo {
 
 /// Drain forwarded chunks into the background output file. The writer owns the
 /// file until both readers have ended, so completion can wait for it before
-/// publishing the terminal state.
-async fn write_forwarded(file: std::fs::File, mut chunks: Receiver<Vec<u8>>) -> Result<()> {
+/// publishing the terminal state. A write failure also terminates the process
+/// tree: otherwise a long-running command would keep producing output into a
+/// pipe whose reader discards it, and `bash_output` would show `running` next
+/// to a log that stopped growing.
+async fn write_forwarded(
+    file: std::fs::File,
+    mut chunks: Receiver<Vec<u8>>,
+    killer: ProcessTreeKiller,
+) -> Result<()> {
     use tokio::io::AsyncWriteExt as _;
     let mut file = tokio::fs::File::from_std(file);
-    while let Some(chunk) = chunks.recv().await {
-        if !chunk.is_empty() {
-            file.write_all(&chunk)
-                .await
-                .context("bash: cannot write promoted output")?;
+    let result = async {
+        while let Some(chunk) = chunks.recv().await {
+            if !chunk.is_empty() {
+                file.write_all(&chunk)
+                    .await
+                    .context("bash: cannot write promoted output")?;
+            }
         }
+        file.flush()
+            .await
+            .context("bash: cannot flush promoted output")?;
+        Ok(())
     }
-    file.flush()
-        .await
-        .context("bash: cannot flush promoted output")?;
-    Ok(())
+    .await;
+    if result.is_err() {
+        let _ = killer.terminate();
+    }
+    result
 }
 
-/// Join the inherited readers and let the writer flush, returning why the
-/// promoted output may be incomplete. A descendant that left the process group
-/// can keep a pipe open, so the readers keep the same short bound foreground
-/// uses; aborting them drops the last sender and ends the writer. A writer that
-/// misses the bound is aborted before the terminal state is published, so it
-/// cannot keep appending after the model was told the shell finished.
+/// Join the inherited readers and then the writer, returning why the promoted
+/// output may be incomplete. A descendant that left the process group can keep
+/// a pipe open, so the readers keep the same short bound foreground uses;
+/// aborting them drops the last sender. The writer itself is awaited without a
+/// bound: it only has the bounded channel's tail left to flush, and returning
+/// before its task ends would let the file grow after the terminal state.
 async fn finish_forwarded(forwarded: ForwardedIo) -> Option<String> {
     let (stdout, stderr) = tokio::join!(
         super::finish_reader(forwarded.stdout_reader, "bash"),
@@ -385,19 +399,10 @@ async fn finish_forwarded(forwarded: ForwardedIo) -> Option<String> {
             Err(error) => problems.push(format!("{stream} reader failed: {error:#}")),
         }
     }
-    let mut writer = forwarded.writer;
-    match tokio::time::timeout(FOREGROUND_REAP_TIMEOUT, &mut writer).await {
-        Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(error))) => problems.push(format!("output writer failed: {error:#}")),
-        Ok(Err(error)) => problems.push(format!("output writer task failed: {error}")),
-        Err(_) => {
-            writer.abort();
-            let _ = writer.await;
-            problems.push(format!(
-                "output writer did not finish within {}s",
-                FOREGROUND_REAP_TIMEOUT.as_secs()
-            ));
-        }
+    match forwarded.writer.await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => problems.push(format!("output writer failed: {error:#}")),
+        Err(error) => problems.push(format!("output writer task failed: {error}")),
     }
     if problems.is_empty() {
         None
@@ -571,7 +576,7 @@ impl BackgroundShells {
         let receipt = mint_receipt(&id, ctx, workspace)?;
         let registration = ExecutionRegistration::new(Arc::clone(&receipt));
         let (forward, chunks) = tokio::sync::mpsc::channel(FORWARD_CHUNKS);
-        let writer = tokio::spawn(write_forwarded(file, chunks));
+        let writer = tokio::spawn(write_forwarded(file, chunks, killer.clone()));
         let command = promotion.command.to_string();
         let description = promotion.description.to_string();
         let kill = CancellationToken::new();
@@ -2020,9 +2025,12 @@ mod tests {
     }
 
     /// A writer that cannot persist the promoted output must surface as an error,
-    /// not as a clean completion based on the child's exit status.
+    /// not as a clean completion based on the child's exit status, and it must
+    /// terminate a still-running tree instead of leaving `bash_output` at
+    /// `running` beside a log that stopped growing.
+    #[cfg(unix)]
     #[tokio::test]
-    async fn a_failed_output_writer_is_reported_as_incomplete() {
+    async fn a_failed_output_writer_is_reported_and_kills_the_tree() {
         let path = std::env::temp_dir().join(format!(
             "kloop-promoted-readonly-{}.out",
             std::process::id()
@@ -2032,15 +2040,28 @@ mod tests {
         let (forward, chunks) = tokio::sync::mpsc::channel(1);
         forward.send(b"more".to_vec()).await.unwrap();
         drop(forward);
+        let mut spec =
+            kloop_process_spawn::ProcessSpec::new("/bin/sh", std::env::current_dir().unwrap());
+        spec.arg("-c");
+        spec.arg("sleep 30");
+        spec.stdout = kloop_process_spawn::ProcessStdio::Null;
+        spec.stderr = kloop_process_spawn::ProcessStdio::Null;
+        let mut child = kloop_process_spawn::spawn_process_tree(spec).unwrap();
+        let killer = child.killer();
         let forwarded = super::ForwardedIo {
             stdout_reader: tokio::spawn(async { Ok::<(), anyhow::Error>(()) }),
             stderr_reader: tokio::spawn(async { Ok::<(), anyhow::Error>(()) }),
-            writer: tokio::spawn(super::write_forwarded(file, chunks)),
+            writer: tokio::spawn(super::write_forwarded(file, chunks, killer)),
         };
         let error = super::finish_forwarded(forwarded)
             .await
             .expect("writer failure must not be silent");
         assert!(error.contains("output writer failed"), "{error}");
+        let status = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
+            .await
+            .expect("writer failure must terminate the still-running tree")
+            .unwrap();
+        assert!(!status.success(), "expected a killed tree: {status:?}");
         let _ = std::fs::remove_file(path);
     }
 

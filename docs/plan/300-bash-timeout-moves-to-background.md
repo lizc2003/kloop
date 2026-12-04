@@ -58,3 +58,17 @@ opencode 这段时间先加了"超时后转后台"，随后改为默认行为。
   不在 hook 前清 `foreground_shell_started`，取消会等 hook 结束并保留回执。新增 hook 期间取消回归。
 - 验证：`tools::bash::` 94 项、`tools::tests::` 44 项、`tools::scheduler::` 4 项、`tools::builtin::`
   6 项、`emit_plan59_acceptance_report` 通过；fmt 与 clippy（豁免 tool_search 既有 lint）通过。
+
+## 第二轮审查修正（2026-12-03）
+
+- **按调用方实际可用的工具决定超时策略**：`bash_tool` 现在要求 `bash_output` 与 `stop_bash` 都在
+  调用方的 allowlist / catalogue / surface 里才允许转后台；受限子 Agent 只有 `bash` 时回到 `Kill`。
+  新增 allowlist 回归。
+- **写盘失败在运行期就结束进程**：writer 写/刷失败时直接 `terminate()` 对应进程树，不再让常驻命令在
+  reader 丢弃输出的情况下继续显示 `running`；随后 monitor 以 `Failed` 报告。writer 失败回归同时断言
+  仍在 `sleep` 的进程树被终止。
+- **writer 终态**：删掉 writer 的超时 abort。确实需要等 writer 任务结束后才发终态；abort 只能结束异步
+  任务，无法收回已经提交给 `tokio::fs::File` 阻塞线程的写入。读者结束后 writer 只剩有界通道尾部要刷，
+  磁盘卡死时宁可延迟完成，也不发布一个仍会增长的文件。DESIGN 同步改写。
+- 验证：`tools::bash::` 96 项通过；writer 失败用例用只读文件触发写失败，并断言仍在 `sleep` 的进程树
+  被终止。fmt 通过。真实 seatbelt、`make check`、parity、Windows 未跑。

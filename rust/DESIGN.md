@@ -3536,10 +3536,12 @@ checks, PowerShell, Program-issued calls, and injected `!cmd` commands keep the
 old kill-and-report timeout. The scheduler has no model turn to use the ID; plan
 mode may not leave background work running, whether or not it has a workspace
 sandbox; PowerShell has no background registry; a Program cannot call
-`bash_output` or `stop_bash`; and an injected command's output is consumed
-synchronously. If the hand-off fails — the session's registry closed first, or
-the output file cannot be created — the tree is killed and the result carries
-`[timed out after N ms]` plus the reason it could not continue. Turn
+`bash_output` or `stop_bash`; an injected command's output is consumed
+synchronously; and a restricted sub-agent whose allowlist omits either control
+cannot observe or stop the shell it would be handed. If the hand-off fails — the
+session's registry closed first, or the output file cannot be created — the
+tree is killed and the result carries `[timed out after N ms]` plus the reason
+it could not continue. Turn
 interruption keeps its exact `interrupted` text — the dispatcher and the
 transcript contract key on it — and deliberately drops the partial capture;
 cancellation is checked before the timeout branch, so an interrupt at the same
@@ -3633,11 +3635,14 @@ registry's 1 GiB watchdog. Promoted shells publish the same lifecycle and
 completion notification, accept `stop_bash`, and have the same lack of a total
 duration cap as `background: true`; only their output plumbing differs.
 Completion is not reported until the readers and writer have finished. A reader
-or writer error, a pipe that stays open past the reap bound, or a writer that
-cannot flush in time makes the shell `failed` rather than `completed`, even if
-the child exited 0: the output file is then not the complete record. A writer
-that misses the bound is aborted before the terminal state is published, so it
-cannot keep appending after the model was told the shell finished.
+or writer error, or a pipe that stays open past the reap bound, makes the shell
+`failed` rather than `completed`, even if the child exited 0: the output file is
+then not the complete record. A writer error also terminates a still-running
+tree, so `bash_output` cannot show `running` beside a log that stopped growing.
+The writer is awaited without a bound: after the readers end it has only the
+bounded channel's tail to flush, and waiting is what guarantees the file cannot
+grow after the terminal state — a wedged filesystem delays completion rather
+than publishing a false final file.
 
 Companions:
 
