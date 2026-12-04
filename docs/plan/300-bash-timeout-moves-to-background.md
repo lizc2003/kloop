@@ -72,3 +72,12 @@ opencode 这段时间先加了"超时后转后台"，随后改为默认行为。
   磁盘卡死时宁可延迟完成，也不发布一个仍会增长的文件。DESIGN 同步改写。
 - 验证：`tools::bash::` 96 项通过；writer 失败用例用只读文件触发写失败，并断言仍在 `sleep` 的进程树
   被终止。fmt 通过。真实 seatbelt、`make check`、parity、Windows 未跑。
+
+## 第三轮审查修正（2026-12-04）
+
+- 全局 `deny` 禁用 `bash_output` 或 `stop_bash` 时，前台超时继续采用终止语义。检查只读整工具规则。
+- 有输出积压时连续写，通道清空时调用 `flush` 等待最后一笔写入结果。底层写入已由 Tokio 提交，
+  这里无需发起磁盘同步。monitor 在进程运行期间观察 writer 的结果，写入失败时请求终止，交给已有
+  watchdog 重试。回归用例保持发送端打开，并模拟第一次终止失败。
+- 验证：core 定向 26 项通过，覆盖后台 Bash、权限规则、hook 中断和 Plan 59 验收。fmt 与差异检查通过。
+  未跑真实 Seatbelt、Windows、`make check`、parity 或真实 API。

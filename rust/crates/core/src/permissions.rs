@@ -1143,6 +1143,11 @@ impl Permissions {
         rules_hit(&self.global.deny, name, call)
     }
 
+    /// Whether a whole-tool deny rule blocks every call to this tool.
+    pub(crate) fn tool_is_denied(&self, name: &str) -> bool {
+        !self.allow_everything && self.global.deny.iter().any(|rule| rule.matches_tool(name))
+    }
+
     fn matches_ask(&self, name: &str, call: &CallFacts) -> bool {
         rules_hit(&self.global.ask, name, call)
     }

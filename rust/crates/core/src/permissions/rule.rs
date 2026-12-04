@@ -78,7 +78,7 @@ fn glob_allows_path(glob: &GlobMatcher, facts: &PathFacts) -> bool {
 }
 
 impl Rule {
-    fn matches_tool(&self, name: &str) -> bool {
+    pub(super) fn matches_tool(&self, name: &str) -> bool {
         matches!(self, Rule::Tool(t) if t == name)
     }
 

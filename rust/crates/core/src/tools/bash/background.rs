@@ -340,56 +340,40 @@ pub(super) struct PreparedPromotion {
 
 /// The pipe readers and file writer a promoted shell brings with it.
 struct ForwardedIo {
-    stdout_reader: JoinHandle<Result<()>>,
-    stderr_reader: JoinHandle<Result<()>>,
+    readers: [JoinHandle<Result<()>>; 2],
     writer: JoinHandle<Result<()>>,
 }
 
-/// Drain forwarded chunks into the background output file. The writer owns the
-/// file until both readers have ended, so completion can wait for it before
-/// publishing the terminal state. A write failure also terminates the process
-/// tree: otherwise a long-running command would keep producing output into a
-/// pipe whose reader discards it, and `bash_output` would show `running` next
-/// to a log that stopped growing.
-async fn write_forwarded(
-    file: std::fs::File,
-    mut chunks: Receiver<Vec<u8>>,
-    killer: ProcessTreeKiller,
-) -> Result<()> {
+async fn write_forwarded(file: std::fs::File, mut chunks: Receiver<Vec<u8>>) -> Result<()> {
     use tokio::io::AsyncWriteExt as _;
     let mut file = tokio::fs::File::from_std(file);
-    let result = async {
-        while let Some(chunk) = chunks.recv().await {
-            if !chunk.is_empty() {
-                file.write_all(&chunk)
-                    .await
-                    .context("bash: cannot write promoted output")?;
-            }
+    while let Some(chunk) = chunks.recv().await {
+        if !chunk.is_empty() {
+            file.write_all(&chunk)
+                .await
+                .context("bash: cannot write promoted output")?;
         }
-        file.flush()
-            .await
-            .context("bash: cannot flush promoted output")?;
-        Ok(())
+        // 后一笔写入会检查前一笔的结果。队列空时先等最后一笔完成，
+        // 否则只写一条日志就进入空闲的服务可能永远收不到写入错误。
+        if chunks.is_empty() {
+            file.flush()
+                .await
+                .context("bash: cannot flush promoted output")?;
+        }
     }
-    .await;
-    if result.is_err() {
-        let _ = killer.terminate();
-    }
-    result
+    Ok(())
 }
 
-/// Join the inherited readers and then the writer, returning why the promoted
-/// output may be incomplete. A descendant that left the process group can keep
-/// a pipe open, so the readers keep the same short bound foreground uses;
-/// aborting them drops the last sender. The writer itself is awaited without a
-/// bound: it only has the bounded channel's tail left to flush, and returning
-/// before its task ends would let the file grow after the terminal state.
-async fn finish_forwarded(forwarded: ForwardedIo) -> Option<String> {
+/// 逃离进程组的后代可能一直持有管道。沿用前台的读取时限，必要时中止
+/// reader，让发送端释放，writer 得以刷完队列尾部。
+async fn finish_forwarded_readers(
+    [stdout_reader, stderr_reader]: [JoinHandle<Result<()>>; 2],
+    problems: &mut Vec<String>,
+) {
     let (stdout, stderr) = tokio::join!(
-        super::finish_reader(forwarded.stdout_reader, "bash"),
-        super::finish_reader(forwarded.stderr_reader, "bash"),
+        super::finish_reader(stdout_reader, "bash"),
+        super::finish_reader(stderr_reader, "bash"),
     );
-    let mut problems = Vec::new();
     for (stream, result) in [("stdout", stdout), ("stderr", stderr)] {
         match result {
             Ok(true) => problems.push(format!(
@@ -399,15 +383,13 @@ async fn finish_forwarded(forwarded: ForwardedIo) -> Option<String> {
             Err(error) => problems.push(format!("{stream} reader failed: {error:#}")),
         }
     }
-    match forwarded.writer.await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => problems.push(format!("output writer failed: {error:#}")),
-        Err(error) => problems.push(format!("output writer task failed: {error}")),
-    }
-    if problems.is_empty() {
-        None
-    } else {
-        Some(problems.join("; "))
+}
+
+fn output_writer_problem(result: Result<Result<()>, tokio::task::JoinError>) -> Option<String> {
+    match result {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => Some(format!("output writer failed: {error:#}")),
+        Err(error) => Some(format!("output writer task failed: {error}")),
     }
 }
 
@@ -525,7 +507,7 @@ impl BackgroundShells {
         }));
         // A Weak, not an Arc: an owning ref would keep the registry alive as
         // long as any shell runs, so the synchronous Drop fallback could not fire.
-        tokio::spawn(monitor(BackgroundMonitor {
+        let state = BackgroundMonitor {
             shells: Arc::downgrade(self),
             registration,
             command: command.to_string(),
@@ -537,7 +519,8 @@ impl BackgroundShells {
             ui: ctx.ui.clone(),
             inbox: ctx.cfg.inbox.clone(),
             forwarded: None,
-        }));
+        };
+        tokio::spawn(monitor(state, kill_tree));
         Ok(format!(
             "Command running in background with ID: {id}. Output is being written to: {}. \
              You will be notified when it changes state. {}",
@@ -576,7 +559,7 @@ impl BackgroundShells {
         let receipt = mint_receipt(&id, ctx, workspace)?;
         let registration = ExecutionRegistration::new(Arc::clone(&receipt));
         let (forward, chunks) = tokio::sync::mpsc::channel(FORWARD_CHUNKS);
-        let writer = tokio::spawn(write_forwarded(file, chunks, killer.clone()));
+        let writer = tokio::spawn(write_forwarded(file, chunks));
         let command = promotion.command.to_string();
         let description = promotion.description.to_string();
         let kill = CancellationToken::new();
@@ -663,7 +646,7 @@ impl BackgroundShells {
             ui,
             inbox,
         } = prepared;
-        tokio::spawn(monitor(BackgroundMonitor {
+        let state = BackgroundMonitor {
             shells: Arc::downgrade(self),
             registration,
             command,
@@ -675,11 +658,11 @@ impl BackgroundShells {
             ui,
             inbox,
             forwarded: Some(ForwardedIo {
-                stdout_reader,
-                stderr_reader,
+                readers: [stdout_reader, stderr_reader],
                 writer,
             }),
-        }));
+        };
+        tokio::spawn(monitor(state, kill_tree));
         snapshot
     }
 
@@ -945,7 +928,10 @@ fn kill_tree(killer: &ProcessTreeKiller) -> Option<String> {
 /// Owns the child: waits for exit, executes kill requests, and enforces the
 /// output-file cap. Deliberately not tied to any turn's cancel token — that
 /// is what makes the shell "background".
-async fn monitor(monitor: BackgroundMonitor) {
+async fn monitor(
+    monitor: BackgroundMonitor,
+    terminate: impl Fn(&ProcessTreeKiller) -> Option<String>,
+) {
     let BackgroundMonitor {
         shells,
         registration,
@@ -959,20 +945,32 @@ async fn monitor(monitor: BackgroundMonitor) {
         inbox,
         forwarded,
     } = monitor;
+    let (readers, mut writer) = match forwarded {
+        Some(io) => (Some(io.readers), Some(io.writer)),
+        None => (None, None),
+    };
     let id = registration.id().to_string();
     let mut watchdog = tokio::time::interval(WATCHDOG_INTERVAL);
     watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut failure_reason: Option<String> = None;
+    let mut output_problems = Vec::new();
     let mut stop_requested = false;
     let mut output_cap_hit = false;
-    // Kept as text so a failed kill is visible even after a later retry.
+    // Watchdog 重试最近一次失败的终止请求。
     let mut terminate_error: Option<String> = None;
     let exit = loop {
         tokio::select! {
             status = child.wait() => break status,
             _ = kill.cancelled(), if !stop_requested => {
                 stop_requested = true;
-                terminate_error = kill_tree(&killer);
+                terminate_error = terminate(&killer);
+            }
+            result = async { writer.as_mut().expect("writer branch is enabled").await }, if writer.is_some() => {
+                writer = None;
+                if let Some(problem) = output_writer_problem(result) {
+                    output_problems.push(problem);
+                    terminate_error = terminate(&killer);
+                }
             }
             _ = watchdog.tick() => {
                 // Termination is retried on every tick. The first attempt can
@@ -980,7 +978,7 @@ async fn monitor(monitor: BackgroundMonitor) {
                 // racing exit); giving up would leave the tree running for the
                 // rest of the session while the registry says it is dying.
                 if terminate_error.is_some() {
-                    terminate_error = kill_tree(&killer);
+                    terminate_error = terminate(&killer);
                 }
                 if !output_cap_hit {
                     // The watchdog runs on a runtime worker for the life of the
@@ -991,24 +989,33 @@ async fn monitor(monitor: BackgroundMonitor) {
                     if size > OUTPUT_FILE_CAP {
                         output_cap_hit = true;
                         failure_reason = Some(format!("output file exceeded {OUTPUT_FILE_CAP} bytes"));
-                        terminate_error = kill_tree(&killer);
+                        terminate_error = terminate(&killer);
                     }
                 }
             }
         }
     };
     let cleanup = child.cleanup_after_exit(FOREGROUND_REAP_TIMEOUT).await;
-    let output_error = match forwarded {
-        Some(forwarded) => finish_forwarded(forwarded).await,
-        None => None,
-    };
+    if let Some(readers) = readers {
+        finish_forwarded_readers(readers, &mut output_problems).await;
+    }
+    // 等已提交的文件写入结束，保证发布终态后文件不会再增长。
+    if let Some(writer) = writer
+        && let Some(problem) = output_writer_problem(writer.await)
+    {
+        output_problems.push(problem);
+    }
     let observed = if let Some(reason) = failure_reason {
         let reason = match terminate_error {
             Some(error) => format!("{reason}; {error}"),
             None => reason,
         };
         BgStatus::Failed(reason)
-    } else if let Some(error) = output_error {
+    } else if !output_problems.is_empty() {
+        if let Some(error) = terminate_error {
+            output_problems.push(error);
+        }
+        let error = output_problems.join("; ");
         // The command may have exited 0, but the promoted output file is not
         // the complete record: never report that as a clean completion.
         match &exit {
@@ -2024,45 +2031,85 @@ mod tests {
         );
     }
 
-    /// A writer that cannot persist the promoted output must surface as an error,
-    /// not as a clean completion based on the child's exit status, and it must
-    /// terminate a still-running tree instead of leaving `bash_output` at
-    /// `running` beside a log that stopped growing.
+    /// 发送一块后保持通道打开，覆盖输出后保持空闲的常驻命令。第一次终止
+    /// 模拟 OS 暂时拒绝，第二次必须由 monitor 重试。
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_failed_output_writer_is_reported_and_kills_the_tree() {
-        let path = std::env::temp_dir().join(format!(
-            "kloop-promoted-readonly-{}.out",
-            std::process::id()
-        ));
-        std::fs::write(&path, b"seed").unwrap();
+    async fn a_last_chunk_write_failure_kills_the_tree_even_if_the_first_kill_fails() {
+        let ctx = test_ctx(0, "bg-writer-error");
+        let shells = &ctx.cfg.background_shells;
+        let id = "bg-1";
+        let output = tempfile::NamedTempFile::new().unwrap();
+        let path = output.path().to_path_buf();
         let file = std::fs::File::open(&path).unwrap();
         let (forward, chunks) = tokio::sync::mpsc::channel(1);
         forward.send(b"more".to_vec()).await.unwrap();
-        drop(forward);
         let mut spec =
             kloop_process_spawn::ProcessSpec::new("/bin/sh", std::env::current_dir().unwrap());
         spec.arg("-c");
-        spec.arg("sleep 30");
+        spec.arg("sleep 60");
         spec.stdout = kloop_process_spawn::ProcessStdio::Null;
         spec.stderr = kloop_process_spawn::ProcessStdio::Null;
-        let mut child = kloop_process_spawn::spawn_process_tree(spec).unwrap();
+        let child = kloop_process_spawn::spawn_process_tree(spec).unwrap();
         let killer = child.killer();
-        let forwarded = super::ForwardedIo {
-            stdout_reader: tokio::spawn(async { Ok::<(), anyhow::Error>(()) }),
-            stderr_reader: tokio::spawn(async { Ok::<(), anyhow::Error>(()) }),
-            writer: tokio::spawn(super::write_forwarded(file, chunks, killer)),
-        };
-        let error = super::finish_forwarded(forwarded)
+        let kill = tokio_util::sync::CancellationToken::new();
+        let receipt = super::mint_receipt(id, &ctx, &ctx.cfg.effective_workspace()).unwrap();
+        let registration = super::ExecutionRegistration::new(Arc::clone(&receipt));
+        shells.state.lock().unwrap().shells.insert(
+            id.into(),
+            super::BgShell {
+                receipt,
+                command: "sleep 60".into(),
+                output_path: path.clone(),
+                status: BgStatus::Running,
+                kill: kill.clone(),
+                stop_reason: Default::default(),
+                killer: Some(killer.clone()),
+                sandbox: None,
+            },
+        );
+        let attempts = std::cell::Cell::new(0);
+        let monitor = super::monitor(
+            super::BackgroundMonitor {
+                shells: Arc::downgrade(shells),
+                registration,
+                command: "sleep 60".into(),
+                description: String::new(),
+                child,
+                killer,
+                kill,
+                output_path: path,
+                ui: ctx.ui.clone(),
+                inbox: ctx.cfg.inbox.clone(),
+                forwarded: Some(super::ForwardedIo {
+                    readers: [
+                        tokio::spawn(async { Ok(()) }),
+                        tokio::spawn(async { Ok(()) }),
+                    ],
+                    writer: tokio::spawn(super::write_forwarded(file, chunks)),
+                }),
+            },
+            |killer| {
+                let attempt = attempts.get() + 1;
+                attempts.set(attempt);
+                if attempt == 1 {
+                    Some("simulated transient termination failure".into())
+                } else {
+                    super::kill_tree(killer)
+                }
+            },
+        );
+        tokio::time::timeout(super::WATCHDOG_INTERVAL * 2, monitor)
             .await
-            .expect("writer failure must not be silent");
-        assert!(error.contains("output writer failed"), "{error}");
-        let status = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
-            .await
-            .expect("writer failure must terminate the still-running tree")
-            .unwrap();
-        assert!(!status.success(), "expected a killed tree: {status:?}");
-        let _ = std::fs::remove_file(path);
+            .expect(
+                "writer failure must trigger termination and a retry while the channel is open",
+            );
+        assert_eq!(attempts.get(), 2);
+        assert!(matches!(
+            shells.snapshot(id).unwrap().0,
+            BgStatus::Failed(reason) if reason.contains("output writer failed")
+        ));
+        drop(forward);
     }
 
     /// If the registry closed between the timeout and the hand-off, the command

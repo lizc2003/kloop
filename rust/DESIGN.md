@@ -3536,12 +3536,12 @@ checks, PowerShell, Program-issued calls, and injected `!cmd` commands keep the
 old kill-and-report timeout. The scheduler has no model turn to use the ID; plan
 mode may not leave background work running, whether or not it has a workspace
 sandbox; PowerShell has no background registry; a Program cannot call
-`bash_output` or `stop_bash`; an injected command's output is consumed
-synchronously; and a restricted sub-agent whose allowlist omits either control
-cannot observe or stop the shell it would be handed. If the hand-off fails — the
-session's registry closed first, or the output file cannot be created — the
-tree is killed and the result carries `[timed out after N ms]` plus the reason
-it could not continue. Turn
+`bash_output` or `stop_bash`, and an injected command's output is consumed
+synchronously. Promotion requires both controls in the caller's tool catalog
+and allowlist. A global whole-tool deny on either control also keeps the
+kill-and-report timeout. If the registry closes first or the output file
+cannot be created, the tree is killed and the result carries
+`[timed out after N ms]` plus the reason it could not continue. Turn
 interruption keeps its exact `interrupted` text — the dispatcher and the
 transcript contract key on it — and deliberately drops the partial capture;
 cancellation is checked before the timeout branch, so an interrupt at the same
@@ -3637,12 +3637,14 @@ duration cap as `background: true`; only their output plumbing differs.
 Completion is not reported until the readers and writer have finished. A reader
 or writer error, or a pipe that stays open past the reap bound, makes the shell
 `failed` rather than `completed`, even if the child exited 0: the output file is
-then not the complete record. A writer error also terminates a still-running
-tree, so `bash_output` cannot show `running` beside a log that stopped growing.
-The writer is awaited without a bound: after the readers end it has only the
-bounded channel's tail to flush, and waiting is what guarantees the file cannot
-grow after the terminal state — a wedged filesystem delays completion rather
-than publishing a false final file.
+then not the complete record. Each write awaits the previous write's result.
+When the queue empties, the writer also awaits the last write through
+`flush` (no disk sync), so a failure is visible even when the command goes
+quiet. The monitor observes the writer while the process runs and terminates
+the tree on error, using the existing watchdog to retry a failed termination.
+After the readers end, the monitor awaits any remaining writes before
+publishing the terminal state. A stalled filesystem can delay publication
+indefinitely.
 
 Companions:
 

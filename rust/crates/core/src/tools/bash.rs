@@ -24,6 +24,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 
+use super::Builtin;
 use super::ToolCtx;
 use crate::agent::Ui;
 use crate::config::EffectiveWorkspace;
@@ -299,7 +300,7 @@ pub(super) async fn bash_tool(
 ) -> Result<BashToolOutput> {
     // A Program has no bash_output/stop_bash, and a restricted sub-agent may
     // have `bash` without them. A promoted shell would then be unobservable.
-    let on_timeout = if ctx.from_program || !background_controls_available(ctx) {
+    let on_timeout = if ctx.from_program || !background_controls_available(ctx, workspace) {
         OnForegroundTimeout::Kill
     } else {
         OnForegroundTimeout::MoveToBackground
@@ -308,17 +309,17 @@ pub(super) async fn bash_tool(
 }
 
 /// Whether this caller can actually use the two tools that observe and stop a
-/// background shell. The allowlist is the sub-agent capability gate; the
-/// catalogue/surface check matches what dispatch would accept.
-fn background_controls_available(ctx: &ToolCtx) -> bool {
-    ["bash_output", "stop_bash"].iter().all(|name| {
-        crate::agent_type::tool_available(ctx.cfg.tool_allowlist.as_deref(), name)
-            && super::Builtin::from_name(name)
-                .and_then(|tool| {
-                    tool.unoffered(ctx.depth, ctx.cfg.surface, &ctx.cfg.shell_programs)
-                })
-                .is_none()
-    })
+/// background shell. Check static restrictions without prompting for future calls.
+fn background_controls_available(ctx: &ToolCtx, workspace: &EffectiveWorkspace) -> bool {
+    [Builtin::BashOutput, Builtin::StopBash]
+        .into_iter()
+        .all(|tool| {
+            crate::agent_type::tool_available(ctx.cfg.tool_allowlist.as_deref(), tool.name())
+                && tool
+                    .unoffered(ctx.depth, ctx.cfg.surface, &ctx.cfg.shell_programs)
+                    .is_none()
+                && !workspace.permissions.tool_is_denied(tool.name())
+        })
 }
 
 pub(in crate::tools) async fn bash_tool_with_timeout(
@@ -1628,6 +1629,34 @@ mod tests {
         assert!(is_error, "{out}");
         assert!(out.contains("timed out after 100ms"), "{out}");
         assert_eq!(ctx.cfg.background_shells.running_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_global_deny_on_either_background_control_keeps_bash_foreground() {
+        use crate::permissions::{Mode, PermissionRules, Permissions};
+
+        for denied in ["bash_output", "stop_bash"] {
+            let mut ctx = test_ctx(0, denied);
+            let mut cfg = ctx.cfg.test_clone();
+            let rules = PermissionRules {
+                allow: vec!["bash".into()],
+                deny: vec![denied.into()],
+                ..PermissionRules::default()
+            };
+            cfg.permissions = std::sync::Arc::new(
+                Permissions::new(Mode::Manual, &rules, cfg.cwd.clone(), None).unwrap(),
+            );
+            ctx.cfg = std::sync::Arc::new(cfg);
+
+            let (out, is_error) = run_tool(
+                "bash",
+                json!({"command": "sleep 30", "timeout_ms": 100}),
+                &ctx,
+            )
+            .await;
+            assert!(is_error && out.contains("timed out after 100ms"), "{out}");
+            assert_eq!(ctx.cfg.background_shells.running_count(), 0);
+        }
     }
 
     /// The same allowlist check must not disable promotion for an agent that
