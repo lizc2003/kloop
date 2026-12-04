@@ -1206,10 +1206,10 @@ shell、路径和危险特征，`argv_roles.rs` 持有各命令的参数角色�
 `trust_readonly_hint = true`、工具声明 `readOnlyHint: true` 且没有声明
 `destructiveHint: true` 时，`CallFacts::trusted_readonly` 才让第 9 层只读自判回答这次
 调用。deny 规则、敏感路径、hazard、显式 ask 与 plan 模式仍在它之前判定：plan 模式只认
-kloop 自己判定的只读集合，不采用服务器声明；标注冲突时按 destructive 保守处理，仍然询问。
+kloop 自己判定的只读集合；标注冲突时继续按普通外部工具的权限规则判定。
 审批读取的是分发时冻结的来源槽位与版本，不按名称重新解析来源；标准化的全名可能被多台
-服务器拼成同一个，重新解析会把别家的标注借给这次调用。标注随工具目录 generation 重建，
-执行在审批等待之后仍复核同一个版本。
+服务器拼成同一个，重新解析会把别家的标注借给这次调用。取标注时若发现版本过期，
+调用在进入权限门前报错，避免为已失效的调用询问或保存授权。执行在审批等待之后仍复核同一个版本。
 
 **门判定一次，执行照单执行**（plan 266）。分发入口把一条 bash 命令解析一次
 （`BashFacts`，随调用下传），并发分批、权限门和执行读同一份事实；门对每一次放行
@@ -2588,15 +2588,19 @@ attributes the hints a server explicitly set to `true` to the server
 that declares `readOnlyHint: true` and does **not** declare
 `destructiveHint: true` reaches the gate's read-only self-verdict, so it runs
 without a question unless a deny/ask rule, hazard or sensitive path already
-decided otherwise. Plan mode does not use this claim: it still admits only
-kloop's own read-only verdict. A contradictory pair (`readOnlyHint` and
-`destructiveHint` both true) keeps the destructive half and still asks. The
+decided otherwise. Plan mode admits only kloop's own read-only verdict. A
+contradictory pair (`readOnlyHint` and `destructiveHint` both true) follows the
+ordinary external-tool approval rules. The
 metadata is rebuilt with every catalog generation; approval reads it from the
 source and version frozen before hooks and permission, never by re-resolving
 the qualified name, and execution still checks that same version after any
-approval wait. Startup subscribes to `tools/list_changed` before its first
-`tools/list`, so a change that races discovery re-lists before the catalog is
-published.
+approval wait. For a server with dynamic stdio discovery, the reader advances
+the notification revision on every `tools/list_changed`. A tool catalog is
+current only while the revision sampled before its `tools/list` still matches.
+This also applies while startup waits for other servers and while the refresh
+worker waits to run. Startup retains the connection if the first list succeeds
+with a pending catalog change. The existing refresh worker retries transient
+list errors, and a current list makes the tools available again.
 
 `bearer_token` is spelled into `Authorization: Bearer <token>` at connect
 time. It is written in the config like every other credential kloop uses — no

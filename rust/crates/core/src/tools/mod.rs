@@ -394,14 +394,14 @@ pub trait ToolSource: Send + Sync {
     /// whether the user opted into trusting its `readOnlyHint` (plan 303).
     /// `version` is the binding frozen before hooks and permission: an adapter
     /// must answer from that snapshot, not from a newer catalog, so approval
-    /// never reads another owner's or generation's hints. `None` for sources
-    /// with nothing to say.
+    /// never reads another owner's or generation's hints. `Ok(None)` means
+    /// there are no hints. An unavailable or stale snapshot is an error.
     fn approval_metadata(
         &self,
         _tool: &str,
         _version: SourceVersion,
-    ) -> Option<crate::permissions::SourceApproval> {
-        None
+    ) -> Result<Option<crate::permissions::SourceApproval>> {
+        Ok(None)
     }
     /// Execute one call. `Ok(SourceOutput)` carries the tool_result text (and an
     /// optional structured form for programs); `Err(reason)` becomes is_error.
@@ -1470,11 +1470,14 @@ mod tests {
     /// the name (plan 303 review).
     struct ApprovalStub {
         defs: Vec<ToolDef>,
-        approval: Option<crate::permissions::SourceApproval>,
+        approval: Result<Option<crate::permissions::SourceApproval>, &'static str>,
     }
 
     impl ApprovalStub {
-        fn new(name: &str, approval: Option<crate::permissions::SourceApproval>) -> Arc<Self> {
+        fn new(
+            name: &str,
+            approval: Result<Option<crate::permissions::SourceApproval>, &'static str>,
+        ) -> Arc<Self> {
             Arc::new(Self {
                 defs: vec![ToolDef {
                     name: name.into(),
@@ -1499,8 +1502,8 @@ mod tests {
             &self,
             _tool: &str,
             _version: SourceVersion,
-        ) -> Option<crate::permissions::SourceApproval> {
-            self.approval
+        ) -> Result<Option<crate::permissions::SourceApproval>> {
+            self.approval.map_err(anyhow::Error::msg)
         }
 
         fn call<'a>(
@@ -1524,8 +1527,8 @@ mod tests {
             trusted_readonly: true,
             ..Default::default()
         };
-        let first = ApprovalStub::new(name, Some(trusted));
-        let second = ApprovalStub::new(name, None);
+        let first = ApprovalStub::new(name, Ok(Some(trusted)));
+        let second = ApprovalStub::new(name, Ok(None));
         let ctx = test_ctx_with_sources(
             0,
             "plan303-frozen-approval-owner",
@@ -1537,6 +1540,7 @@ mod tests {
         assert!(
             fresh
                 .approval_metadata(name, version)
+                .unwrap()
                 .is_some_and(|approval| approval.trusted_readonly),
             "the fixture must make a fresh lookup answer from the permissive owner"
         );
@@ -1548,8 +1552,33 @@ mod tests {
             version,
         };
         assert_eq!(
-            super::dispatch::source_approval(&ctx, name, Some(binding)),
+            super::dispatch::source_approval(&ctx, name, Some(binding)).unwrap(),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_approval_metadata_stops_before_permission() {
+        let name = "fixture__echo";
+        let source = ApprovalStub::new(name, Err("catalog changed before approval"));
+        let base = test_ctx_with_sources(0, "plan303-stale-approval", vec![source]);
+        let permissions = crate::permissions::Permissions::new(
+            crate::permissions::Mode::Manual,
+            &crate::permissions::PermissionRules::default(),
+            std::env::temp_dir(),
+            Some(Arc::new(PanicApprover)),
+        )
+        .unwrap();
+        let mut cfg = base.cfg.test_clone();
+        cfg.permissions = Arc::new(permissions);
+        let ctx = ToolCtx {
+            cfg: Arc::new(cfg),
+            ..base
+        };
+
+        assert_eq!(
+            run_tool(name, json!({}), &ctx).await,
+            ("catalog changed before approval".into(), true),
         );
     }
 

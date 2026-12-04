@@ -375,6 +375,14 @@ pub(crate) trait Transport: Send + Sync {
         None
     }
 
+    fn tool_catalog_revision(&self) -> u64 {
+        0
+    }
+
+    fn subscribe_tool_catalog(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
+
     fn subscribe_health(&self) -> Option<tokio::sync::watch::Receiver<McpTransportHealth>> {
         None
     }
@@ -484,6 +492,15 @@ impl McpClient {
         &self,
     ) -> Option<tokio::sync::broadcast::Receiver<McpNotification>> {
         self.transport.subscribe()
+    }
+
+    /// 已由 transport 收到的工具目录变更版本，独立于刷新任务的消费进度。
+    pub fn tool_catalog_revision(&self) -> u64 {
+        self.transport.tool_catalog_revision()
+    }
+
+    pub fn subscribe_tool_catalog(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.transport.subscribe_tool_catalog()
     }
 
     pub fn subscribe_health(&self) -> Option<tokio::sync::watch::Receiver<McpTransportHealth>> {

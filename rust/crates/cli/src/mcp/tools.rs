@@ -18,7 +18,6 @@ use kloop_core::tools::SourceVersion;
 use kloop_core::tools::ToolSource;
 use kloop_mcp::McpAuthenticationError;
 use kloop_mcp::McpClient;
-use kloop_mcp::McpNotification;
 use kloop_mcp::McpRpcError;
 use kloop_mcp::McpServerCapabilities;
 use kloop_mcp::McpSessionReinitialized;
@@ -68,10 +67,32 @@ pub(super) struct McpRuntimeState {
     terminal: bool,
     pub(super) client: Option<Arc<McpClient>>,
     oauth: Option<Arc<OAuthSession>>,
-    dynamic_refresh: bool,
+    // 取目录前采样。收到更新后，即使刷新任务还没运行，这份目录也已失效。
+    catalog_notification_revision: Option<u64>,
     pub(super) capabilities: McpServerCapabilities,
     pub(super) catalog: Arc<McpToolCatalog>,
     pub(super) receipt: McpReadinessReceipt,
+}
+
+impl McpRuntimeState {
+    fn catalog_is_current(&self) -> bool {
+        self.catalog_notification_revision.is_none_or(|revision| {
+            self.client
+                .as_ref()
+                .is_some_and(|client| client.tool_catalog_revision() == revision)
+        })
+    }
+
+    pub(super) fn is_ready(&self) -> bool {
+        self.receipt.is_ready() && self.catalog_is_current()
+    }
+
+    fn version(&self) -> SourceVersion {
+        SourceVersion {
+            definition_generation: self.catalog.generation,
+            readiness_revision: self.receipt.readiness_revision,
+        }
+    }
 }
 
 /// One configured server exposed through core's tool seam, including startup
@@ -93,7 +114,7 @@ impl McpToolSource {
                 terminal: false,
                 client: None,
                 oauth: None,
-                dynamic_refresh: false,
+                catalog_notification_revision: None,
                 capabilities: McpServerCapabilities::default(),
                 catalog: Arc::new(build_catalog(server, 0, Vec::new(), &|_| {})),
                 receipt: McpReadinessReceipt::new(server),
@@ -127,20 +148,20 @@ impl McpToolSource {
         });
     }
 
-    pub(super) fn ready(
+    pub(super) fn connected(
         &self,
         client: Arc<McpClient>,
         oauth: Option<Arc<OAuthSession>>,
         capabilities: McpServerCapabilities,
         advertised: Vec<McpToolDefinition>,
-        has_notifications: bool,
+        catalog_notification_revision: Option<u64>,
         warn: &dyn Fn(&str),
     ) {
         let catalog = Arc::new(build_catalog(&self.server, 0, advertised, warn));
         self.transition(|state| {
             state.client = Some(client);
             state.oauth = oauth;
-            state.dynamic_refresh = has_notifications;
+            state.catalog_notification_revision = catalog_notification_revision;
             state.catalog = catalog;
             state.receipt.auth = if state.oauth.is_some() {
                 McpAuthAvailability::OAuthAvailable
@@ -151,15 +172,30 @@ impl McpToolSource {
             };
             state.capabilities = capabilities.clone();
             state.receipt.capabilities = McpCapabilitySummary::from(&capabilities);
-            state.receipt.lifecycle = McpLifecycleState::Ready;
-            state.receipt.refresh = if has_notifications {
-                McpRefreshState::Idle
+            if state.catalog_is_current() {
+                Self::mark_catalog_ready(state);
             } else {
-                McpRefreshState::StartupFixed
-            };
-            state.receipt.last_health = McpHealthResult::Healthy;
-            state.receipt.failure = None;
+                Self::mark_catalog_stale(state);
+            }
         });
+    }
+
+    fn mark_catalog_ready(state: &mut McpRuntimeState) {
+        state.receipt.lifecycle = McpLifecycleState::Ready;
+        state.receipt.refresh = if state.catalog_notification_revision.is_some() {
+            McpRefreshState::Idle
+        } else {
+            McpRefreshState::StartupFixed
+        };
+        state.receipt.last_health = McpHealthResult::Healthy;
+        state.receipt.failure = None;
+    }
+
+    fn mark_catalog_stale(state: &mut McpRuntimeState) {
+        state.receipt.lifecycle = McpLifecycleState::Stale;
+        state.receipt.refresh = McpRefreshState::Refreshing;
+        state.receipt.last_health = McpHealthResult::Stale;
+        state.receipt.failure = Some(McpFailureKind::RefreshInProgress);
     }
 
     pub(super) fn startup_failed(
@@ -197,7 +233,7 @@ impl McpToolSource {
     /// already hold `state` use this so the definition and its instructions
     /// come from the same read.
     fn instruction_note(&self, state: &McpRuntimeState) -> Option<String> {
-        if !state.receipt.is_ready() {
+        if !state.is_ready() {
             return None;
         }
         let instructions = state.capabilities.instructions.as_deref()?;
@@ -214,14 +250,11 @@ impl McpToolSource {
         include_instructions: bool,
     ) -> SourceDefinitionState {
         let state = self.state.read().unwrap();
-        if state.receipt.is_ready() {
+        if state.is_ready() {
             return match state.catalog.defs.iter().find(|def| def.name == tool) {
                 Some(definition) => SourceDefinitionState::Available {
                     definition: definition.clone(),
-                    version: SourceVersion {
-                        definition_generation: state.catalog.generation,
-                        readiness_revision: state.receipt.readiness_revision,
-                    },
+                    version: state.version(),
                     instructions: if include_instructions {
                         self.instruction_note(&state)
                     } else {
@@ -233,7 +266,7 @@ impl McpToolSource {
         }
         if state.catalog.raw_names.contains_key(tool) {
             return SourceDefinitionState::Unavailable {
-                reason: self.unavailable_reason_from(&state.receipt),
+                reason: self.unavailable_reason_from(&state),
             };
         }
         let prefix_matches = tool
@@ -241,25 +274,32 @@ impl McpToolSource {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&self.qualified_prefix));
         if prefix_matches {
             SourceDefinitionState::UnavailableByPrefix {
-                reason: self.unavailable_reason_from(&state.receipt),
+                reason: self.unavailable_reason_from(&state),
             }
         } else {
             SourceDefinitionState::Missing
         }
     }
 
-    fn unavailable_reason_from(&self, receipt: &McpReadinessReceipt) -> String {
-        let failure = receipt.failure.unwrap_or(McpFailureKind::Request);
+    fn unavailable_reason_from(&self, state: &McpRuntimeState) -> String {
+        let (lifecycle, failure) = if state.receipt.is_ready() && !state.catalog_is_current() {
+            (McpLifecycleState::Stale, McpFailureKind::RefreshInProgress)
+        } else {
+            (
+                state.receipt.lifecycle,
+                state.receipt.failure.unwrap_or(McpFailureKind::Request),
+            )
+        };
         format!(
             "MCP server \"{}\" is {:?}: {}. Its configured tools are unavailable, not missing.",
             self.public_name(),
-            receipt.lifecycle,
+            lifecycle,
             failure.reason()
         )
     }
 
     fn unavailable_reason(&self) -> String {
-        self.unavailable_reason_from(&self.state.read().unwrap().receipt)
+        self.unavailable_reason_from(&self.state.read().unwrap())
     }
 
     pub(super) fn abort_client(&self) {
@@ -299,18 +339,16 @@ impl McpToolSource {
                                 | McpFailureKind::Request
                         )
                     ) && state.client.is_some()
+                        && state.catalog_is_current()
                 };
                 if recover {
                     let _lifecycle = self.refresh_gate.write().await;
                     self.transition(|state| {
-                        state.receipt.lifecycle = McpLifecycleState::Ready;
-                        state.receipt.refresh = if state.dynamic_refresh {
-                            McpRefreshState::Idle
-                        } else {
-                            McpRefreshState::StartupFixed
-                        };
-                        state.receipt.last_health = McpHealthResult::Healthy;
-                        state.receipt.failure = None;
+                        if state.catalog_is_current()
+                            && state.receipt.refresh != McpRefreshState::RetryExhausted
+                        {
+                            Self::mark_catalog_ready(state);
+                        }
                     });
                 }
             }
@@ -388,10 +426,7 @@ impl McpToolSource {
             self.transition(|state| {
                 state.capabilities = capabilities.clone();
                 state.receipt.capabilities = McpCapabilitySummary::from(&capabilities);
-                state.receipt.lifecycle = McpLifecycleState::Stale;
-                state.receipt.refresh = McpRefreshState::Refreshing;
-                state.receipt.last_health = McpHealthResult::Stale;
-                state.receipt.failure = Some(McpFailureKind::RefreshInProgress);
+                Self::mark_catalog_stale(state);
             });
             return anyhow::anyhow!(session.to_string());
         }
@@ -420,8 +455,8 @@ impl McpToolSource {
 
     pub(super) fn available_capabilities(&self) -> Result<McpServerCapabilities> {
         let state = self.state.read().unwrap();
-        if !state.receipt.is_ready() {
-            bail!(self.unavailable_reason_from(&state.receipt));
+        if !state.is_ready() {
+            bail!(self.unavailable_reason_from(&state));
         }
         Ok(state.capabilities.clone())
     }
@@ -445,8 +480,8 @@ impl McpToolSource {
 
     pub(super) fn ready_client(&self) -> Result<(Arc<McpClient>, McpServerCapabilities)> {
         let state = self.state.read().unwrap();
-        if !state.receipt.is_ready() {
-            bail!(self.unavailable_reason_from(&state.receipt));
+        if !state.is_ready() {
+            bail!(self.unavailable_reason_from(&state));
         }
         let client = state
             .client
@@ -457,29 +492,28 @@ impl McpToolSource {
 
     async fn refresh_with_delays(&self, delays: &[Duration]) {
         let _refresh = self.refresh_gate.write().await;
-        let client = {
+        let (client, tracks_notifications) = {
             let state = self.state.read().unwrap();
             if state.client.is_none() || state.receipt.lifecycle == McpLifecycleState::Closed {
                 return;
             }
-            state.client.clone()
+            (
+                state.client.clone(),
+                state.catalog_notification_revision.is_some(),
+            )
         };
         let Some(client) = client else {
             return;
         };
-        self.transition(|state| {
-            state.receipt.lifecycle = McpLifecycleState::Stale;
-            state.receipt.refresh = McpRefreshState::Refreshing;
-            state.receipt.last_health = McpHealthResult::Stale;
-            state.receipt.failure = Some(McpFailureKind::RefreshInProgress);
-        });
+        self.transition(Self::mark_catalog_stale);
 
         let mut last_error = None;
         let mut advertised = None;
         for attempt in 0..=delays.len() {
+            let revision = tracks_notifications.then(|| client.tool_catalog_revision());
             match client.list_tools().await {
                 Ok(tools) => {
-                    advertised = Some(tools);
+                    advertised = Some((tools, revision));
                     break;
                 }
                 Err(error) => {
@@ -503,7 +537,7 @@ impl McpToolSource {
             }
         }
 
-        if let Some(advertised) = advertised {
+        if let Some((advertised, revision)) = advertised {
             let mut state = self.state.write().unwrap();
             if state.terminal {
                 return;
@@ -515,14 +549,12 @@ impl McpToolSource {
                 .expect("MCP catalog generation exhausted");
             state.catalog = Arc::new(build_catalog(&self.server, generation, advertised, &|_| {}));
             state.receipt.catalog_generation = generation;
-            state.receipt.lifecycle = McpLifecycleState::Ready;
-            state.receipt.refresh = if state.dynamic_refresh {
-                McpRefreshState::Idle
+            state.catalog_notification_revision = revision;
+            if state.catalog_is_current() {
+                Self::mark_catalog_ready(&mut state);
             } else {
-                McpRefreshState::StartupFixed
-            };
-            state.receipt.last_health = McpHealthResult::Healthy;
-            state.receipt.failure = None;
+                Self::mark_catalog_stale(&mut state);
+            }
             state.receipt.advance();
         } else {
             let explicit_auth_failure = last_error
@@ -553,11 +585,28 @@ impl McpToolSource {
     pub(super) async fn refresh_with_retry(&self) {
         self.refresh_with_delays(&TOOL_REFRESH_RETRY_DELAYS).await;
     }
+
+    fn check_call_version(
+        &self,
+        state: &McpRuntimeState,
+        tool: &str,
+        version: Option<SourceVersion>,
+    ) -> Result<()> {
+        if !state.is_ready() {
+            bail!(self.unavailable_reason_from(state));
+        }
+        if version.is_some_and(|expected| expected != state.version()) {
+            bail!(
+                "MCP tool definition or server readiness changed after discovery; run tool_search for {tool} again before retrying"
+            );
+        }
+        Ok(())
+    }
 }
 impl ToolSource for McpToolSource {
     fn defs(&self) -> Arc<[ToolDef]> {
         let state = self.state.read().unwrap();
-        if state.receipt.is_ready() {
+        if state.is_ready() {
             state.catalog.defs.clone()
         } else {
             Arc::from(Vec::<ToolDef>::new())
@@ -578,16 +627,12 @@ impl ToolSource for McpToolSource {
     }
 
     fn catalog_version(&self) -> SourceVersion {
-        let state = self.state.read().unwrap();
-        SourceVersion {
-            definition_generation: state.catalog.generation,
-            readiness_revision: state.receipt.readiness_revision,
-        }
+        self.state.read().unwrap().version()
     }
 
     fn definition_snapshot(&self, tool: &str) -> Option<(ToolDef, u64)> {
         let state = self.state.read().unwrap();
-        state.receipt.is_ready().then_some(())?;
+        state.is_ready().then_some(())?;
         state
             .catalog
             .defs
@@ -607,22 +652,17 @@ impl ToolSource for McpToolSource {
 
     fn is_readonly(&self, tool: &str) -> bool {
         let state = self.state.read().unwrap();
-        state.receipt.is_ready() && state.catalog.readonly.contains(tool)
+        state.is_ready() && state.catalog.readonly.contains(tool)
     }
 
-    fn approval_metadata(&self, tool: &str, version: SourceVersion) -> Option<SourceApproval> {
+    fn approval_metadata(
+        &self,
+        tool: &str,
+        version: SourceVersion,
+    ) -> Result<Option<SourceApproval>> {
         let state = self.state.read().unwrap();
-        if !state.receipt.is_ready() {
-            return None;
-        }
-        let current = SourceVersion {
-            definition_generation: state.catalog.generation,
-            readiness_revision: state.receipt.readiness_revision,
-        };
-        if current != version {
-            return None;
-        }
-        state.catalog.approvals.get(tool).copied()
+        self.check_call_version(&state, tool, Some(version))?;
+        Ok(state.catalog.approvals.get(tool).copied())
     }
 
     fn call<'a>(
@@ -654,31 +694,17 @@ impl ToolSource for McpToolSource {
     ) -> Pin<Box<dyn Future<Output = Result<SourceOutput>> + Send + 'a>> {
         Box::pin(async move {
             let _call = self.refresh_gate.read().await;
-            let (client, catalog, receipt) = {
+            let (client, raw) = {
                 let state = self.state.read().unwrap();
-                (
-                    state.client.clone(),
-                    state.catalog.clone(),
-                    state.receipt.clone(),
-                )
+                self.check_call_version(&state, tool, version)?;
+                let raw = state
+                    .catalog
+                    .raw_names
+                    .get(tool)
+                    .cloned()
+                    .with_context(|| format!("unknown mcp tool: {tool}"))?;
+                (state.client.clone(), raw)
             };
-            if !receipt.is_ready() {
-                bail!(self.unavailable_reason_from(&receipt));
-            }
-            let current = SourceVersion {
-                definition_generation: catalog.generation,
-                readiness_revision: receipt.readiness_revision,
-            };
-            if version.is_some_and(|expected| expected != current) {
-                bail!(
-                    "MCP tool definition or server readiness changed after discovery; run tool_search for {tool} again before retrying"
-                );
-            }
-            let raw = catalog
-                .raw_names
-                .get(tool)
-                .cloned()
-                .with_context(|| format!("unknown mcp tool: {tool}"))?;
             let client = client.context("ready MCP source has no client")?;
             let structured =
                 self.classify_request(client.call_tool_structured(&raw, input).await)?;
@@ -763,12 +789,12 @@ fn build_source(
 ) -> Arc<McpToolSource> {
     let source = McpToolSource::planned(server);
     source.starting();
-    source.ready(
+    source.connected(
         client.clone(),
         None,
         client.capabilities(),
         advertised,
-        /*has_notifications=*/ false,
+        /*catalog_notification_revision=*/ None,
         warn,
     );
     source
@@ -804,51 +830,26 @@ where
 pub(super) fn spawn_tool_refresh(
     lifecycle: &McpLifecycleOwner,
     source: Arc<McpToolSource>,
-    mut notifications: tokio::sync::broadcast::Receiver<McpNotification>,
+    mut catalog_changes: tokio::sync::watch::Receiver<u64>,
     source_closed: CancellationToken,
 ) {
     let cancel = lifecycle.cancel_token();
     lifecycle.spawn(async move {
         loop {
-            let notification = tokio::select! {
+            let changed = tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = source_closed.cancelled() => break,
-                notification = notifications.recv() => notification,
+                changed = catalog_changes.changed() => changed,
             };
-            let refresh_needed = match notification {
-                Ok(McpNotification::ToolsListChanged)
-                | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
-                Ok(McpNotification::ResourcesListChanged)
-                | Ok(McpNotification::ResourceUpdated { .. }) => false,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    source.notification_closed().await;
-                    source_closed.cancel();
-                    source.shutdown_client().await;
-                    break;
-                }
-            };
-            if !refresh_needed {
-                continue;
-            }
-
-            let mut closed = false;
-            loop {
-                match notifications.try_recv() {
-                    Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
-                    Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
-                        closed = true;
-                        break;
-                    }
-                }
-            }
-            if closed {
+            if changed.is_err() {
                 source.notification_closed().await;
                 source_closed.cancel();
                 source.shutdown_client().await;
                 break;
             }
-            source.refresh_with_retry().await;
+            if !source.state.read().unwrap().catalog_is_current() {
+                source.refresh_with_retry().await;
+            }
         }
     });
 }
@@ -915,12 +916,12 @@ mod tests {
         let (reader, writer) = tokio::io::split(client_io);
         let ready = McpToolSource::planned(&server);
         ready.starting();
-        ready.ready(
+        ready.connected(
             Arc::new(McpClient::over(reader, writer, None)),
             None,
             McpServerCapabilities::default(),
             Vec::new(),
-            /*has_notifications=*/ false,
+            /*catalog_notification_revision=*/ None,
             &|_| {},
         );
         assert_eq!(
@@ -955,7 +956,7 @@ mod tests {
         };
         let source = McpToolSource::planned(&server);
         source.starting();
-        source.ready(
+        source.connected(
             Arc::new(McpClient::over(reader, writer, None)),
             None,
             McpServerCapabilities::default(),
@@ -964,7 +965,7 @@ mod tests {
                 description: "echo".into(),
                 schema: json!({"type": "object"}),
             })],
-            /*has_notifications=*/ false,
+            /*catalog_notification_revision=*/ None,
             &|_| {},
         );
 
@@ -1002,7 +1003,7 @@ mod tests {
         let (reader, writer) = tokio::io::split(client_io);
         let source = McpToolSource::planned(&server);
         source.starting();
-        source.ready(
+        source.connected(
             Arc::new(McpClient::over(reader, writer, None)),
             None,
             McpServerCapabilities {
@@ -1014,7 +1015,7 @@ mod tests {
                 description: "Read a file".into(),
                 schema: json!({"type": "object"}),
             })],
-            /*has_notifications=*/ false,
+            /*catalog_notification_revision=*/ None,
             &|_| {},
         );
 
@@ -1127,9 +1128,10 @@ mod tests {
             readiness_revision: 0,
         };
         let planned = McpToolSource::planned(&server);
-        assert_eq!(
-            planned.approval_metadata("fixture__reader", version),
-            None,
+        assert!(
+            planned
+                .approval_metadata("fixture__reader", version)
+                .is_err(),
             "a planned source has no published catalog yet"
         );
 
@@ -1149,17 +1151,21 @@ mod tests {
         let version = source.catalog_version();
         let approval = source
             .approval_metadata("fixture__reader", version)
+            .unwrap()
             .unwrap();
         assert!(approval.read_only);
         assert!(approval.trusted_readonly);
-        assert_eq!(source.approval_metadata("fixture__other", version), None);
+        assert_eq!(
+            source.approval_metadata("fixture__other", version).unwrap(),
+            None
+        );
         // A binding frozen at another generation must not read this catalog's
         // hints; execution would reject it anyway, and approval must agree.
         let stale = SourceVersion {
             definition_generation: version.definition_generation + 1,
             ..version
         };
-        assert_eq!(source.approval_metadata("fixture__reader", stale), None);
+        assert!(source.approval_metadata("fixture__reader", stale).is_err());
         // Concurrency eligibility still follows `readonly_tools`, not hints.
         assert!(!source.is_readonly("fixture__reader"));
     }

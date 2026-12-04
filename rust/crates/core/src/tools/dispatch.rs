@@ -363,11 +363,14 @@ pub(super) fn source_approval(
     ctx: &ToolCtx,
     name: &str,
     binding: Option<SourceCallBinding>,
-) -> Option<crate::permissions::SourceApproval> {
-    let binding = binding?;
+) -> Result<Option<crate::permissions::SourceApproval>> {
+    let Some(binding) = binding else {
+        return Ok(None);
+    };
     ctx.cfg
         .tool_sources
-        .get(binding.source_slot)?
+        .get(binding.source_slot)
+        .context("source approval binding is no longer registered")?
         .approval_metadata(name, binding.version)
 }
 
@@ -591,7 +594,7 @@ async fn run_gated(
     // fresh name lookup: two servers can register the same qualified name, and
     // a higher-priority one publishing it after routing must not lend its
     // read-only hint to the source this call will actually reach.
-    let source = source_approval(ctx, name, gate.expected);
+    let source = source_approval(ctx, name, gate.expected)?;
     let verdict = prepared
         .authorize(name, input, ctx, &workspace, facts, source)
         .await?;

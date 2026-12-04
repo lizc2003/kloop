@@ -49,14 +49,30 @@ impl ResourceServerEnd {
         }))
         .await;
     }
+
+    pub(super) async fn notify_tools_changed(&mut self) {
+        self.send(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}))
+            .await;
+    }
 }
 
-pub(super) fn resource_pair(name: &str) -> (McpResourceServer, ResourceServerEnd) {
+pub(super) fn transport_pair() -> (Arc<McpClient>, ResourceServerEnd) {
     use tokio::io::AsyncBufReadExt;
     let (client_io, server_io) = tokio::io::duplex(1 << 16);
     let (reader, writer) = tokio::io::split(client_io);
     let (server_reader, server_writer) = tokio::io::split(server_io);
     let client = Arc::new(McpClient::over(reader, writer, None));
+    (
+        client,
+        ResourceServerEnd {
+            lines: tokio::io::BufReader::new(server_reader).lines(),
+            writer: server_writer,
+        },
+    )
+}
+
+pub(super) fn resource_pair(name: &str) -> (McpResourceServer, ResourceServerEnd) {
+    let (client, wire) = transport_pair();
     let server = McpServerConfig {
         name: name.into(),
         transport: McpTransport::Stdio {
@@ -68,7 +84,7 @@ pub(super) fn resource_pair(name: &str) -> (McpResourceServer, ResourceServerEnd
     };
     let source = McpToolSource::planned(&server);
     source.starting();
-    source.ready(
+    source.connected(
         client,
         None,
         McpServerCapabilities {
@@ -76,7 +92,7 @@ pub(super) fn resource_pair(name: &str) -> (McpResourceServer, ResourceServerEnd
             ..Default::default()
         },
         Vec::new(),
-        /*has_notifications=*/ false,
+        /*catalog_notification_revision=*/ None,
         &|_| {},
     );
     (
@@ -84,9 +100,6 @@ pub(super) fn resource_pair(name: &str) -> (McpResourceServer, ResourceServerEnd
             name: name.into(),
             source,
         },
-        ResourceServerEnd {
-            lines: tokio::io::BufReader::new(server_reader).lines(),
-            writer: server_writer,
-        },
+        wire,
     )
 }

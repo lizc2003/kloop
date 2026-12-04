@@ -141,6 +141,7 @@ pub(crate) struct StdioTransport {
     writer: SharedWriter,
     pending: Pending,
     notifications: tokio::sync::broadcast::Sender<McpNotification>,
+    tool_catalog_revision: tokio::sync::watch::Sender<u64>,
     health: tokio::sync::watch::Sender<McpTransportHealth>,
     next_id: AtomicU64,
     reader: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -197,17 +198,20 @@ impl StdioTransport {
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let (notifications, _) = tokio::sync::broadcast::channel(32);
         let (health, _) = tokio::sync::watch::channel(McpTransportHealth::healthy());
+        let (tool_catalog_revision, _) = tokio::sync::watch::channel(0);
         let reader_task = tokio::spawn(read_loop(
             reader,
             writer.clone(),
             pending.clone(),
             notifications.clone(),
             health.clone(),
+            tool_catalog_revision.clone(),
         ));
         StdioTransport {
             writer,
             pending,
             notifications,
+            tool_catalog_revision,
             health,
             next_id: AtomicU64::new(1),
             reader: Mutex::new(Some(reader_task)),
@@ -318,6 +322,14 @@ impl Transport for StdioTransport {
 
     fn subscribe(&self) -> Option<tokio::sync::broadcast::Receiver<McpNotification>> {
         Some(self.notifications.subscribe())
+    }
+
+    fn tool_catalog_revision(&self) -> u64 {
+        *self.tool_catalog_revision.borrow()
+    }
+
+    fn subscribe_tool_catalog(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.tool_catalog_revision.subscribe())
     }
 
     fn subscribe_health(&self) -> Option<tokio::sync::watch::Receiver<McpTransportHealth>> {
@@ -553,6 +565,7 @@ async fn read_loop(
     pending: Pending,
     notifications: tokio::sync::broadcast::Sender<McpNotification>,
     health: tokio::sync::watch::Sender<McpTransportHealth>,
+    tool_catalog_revision: tokio::sync::watch::Sender<u64>,
 ) {
     let mut reader = BufReader::new(reader);
     let (terminal_failure, terminal_error) = loop {
@@ -601,6 +614,13 @@ async fn read_loop(
                     );
                 }
             } else if let Some(notification) = McpNotification::from_message(&msg) {
+                if matches!(notification, McpNotification::ToolsListChanged) {
+                    tool_catalog_revision.send_modify(|revision| {
+                        *revision = revision
+                            .checked_add(1)
+                            .expect("MCP tool catalog revision exhausted");
+                    });
+                }
                 let _ = notifications.send(notification);
             }
             continue;

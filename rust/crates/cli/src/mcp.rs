@@ -14,7 +14,6 @@ use anyhow::Result;
 use kloop_core::tools::ToolSource;
 use kloop_mcp::McpAuthenticationError;
 use kloop_mcp::McpClient;
-use kloop_mcp::McpNotification;
 use kloop_mcp::McpServerCapabilities;
 use kloop_mcp::McpSessionReinitialized;
 use kloop_mcp::McpToolDefinition;
@@ -67,49 +66,6 @@ async fn initial_tool_catalog(
             }
             None => Err(error),
         },
-    }
-}
-
-/// The first catalog plus any `tools/list_changed` already queued while it was
-/// fetched. The receiver must exist before that first `tools/list`; a change
-/// that raced it means the list may predate the change, so re-list until the
-/// queue is empty (bounded — the refresh listener handles later changes).
-async fn initial_tool_catalog_with_notifications(
-    client: &McpClient,
-    capabilities: &mut McpServerCapabilities,
-    notifications: &mut Option<tokio::sync::broadcast::Receiver<McpNotification>>,
-) -> Result<Vec<McpToolDefinition>> {
-    let mut advertised = initial_tool_catalog(client, capabilities).await?;
-    // A session reinitialized during the list can gain the capability.
-    if notifications.is_none() && capabilities.tools_list_changed {
-        *notifications = client.subscribe_notifications();
-    }
-    if let Some(notifications) = notifications.as_mut() {
-        for _ in 0..2 {
-            if !drain_catalog_changes(notifications) {
-                break;
-            }
-            advertised = initial_tool_catalog(client, capabilities).await?;
-        }
-    }
-    Ok(advertised)
-}
-
-/// Drain queued transport notifications and report whether any invalidated
-/// the tool catalog. A lagged receiver also means "something changed".
-fn drain_catalog_changes(
-    notifications: &mut tokio::sync::broadcast::Receiver<McpNotification>,
-) -> bool {
-    use tokio::sync::broadcast::error::TryRecvError;
-    let mut changed = false;
-    loop {
-        match notifications.try_recv() {
-            Ok(McpNotification::ToolsListChanged) => changed = true,
-            Ok(McpNotification::ResourcesListChanged | McpNotification::ResourceUpdated { .. }) => {
-            }
-            Err(TryRecvError::Lagged(_)) => changed = true,
-            Err(TryRecvError::Empty | TryRecvError::Closed) => return changed,
-        }
     }
 }
 
@@ -222,9 +178,10 @@ struct ConnectedServer {
     client: Arc<McpClient>,
     oauth: Option<Arc<OAuthSession>>,
     capabilities: McpServerCapabilities,
-    notifications: Option<tokio::sync::broadcast::Receiver<McpNotification>>,
+    catalog_changes: Option<tokio::sync::watch::Receiver<u64>>,
     health: Option<tokio::sync::watch::Receiver<McpTransportHealth>>,
     advertised: Vec<McpToolDefinition>,
+    catalog_notification_revision: Option<u64>,
 }
 
 /// Shared progress sink for concurrently polled connects: completion order is
@@ -262,23 +219,25 @@ async fn connect_one(plan: ServerPlan, progress: Option<&ProgressSink<'_>>) -> S
         let client = Arc::new(client);
         let health = client.subscribe_health();
         let mut capabilities = client.initialize().await?;
-        // Subscribe before the first list: a list_changed emitted while that
-        // list is in flight would otherwise be dropped, leaving the published
-        // catalog (and its read-only hints) stale until the next change.
-        let mut notifications = capabilities
-            .tools_list_changed
-            .then(|| client.subscribe_notifications())
-            .flatten();
-        let advertised =
-            initial_tool_catalog_with_notifications(&client, &mut capabilities, &mut notifications)
-                .await?;
+        // 订阅先于首次取目录。通知版本跨越取目录和 join_all 等待，队列留给刷新任务。
+        let mut catalog_changes = client.subscribe_tool_catalog();
+        let revision = catalog_changes
+            .as_mut()
+            .map(|changes| *changes.borrow_and_update());
+        let advertised = initial_tool_catalog(&client, &mut capabilities).await?;
+        let (catalog_changes, catalog_notification_revision) = if capabilities.tools_list_changed {
+            (catalog_changes, revision)
+        } else {
+            (None, None)
+        };
         anyhow::Ok(ConnectedServer {
             client,
             oauth,
             capabilities,
-            notifications,
+            catalog_changes,
             health,
             advertised,
+            catalog_notification_revision,
         })
     }
     .await;
@@ -445,47 +404,52 @@ impl McpStartup {
                     client,
                     oauth,
                     capabilities,
-                    notifications,
+                    catalog_changes,
                     health,
                     advertised,
+                    catalog_notification_revision,
                 }) => {
-                    let count = advertised.len();
-                    let has_notifications = notifications.is_some();
-                    source.ready(
+                    source.connected(
                         client,
                         oauth,
                         capabilities.clone(),
                         advertised,
-                        has_notifications,
+                        catalog_notification_revision,
                         warn,
                     );
-                    let tools = source
-                        .state
-                        .read()
-                        .unwrap()
-                        .catalog
-                        .defs
+                    let (ready, defs) = {
+                        let state = source.state.read().unwrap();
+                        (state.is_ready(), state.catalog.defs.clone())
+                    };
+                    let tools: Vec<_> = defs
                         .iter()
+                        .filter(|_| ready)
                         .map(|def| McpToolInfo {
                             name: def.name.clone(),
                             description: def.description.clone(),
                         })
                         .collect();
-                    let dynamic_message = dynamic_catalog_message(&capabilities, has_notifications)
-                        .map(str::to_string);
-                    if let Some(message) = &dynamic_message {
+                    let message = if ready {
+                        dynamic_catalog_message(&capabilities, catalog_changes.is_some())
+                    } else {
+                        Some(McpFailureKind::RefreshInProgress.reason())
+                    };
+                    if let Some(message) = message {
                         warn(&format!("mcp server '{}': {message}", server.name));
                     }
-                    warn(&format!(
-                        "mcp server '{}': connected, {count} tool(s)",
-                        server.name
-                    ));
+                    if ready {
+                        warn(&format!(
+                            "mcp server '{}': connected, {} tool(s)",
+                            server.name,
+                            tools.len()
+                        ));
+                    }
                     statuses.push(McpServerStatus {
                         name: server.name.clone(),
                         transport,
                         state: McpServerState::Connected,
                         tools,
-                        message: dynamic_message,
+                        message: message.map(str::to_string),
                     });
                     let source_closed = CancellationToken::new();
                     if let Some(health) = health {
@@ -496,11 +460,11 @@ impl McpStartup {
                             source_closed.clone(),
                         );
                     }
-                    if let Some(notifications) = notifications {
+                    if let Some(catalog_changes) = catalog_changes {
                         spawn_tool_refresh(
                             &lifecycle,
                             source.clone(),
-                            notifications,
+                            catalog_changes,
                             source_closed,
                         );
                     }
@@ -746,90 +710,128 @@ mod tests {
         assert!(capabilities.resources);
     }
 
-    /// A `tools/list_changed` emitted while the first list is in flight must not
-    /// be lost: the queued change means that list may predate it, so startup
-    /// re-lists before publishing the catalog (and its read-only hints).
     #[tokio::test]
-    async fn startup_catalog_relistens_after_a_notification_that_raced_the_first_list() {
+    async fn startup_catalog_stays_stale_until_worker_refetches() {
         use serde_json::json;
-        use tokio::io::AsyncBufReadExt;
-        use tokio::io::AsyncWriteExt;
-        use tokio::io::BufReader;
+        use std::time::Duration;
 
-        let (client_io, server_io) = tokio::io::duplex(1 << 16);
-        let (client_reader, client_writer) = tokio::io::split(client_io);
-        let client = McpClient::over(client_reader, client_writer, None);
-        let (server_reader, mut server_writer) = tokio::io::split(server_io);
-        let mut lines = BufReader::new(server_reader).lines();
-        async fn send(
-            writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
-            value: serde_json::Value,
-        ) {
-            writer
-                .write_all(format!("{value}\n").as_bytes())
-                .await
-                .unwrap();
-        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, mut wire) = testutil::transport_pair();
+            let mut catalog_changes = client.subscribe_tool_catalog().unwrap();
+            let mut observer = catalog_changes.clone();
+            let revision = *catalog_changes.borrow_and_update();
+            let mut capabilities = McpServerCapabilities {
+                tools_list_changed: true,
+                ..Default::default()
+            };
+            let old = json!({"tools": [{
+                "name": "echo", "inputSchema": {"type": "object"},
+                "annotations": {"readOnlyHint": true}
+            }]});
+            let (advertised, ()) =
+                tokio::join!(initial_tool_catalog(&client, &mut capabilities), async {
+                    let first = wire.recv().await;
+                    assert_eq!(first["method"], "tools/list");
+                    wire.notify_tools_changed().await;
+                    wire.respond(&first["id"], old.clone()).await;
+                },);
+            observer.changed().await.unwrap();
+            // 另一个服务器尚未完成启动时，首份目录还在等待发布。
+            wire.notify_tools_changed().await;
+            observer.changed().await.unwrap();
 
-        let server_task = tokio::spawn(async move {
-            let init = lines.next_line().await.unwrap().unwrap();
-            let init: serde_json::Value = serde_json::from_str(&init).unwrap();
-            send(
-                &mut server_writer,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": init["id"],
-                    "result": {
-                        "protocolVersion": kloop_mcp::PROTOCOL_VERSION,
-                        "capabilities": {"tools": {"listChanged": true}},
-                        "serverInfo": {"name": "fixture", "version": "1"}
-                    }
+            let source = McpToolSource::planned(&McpServerConfig {
+                name: "fixture".into(),
+                transport: McpTransport::Stdio {
+                    command: vec!["unused".into()],
+                    env: BTreeMap::new(),
+                },
+                readonly_tools: Vec::new(),
+                trust_readonly_hint: true,
+            });
+            source.connected(
+                client,
+                None,
+                capabilities,
+                advertised.unwrap(),
+                Some(revision),
+                &|_| {},
+            );
+            let name = "fixture__echo";
+            let input = json!({});
+            let initial_version = source.catalog_version();
+            assert!(!source.state.read().unwrap().is_ready());
+            assert!(source.defs().is_empty());
+            assert!(source.approval_metadata(name, initial_version).is_err());
+            assert!(
+                source
+                    .call_at_version(name, &input, Some(initial_version))
+                    .await
+                    .is_err()
+            );
+
+            let lifecycle = McpLifecycleOwner::default();
+            lifecycle.register_source(source.clone());
+            spawn_tool_refresh(
+                &lifecycle,
+                source.clone(),
+                catalog_changes,
+                CancellationToken::new(),
+            );
+            let retry = wire.recv().await;
+            assert_eq!(retry["method"], "tools/list");
+            wire.respond_error(&retry["id"], -32603, "temporary list failure")
+                .await;
+
+            let retry = wire.recv().await;
+            assert_eq!(retry["method"], "tools/list");
+            wire.notify_tools_changed().await;
+            wire.respond(&retry["id"], old).await;
+
+            let refresh = wire.recv().await;
+            assert_eq!(refresh["method"], "tools/list");
+            let stale_version = source.catalog_version();
+            assert_eq!(
+                stale_version.definition_generation,
+                initial_version.definition_generation + 1
+            );
+            assert!(source.defs().is_empty());
+            assert!(source.approval_metadata(name, stale_version).is_err());
+            wire.respond(
+                &refresh["id"],
+                json!({"tools": [{
+                    "name": "echo", "inputSchema": {"type": "object"},
+                    "annotations": {"destructiveHint": true}
+                }]}),
+            )
+            .await;
+
+            while source.defs().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let current = source.catalog_version();
+            assert!(source.approval_metadata(name, initial_version).is_err());
+            assert_eq!(
+                source.approval_metadata(name, current).unwrap(),
+                Some(kloop_core::permissions::SourceApproval {
+                    destructive: true,
+                    ..Default::default()
                 }),
-            )
-            .await;
-            let _ = lines.next_line().await.unwrap().unwrap();
+            );
 
-            let first = lines.next_line().await.unwrap().unwrap();
-            let first: serde_json::Value = serde_json::from_str(&first).unwrap();
-            send(
-                &mut server_writer,
-                json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}),
-            )
-            .await;
-            send(
-                &mut server_writer,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": first["id"],
-                    "result": {"tools": [{"name": "old", "inputSchema": {"type": "object"}}]}
-                }),
-            )
-            .await;
-
-            let second = lines.next_line().await.unwrap().unwrap();
-            let second: serde_json::Value = serde_json::from_str(&second).unwrap();
-            send(
-                &mut server_writer,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": second["id"],
-                    "result": {"tools": [{"name": "new", "inputSchema": {"type": "object"}}]}
-                }),
-            )
-            .await;
-        });
-
-        let mut capabilities = client.initialize().await.unwrap();
-        // connect_one subscribes here: after initialize, before the first list.
-        let mut notifications = Some(client.subscribe_notifications().unwrap());
-
-        let advertised =
-            initial_tool_catalog_with_notifications(&client, &mut capabilities, &mut notifications)
-                .await
-                .unwrap();
-        server_task.await.unwrap();
-        assert_eq!(advertised.len(), 1);
-        assert_eq!(advertised[0].def.name, "new");
+            // 刷新任务还在等执行锁时，已收到的变更也会立即使目录失效。
+            let call = source.refresh_gate.read().await;
+            observer.borrow_and_update();
+            wire.notify_tools_changed().await;
+            observer.changed().await.unwrap();
+            assert!(source.state.read().unwrap().receipt.is_ready());
+            assert!(source.defs().is_empty());
+            assert!(source.approval_metadata(name, current).is_err());
+            drop(call);
+            lifecycle.shutdown().await;
+        })
+        .await
+        .unwrap();
     }
 
     #[cfg(unix)]
