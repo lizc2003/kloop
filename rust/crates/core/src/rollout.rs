@@ -25,6 +25,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::provider_route::FrozenProviderRoute;
 use crate::request_reduction::FrozenStub;
 use crate::usage::ProviderUsageRecord;
+use crate::usage::UsageOperation;
+use kloop_protocol::ProviderAttemptIdentity;
+use kloop_protocol::ReasoningRemovals;
 use kloop_protocol::{Message, ProviderRouteReceipt, ProviderRouteSource, ReasoningContinuity};
 
 mod line;
@@ -465,6 +468,22 @@ impl Rollout {
         self.append_line(RolloutLine::ProviderUsage {
             meta: self.next_meta(),
             record: record.clone(),
+        })
+    }
+
+    pub(crate) fn append_reasoning_removals(
+        &mut self,
+        attempt: &ProviderAttemptIdentity,
+        operation: UsageOperation,
+        counts: ReasoningRemovals,
+    ) -> io::Result<()> {
+        self.append_line(RolloutLine::ResponsesReasoningRemovals {
+            meta: self.next_meta(),
+            provider_id: attempt.provider_id.clone(),
+            route_revision: attempt.route_revision,
+            model: attempt.model.clone(),
+            operation,
+            counts,
         })
     }
 

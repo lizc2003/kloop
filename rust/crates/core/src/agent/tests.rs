@@ -28,7 +28,7 @@ use kloop_provider::Provider;
 use kloop_provider::ProviderFailure;
 use serde_json::json;
 
-mod anthropic_thinking;
+mod reasoning_sse;
 
 struct NullUi;
 impl Ui for NullUi {

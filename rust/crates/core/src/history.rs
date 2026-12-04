@@ -16,13 +16,16 @@ use crate::rollout::ResumedSession;
 use crate::rollout::Rollout;
 use crate::rollout::SessionRuntime;
 use crate::rollout::TurnTerminal;
+use crate::usage::UsageOperation;
 use crate::usage::{ProviderUsageRecord, UsageLedger};
 use kloop_protocol::ContentBlock;
 use kloop_protocol::Message;
 use kloop_protocol::ProviderApiFamily;
+use kloop_protocol::ProviderAttemptIdentity;
 use kloop_protocol::ProviderRouteReceipt;
 use kloop_protocol::ProviderRouteSource;
 use kloop_protocol::ReasoningContinuity;
+use kloop_protocol::ReasoningRemovals;
 use kloop_protocol::Role;
 use kloop_protocol::ToolResultContent;
 
@@ -690,6 +693,17 @@ impl History {
     pub fn record_provider_usage(&mut self, record: ProviderUsageRecord) {
         self.persist(|rollout| rollout.append_provider_usage(&record));
         self.provider_usage.push(record);
+    }
+
+    pub(crate) fn record_reasoning_removals(
+        &mut self,
+        attempt: &ProviderAttemptIdentity,
+        operation: UsageOperation,
+        counts: ReasoningRemovals,
+    ) {
+        if !counts.is_empty() {
+            self.persist(|rollout| rollout.append_reasoning_removals(attempt, operation, counts));
+        }
     }
 
     /// Id of the last line persisted to the session file (`{stem}#{seq}`), or

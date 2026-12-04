@@ -9,6 +9,8 @@ use kloop_protocol::ContentBlock;
 use kloop_protocol::Message;
 use kloop_protocol::OutputLimitKind;
 use kloop_protocol::ReasoningEffort;
+use kloop_protocol::ReasoningRemovalReason;
+use kloop_protocol::ReasoningRemovals;
 use kloop_protocol::StreamEvent;
 use kloop_protocol::ToolDef;
 use kloop_protocol::Usage;
@@ -77,6 +79,73 @@ async fn collect(provider: Provider) -> Vec<StreamResult> {
         events.push(event);
     }
     events
+}
+
+#[tokio::test]
+async fn terminal_reasoning_removals_are_optional_and_independent_of_usage() {
+    let server = MockServer::start().await;
+    let report = json!([
+        {"type": "reasoning", "action": "removed", "reason": "prefix_mismatch"},
+        {"type": "reasoning", "action": "removed", "reason": "turn_boundary"},
+        {"type": "reasoning", "action": "removed", "reason": "prefix_mismatch"},
+        {"type": "reasoning", "action": "removed", "reason": "model_mismatch"},
+        {"type": "reasoning", "action": "removed", "reason": true},
+    ]);
+    let expected = ReasoningRemovals::from([
+        (ReasoningRemovalReason::PrefixMismatch, 2),
+        (ReasoningRemovalReason::ModelMismatch, 1),
+    ]);
+    for (status, report, outcome, counts) in [
+        (
+            "completed",
+            Some(report.clone()),
+            AssistantOutcome::EndTurn,
+            expected.clone(),
+        ),
+        (
+            "incomplete",
+            Some(report),
+            AssistantOutcome::OutputLimit(OutputLimitKind::MaxOutputTokens),
+            expected,
+        ),
+        (
+            "completed",
+            Some(json!({"unexpected": true})),
+            AssistantOutcome::EndTurn,
+            ReasoningRemovals::new(),
+        ),
+        (
+            "completed",
+            None,
+            AssistantOutcome::EndTurn,
+            ReasoningRemovals::new(),
+        ),
+    ] {
+        let mut response = json!({"id": "r", "status": status});
+        if status == "incomplete" {
+            response["incomplete_details"] = json!({"reason": "max_output_tokens"});
+        }
+        if let Some(report) = report {
+            response["input_transformations"] = report;
+        }
+        server.reset().await;
+        mount_sse(
+            &server,
+            sse_body(&[
+                json!({"type": "response.created", "response": {"id": "r", "status": "in_progress"}}),
+                json!({"type": format!("response.{status}"), "response": response}),
+            ]),
+        )
+        .await;
+        assert_eq!(
+            collect(responses(&server)).await,
+            [Ok(StreamEvent::Terminal {
+                outcome,
+                usage: None,
+                reasoning_removals: counts,
+            })],
+        );
+    }
 }
 
 /// The stateless request contract, asserted whole-object: instructions,
@@ -926,6 +995,7 @@ async fn streams_reasoning_text_and_function_call() {
         StreamEvent::Terminal {
             outcome: AssistantOutcome::ToolUse,
             usage: Some(u),
+            ..
         } if *u == Usage {
                 input_tokens: 100,
                 output_tokens: 30,
@@ -1113,6 +1183,7 @@ async fn incomplete_maps_to_length_stop_reason() {
         StreamEvent::Terminal {
             outcome: AssistantOutcome::OutputLimit(OutputLimitKind::MaxOutputTokens),
             usage: Some(_),
+            ..
         }
     ));
 }
@@ -1181,6 +1252,7 @@ async fn reasoning_truncated_by_the_output_budget_becomes_an_output_limit() {
                     cache_read_input_tokens: 0,
                     cache_creation_input_tokens: 0,
                 }),
+                reasoning_removals: Default::default(),
             },
         ]
     );
@@ -1256,6 +1328,7 @@ async fn a_message_truncated_mid_text_keeps_the_partial_answer() {
                     cache_read_input_tokens: 0,
                     cache_creation_input_tokens: 0,
                 }),
+                reasoning_removals: Default::default(),
             },
         ]
     );
@@ -1335,6 +1408,7 @@ async fn complete_function_calls_stamped_incomplete_are_still_dispatched() {
                     cache_read_input_tokens: 0,
                     cache_creation_input_tokens: 0,
                 }),
+                reasoning_removals: Default::default(),
             },
         ]
     );
@@ -2573,6 +2647,7 @@ async fn response_metadata_preserves_streamed_output_and_usage() {
                     cache_read_input_tokens: 12,
                     cache_creation_input_tokens: 0,
                 }),
+                reasoning_removals: Default::default(),
             },
         ]
     );

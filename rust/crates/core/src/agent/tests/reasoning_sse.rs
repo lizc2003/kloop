@@ -4,10 +4,10 @@ use kloop_provider::Credential;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 
-async fn fixture(
+async fn sse_fixture(
     events: Vec<serde_json::Value>,
     release: Option<tokio::sync::oneshot::Receiver<()>>,
-) -> (Provider, tokio::task::JoinHandle<()>) {
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let body: String = events
@@ -51,10 +51,18 @@ async fn fixture(
             let _ = release.await;
         }
     });
+    (format!("http://{address}"), task)
+}
+
+async fn anthropic_fixture(
+    events: Vec<serde_json::Value>,
+    release: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> (Provider, tokio::task::JoinHandle<()>) {
+    let (base, task) = sse_fixture(events, release).await;
     (
         Provider::Anthropic {
             cred: Credential::api_key("test-key"),
-            base: format!("http://{address}"),
+            base,
             prompt_cache: true,
             thinking_signature: kloop_provider::ThinkingSignaturePolicy::Optional,
         },
@@ -101,7 +109,7 @@ async fn optional_unsigned_thinking_preserves_display_and_history() {
                 json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 8}}),
                 json!({"type": "message_stop"}),
             ]);
-            let (provider, server) = fixture(wire, None).await;
+            let (provider, server) = anthropic_fixture(wire, None).await;
             let cfg = compaction_cfg(provider, 200_000, "optional-thinking");
             let event_ui = Arc::new(EventUi::default());
             let ui: Arc<dyn Ui> = event_ui.clone();
@@ -225,7 +233,7 @@ async fn cancellation_preserves_completed_optional_unsigned_thinking() {
         vec![json!({"type": "message_start", "message": {"usage": {"input_tokens": 10}}})];
     wire.extend(thinking(0, "thought", None));
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let (provider, server) = fixture(wire, Some(release_rx)).await;
+    let (provider, server) = anthropic_fixture(wire, Some(release_rx)).await;
     let cfg = compaction_cfg(provider, 200_000, "cancel-optional-thinking");
     let cancel = CancellationToken::new();
     let ui: Arc<dyn Ui> = Arc::new(CancelOnCompletion(cancel.clone()));
@@ -257,5 +265,141 @@ async fn cancellation_preserves_completed_optional_unsigned_thinking() {
                 cfg.provider_route.primary_attempt().provenance(2)
             ),
         ]
+    );
+}
+
+async fn responses_fixture(mut response: Value) -> (Provider, tokio::task::JoinHandle<()>) {
+    response["id"] = json!("resp_1");
+    response["input_transformations"] = json!([
+        {"type": "reasoning", "action": "removed", "reason": "prefix_mismatch", "id": "rs_private"},
+        {"type": "reasoning", "action": "removed", "reason": "turn_boundary"},
+        {"type": "reasoning", "action": "removed", "reason": "prefix_mismatch"},
+        {"type": "reasoning", "action": "removed", "reason": "model_mismatch"},
+    ]);
+    let status = response["status"].as_str().unwrap();
+    let events = vec![
+        json!({"type": "response.created", "response": {"id": "resp_1", "status": "in_progress"}}),
+        json!({"type": format!("response.{status}"), "response": response}),
+    ];
+    let (base, task) = sse_fixture(events, None).await;
+    (
+        Provider::OpenAiResponses {
+            cred: Credential::bearer("test-key"),
+            base,
+        },
+        task,
+    )
+}
+
+#[tokio::test]
+async fn responses_reasoning_removals_land_in_rollout_without_usage_or_display() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session.jsonl");
+    let (provider, server) = responses_fixture(json!({"status": "completed"})).await;
+    let cfg = compaction_cfg(provider, 200_000, "reasoning-removals");
+    let event_ui = Arc::new(EventUi::default());
+    let ui: Arc<dyn Ui> = event_ui.clone();
+    let input = Message::user_text("question");
+    let mut history = History::new(cfg.offload_dir.clone());
+    history.attach_rollout(
+        crate::rollout::Rollout::new_with_initial_route(session.clone(), &cfg.provider_route)
+            .unwrap(),
+    );
+    let (outcome, returned) = run_turn_with_input(
+        &cfg,
+        &mut history,
+        &ui,
+        &CancellationToken::new(),
+        0,
+        input.clone(),
+    )
+    .await;
+    server.await.unwrap();
+    assert_eq!(outcome.reason, EndReason::Completed);
+    assert_eq!(returned, None);
+    assert_eq!(history.messages(), std::slice::from_ref(&input));
+    assert!(history.provider_usage().records().is_empty());
+    assert!(matches!(
+        event_ui.0.lock().unwrap().as_slice(),
+        [Event::Usage(_)]
+    ));
+
+    let branch = crate::rollout::fork_session(&session, None, dir.path()).unwrap();
+    for path in [&session, &branch] {
+        let raw = std::fs::read_to_string(path).unwrap();
+        assert!(!raw.contains("rs_private"));
+        let lines: Vec<Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            lines.iter().map(|line| &line["type"]).collect::<Vec<_>>(),
+            [
+                "provider_route_initial",
+                "message",
+                "responses_reasoning_removals",
+                "turn_terminal"
+            ],
+        );
+        let attempt = cfg.provider_route.primary_attempt();
+        assert_eq!(lines[2]["provider_id"], attempt.identity().provider_id);
+        assert_eq!(lines[2]["model"], attempt.model());
+        assert_eq!(
+            lines[2]["route_revision"],
+            attempt.identity().route_revision
+        );
+        assert_eq!(lines[2]["operation"], "sampling");
+        assert_eq!(
+            lines[2]["counts"],
+            json!({"prefix_mismatch": 2, "model_mismatch": 1})
+        );
+        assert_eq!(
+            crate::rollout::load_session(path).unwrap(),
+            std::slice::from_ref(&input)
+        );
+    }
+}
+
+#[tokio::test]
+async fn responses_reasoning_removals_survive_an_incomplete_compaction_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session.jsonl");
+    let (provider, server) = responses_fixture(json!({
+        "status": "incomplete",
+        "incomplete_details": {"reason": "max_output_tokens"},
+    }))
+    .await;
+    let cfg = compaction_cfg(provider, 200_000, "reasoning-removals-compaction");
+    let mut history = History::new(cfg.offload_dir.clone());
+    history.attach_rollout(
+        crate::rollout::Rollout::new_with_initial_route(session.clone(), &cfg.provider_route)
+            .unwrap(),
+    );
+    let input = Message::user_text("question");
+    history.record(input.clone());
+    let result = compact::sample_shrinking(
+        &mut history,
+        &cfg.provider_route.primary_attempt(),
+        UsageOperation::Compaction,
+        None,
+        &mut vec![input.clone()],
+        &CancellationToken::new(),
+    )
+    .await;
+    server.await.unwrap();
+    assert!(matches!(result, Err(error) if error.to_string().contains("OutputLimit")));
+    assert_eq!(history.messages(), [input]);
+    assert!(history.provider_usage().records().is_empty());
+    let raw = std::fs::read_to_string(&session).unwrap();
+    let lines: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[2]["type"], "responses_reasoning_removals");
+    assert_eq!(lines[2]["operation"], "compaction");
+    assert_eq!(
+        lines[2]["counts"],
+        json!({"prefix_mismatch": 2, "model_mismatch": 1})
     );
 }

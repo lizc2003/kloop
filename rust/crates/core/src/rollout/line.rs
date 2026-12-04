@@ -332,6 +332,15 @@ pub(super) enum RolloutLine {
         #[serde(flatten)]
         record: ProviderUsageRecord,
     },
+    ResponsesReasoningRemovals {
+        #[serde(flatten)]
+        meta: LineMeta,
+        provider_id: String,
+        route_revision: u64,
+        model: String,
+        operation: crate::usage::UsageOperation,
+        counts: kloop_protocol::ReasoningRemovals,
+    },
     Compacted {
         #[serde(flatten)]
         meta: LineMeta,
@@ -407,6 +416,7 @@ impl RolloutLine {
             | RolloutLine::ProviderRouteChanged { .. }
             | RolloutLine::Message { .. }
             | RolloutLine::ProviderUsage { .. }
+            | RolloutLine::ResponsesReasoningRemovals { .. }
             | RolloutLine::Compacted { .. }
             | RolloutLine::TurnTerminal { .. }
             | RolloutLine::Repaired { .. }
@@ -423,6 +433,7 @@ impl RolloutLine {
             | RolloutLine::ProviderRouteChanged { meta, .. }
             | RolloutLine::Message { meta, .. }
             | RolloutLine::ProviderUsage { meta, .. }
+            | RolloutLine::ResponsesReasoningRemovals { meta, .. }
             | RolloutLine::Compacted { meta, .. }
             | RolloutLine::TurnTerminal { meta, .. }
             | RolloutLine::Repaired { meta, .. }
@@ -440,6 +451,7 @@ impl RolloutLine {
             | RolloutLine::ProviderRouteChanged { meta, .. }
             | RolloutLine::Message { meta, .. }
             | RolloutLine::ProviderUsage { meta, .. }
+            | RolloutLine::ResponsesReasoningRemovals { meta, .. }
             | RolloutLine::Compacted { meta, .. }
             | RolloutLine::TurnTerminal { meta, .. }
             | RolloutLine::Repaired { meta, .. }

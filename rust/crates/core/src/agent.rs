@@ -23,6 +23,7 @@ use kloop_protocol::ContentBlock;
 use kloop_protocol::Injected;
 use kloop_protocol::Message;
 use kloop_protocol::OutputLimitKind;
+use kloop_protocol::ReasoningRemovals;
 
 mod sampling;
 
@@ -840,6 +841,7 @@ impl Turn<'_> {
         blocks: &[ContentBlock],
         usage: Option<kloop_protocol::Usage>,
         outcome: &AssistantOutcome,
+        reasoning_removals: ReasoningRemovals,
         round: usize,
     ) -> Result<(), Ending> {
         // The round was accepted, so the turn is real and this turn's input
@@ -864,6 +866,11 @@ impl Turn<'_> {
                     usage,
                 ));
         }
+        self.history.record_reasoning_removals(
+            self.active_attempt.identity(),
+            UsageOperation::Sampling,
+            reasoning_removals,
+        );
         record_provider_assistant(self.history, &self.active_attempt, blocks.to_vec());
         self.absorb_answer_text(&text_content(blocks));
         if let Some(usage) = usage {
@@ -1259,13 +1266,15 @@ async fn turn_rounds(
             blocks,
             usage,
             outcome,
+            reasoning_removals,
             invalid_tool_inputs,
         } = match turn.settle_sample(sampled, round, estimated).await {
             Ok(ok) => ok,
             Err(RoundStep::Retry) => continue,
             Err(RoundStep::Stop(ending)) => break 'turn ending,
         };
-        if let Err(ending) = turn.absorb_round(&blocks, usage, &outcome, round) {
+        if let Err(ending) = turn.absorb_round(&blocks, usage, &outcome, reasoning_removals, round)
+        {
             break 'turn ending;
         }
         let step = match turn.classify_outcome(&outcome, &blocks, round) {

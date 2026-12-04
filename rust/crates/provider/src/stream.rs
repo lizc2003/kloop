@@ -9,6 +9,7 @@ use futures::Stream;
 use futures::StreamExt;
 use kloop_protocol::AssistantBlock;
 use kloop_protocol::AssistantOutcome;
+use kloop_protocol::ReasoningRemovals;
 use kloop_protocol::StreamEvent;
 use kloop_protocol::Usage;
 use tokio::sync::mpsc;
@@ -48,11 +49,16 @@ pub type StreamResult = Result<StreamEvent, ProviderFailure>;
 pub(crate) struct StreamCompletion {
     pub(crate) outcome: AssistantOutcome,
     pub(crate) usage: Option<Usage>,
+    pub(crate) reasoning_removals: ReasoningRemovals,
 }
 
 impl StreamCompletion {
     pub(crate) fn new(outcome: AssistantOutcome, usage: Option<Usage>) -> Self {
-        Self { outcome, usage }
+        Self {
+            outcome,
+            usage,
+            reasoning_removals: ReasoningRemovals::new(),
+        }
     }
 }
 
@@ -147,6 +153,7 @@ where
             Ok(completion) => Ok(StreamEvent::Terminal {
                 outcome: completion.outcome,
                 usage: completion.usage,
+                reasoning_removals: completion.reasoning_removals,
             }),
             Err(error) => Err(error),
         };

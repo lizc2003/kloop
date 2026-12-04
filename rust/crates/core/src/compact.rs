@@ -15,6 +15,7 @@ use kloop_protocol::AssistantOutcome;
 use kloop_protocol::ContentBlock;
 use kloop_protocol::Injected;
 use kloop_protocol::Message;
+use kloop_protocol::ReasoningRemovals;
 use kloop_protocol::Role;
 use kloop_protocol::StreamEvent;
 use kloop_protocol::Usage;
@@ -504,6 +505,7 @@ pub(crate) async fn compact_once(
     } = sample_shrinking(
         history,
         provider_attempt,
+        UsageOperation::Compaction,
         cfg.cache_key(),
         &mut request_plan.request,
         cancel,
@@ -566,6 +568,13 @@ pub(crate) struct SampledSummary {
     pub dropped: usize,
 }
 
+struct SummaryResponse {
+    text: String,
+    outcome: AssistantOutcome,
+    usage: Option<Usage>,
+    reasoning_removals: ReasoningRemovals,
+}
+
 /// Send `request` — the messages to summarize, then the instruction — under
 /// [`COMPACT_SYSTEM`], with the transient retries of a sampling round. The
 /// request can itself be too large — that is how a turn used to die outright:
@@ -577,12 +586,13 @@ pub(crate) struct SampledSummary {
 pub(crate) async fn sample_shrinking(
     history: &mut History,
     provider_attempt: &FrozenProviderAttempt,
+    operation: UsageOperation,
     cache_key: Option<&str>,
     request: &mut Vec<Message>,
     cancel: &CancellationToken,
 ) -> Result<SampledSummary> {
     let mut dropped = 0usize;
-    let (summary, usage) = loop {
+    let response = loop {
         let projected_request = history
             .provider_request_view_for(request, provider_attempt)
             .map_err(anyhow::Error::new)?;
@@ -607,9 +617,20 @@ pub(crate) async fn sample_shrinking(
             Err(error) => return Err(error),
         }
     };
+    history.record_reasoning_removals(
+        provider_attempt.identity(),
+        operation,
+        response.reasoning_removals,
+    );
+    if response.outcome != AssistantOutcome::EndTurn {
+        bail!(
+            "compaction ended with non-success outcome {:?}",
+            response.outcome
+        );
+    }
     Ok(SampledSummary {
-        summary: canonicalize_summary(&summary)?,
-        usage,
+        summary: canonicalize_summary(&response.text)?,
+        usage: response.usage,
         dropped,
     })
 }
@@ -742,7 +763,7 @@ async fn sample_summary_with_retry(
     cache_key: Option<&str>,
     request: &[Message],
     cancel: &CancellationToken,
-) -> Result<(String, Option<Usage>)> {
+) -> Result<SummaryResponse> {
     let mut attempt = 0;
     loop {
         let error = match sample_summary(provider_attempt, cache_key, request, cancel).await {
@@ -848,7 +869,7 @@ async fn sample_summary(
     cache_key: Option<&str>,
     request: &[Message],
     cancel: &CancellationToken,
-) -> Result<(String, Option<Usage>)> {
+) -> Result<SummaryResponse> {
     let mut rx = provider_attempt.provider().stream_attempt(
         provider_attempt.identity(),
         provider_attempt.reasoning(),
@@ -875,12 +896,15 @@ async fn sample_summary(
                 }
                 Some(Ok(StreamEvent::BlockDone(_))) => {}
                 Some(Ok(StreamEvent::Terminal {
-                    outcome: AssistantOutcome::EndTurn,
+                    outcome,
                     usage,
-                })) => return Ok((summary, usage)),
-                Some(Ok(StreamEvent::Terminal { outcome, .. })) => {
-                    bail!("compaction ended with non-success outcome {outcome:?}")
-                }
+                    reasoning_removals,
+                })) => return Ok(SummaryResponse {
+                    text: summary,
+                    outcome,
+                    usage,
+                    reasoning_removals,
+                }),
             }
         }
     }

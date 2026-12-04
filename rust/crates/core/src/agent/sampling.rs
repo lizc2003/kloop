@@ -24,6 +24,7 @@ use kloop_protocol::AssistantBlock;
 use kloop_protocol::AssistantOutcome;
 use kloop_protocol::ContentBlock;
 use kloop_protocol::Message;
+use kloop_protocol::ReasoningRemovals;
 use kloop_protocol::StreamEvent;
 use kloop_protocol::ToolDef;
 use kloop_protocol::Usage;
@@ -34,6 +35,7 @@ pub(super) struct SampleOk {
     pub(super) blocks: Vec<ContentBlock>,
     pub(super) usage: Option<Usage>,
     pub(super) outcome: AssistantOutcome,
+    pub(super) reasoning_removals: ReasoningRemovals,
     /// Tool calls whose arguments the model did not write as valid JSON, as
     /// (id, what to tell the model). They are ordinary `tool_use` blocks in
     /// `blocks` — the wire has no other legal shape — so the round has to be
@@ -352,7 +354,7 @@ async fn sample_once(
                     }
                     blocks.push(block);
                 }
-                Some(Ok(StreamEvent::Terminal { outcome, usage })) => {
+                Some(Ok(StreamEvent::Terminal { outcome, usage, reasoning_removals })) => {
                     if text_item.is_some()
                         || think_item.is_some()
                         || !text_accum.is_empty()
@@ -389,6 +391,7 @@ async fn sample_once(
                         blocks,
                         usage,
                         outcome,
+                        reasoning_removals,
                         invalid_tool_inputs,
                     });
                 }

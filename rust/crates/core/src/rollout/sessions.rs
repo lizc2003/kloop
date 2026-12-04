@@ -336,6 +336,21 @@ fn fork_lines(lines: Vec<RolloutLine>, cut: u64, src: &Path, path: &Path) -> io:
                 meta: remeta(meta),
                 record,
             },
+            RolloutLine::ResponsesReasoningRemovals {
+                meta,
+                provider_id,
+                route_revision,
+                model,
+                operation,
+                counts,
+            } => RolloutLine::ResponsesReasoningRemovals {
+                meta: remeta(meta),
+                provider_id,
+                route_revision,
+                model,
+                operation,
+                counts,
+            },
             RolloutLine::Compacted { meta, replacement } => RolloutLine::Compacted {
                 meta: remeta(meta),
                 replacement,
@@ -403,6 +418,7 @@ fn opens_user_turn(line: &RolloutLine) -> bool {
         | RolloutLine::ProviderRouteInitial { .. }
         | RolloutLine::ProviderRouteChanged { .. }
         | RolloutLine::ProviderUsage { .. }
+        | RolloutLine::ResponsesReasoningRemovals { .. }
         | RolloutLine::Compacted { .. }
         | RolloutLine::TurnTerminal { .. }
         | RolloutLine::Repaired { .. }

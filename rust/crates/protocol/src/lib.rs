@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde::Serializer;
 use serde::de::Error as _;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -1113,6 +1114,18 @@ pub enum AssistantOutcome {
     Incomplete(IncompleteReason),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningRemovalReason {
+    PrefixMismatch,
+    OrganizationMismatch,
+    EndUserMismatch,
+    ModelMismatch,
+    Other,
+}
+
+pub type ReasoningRemovals = BTreeMap<ReasoningRemovalReason, u64>;
+
 /// Events emitted by a provider while one sampling request streams.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StreamEvent {
@@ -1127,6 +1140,7 @@ pub enum StreamEvent {
     Terminal {
         outcome: AssistantOutcome,
         usage: Option<Usage>,
+        reasoning_removals: ReasoningRemovals,
     },
 }
 

@@ -722,6 +722,9 @@ the actual model, operation (`sampling` or `compaction`), and all four canonical
 provider-reported categories (input, output, cache-read input, cache-creation
 input). It is historical transcript data, separate from the resettable context
 estimate and never enters provider replay, public display events, or snapshots.
+Responses 的 `responses_reasoning_removals` 行记录终态回报的推理条目丢弃原因和计数，
+以及实际 provider、模型、路由版本和请求用途。普通采样、压缩和回退摘要都写在发起请求的会话，
+即使没有用量报告也可记录。恢复对话时只读取该行的链式元数据，fork 保留其复制范围内的诊断。
 The same append-only chain also carries recovery-only `session`
 records (the canonical cwd and resolved model) and display `turn_terminal`
 records (completed/max_rounds/aborted/stopped/error, positioned after a message index).
@@ -6426,6 +6429,7 @@ cargo run -- --mock
 # Assistant history binds reasoning to provider endpoint identity + API family +
 # exact final wire model. Messages/Responses replay only an exact match; legacy,
 # cross-provider/family/model reasoning fails before I/O, while Chat strips it.
+# Responses 终态通过 `input_transformations` 回报的 reasoning 丢弃按原因记入会话诊断，跳过 `turn_boundary`。
 # Native thread/read and event snapshots omit replay provenance and opaque bytes.
 # Tool-call ids are the other thing a switch carries across (plan 207), and they
 # are translated in the adapter, on the way out — never in history, the request

@@ -267,6 +267,7 @@ async fn accumulates_tool_calls_and_usage_across_chunks() {
         StreamEvent::Terminal {
             outcome: AssistantOutcome::ToolUse,
             usage: Some(u),
+            ..
         } if *u == Usage { input_tokens: 88, output_tokens: 17, ..Default::default() }
     ));
     assert_eq!(ok.len(), 6);
@@ -329,6 +330,7 @@ async fn repeated_usage_keeps_the_last_report() {
                     cache_read_input_tokens: 5,
                     cache_creation_input_tokens: 0,
                 }),
+                reasoning_removals: Default::default(),
             },
         ]
     );
@@ -381,6 +383,7 @@ async fn usage_flushed_after_finish_reason_is_not_lost() {
                     cache_read_input_tokens: 2,
                     cache_creation_input_tokens: 0,
                 }),
+                reasoning_removals: Default::default(),
             },
         ]
     );

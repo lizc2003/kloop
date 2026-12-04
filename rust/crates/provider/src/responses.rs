@@ -29,6 +29,8 @@ use kloop_protocol::ImageSource;
 use kloop_protocol::IncompleteReason;
 use kloop_protocol::Message;
 use kloop_protocol::OutputLimitKind;
+use kloop_protocol::ReasoningRemovalReason;
+use kloop_protocol::ReasoningRemovals;
 use kloop_protocol::Role;
 use kloop_protocol::ToolResultContent;
 use kloop_protocol::Usage;
@@ -786,6 +788,31 @@ struct OutputSummary {
     truncated: bool,
 }
 
+fn reasoning_removals(response: &Value) -> ReasoningRemovals {
+    let mut counts = ReasoningRemovals::new();
+    let Some(transformations) = response["input_transformations"].as_array() else {
+        return counts;
+    };
+    for entry in transformations {
+        if entry["type"].as_str() != Some("reasoning")
+            || entry["action"].as_str() != Some("removed")
+        {
+            continue;
+        }
+        // 原因来自上游。只保留已知名称，避免把任意文本写进诊断。
+        let reason = match entry["reason"].as_str() {
+            Some("prefix_mismatch") => ReasoningRemovalReason::PrefixMismatch,
+            Some("organization_mismatch") => ReasoningRemovalReason::OrganizationMismatch,
+            Some("end_user_mismatch") => ReasoningRemovalReason::EndUserMismatch,
+            Some("model_mismatch") => ReasoningRemovalReason::ModelMismatch,
+            Some("turn_boundary" | "") | None => continue,
+            Some(_) => ReasoningRemovalReason::Other,
+        };
+        *counts.entry(reason).or_default() += 1;
+    }
+    counts
+}
+
 fn terminal_outcome(
     event: &str,
     response: &Value,
@@ -1258,6 +1285,7 @@ impl ResponseStream {
 
     /// `response.completed` / `response.incomplete`: the semantic terminal.
     fn on_terminal(&mut self, event: &str, value: &Value) -> Result<(), ProviderFailure> {
+        let response = &value["response"];
         let expected = self
             .response_id
             .as_deref()
@@ -1265,17 +1293,18 @@ impl ResponseStream {
         if !self.items.is_empty() {
             return Err(RAIL.protocol("terminal arrived with open output items"));
         }
-        let id = response_id_of(&value["response"])?;
+        let id = response_id_of(response)?;
         if id != expected {
             return Err(RAIL.protocol("terminal response identity changed"));
         }
-        let outcome = terminal_outcome(event, &value["response"], &self.output)?;
+        let outcome = terminal_outcome(event, response, &self.output)?;
         self.completed_calls
             .validate_against("openai-responses", &outcome)?;
-        self.completion = Some(StreamCompletion::new(
+        self.completion = Some(StreamCompletion {
             outcome,
-            usage_from(&value["response"])?,
-        ));
+            usage: usage_from(response)?,
+            reasoning_removals: reasoning_removals(response),
+        });
         Ok(())
     }
 }
@@ -1367,6 +1396,50 @@ pub(super) async fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasoning_removals_count_matching_entries_by_reason() {
+        let response = json!({"input_transformations": [
+            {"type": "reasoning", "action": "removed", "reason": "prefix_mismatch", "id": "rs_1"},
+            {"type": "reasoning", "action": "removed", "reason": "prefix_mismatch", "id": "rs_1"},
+            {"type": "reasoning", "action": "removed", "reason": "organization_mismatch"},
+            {"type": "reasoning", "action": "removed", "reason": "end_user_mismatch"},
+            {"type": "reasoning", "action": "removed", "reason": "model_mismatch"},
+            {"type": "reasoning", "action": "removed", "reason": "future_reason"},
+            {"type": "reasoning", "action": "removed", "reason": "turn_boundary"},
+            {"type": "reasoning", "action": "changed", "reason": "prefix_mismatch"},
+            {"type": "message", "action": "removed", "reason": "prefix_mismatch"},
+            {"type": "reasoning", "action": "removed", "reason": 42},
+            {"type": "reasoning", "action": "removed", "reason": ""},
+            {"type": "reasoning", "action": "removed"},
+            null,
+        ]});
+        assert_eq!(
+            reasoning_removals(&response),
+            ReasoningRemovals::from([
+                (ReasoningRemovalReason::EndUserMismatch, 1),
+                (ReasoningRemovalReason::ModelMismatch, 1),
+                (ReasoningRemovalReason::OrganizationMismatch, 1),
+                (ReasoningRemovalReason::Other, 1),
+                (ReasoningRemovalReason::PrefixMismatch, 2),
+            ]),
+        );
+    }
+
+    #[test]
+    fn reasoning_removals_ignore_missing_and_malformed_reports() {
+        for response in [
+            json!({}),
+            json!({"input_transformations": null}),
+            json!({"input_transformations": {
+                "type": "reasoning", "action": "removed", "reason": "prefix_mismatch"
+            }}),
+            json!({"input_transformations": "not an array"}),
+            json!({"input_transformations": []}),
+        ] {
+            assert!(reasoning_removals(&response).is_empty(), "{response}");
+        }
+    }
 
     /// Whole-object contract for the history translation: reasoning items
     /// replayed with their encrypted blob next to the calls they preceded,

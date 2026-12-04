@@ -118,6 +118,7 @@ pub async fn summarize_abandoned_branch(
     } = sample_shrinking(
         history,
         &provider_attempt,
+        UsageOperation::BranchSummary,
         cfg.cache_key(),
         &mut request,
         cancel,

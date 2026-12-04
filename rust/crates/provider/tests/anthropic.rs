@@ -125,6 +125,7 @@ async fn streams_text_and_tool_use_with_usage() {
         StreamEvent::Terminal {
             outcome: AssistantOutcome::ToolUse,
             usage: Some(u),
+            ..
         } if *u == Usage { input_tokens: 120, output_tokens: 30, ..Default::default() }
     ));
     assert_eq!(ok.len(), 5);
@@ -800,6 +801,7 @@ async fn thinking_signature_can_arrive_after_block_start() {
                         cache_read_input_tokens: 0,
                         cache_creation_input_tokens: 0,
                     }),
+                    reasoning_removals: Default::default(),
                 },
             ]
         );
@@ -907,7 +909,8 @@ async fn optional_unsigned_thinking_survives_a_tool_round_and_replay() {
                     output_tokens: 8,
                     cache_read_input_tokens: 0,
                     cache_creation_input_tokens: 0
-                })
+                }),
+                reasoning_removals: Default::default(),
             },
         ]
     );
@@ -1034,6 +1037,7 @@ async fn empty_thinking_is_dropped_but_signature_only_thinking_is_preserved() {
                         cache_read_input_tokens: 0,
                         cache_creation_input_tokens: 0,
                     }),
+                    reasoning_removals: Default::default(),
                 },
             ]);
             assert_eq!(events, expected);
