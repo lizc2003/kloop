@@ -46,7 +46,8 @@ use sampling::sample_with_retry;
 pub trait Ui: Send + Sync {
     fn emit(&self, ev: &Event);
 
-    /// 待发区收到模型响应后才确认送达。提前中断时，整批 steer 可交给下一轮。
+    /// 等到收到模型响应或进入请求失败的处理路径才提交 steer。
+    /// 这之前中断时，暂存的 steer 交给下一轮。
     fn wait_for_steer_response(&self) -> bool {
         false
     }
@@ -1298,7 +1299,7 @@ async fn turn_rounds(
         if let Some(batch) = steering {
             if cancel.is_cancelled() {
                 turn.history.truncate_staged(batch.staged_start);
-                cfg.inbox.restore_front(batch.items);
+                cfg.inbox.restore_front(batch.steers);
                 sampled = Sampled::Cancelled {
                     partial: Vec::new(),
                     produced_nothing: true,
@@ -1568,52 +1569,53 @@ const TRUNCATION_CONTINUE_MSG: &str = "Your previous response was cut off by the
 limit. Continue exactly where you left off; break the remaining work into smaller pieces.";
 
 struct StagedInbox {
-    items: Vec<InboxItem>,
+    steers: Vec<InboxItem>,
     staged_start: usize,
 }
 
 impl StagedInbox {
     fn commit(self, history: &mut History, ui: &dyn Ui) {
         history.commit_staged();
-        for event in self.items.iter().filter_map(inbox_event) {
+        for event in self.steers.iter().filter_map(inbox_event) {
             ui.emit(&event);
         }
     }
 }
 
-/// 含 steer 的整批消息按 FIFO 暂存，取消时可以整批退回。已生成的 offload 引用
-/// 随批次退回，下一轮可直接重用。
+/// 后台条目在请求前落盘，以便中断后仍可回放。同批 steer 放在它们后面暂存，
+/// 两组各自保留原队列顺序。
 fn drain_inbox(inbox: &Inbox, history: &mut History, ui: &dyn Ui) -> Option<StagedInbox> {
-    let mut items = inbox.drain();
-    for item in &mut items {
-        if let InboxItem::SubAgentResult { summary, .. }
-        | InboxItem::ProgramResult { summary, .. } = item
-        {
-            *summary = history.offload_text(std::mem::take(summary));
+    let wait_for_response = ui.wait_for_steer_response();
+    let mut steers = Vec::new();
+    for mut item in inbox.drain() {
+        match &mut item {
+            InboxItem::Steer { .. } if wait_for_response => {
+                steers.push(item);
+                continue;
+            }
+            InboxItem::SubAgentResult { summary, .. }
+            | InboxItem::ProgramResult { summary, .. } => {
+                *summary = history.offload_text(std::mem::take(summary));
+            }
+            _ => {}
         }
-    }
-    if ui.wait_for_steer_response()
-        && items
-            .iter()
-            .any(|item| matches!(item, InboxItem::Steer { .. }))
-    {
-        let staged_start = history.staged_len();
-        for item in &items {
-            history.stage(item.clone().into_user_message());
-        }
-        return Some(StagedInbox {
-            items,
-            staged_start,
-        });
-    }
-    for item in items {
         let event = inbox_event(&item);
         history.record(item.into_user_message());
         if let Some(event) = event {
             ui.emit(&event);
         }
     }
-    None
+    if steers.is_empty() {
+        return None;
+    }
+    let staged_start = history.staged_len();
+    for steer in &steers {
+        history.stage(steer.clone().into_user_message());
+    }
+    Some(StagedInbox {
+        steers,
+        staged_start,
+    })
 }
 
 fn inbox_event(item: &InboxItem) -> Option<Event> {

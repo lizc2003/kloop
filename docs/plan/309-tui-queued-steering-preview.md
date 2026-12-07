@@ -14,9 +14,10 @@
   压缩返回后再检查一次取消，覆盖摘要尾部恢复文件时被 Esc 缩短、压缩仍返回 Applied 的路径。
   预测性检查用 `Inbox::pending_token_estimate()` 将长文本、图片和后台结果计入触发阈值，
   会被 offload 的结果按预览估算。
-- TUI 将含 steer 的整批 inbox 条目暂存为请求输入。收到首个模型输出或正常终态时，core 提交整批
-  历史，在展示输出前按 FIFO 发出送达事件。若 Esc 先到，整批退回队首，自动投递轮次接手。
-  图片和批次顺序一并保留。Provider 失败时沿用原有的落盘和错误恢复流程，响应式压缩仍能使用这批输入。
+- TUI 将 steer 暂存为请求输入。混合批次中的后台结果和定时提示在 drain 时落盘，放在暂存的
+  steer 前面。两组消息各自按 FIFO 排列。收到首个模型输出或正常终态时，core 提交暂存的 steer，
+  在展示输出前发出送达事件。若 Esc 先到，暂存的 steer 连同图片退回队首，自动投递轮次接手。
+  请求失败时沿用原有的落盘和错误恢复流程，响应式压缩仍能使用这些输入。
 - TUI `App::pending_steers` 保存待发文字。运行中提交不再推 `Cell::User`；收到送达事件时弹出队首
   并推入 User cell，队列意外为空也照样推入。`switch_session` 取走剩余队列，`/clear` 与 rewind
   重建 transcript 后追加 System 行说明这些消息没有发送（rewind 期间 `submit_draft` 直接返回，
@@ -33,9 +34,7 @@
   `Command::Steer`（`tui/src/lib.rs`）再把 `InboxItem::Steer` 推进 inbox。模型要到下一个 round 边界才读到它，
   在这之前本轮的工具调用和助手文字都排在这条 User cell 后面。对话记录里的顺序和模型实际看到的顺序不一致，
   恢复会话时 `cells_from_history` 按历史回放，位置又和实时显示的不同。
-- 只有 `core/src/agent.rs` 的 `inject_pending` 会把 inbox 条目送达模型。round 顶的 `drain_inbox` 和收尾的
-  `keep_going_for_late_work` 都调用它，其余 `inbox.drain()` 只出现在测试里。它把条目记进历史，但不发事件，
-  前端无从得知哪一条已经送达。
+- 实现前，core 在 round 顶和收尾 guard 将 inbox 条目记入历史，没有向前端报告送达。
 - Esc 现在的效果已经是「打断并立即发送」。输入框为空时 Esc 会打断本轮，steer 仍留在 inbox。
   `SessionDriver::reannounce_if_owed` 看到这是本轮期间新到的条目，重新发出通知，`autowake_ready` 随即成立，
   投递 turn 在 round 顶把它送出。`/compact` 等命令运行期间输入的也是这样处理。本计划不改按键行为，只让提示如实说明。
@@ -104,6 +103,8 @@
   - 压缩返回后才发现取消时同样在 drain 前结束，steer 留在 inbox。
   - 请求发出后暂停首个模型输出。此时按 Esc，暂存批次退回队首，排在采样期间新到的 steer 之前，
     带图消息一并补发。中断时两条早先的 steer 都还没有写入历史，续投成功后各落盘一次。
+  - 以带暂存用户输入的普通轮次和空闲投递轮次分别发出混合批次。后台结果与定时提示在采样前
+    已写入历史，Esc 后保留，后台结果的 offload 文件和定时任务的发出事件各出现一次。
   - 待发文本计入预测性检查；超限的后台结果按 offload 预览计，不按原始大小。
   - 空闲投递轮次被中断时 driver 重新发出 inbox 活动信号，server 会再启动投递轮次。
 - TUI `app.rs`：
@@ -139,4 +140,7 @@
   暂停响应，确认待发区仍有两条，再按 Esc。下一轮自动收到两条，第二条 PNG 字节一致。
   修复前在同一时机按键会缺少自动投递请求。Core 定向测试覆盖批次 FIFO、图片和历史回放，
   并复核中断、溢出与后台结果 offload。构建、格式检查和 `git diff --check` 通过。
+- 混合批次修正通过 `cargo test --locked -p kloop-core --lib steer`（17 项）及
+  `cargo test --locked -p kloop-core --lib drain_inbox`（1 项）。两条新增用例先在修正前
+  复现 rollout 缺失，再验证请求开始前落盘和中断后的补发。
 - 未跑 `make check`、parity、真实 API。

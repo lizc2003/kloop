@@ -293,8 +293,7 @@ const ITEM_FRAME_TOKENS: u64 = 16;
 /// preview plus a pointer, not the full text.
 const OFFLOADED_RESULT_TOKENS: u64 = 1_000;
 
-/// Count machine text the way `inject_pending` will record it: oversized
-/// summaries are offloaded, so their raw size never reaches the request.
+/// Oversized machine results enter history as previews when the inbox drains.
 fn estimated_machine_text(text: &str) -> u64 {
     let too_large = text.len() > crate::history::OFFLOAD_CAP_CHARS.saturating_mul(4)
         || text.chars().count() > crate::history::OFFLOAD_CAP_CHARS;

@@ -5511,6 +5511,157 @@ async fn steering_interrupted_before_output_is_delivered_by_the_next_turn() {
 }
 
 #[tokio::test]
+async fn mixed_steering_keeps_background_inputs_durable_in_a_delivery_turn() {
+    assert_mixed_steering_keeps_background_inputs_durable(None).await;
+}
+
+#[tokio::test]
+async fn mixed_steering_keeps_background_inputs_and_the_staged_user_message() {
+    assert_mixed_steering_keeps_background_inputs_durable(Some(Message::user_text("go"))).await;
+}
+
+async fn assert_mixed_steering_keeps_background_inputs_durable(input: Option<Message>) {
+    use crate::event::ScheduledTaskOrigin;
+    use crate::event::ScheduledTaskStatus;
+
+    #[derive(Default)]
+    struct RecordingUi(std::sync::Mutex<Vec<Event>>);
+    impl Ui for RecordingUi {
+        fn wait_for_steer_response(&self) -> bool {
+            true
+        }
+
+        fn emit(&self, event: &Event) {
+            if matches!(
+                event,
+                Event::ScheduledTaskUpdated(_) | Event::SteerDelivered { .. }
+            ) {
+                self.0.lock().unwrap().push(event.clone());
+            }
+        }
+    }
+
+    let (started, sampling) = tokio::sync::oneshot::channel();
+    let (_release, waiting) = tokio::sync::oneshot::channel();
+    let (provider, requests) = Provider::mock_recording(vec![
+        MockTurn::Gate {
+            started,
+            release: waiting,
+            blocks: text("interrupted"),
+        },
+        MockTurn::Blocks(text("delivered")),
+    ]);
+    let cfg = compaction_cfg(provider, 200_000, "mixed-steering");
+    let summary = "x".repeat(kloop_core_offload_cap() + 1);
+    let steer = InboxItem::steer("also check the logs");
+    let scheduled = InboxItem::ScheduledPrompt {
+        id: "timer-1".into(),
+        origin: ScheduledTaskOrigin::Cron,
+        scheduled_for_ms: 123,
+        reason: None,
+        prompt: "check the job".into(),
+        missed: false,
+    };
+    cfg.inbox.push(InboxItem::SubAgentResult {
+        label: "agent-1".into(),
+        summary: summary.clone(),
+    });
+    cfg.inbox.push(steer.clone());
+    cfg.inbox.push(scheduled.clone());
+
+    let cancel = CancellationToken::new();
+    let recorder = Arc::new(RecordingUi::default());
+    let ui: Arc<dyn Ui> = recorder.clone();
+    let dir = crate::test_support::temp_dir("mixed-steering-rollout");
+    let session = dir.path().join("session.jsonl");
+    let offload = dir.path().join("offload");
+    let mut history = History::new(offload.clone());
+    history.attach_rollout(crate::rollout::Rollout::new(session.clone()));
+    let task = tokio::spawn({
+        let (cfg, ui, cancel, input) = (cfg.clone(), ui.clone(), cancel.clone(), input.clone());
+        async move {
+            let outcome = match input {
+                Some(input) => {
+                    let (outcome, returned) =
+                        run_turn_with_input(&cfg, &mut history, &ui, &cancel, 0, input).await;
+                    assert_eq!(returned, None);
+                    outcome
+                }
+                None => run_turn(&cfg, &mut history, &ui, &cancel, 0).await,
+            };
+            (outcome, history)
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), sampling)
+        .await
+        .expect("the first request did not start")
+        .expect("the first request did not reach the gate");
+    let durable = crate::rollout::load_session_snapshot(&session)
+        .unwrap()
+        .messages;
+    let Some([background, timer]) = durable.strip_prefix(input.as_slice()) else {
+        panic!("background result and timer must be durable before sampling: {durable:?}");
+    };
+    assert_eq!(*timer, scheduled.into_user_message());
+    let files = std::fs::read_dir(&offload)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    let [path] = files.as_slice() else {
+        panic!("expected one offload file, got {files:?}");
+    };
+    assert_eq!(std::fs::read_to_string(path).unwrap(), summary);
+    assert!(matches!(&background.content[..],
+        [ContentBlock::Text { text }] if text.contains(path.to_str().unwrap()) && !text.contains(&summary)
+    ));
+    let scheduled_event = Event::ScheduledTaskUpdated(crate::event::ScheduledTask {
+        id: "timer-1".into(),
+        origin: ScheduledTaskOrigin::Cron,
+        status: ScheduledTaskStatus::Fired,
+        scheduled_for_ms: Some(123),
+        reason: None,
+        detail: None,
+    });
+    assert_eq!(*recorder.0.lock().unwrap(), [scheduled_event.clone()]);
+
+    cancel.cancel();
+    let (outcome, mut history) = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("the turn did not stop")
+        .expect("the turn panicked");
+    assert_eq!(outcome.reason, EndReason::Aborted);
+    let snapshot = crate::rollout::load_session_snapshot(&session).unwrap();
+    assert_eq!(snapshot.messages, durable);
+    assert_eq!(snapshot.terminals[0].status, "aborted");
+
+    let outcome = run_turn(&cfg, &mut history, &ui, &CancellationToken::new(), 0).await;
+    assert_eq!(outcome.reason, EndReason::Completed);
+    assert!(cfg.inbox.is_empty());
+    let steer = steer.into_user_message();
+    let mut sent = durable;
+    sent.push(steer);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.messages.ends_with(&sent))
+    );
+    assert_eq!(&history.messages()[..history.messages().len() - 1], &sent);
+    assert_eq!(std::fs::read_dir(offload).unwrap().count(), 1);
+    assert_eq!(
+        *recorder.0.lock().unwrap(),
+        [
+            scheduled_event,
+            Event::SteerDelivered {
+                text: "also check the logs".into()
+            }
+        ]
+    );
+}
+
+#[tokio::test]
 async fn peer_message_delivered_at_next_boundary_not_mid_request() {
     use kloop_provider::MockTurn;
     use std::sync::atomic::AtomicBool;

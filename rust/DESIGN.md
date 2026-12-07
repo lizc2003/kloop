@@ -991,10 +991,9 @@ with the turn. So "something is staged" alone does not mean "the turn never
 happened". Both inputs a front-end can send — the user's text and a `/name`
 skill's expanded prompt — go through the session driver, which stages them; a
 turn whose staged input produced nothing is the turn that did not happen. A
-delivery turn is the exception: a scheduled prompt or a background result is not
-the driver's staged input but the inbox item the turn drains into history, so it
-is recorded before the first request and an interrupt still gets the terminal
-that says what became of it. A hook context staged for an interrupted turn is
+delivery turn records scheduled prompts and background results when it drains
+them, before the request that carries them. An interrupt still records the
+turn's terminal. A hook context staged for an interrupted turn is
 dropped either way; left behind, it would ride in front of the next turn's input
 and be handed back as that input when the next turn is interrupted.
 
@@ -4933,13 +4932,15 @@ enqueues on Enter-while-running together with the images its `[Image #N]`
 placeholders name — `InboxItem::Steer { text, images }` becomes the framed text
 followed by the images, the same shape as an ordinary turn's user message (plan
 242). The text waits in the live queued area above the composer. The TUI opts
-into staging any inbox batch that contains a steer. The batch rides the request
-and joins history on the first model output or successful terminal event. Core
-then emits `Event::SteerDelivered { text }` in queue order before projecting
-that output. Esc before this point rolls back the staged batch and returns it
-to the head of the inbox, ahead of input that arrived during sampling. An idle
-delivery turn can then pick it up with the same images and order. Provider
-failures retain the batch in history for error recovery, including reactive
+into staging the steers in each inbox batch. The drain records the other items
+before sampling and places them ahead of the staged steers. Both groups retain
+their internal queue order. The steers ride the request and join history on
+the first model output or successful terminal event. Core then emits
+`Event::SteerDelivered { text }` in queue order before projecting that output.
+Esc before this point rolls back the staged steers and returns them to the head
+of the inbox, ahead of input that arrived during sampling. An idle delivery turn
+can then pick them up with the same images and order. Request failures retain
+the steers in history for error recovery, including reactive
 compaction. The TUI moves each confirmed entry into a User cell, matching the
 model's order and the resumed transcript. A session switch discards any
 queue left from the old session and appends a System line naming the messages
