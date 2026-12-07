@@ -123,4 +123,11 @@
 - `cargo test -p kloop-tui --lib`：409 项通过。
 - `cargo test -p kloop-server --lib`：29 项通过（含新增的 projection 用例）。
 - `cargo fmt --all`、`git diff --check` 通过。
-- 未跑 `make check`、parity、真实 API；真实终端三个场景的人工验收未做。
+- `cargo build --locked -p kloop` 通过。用本机 PTY 驱动 CLI，由本地 HTTP 模型和
+  MCP 夹具控制响应时机。验收同时核对终端画面与实际请求。
+  - MCP 工具挂起期间连续提交两条，待发区按提交顺序显示。放行工具后，两条消息紧跟工具结果，
+    进入同一次模型请求，恢复会话时回放顺序一致。
+  - 工具仍挂起时，排队两条且第二条带约 3.5 MB 的 PNG。按一次 Esc 后自动投递两条，
+    请求中的 PNG 与文件字节一致。
+  - `/compact` 等摘要期间提交一条，待发区持续显示。摘要响应后自动发出一次，摘要请求里无此条。
+- 未跑 `make check`、parity、真实 API。Esc 场景的按键时机是工具仍挂起时。

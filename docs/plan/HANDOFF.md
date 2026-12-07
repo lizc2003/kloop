@@ -20,7 +20,9 @@ TUI 用 `App::pending_steers` 保存运行中提交的文字，收到送达事�
 发出活动信号，server 的空闲投递轮次不会搁浅。
 验证：`cargo test -p kloop-core --lib` 1559 项、`cargo test -p kloop-tui --lib` 409 项、
 `cargo test -p kloop-server --lib` 29 项、`cargo fmt --all`；`cargo check` 三个 crate 通过；
-未跑 `make check`、parity、真实 API，真实终端人工验收未做。
+本机 PTY 验收使用本地模型与 MCP 夹具。长工具期间连续排队两条，工具返回后按顺序投递，
+恢复顺序一致。工具挂起时按 Esc，两条自动投递，第二条的 PNG 字节一致。`/compact` 期间排队
+的消息在压缩结束后自动投递一次。未跑 `make check`、parity、真实 API。
 
 **前台 Bash 沙箱拒绝去重卡顿修复（2026-12-04）**。监听时逐行解析，用保序的哈希集合按操作与路径去重。
 超过 256 条不同写拒绝即结束读取并报告超限，保留首条证据，沿用无法提议目录时的审批流程。教训 464。
