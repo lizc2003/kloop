@@ -7,13 +7,16 @@
 
 ## 实现记录
 
-- core 新增 `Event::SteerDelivered { text }`，`inject_pending` 在把 `InboxItem::Steer`
-  记进历史后按队列顺序逐条发出；server `project_event` 与 `Event::as_note` 都不投影它。
+- core 新增 `Event::SteerDelivered { text }`，把 `InboxItem::Steer` 记进历史后按队列顺序逐条发出。
+  Server `project_event` 与 `Event::as_note` 都不投影它。
   本轮顶部的 inbox drain 移到预测性压缩之后：压缩期间按 Esc 会留下 inbox 条目，交给空闲投递轮次，
   不会出现「历史里已记录、但没有任何请求看过」的 steer。收尾 guard 只判断、不 drain，同样保留队列。
   压缩返回后再检查一次取消，覆盖摘要尾部恢复文件时被 Esc 缩短、压缩仍返回 Applied 的路径。
-  预测性检查加上 `Inbox::pending_token_estimate()`，长文本、图片和后台结果按它们真正进入历史的
-  大小计入（会被 offload 的结果只算预览），不会因为 drain 后移而漏掉本应触发的压缩。
+  预测性检查用 `Inbox::pending_token_estimate()` 将长文本、图片和后台结果计入触发阈值，
+  会被 offload 的结果按预览估算。
+- TUI 将含 steer 的整批 inbox 条目暂存为请求输入。收到首个模型输出或正常终态时，core 提交整批
+  历史，在展示输出前按 FIFO 发出送达事件。若 Esc 先到，整批退回队首，自动投递轮次接手。
+  图片和批次顺序一并保留。Provider 失败时沿用原有的落盘和错误恢复流程，响应式压缩仍能使用这批输入。
 - TUI `App::pending_steers` 保存待发文字。运行中提交不再推 `Cell::User`；收到送达事件时弹出队首
   并推入 User cell，队列意外为空也照样推入。`switch_session` 取走剩余队列，`/clear` 与 rewind
   重建 transcript 后追加 System 行说明这些消息没有发送（rewind 期间 `submit_draft` 直接返回，
@@ -39,10 +42,10 @@
 
 ## 1. core：送达事件
 
-1. `Event` 加 `SteerDelivered { text: String }`。`inject_pending` 每记录一条 `InboxItem::Steer`，就紧接着 emit 一次。
+1. `Event` 加 `SteerDelivered { text: String }`。Core 在 `InboxItem::Steer` 记入历史后 emit 一次。
    `text` 取条目里的原文，与 `into_user_message` 使用的是同一份，不带 framing。同一批有多条时，按队列顺序各发一次。
-2. 事件在本轮工具结果之后、下一次采样之前发出；如果由收尾 guard 吸收，则在模型最后一段文字之后发出。
-   前端按事件到达顺序放 User cell，顺序就与历史以及恢复会话时的回放一致。
+2. TUI 等下一次采样的首个模型输出或正常终态，在展示输出之前收到送达事件。前端按事件到达
+   顺序放 User cell，顺序就与历史以及恢复会话时的回放一致。
 3. 其他前端都不处理这个事件：
    - `kloop_server::project_event` 返回 `None`。server 受理 `turn/steer` 时已经调用了 `record_input`，本计划不改 server 投影。
      headless JSON 也走 `project_event`，同样不输出。
@@ -99,6 +102,8 @@
   - 预测性压缩期间 steer 仍留在 inbox；压缩被 Esc 打断时不发 `SteerDelivered`、不写历史，
     留给空闲投递轮次。
   - 压缩返回后才发现取消时同样在 drain 前结束，steer 留在 inbox。
+  - 请求发出后暂停首个模型输出。此时按 Esc，暂存批次退回队首，排在采样期间新到的 steer 之前，
+    带图消息一并补发。中断时两条早先的 steer 都还没有写入历史，续投成功后各落盘一次。
   - 待发文本计入预测性检查；超限的后台结果按 offload 预览计，不按原始大小。
   - 空闲投递轮次被中断时 driver 重新发出 inbox 活动信号，server 会再启动投递轮次。
 - TUI `app.rs`：
@@ -130,4 +135,8 @@
   - 工具仍挂起时，排队两条且第二条带约 3.5 MB 的 PNG。按一次 Esc 后自动投递两条，
     请求中的 PNG 与文件字节一致。
   - `/compact` 等摘要期间提交一条，待发区持续显示。摘要响应后自动发出一次，摘要请求里无此条。
-- 未跑 `make check`、parity、真实 API。Esc 场景的按键时机是工具仍挂起时。
+- Esc 竞态修正后重跑上述三个 PTY 场景，再增加一条。放行工具并等首个含 steer 的 HTTP 请求到达，
+  暂停响应，确认待发区仍有两条，再按 Esc。下一轮自动收到两条，第二条 PNG 字节一致。
+  修复前在同一时机按键会缺少自动投递请求。Core 定向测试覆盖批次 FIFO、图片和历史回放，
+  并复核中断、溢出与后台结果 offload。构建、格式检查和 `git diff --check` 通过。
+- 未跑 `make check`、parity、真实 API。

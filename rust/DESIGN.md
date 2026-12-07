@@ -4909,9 +4909,8 @@ ending it. The guard decides without draining: the item stays queued for the
 next round's drain, so an interruption after the guard but before that sampling
 leaves a non-empty inbox for the idle delivery turn rather than a message in
 history that no request carried. The predictive check adds `Inbox`'s estimate of
-the queued items — long text, images, and machine results at the size they will
-actually enter history (offloaded ones as a bounded preview) — so the drain
-being later does not let a large steer bypass the compaction it would trigger.
+the queued items to its trigger calculation. The estimate includes text, images,
+and a bounded preview for offloaded machine results.
 After predictive compaction returns, the turn checks cancellation once more
 before draining: the summary tail restores dropped files and can finish
 `Applied` even when Esc shortened it, and the main request has still not gone
@@ -4933,12 +4932,16 @@ cloned Config), so a running sub-agent never drains the parent's steering. TUI
 enqueues on Enter-while-running together with the images its `[Image #N]`
 placeholders name — `InboxItem::Steer { text, images }` becomes the framed text
 followed by the images, the same shape as an ordinary turn's user message (plan
-242). The text does **not** enter the transcript when it is submitted: it waits
-in the live queued area above the composer, and `inject_pending` emits
-`Event::SteerDelivered { text }` at the moment it records the item to history
-(`text` is the user's own words, without framing). The TUI moves the matching
-queued entry into a User cell on that event, so live order, the model's order,
-and a resume's replay of the same history agree. A session switch discards any
+242). The text waits in the live queued area above the composer. The TUI opts
+into staging any inbox batch that contains a steer. The batch rides the request
+and joins history on the first model output or successful terminal event. Core
+then emits `Event::SteerDelivered { text }` in queue order before projecting
+that output. Esc before this point rolls back the staged batch and returns it
+to the head of the inbox, ahead of input that arrived during sampling. An idle
+delivery turn can then pick it up with the same images and order. Provider
+failures retain the batch in history for error recovery, including reactive
+compaction. The TUI moves each confirmed entry into a User cell, matching the
+model's order and the resumed transcript. A session switch discards any
 queue left from the old session and appends a System line naming the messages
 that were not sent. Typing during `/clear` can add to that queue (the command
 never drains the inbox); typing during a summarizing rewind stays in the
@@ -4956,9 +4959,9 @@ as `{turn_id: N}` and then consumed by delivery turn N+1 — the answer was a li
 and a client amending turn N got a new turn opening with its amendment. The
 fix is a **steer window** kept inside the `Inbox`, under the same lock as the
 queue: the server opens it with its turn id when a turn (or delivery turn)
-starts; the end guard takes the queue with `drain_or_close_steer_window`, which
-closes the window in the same critical section when it finds nothing (finding
-something keeps the turn going, and the window open); the server also closes it
+starts. The end guard checks the queue with `keeps_turn_going` and closes the
+window in the same critical section if the queue is empty. A nonempty queue
+keeps the turn going and the window open. The server also closes it
 at `turn/interrupt` and at every turn end, for the endings that never reach the
 guard. The guard checks "a local agent may not finish yet" first, so it never
 closes the window and then keeps the turn going. `turn/steer` pushes through

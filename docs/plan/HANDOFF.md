@@ -5,8 +5,8 @@
 完整检查只在明确要求或有具体覆盖缺口时执行，详见根 `AGENTS.md`。历史条目中的全量
 验证记录保留为当时事实，不代表当前提交要求。配置文件注释使用英文。教训 351。
 
-**Plan 309 ✅：TUI 运行中输入先进入待发区（2026-12-07）**。core 的 `inject_pending` 在把 steer
-记进历史后发 `Event::SteerDelivered { text }`，按队列顺序逐条；server 与 `as_note` 不投影。
+**Plan 309 ✅：TUI 运行中输入先进入待发区（2026-12-07）**。core 把 steer 记进历史后按队列顺序逐条发
+`Event::SteerDelivered { text }`。Server 与 `as_note` 不投影。
 TUI 用 `App::pending_steers` 保存运行中提交的文字，收到送达事件才推入 `Cell::User`，所以实时顺序、
 模型看到的顺序和恢复会话的回放一致。待发区在 todo 之后、输入框上方，标题
 `Queued — sent when the current step finishes`，输入框为空且运行中时追加 Esc 提示；每条最多 3 行
@@ -18,11 +18,16 @@ TUI 用 `App::pending_steers` 保存运行中提交的文字，收到送达事�
 再检查一次取消，覆盖文件恢复尾部被缩短但仍返回 Applied 的路径。预测性检查加上待发队列的估算
 （长文本、图片、offload 预览），避免漏掉本应触发的压缩。被中断且仍留下 inbox 的 turn 会重新
 发出活动信号，server 的空闲投递轮次不会搁浅。
+Esc 竞态修正：TUI 将含 steer 的 inbox 批次暂存，收到首个模型输出或正常终态再落历史并确认送达。
+取消可能发生在整批 drain 之后，因此首个输出前的取消会把暂存批次退回队首。恢复投递时保留图片，
+并排在采样期间新到的 steer 之前。
 验证：`cargo test -p kloop-core --lib` 1559 项、`cargo test -p kloop-tui --lib` 409 项、
 `cargo test -p kloop-server --lib` 29 项、`cargo fmt --all`；`cargo check` 三个 crate 通过；
 本机 PTY 验收使用本地模型与 MCP 夹具。长工具期间连续排队两条，工具返回后按顺序投递，
 恢复顺序一致。工具挂起时按 Esc，两条自动投递，第二条的 PNG 字节一致。`/compact` 期间排队
 的消息在压缩结束后自动投递一次。未跑 `make check`、parity、真实 API。
+Esc 竞态修正后重跑上述 PTY 场景，并在首个带 steer 的请求等待响应时打断，确认两条连同图片
+自动补发。Core 的 steer、轮次中断、溢出与 offload 定向测试通过。
 
 **前台 Bash 沙箱拒绝去重卡顿修复（2026-12-04）**。监听时逐行解析，用保序的哈希集合按操作与路径去重。
 超过 256 条不同写拒绝即结束读取并报告超限，保留首条证据，沿用无法提议目录时的审批流程。教训 464。

@@ -506,6 +506,16 @@ impl Inbox {
         std::mem::take(&mut self.pending.lock().unwrap().items)
     }
 
+    /// 未确认的批次先于采样期间新到的条目。
+    pub(crate) fn restore_front(&self, mut items: Vec<InboxItem>) {
+        {
+            let mut pending = self.pending.lock().unwrap();
+            items.append(&mut pending.items);
+            pending.items = items;
+        }
+        self.advance_activity();
+    }
+
     /// The end guard's question, decided without draining: is there queued work
     /// that keeps this turn going? When there is none, close the steer window in
     /// the same critical section — past this point the turn will not look again.

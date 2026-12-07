@@ -104,6 +104,7 @@ pub(super) async fn sample_with_retry(
     stream_text: bool,
     workspace: &EffectiveWorkspace,
     item_seq: &mut u64,
+    on_response: impl FnOnce() + Send,
 ) -> Sampled {
     // `projected` is the request view, reduced once by the caller: every retry
     // below sends these exact bytes. The caller hands over ownership so the
@@ -117,7 +118,14 @@ pub(super) async fn sample_with_retry(
         projected.insert(0, Message::user_text(context));
     }
     let messages = projected.as_slice();
+    let mut on_response = Some(on_response);
     for attempt in 0..MAX_ATTEMPTS {
+        if cancel.is_cancelled() {
+            return Sampled::Cancelled {
+                partial: Vec::new(),
+                produced_nothing: true,
+            };
+        }
         // Reborrow: a retry within this turn keeps counting up from the same
         // sequence, so a message that only lands on the second attempt still
         // gets a fresh id.
@@ -131,6 +139,7 @@ pub(super) async fn sample_with_retry(
             stream_text,
             workspace,
             &mut *item_seq,
+            &mut on_response,
         )
         .await
         {
@@ -194,6 +203,7 @@ async fn sample_once(
     stream_text: bool,
     workspace: &EffectiveWorkspace,
     item_seq: &mut u64,
+    on_response: &mut Option<impl FnOnce() + Send>,
 ) -> Result<SampleOk, SampleError> {
     let system = &workspace.system;
     let mut rx = provider_attempt.provider().stream_attempt(
@@ -236,7 +246,21 @@ async fn sample_once(
                     produced_nothing,
                 });
             },
-            event = rx.recv() => match event {
+            event = async {
+                let event = rx.recv().await;
+                // 先确认输入，再投影这份请求的任何模型输出。
+                let responded = match &event {
+                    Some(Ok(StreamEvent::TextDelta(text) | StreamEvent::ThinkingDelta(text))) => {
+                        !text.is_empty()
+                    }
+                    Some(Ok(StreamEvent::BlockDone(_) | StreamEvent::Terminal { .. })) => true,
+                    Some(Err(_)) | None => false,
+                };
+                if responded && let Some(accept) = on_response.take() {
+                    accept();
+                }
+                event
+            } => match event {
                 None => unreachable!(
                     "ProviderStream materializes premature producer close as a typed failure"
                 ),

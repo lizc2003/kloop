@@ -545,7 +545,7 @@ fn drain_inbox_offloads_only_large_machine_results() {
     let mut history = History::new(dir.clone());
     let ui: Arc<dyn Ui> = Arc::new(NullUi);
 
-    assert!(drain_inbox(&inbox, &mut history, &ui));
+    assert!(drain_inbox(&inbox, &mut history, ui.as_ref()).is_none());
     assert_eq!(history.messages().len(), 3);
     let text = |index: usize| match &history.messages()[index].content[0] {
         ContentBlock::Text { text } => text.as_str(),
@@ -5182,6 +5182,10 @@ async fn steer_delivery_is_announced_in_order_at_the_round_boundary() {
         events: std::sync::Mutex<Vec<Event>>,
     }
     impl Ui for SteerAndRecordUi {
+        fn wait_for_steer_response(&self) -> bool {
+            true
+        }
+
         fn emit(&self, ev: &Event) {
             self.events.lock().unwrap().push(ev.clone());
             if matches!(
@@ -5402,6 +5406,107 @@ async fn an_interrupt_after_predictive_compaction_leaves_the_steer_queued() {
             .iter()
             .all(|ev| !matches!(ev, Event::SteerDelivered { .. })),
         "no delivery is announced"
+    );
+}
+
+#[tokio::test]
+async fn steering_interrupted_before_output_is_delivered_by_the_next_turn() {
+    use kloop_provider::MockTurn;
+
+    #[derive(Default)]
+    struct DeliveryUi(std::sync::Mutex<Vec<String>>);
+    impl Ui for DeliveryUi {
+        fn wait_for_steer_response(&self) -> bool {
+            true
+        }
+
+        fn emit(&self, event: &Event) {
+            if let Event::SteerDelivered { text } = event {
+                self.0.lock().unwrap().push(text.clone());
+            }
+        }
+    }
+
+    let (started, sampling) = tokio::sync::oneshot::channel();
+    let (_release, waiting) = tokio::sync::oneshot::channel();
+    let (provider, requests) = Provider::mock_recording(vec![
+        MockTurn::Gate {
+            started,
+            release: waiting,
+            blocks: text("interrupted"),
+        },
+        MockTurn::Blocks(text("delivered")),
+    ]);
+    let cfg = compaction_cfg(provider, 200_000, "steer-interrupted-before-output");
+    let first = InboxItem::steer("first");
+    let second = InboxItem::Steer {
+        text: "[Image #1] second".into(),
+        images: vec![kloop_protocol::ImageSource::Base64 {
+            media_type: "image/png".into(),
+            data: "aW1hZ2U=".into(),
+        }],
+    };
+    let third = InboxItem::steer("arrived during sampling");
+    cfg.inbox.push(first.clone());
+    cfg.inbox.push(second.clone());
+
+    let cancel = CancellationToken::new();
+    let recorder = Arc::new(DeliveryUi::default());
+    let ui: Arc<dyn Ui> = recorder.clone();
+    let initial = Message::user_text("go");
+    let dir = crate::test_support::temp_dir("steer-interrupted-rollout");
+    let session = dir.path().join("session.jsonl");
+    let mut history = History::new(cfg.offload_dir.clone());
+    history.attach_rollout(crate::rollout::Rollout::new(session.clone()));
+    history.record(initial.clone());
+    let task = tokio::spawn({
+        let (cfg, ui, cancel) = (cfg.clone(), ui.clone(), cancel.clone());
+        async move {
+            let outcome = run_turn(&cfg, &mut history, &ui, &cancel, 0).await;
+            (outcome, history)
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), sampling)
+        .await
+        .expect("the first request did not start")
+        .expect("the first request did not reach the gate");
+    assert!(recorder.0.lock().unwrap().is_empty());
+    cfg.inbox.push(third.clone());
+    cancel.cancel();
+    let (outcome, mut history) = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("the turn did not stop")
+        .expect("the turn panicked");
+    assert_eq!(outcome.reason, EndReason::Aborted);
+    assert_eq!(history.messages(), std::slice::from_ref(&initial));
+    assert_eq!(
+        crate::rollout::load_session_snapshot(&session)
+            .unwrap()
+            .messages,
+        history.messages()
+    );
+    assert!(recorder.0.lock().unwrap().is_empty());
+
+    let outcome = run_turn(&cfg, &mut history, &ui, &CancellationToken::new(), 0).await;
+    assert_eq!(outcome.reason, EndReason::Completed);
+    assert!(cfg.inbox.is_empty());
+    assert_eq!(
+        *recorder.0.lock().unwrap(),
+        ["first", "[Image #1] second", "arrived during sampling"]
+    );
+    let steers = [first, second, third].map(InboxItem::into_user_message);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].messages.ends_with(&steers[..2]));
+    assert!(requests[1].messages.ends_with(&steers));
+    assert_eq!(&history.messages()[1..4], &steers);
+    assert_eq!(history.messages().len(), 5);
+    assert_eq!(
+        crate::rollout::load_session_snapshot(&session)
+            .unwrap()
+            .messages,
+        history.messages()
     );
 }
 

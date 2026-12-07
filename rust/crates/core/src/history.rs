@@ -207,6 +207,14 @@ impl History {
         self.staged.push(msg);
     }
 
+    pub(crate) fn staged_len(&self) -> usize {
+        self.staged.len()
+    }
+
+    pub(crate) fn truncate_staged(&mut self, len: usize) {
+        self.staged.truncate(len);
+    }
+
     /// Whether this turn's input is still outside the conversation, i.e. not
     /// one thing has been written since it was staged.
     pub fn has_staged(&self) -> bool {

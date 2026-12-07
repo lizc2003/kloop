@@ -125,6 +125,10 @@ impl ChannelUi {
 }
 
 impl Ui for ChannelUi {
+    fn wait_for_steer_response(&self) -> bool {
+        true
+    }
+
     fn emit(&self, ev: &Event) {
         // The channel carries owned events; the render state machine (App) is
         // the single place that projects them (e.g. dropping a sub-agent's todo).

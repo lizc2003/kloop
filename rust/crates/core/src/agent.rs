@@ -11,6 +11,7 @@ use crate::event::Event;
 use crate::execution_provenance::ExecutionRef;
 use crate::history::History;
 use crate::inbox::Inbox;
+use crate::inbox::InboxItem;
 use crate::provider_route::FrozenProviderAttempt;
 use crate::tools::JournalNote;
 use crate::tools::ToolCtx;
@@ -44,6 +45,11 @@ use sampling::sample_with_retry;
 /// approval is a request awaiting an answer, not a produced event.
 pub trait Ui: Send + Sync {
     fn emit(&self, ev: &Event);
+
+    /// 待发区收到模型响应后才确认送达。提前中断时，整批 steer 可交给下一轮。
+    fn wait_for_steer_response(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1249,14 +1255,8 @@ async fn turn_rounds(
                 structured: None,
             };
         }
-        // Step-boundary steering: deliver anything the user typed during the
-        // previous round (tool execution / sampling) as a user message before
-        // this round's request. At round 0 the queue is empty (the turn just
-        // started) so this is a no-op. Never touches an in-flight request.
-        // Draining after predictive compaction is what keeps a cancelled
-        // compaction from announcing a steer that no request saw.
-        drain_inbox(&cfg.inbox, turn.history, ui);
         remind_background_shells(cfg, turn.history);
+        let mut steering = drain_inbox(&cfg.inbox, turn.history, ui.as_ref());
         // Measure the request that is actually about to go out: predictive
         // compaction may have rewritten history, and the reminder above may
         // have added a message. If the provider rejects it, this is the number
@@ -1267,11 +1267,17 @@ async fn turn_rounds(
             now: std::time::SystemTime::now(),
             identity: turn.active_attempt.identity(),
         });
-        let sampled = match turn
+        let mut sampled = match turn
             .history
             .request_view(&turn.active_attempt, reduction.as_ref())
         {
             Ok(view) => {
+                let history = &mut *turn.history;
+                let on_response = || {
+                    if let Some(batch) = steering.take() {
+                        batch.commit(history, ui.as_ref());
+                    }
+                };
                 sample_with_retry(
                     cfg,
                     &turn.active_attempt,
@@ -1283,11 +1289,25 @@ async fn turn_rounds(
                     turn.stream_text,
                     &workspace,
                     &mut turn.item_seq,
+                    on_response,
                 )
                 .await
             }
             Err(error) => Sampled::Terminal(error),
         };
+        if let Some(batch) = steering {
+            if cancel.is_cancelled() {
+                turn.history.truncate_staged(batch.staged_start);
+                cfg.inbox.restore_front(batch.items);
+                sampled = Sampled::Cancelled {
+                    partial: Vec::new(),
+                    produced_nothing: true,
+                };
+            } else {
+                // 保持失败轮次的历史与响应式压缩所用的上下文。
+                batch.commit(turn.history, ui.as_ref());
+            }
+        }
         let SampleOk {
             blocks,
             usage,
@@ -1547,84 +1567,85 @@ const TRUNCATION_RECOVERY_LIMIT: u32 = 3;
 const TRUNCATION_CONTINUE_MSG: &str = "Your previous response was cut off by the output token \
 limit. Continue exactly where you left off; break the remaining work into smaller pieces.";
 
-/// Drain the step-boundary injection queue into history as user messages, each
-/// framed by its own kind ([`InboxItem::into_message`]: steering, detached-task
-/// results, or a background-shell terminal notification). Returns true if anything was injected. Called at
-/// the top of a round, after predictive compaction and before sampling — never
-/// mid-request, so an in-flight sampling never sees a partial write and
-/// tool_result blocks are never interleaved with the injected user message. The
-/// end guard deliberately does not drain (it only checks); see
-/// [`Turn::keep_going_for_late_work`].
-fn drain_inbox(inbox: &Inbox, history: &mut History, ui: &Arc<dyn Ui>) -> bool {
-    inject_pending(inbox.drain(), history, ui)
+struct StagedInbox {
+    items: Vec<InboxItem>,
+    staged_start: usize,
 }
 
-/// The body of [`drain_inbox`], for a drain that has already taken the items.
-fn inject_pending(
-    pending: Vec<crate::inbox::InboxItem>,
-    history: &mut History,
-    ui: &Arc<dyn Ui>,
-) -> bool {
-    if pending.is_empty() {
-        return false;
-    }
-    for item in pending {
-        let item = match item {
-            crate::inbox::InboxItem::SubAgentResult { label, summary } => {
-                crate::inbox::InboxItem::SubAgentResult {
-                    label,
-                    summary: history.offload_text(summary),
-                }
-            }
-            crate::inbox::InboxItem::ProgramResult {
-                label,
-                run_id,
-                summary,
-            } => crate::inbox::InboxItem::ProgramResult {
-                label,
-                run_id,
-                summary: history.offload_text(summary),
-            },
-            other => other,
-        };
-        let delivered = match &item {
-            crate::inbox::InboxItem::Steer { text, .. } => Some(text.clone()),
-            _ => None,
-        };
-        match &item {
-            crate::inbox::InboxItem::ScheduledPrompt {
-                id,
-                origin,
-                scheduled_for_ms,
-                reason,
-                missed,
-                ..
-            } => ui.emit(&Event::ScheduledTaskUpdated(crate::event::ScheduledTask {
-                id: id.clone(),
-                origin: *origin,
-                status: crate::event::ScheduledTaskStatus::Fired,
-                scheduled_for_ms: Some(*scheduled_for_ms),
-                reason: reason.clone(),
-                detail: (*missed).then(|| "missed while inactive; confirmation required".into()),
-            })),
-            crate::inbox::InboxItem::SchedulerFailure { summary } => {
-                ui.emit(&Event::ScheduledTaskUpdated(crate::event::ScheduledTask {
-                    id: "scheduler".into(),
-                    origin: crate::event::ScheduledTaskOrigin::Cron,
-                    status: crate::event::ScheduledTaskStatus::Failed,
-                    scheduled_for_ms: None,
-                    reason: None,
-                    detail: Some(summary.clone()),
-                }))
-            }
-            _ => {}
+impl StagedInbox {
+    fn commit(self, history: &mut History, ui: &dyn Ui) {
+        history.commit_staged();
+        for event in self.items.iter().filter_map(inbox_event) {
+            ui.emit(&event);
         }
+    }
+}
+
+/// 含 steer 的整批消息按 FIFO 暂存，取消时可以整批退回。已生成的 offload 引用
+/// 随批次退回，下一轮可直接重用。
+fn drain_inbox(inbox: &Inbox, history: &mut History, ui: &dyn Ui) -> Option<StagedInbox> {
+    let mut items = inbox.drain();
+    for item in &mut items {
+        if let InboxItem::SubAgentResult { summary, .. }
+        | InboxItem::ProgramResult { summary, .. } = item
+        {
+            *summary = history.offload_text(std::mem::take(summary));
+        }
+    }
+    if ui.wait_for_steer_response()
+        && items
+            .iter()
+            .any(|item| matches!(item, InboxItem::Steer { .. }))
+    {
+        let staged_start = history.staged_len();
+        for item in &items {
+            history.stage(item.clone().into_user_message());
+        }
+        return Some(StagedInbox {
+            items,
+            staged_start,
+        });
+    }
+    for item in items {
+        let event = inbox_event(&item);
         history.record(item.into_user_message());
-        if let Some(text) = delivered {
-            ui.emit(&Event::SteerDelivered { text });
+        if let Some(event) = event {
+            ui.emit(&event);
         }
     }
-    true
+    None
+}
+
+fn inbox_event(item: &InboxItem) -> Option<Event> {
+    match item {
+        InboxItem::ScheduledPrompt {
+            id,
+            origin,
+            scheduled_for_ms,
+            reason,
+            missed,
+            ..
+        } => Some(Event::ScheduledTaskUpdated(crate::event::ScheduledTask {
+            id: id.clone(),
+            origin: *origin,
+            status: crate::event::ScheduledTaskStatus::Fired,
+            scheduled_for_ms: Some(*scheduled_for_ms),
+            reason: reason.clone(),
+            detail: (*missed).then(|| "missed while inactive; confirmation required".into()),
+        })),
+        InboxItem::SchedulerFailure { summary } => {
+            Some(Event::ScheduledTaskUpdated(crate::event::ScheduledTask {
+                id: "scheduler".into(),
+                origin: crate::event::ScheduledTaskOrigin::Cron,
+                status: crate::event::ScheduledTaskStatus::Failed,
+                scheduled_for_ms: None,
+                reason: None,
+                detail: Some(summary.clone()),
+            }))
+        }
+        InboxItem::Steer { text, .. } => Some(Event::SteerDelivered { text: text.clone() }),
+        _ => None,
+    }
 }
 
 /// Hand the model its own todo list back when the list has stood still (plan
