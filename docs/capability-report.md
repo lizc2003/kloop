@@ -366,7 +366,7 @@ codex 拉取式增量观察。
 
 | 差距项 | 收敛 | 补齐路径 | 触发条件 |
 |---|---|---|---|
-| 子目录懒加载 | cc 单家(conditionalRules + paths glob);codex/claw 均无 | **✅ Plan 306（2026-12-07）**：文件工具成功访问 git 根内路径时，把该文件目录到启动链之间未加载目录的 `AGENTS.md` 附在工具结果末尾并随历史持久化；每目录一次、单次 8 KiB / 会话 32 KiB、压缩后释放并重载；不动请求前缀。复审修正了敏感路径 `@import`、历史标记污染、worktree 快照与预算登记。整轮 128k 落盘/请求精简和 `run_program` 内层文件调用仍未覆盖，conditional rules/frontmatter `paths` glob 仍不做 | 本机已有多个项目使用子目录 `AGENTS.md` |
+| 子目录懒加载 | cc 单家(conditionalRules + paths glob);codex/claw 均无 | **✅ Plan 306（2026-12-07）**：文件工具成功访问 git 根内路径时，把该文件目录到启动链之间未加载目录的 `AGENTS.md` 附在工具结果末尾并随历史持久化；每目录一次、单次 8 KiB / 会话 32 KiB、压缩后释放并重载；不动请求前缀。复审修正了敏感路径 `@import`、历史标记污染、worktree 世代、预算登记以及整轮落盘/请求精简（结构化附件在正文落盘与精简后渲染）；非 UTF-8 目录跳过，本地 TUI 重放不渲染（服务端快照渲染）。`run_program` 内层文件调用仍未覆盖，conditional rules/frontmatter `paths` glob 仍不做 | 本机已有多个项目使用子目录 `AGENTS.md` |
 | 跨会话记忆 | cc(模型显式写) + codex(后台抽取) | **plan 307 已立(2026-11-20)**:先定形态、作用域与写入门槛 | 用户 2026-11-20 选做 |
 | deferred tool capability receipt 绑定 | CodeWhale 局部实现 + kloop 原生安全边界 | **✅ Plan 87（2026-08-14）**：unlock receipt 绑定 source owner/generation、WorkspaceId/effective workspace、worktree epoch、permission/policy epoch 与 agent authority；Program callable manifest 同 provider request 冻结 owner/generation/readonly；跨 scope、refresh、owner hop、child/isolated worktree reuse fail closed；provider tool array 保持稳定 | 已完成 |
 | claudeMdExcludes / enterprise 层 | cc 单家 | 不立 | 定位外 |

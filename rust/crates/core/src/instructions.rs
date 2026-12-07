@@ -483,6 +483,13 @@ fn build_attachments(
             if startup.contains(&dir) || loaded.contains(&dir) {
                 continue;
             }
+            // The attachment's directory is persisted as a path. serde refuses
+            // a non-UTF-8 path, which would make `History::record` disable the
+            // whole session rollout. Lazy loading is best-effort, so skip such
+            // a directory rather than trade the session's persistence for it.
+            if !directory_is_persistable(&dir) {
+                continue;
+            }
             let mut discovery = Discovery {
                 files: Vec::new(),
                 warnings: Vec::new(),
@@ -551,6 +558,14 @@ fn chain_to_boundary(file_dir: &Path, boundary: &Path) -> Vec<PathBuf> {
 
 fn canonical_or_lexical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The attachment's directory is serialized into the rollout. `serde_json`
+/// refuses a non-UTF-8 path, and `History::persist` treats that error as a
+/// reason to turn the session's persistence off. Lazy loading is best-effort,
+/// so a directory that cannot round-trip through the protocol is skipped.
+fn directory_is_persistable(dir: &Path) -> bool {
+    dir.to_str().is_some()
 }
 
 /// 为单个目录保留完整外框，只有实际写入的目录参与历史去重。
@@ -1122,6 +1137,46 @@ mod tests {
         let results = vec![tool_result("2", "body")];
         let results = attach(&cwd, Some(&cwd), &[], &calls, results);
         assert_eq!(text_of(&results, 0), "body");
+    }
+
+    /// The attachment's directory is persisted as a path. serde refuses a
+    /// non-UTF-8 `PathBuf`, and `History::persist` would then turn the whole
+    /// session's rollout off — far more than losing one instruction block.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_non_utf8_directory_is_skipped_so_the_session_stays_serializable() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let parent = test_tree("lazy-non-utf8");
+        let cwd = parent
+            .path()
+            .join(std::ffi::OsString::from_vec(b"pkg-\xff".to_vec()));
+        if std::fs::create_dir_all(&cwd).is_err() {
+            // The outer seatbelt sandbox may refuse a non-UTF-8 name; the
+            // predicate itself is pinned by the unit test below.
+            return;
+        }
+        git_root(&cwd);
+        write(&cwd, "sub/AGENTS.md", "local rules");
+        write(&cwd, "sub/lib.rs", "fn x() {}");
+        let cwd = canonical_or_lexical(&cwd);
+        assert!(cwd.to_str().is_none());
+
+        let calls = vec![read_call("1", "sub/lib.rs")];
+        let results = vec![tool_result("1", "body")];
+        let message = attach(&cwd, Some(&cwd), &[], &calls, results);
+        assert!(message.subdirectory_instructions.is_empty());
+        serde_json::to_string(&message).expect("a non-UTF-8 directory must not reach the rollout");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_directories_are_not_persistable() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = PathBuf::from(std::ffi::OsString::from_vec(b"pkg-\xff".to_vec()));
+        assert!(!directory_is_persistable(&dir));
+        assert!(directory_is_persistable(Path::new("pkg")));
     }
 
     #[tokio::test]
