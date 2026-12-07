@@ -340,6 +340,7 @@ mod tests {
             context_budget: kloop_core::config::ContextBudgetSource::Pinned,
             system: "test".into(),
             project_instructions: None,
+            project_memory: None,
             max_rounds: Some(10),
             cwd: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
             offload_dir: std::env::temp_dir().join("kloop-headless-offload"),

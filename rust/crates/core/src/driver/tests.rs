@@ -49,6 +49,7 @@ fn mock_config(provider: Provider) -> Config {
         context_budget: crate::config::ContextBudgetSource::Pinned,
         system: "test".into(),
         project_instructions: None,
+        project_memory: None,
         max_rounds: Some(10),
         cwd: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
         offload_dir: std::env::temp_dir().join("kloop-driver-offload"),

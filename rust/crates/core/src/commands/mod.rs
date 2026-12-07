@@ -34,6 +34,7 @@ mod exit;
 mod help;
 #[path = "loop.rs"]
 mod loop_command;
+mod memory;
 mod model;
 mod provider;
 mod skills;
@@ -169,6 +170,10 @@ pub const BUILTINS: &[Builtin] = &[
         summary: skills::SUMMARY,
     },
     Builtin {
+        name: "memory",
+        summary: memory::SUMMARY,
+    },
+    Builtin {
         name: "exit",
         summary: exit::SUMMARY,
     },
@@ -249,6 +254,7 @@ pub async fn run_with_provider_state(
         "clear" => without_args(name, args, clear::run),
         "loop" => loop_command::run(args),
         "skills" => skills::run(args, cfg),
+        "memory" => memory::run(args, cfg),
         "exit" => without_args(name, args, exit::run),
         // A user-invoked skill or command: expand its body (same seam the
         // model's `skill` tool uses) and hand it back as a turn to run. Searches
@@ -879,7 +885,7 @@ mod tests {
         assert_eq!(
             result,
             SlashResult::message(
-                "unknown command '/frobnicate' (available: /help, /provider, /model, /effort, /cost, /context, /compact, /clear, /loop, /skills, /exit)"
+                "unknown command '/frobnicate' (available: /help, /provider, /model, /effort, /cost, /context, /compact, /clear, /loop, /skills, /memory, /exit)"
             )
         );
     }
@@ -925,7 +931,7 @@ mod tests {
         assert_eq!(
             unknown,
             SlashResult::message(
-                "unknown command '/nope' (available: /help, /provider, /model, /effort, /cost, /context, /compact, /clear, /loop, /skills, /exit, /greet)"
+                "unknown command '/nope' (available: /help, /provider, /model, /effort, /cost, /context, /compact, /clear, /loop, /skills, /memory, /exit, /greet)"
             )
         );
     }
@@ -1085,7 +1091,7 @@ mod tests {
         assert_eq!(
             unknown,
             SlashResult::message(
-                "unknown command '/nope' (available: /help, /provider, /model, /effort, /cost, /context, /compact, /clear, /loop, /skills, /exit, /deploy)"
+                "unknown command '/nope' (available: /help, /provider, /model, /effort, /cost, /context, /compact, /clear, /loop, /skills, /memory, /exit, /deploy)"
             )
         );
     }

@@ -1801,12 +1801,13 @@ pub(crate) fn injected_context_builds() -> usize {
 }
 
 /// The synthetic first user message: the plan-mode reminder (when in plan mode),
-/// project instructions, the skills catalog, and the deferred-tools notice, in
-/// that order. Project instructions and the skills catalog are session-stable;
-/// a dynamic MCP catalog may replace the deferred-tools notice at a round
-/// boundary, while the mode reminder changes only on explicit mode toggles. The
-/// skills catalog rides only depth-0 requests (skills are a top-level feature;
-/// see the `skill` tool registration in `turn_rounds`).
+/// project instructions, project memory, the skills catalog, and the
+/// deferred-tools notice, in that order. Project instructions, memory and the
+/// skills catalog are session-stable; a dynamic MCP catalog may replace the
+/// deferred-tools notice at a round boundary, while the mode reminder changes
+/// only on explicit mode toggles. The skills catalog rides only depth-0
+/// requests (skills are a top-level feature; see the `skill` tool registration
+/// in `turn_rounds`).
 fn injected_context(
     cfg: &Config,
     workspace: &crate::config::EffectiveWorkspace,
@@ -1836,6 +1837,13 @@ pub(crate) fn injected_segments(
     [
         ("plan-mode reminder", plan_reminder),
         ("project instructions", cfg.project_instructions.clone()),
+        (
+            "project memory",
+            cfg.project_memory
+                .as_ref()
+                .and_then(crate::memory::ProjectMemory::index)
+                .map(str::to_owned),
+        ),
         ("skills catalog", skills_catalog),
         ("deferred-tool notice", crate::tools::deferred_notice(cfg)),
     ]

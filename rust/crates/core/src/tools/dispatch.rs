@@ -36,6 +36,7 @@ use super::catalog::is_concurrency_safe_with;
 use super::catalog::may_have_effects;
 use super::codemode;
 use super::fs;
+use super::memory;
 use super::normalize_tool_uses;
 use super::notebook;
 use super::plan_mode;
@@ -1066,6 +1067,7 @@ fn execute_tool<'a>(
             }
             Builtin::TodoWrite => todo::todo_write_tool(input, ctx),
             Builtin::Skill => skill::skill_tool(input, ctx, workspace).await,
+            Builtin::Memory => memory::memory_tool(input, ctx),
             Builtin::ToolSearch => tool_search::tool_search_tool(input, ctx, workspace).await,
             // Only malformed envelopes reach this arm — well-formed ones were
             // rewritten to the inner call at dispatch entry. Re-run the shared

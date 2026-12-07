@@ -31,6 +31,7 @@ pub mod image;
 pub mod inbox;
 pub mod instructions;
 pub mod interaction;
+pub mod memory;
 pub mod mention;
 mod path_resolve;
 pub mod paths;

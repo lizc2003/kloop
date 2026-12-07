@@ -1041,7 +1041,7 @@ pub(crate) fn prepare_workspace(
     identity: &WorkspaceIdentity,
     warn: &dyn Fn(&str),
 ) -> Result<WorkspaceSetup> {
-    let project = if args.mock {
+    let mut project = if args.mock {
         context::mock(cwd)
     } else {
         context::gather(cwd, runtime.base_system(), identity)
@@ -1052,6 +1052,14 @@ pub(crate) fn prepare_workspace(
     let session_dirs = session_store
         .ensure_with(identity)
         .context("cannot create the session directory")?;
+    if !args.mock {
+        match kloop_core::memory::ProjectMemory::open(session_store.memory_dir_with(identity)) {
+            Ok(memory) => project.memory = Some(memory),
+            Err(error) => warn(&kloop_core::event::warning_note(&format!(
+                "project memory could not be read ({error:#}); the memory tool is unavailable this session"
+            ))),
+        }
+    }
     let sandbox = build_sandbox(args, cwd, runtime, &session_dirs.offload, warn)?;
     let skills = Arc::new(if args.mock {
         kloop_core::skills::builtin()
@@ -1132,6 +1140,7 @@ pub(crate) fn config_from_settings(
         provider_route,
         system: project.system.clone(),
         project_instructions: project.instructions.clone(),
+        project_memory: project.memory.clone(),
         max_rounds: None,
         cwd,
         offload_dir: session_dirs.offload.clone(),

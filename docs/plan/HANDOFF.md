@@ -31,6 +31,18 @@ Esc 竞态修正后重跑上述 PTY 场景，并在首个带 steer 的请求等�
 混合批次修正补测普通轮次和空闲投递轮次。定时提示和 offload 结果在请求前落盘，
 两条路径的中断后补发和回放均通过定向测试。
 
+**Plan 307 ✅：项目级跨会话记忆（2026-12-07）**。用户定形态 A（模型显式写）、只做项目级、
+写入不审批但 transcript 可见 + `/memory`、索引走首轮合成消息。记忆在
+`~/.kloop/projects/v1/<ProjectId>/memory/`，一条记忆一个 `<name>.md`（frontmatter 记
+name/description/type），启动扫描生成索引，Config 构建时冻结；`/clear` 与新会话重读。
+新增 `memory` 工具 list/read/write/delete 与 `/memory` 列表/显示/删除；写入显示为
+`Remember <name> — <描述>`。权限门按只读自动放行，`~/.kloop` 仍硬拦文件工具与沙箱（补了
+记忆目录回归）。上限：描述 200 字符、正文 16 KiB、索引 8 KiB；目录 0700、文件 0600、原子写、
+锁、拒绝符号链接。未做用户级全局层与后台抽取。
+验证：`cargo test -p kloop-core --lib` 1612 项（含存储/工具/命令/注入/权限）、
+`cargo test -p kloop-tui --lib` 409 项、`cargo test -p kloop --bin kloop` 184 项、
+`cargo check --workspace --all-targets`、`cargo fmt --all`；未跑 `make check`、parity、真实 API。
+
 **Plan 306 ✅：子目录 `AGENTS.md` 按需加载（2026-12-07）**。文件工具成功访问 git 根内路径时，
 把该文件目录到启动链之间未加载目录的 `AGENTS.md` 附在工具结果末尾。子目录加载只认
 `AGENTS.md`，兄弟目录也算。结构化附件随原工具结果同条落历史，按工具调用 ID 关联。

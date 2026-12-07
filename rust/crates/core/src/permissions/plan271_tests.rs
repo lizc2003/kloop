@@ -116,6 +116,17 @@ async fn plan271_unplaced_kloop_reads_stay_blocked() {
             "{mode:?}"
         );
         assert!(p.read_path_blocked(Path::new(&format!("{home}/.kloop/skills/x/SKILL.md"))));
+        // Plan 307: project memory sits under the same private state root, so
+        // the model cannot reach it through the file tools or bash — the
+        // dedicated tool is the only door.
+        let memory = format!("{home}/.kloop/projects/v1/p1_{}/memory/preference.md", "3".repeat(25));
+        assert!(
+            p.check("read_file", &json!({"path": memory}), 0)
+                .await
+                .is_err(),
+            "{mode:?}"
+        );
+        assert!(p.read_path_blocked(Path::new(&memory)));
         assert_eq!(approver.ask_count(), 0, "{mode:?}");
     }
     let _ = std::fs::remove_dir_all(&root);

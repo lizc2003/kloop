@@ -21,6 +21,7 @@ mod contract;
 mod dispatch;
 mod fs;
 mod inject;
+mod memory;
 pub(crate) mod notebook;
 mod paths;
 #[cfg(test)]
@@ -915,6 +916,7 @@ pub(crate) mod testutil {
                 context_budget: crate::config::ContextBudgetSource::Pinned,
                 system: "test".into(),
                 project_instructions: None,
+                project_memory: None,
                 max_rounds: self.max_rounds,
                 cwd: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
                 offload_dir,
@@ -2059,6 +2061,7 @@ mod tests {
                 "run_agent",
                 "wait_for_activity",
                 "stop_agent",
+                "memory",
                 "run_program",
                 "stop_program",
                 "cron_create",
@@ -2089,6 +2092,7 @@ mod tests {
                 "glob",
                 "send_message",
                 "list_agents",
+                "memory",
             ]
         );
         // Every surface off: the depth-0 tail goes with them, the rest stays put.
@@ -2110,6 +2114,7 @@ mod tests {
                 "run_agent",
                 "wait_for_activity",
                 "stop_agent",
+                "memory",
             ]
         );
     }
@@ -2250,6 +2255,7 @@ mod tests {
                 "run_agent",
                 "wait_for_activity",
                 "stop_agent",
+                "memory",
                 "srv__echo",
                 "srv__fail",
                 "srv__image",

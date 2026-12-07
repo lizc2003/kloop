@@ -23,6 +23,7 @@ use super::BASH_TIMEOUT_GRACE;
 use super::READ_ONLY_TOOL_TIMEOUT;
 use super::agent_message;
 use super::codemode;
+use super::memory;
 use super::plan_mode;
 use super::question;
 use super::scheduler;
@@ -75,6 +76,7 @@ pub(crate) enum Builtin {
     EnterWorktree,
     ExitWorktree,
     Skill,
+    Memory,
 }
 
 /// Every variant, in wire order. Hand-written because Rust cannot enumerate an
@@ -116,6 +118,7 @@ pub(crate) const ALL: &[Builtin] = &[
     Builtin::EnterWorktree,
     Builtin::ExitWorktree,
     Builtin::Skill,
+    Builtin::Memory,
 ];
 
 /// Which front-end capability a surface-gated tool rides on. Mirrors the fields
@@ -268,6 +271,7 @@ impl Builtin {
             "enter_worktree" => Self::EnterWorktree,
             "exit_worktree" => Self::ExitWorktree,
             "skill" => Self::Skill,
+            "memory" => Self::Memory,
             _ => return None,
         })
     }
@@ -306,6 +310,7 @@ impl Builtin {
             Self::EnterWorktree => "enter_worktree",
             Self::ExitWorktree => "exit_worktree",
             Self::Skill => "skill",
+            Self::Memory => "memory",
         }
     }
 
@@ -328,6 +333,10 @@ impl Builtin {
             // background-agent surface is root-only.
             Self::RunAgent | Self::WaitForActivity | Self::StopAgent => Gate::Depth0,
             Self::ToolSearch | Self::CallTool | Self::Skill => Gate::Elsewhere,
+            // Project memory lives in the private state root and is writable
+            // through its own tool at every depth; `--mock` has no store and
+            // the tool answers unavailable.
+            Self::Memory => Gate::Always,
             // stop_program rides run_program's flag: without that tool there is
             // no program-* to stop.
             Self::RunProgram | Self::StopProgram => Gate::Surface(SurfaceGate::Program),
@@ -431,6 +440,7 @@ impl Builtin {
             Self::EnterWorktree => "Enter worktree",
             Self::ExitWorktree => "Exit worktree",
             Self::Skill => "Load skill",
+            Self::Memory => "Project memory",
         }
     }
 }
@@ -497,7 +507,8 @@ impl Builtin {
             | Self::CallTool
             | Self::EnterWorktree
             | Self::ExitWorktree
-            | Self::Skill => None,
+            | Self::Skill
+            | Self::Memory => None,
         }
     }
 
@@ -551,7 +562,8 @@ impl Builtin {
             | Self::CronCreate
             | Self::CronDelete
             | Self::ScheduleWakeup
-            | Self::TodoWrite => false,
+            | Self::TodoWrite
+            | Self::Memory => false,
             // Consecutive run_agent calls may run in parallel; child tool calls
             // are still gated independently. The two code executors say the
             // same thing for the same reason: the program itself touches
@@ -618,6 +630,10 @@ impl Builtin {
             // activate one); tools those instructions later prompt are gated
             // on their own.
             Self::Skill => true,
+            // Private project state, the same kind of side effect as the todo
+            // list: nothing on the user's filesystem that needs a signature.
+            // The transcript row and `/memory` are the visibility instead.
+            Self::Memory => true,
             // Writing a cron entry or a wake-up arms future unattended work.
             // The scheduler gate below (`Permissions` layer 7) is what decides
             // whether these prompt; they are not read-only.
@@ -665,6 +681,7 @@ impl Builtin {
             Self::EnterWorktree => worktree_tool::enter_worktree_def(),
             Self::ExitWorktree => worktree_tool::exit_worktree_def(),
             Self::Skill => skill::skill_tool_def(),
+            Self::Memory => memory::memory_def(),
         }
     }
 }
@@ -961,7 +978,7 @@ mod tests {
     /// that can catch that: bump it deliberately when adding a tool.
     #[test]
     fn builtin_all_is_complete() {
-        assert_eq!(ALL.len(), 32);
+        assert_eq!(ALL.len(), 33);
         let mut names: Vec<&str> = ALL.iter().map(|builtin| builtin.name()).collect();
         let total = names.len();
         names.sort_unstable();

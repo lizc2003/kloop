@@ -24,6 +24,7 @@ const PROJECTS: &str = "projects";
 const LAYOUT_VERSION: &str = "v1";
 const SESSIONS: &str = "sessions";
 const OFFLOAD: &str = "offload";
+const MEMORY: &str = "memory";
 /// The partition's label file. The CLI's project store writes it too — adding
 /// the record of a trust grant — so its shape lives here, in
 /// [`project_label_bytes`], rather than being spelled twice.
@@ -103,6 +104,16 @@ impl SessionStore {
         match self {
             Self::Hermetic(root) => dirs_under(root),
             Self::Global(root) => dirs_under(&partition_dir(root, &identity.session_partition())),
+        }
+    }
+
+    /// The project's memory directory, the sibling of `sessions` and `offload`.
+    /// Created on first write, not here: a project that never saves a memory
+    /// gets no directory.
+    pub fn memory_dir_with(&self, identity: &WorkspaceIdentity) -> PathBuf {
+        match self {
+            Self::Hermetic(root) => root.join(MEMORY),
+            Self::Global(root) => partition_dir(root, &identity.session_partition()).join(MEMORY),
         }
     }
 
@@ -334,6 +345,13 @@ mod tests {
         let partition = dirs.sessions.parent().unwrap();
         assert_eq!(partition.parent().unwrap(), root.path().join("projects/v1"));
         assert_eq!(dirs.offload, partition.join("offload"));
+        let identity = WorkspaceIdentity::resolve(repo.path());
+        let memory = store.memory_dir_with(&identity);
+        assert_eq!(memory, partition.join("memory"));
+        assert!(
+            !memory.exists(),
+            "the memory directory is created on first write"
+        );
         assert!(
             partition
                 .file_name()

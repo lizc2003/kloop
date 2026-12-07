@@ -3160,8 +3160,23 @@ At startup kloop assembles what the model knows about where it is:
   按需发现比较派发前后的工作树世代，发生切换时本轮跳过附件。发现任务最多并行四个，
   名额持有到任务退出。额满、等待两秒或取消时跳过附件，已完成的工具结果照常入历史。
 
+- **项目记忆（plan 307）**。项目级跨会话记忆存于
+  `~/.kloop/projects/v1/<ProjectId>/memory/`，一条记忆一个 `<name>.md`，frontmatter 记
+  name、description、type（user/feedback/project/reference），正文随后。会话开始时扫描这些
+  文件生成 `<project-memory>` 索引，放在首轮合成消息中 project instructions 之后；索引在
+  Config 构建时冻结，会话内 `memory` 工具写入只落盘、不改变请求前缀，`/clear` 与新会话重新
+  扫描。不单独维护索引文件，避免索引与正文两份真相和更新竞态。
+- `memory` 工具（list/read/write/delete）是模型唯一入口：`~/.kloop` 对文件工具和沙箱仍是
+  硬拦，工具本身在私有存储内完成写入，权限门按只读自动放行（用户选定不审批）。每次写入在
+  transcript 里是普通工具行，`/memory` 列出、显示、删除。上限：名称 64 字节、描述 200 字符、
+  正文 16 KiB、索引 8 KiB。目录 0700、文件 0600，临时文件 rename 原子写，写入/删除持锁，
+  读取拒绝符号链接与非普通文件；坏文件跳过，不拖垮其余条目。默认基础正文新增 `# Memory`
+  说明什么值得记、什么不记；索引本身注明这是回忆不是指令，漂移事实先核实。
+- 不提供用户级全局层和后台抽取；`user` 类型记忆也留在项目目录，换仓库需要重新积累。
+
 项目指令的纯组装位于 `core/src/context.rs`，无需文件系统即可测试；指令文件的发现
-（启动链与按需加载共用一套安全规则）位于 `core/src/instructions.rs`；`cli/src/context.rs`
+（启动链与按需加载共用一套安全规则）位于 `core/src/instructions.rs`；项目记忆的存储、
+索引与冻结快照位于 `core/src/memory.rs`；`cli/src/context.rs`
 只采集环境与 Git 快照。基础正文由 CLI 启动层按全局配置读取，普通会话与服务端共用
 同一份快照；服务端各线程按自己的 cwd 收集项目指令、环境与 Git 状态。普通子 agent 随
 Config 继承正文，自定义 agent 类型的 `system` 仍整体覆盖；worktree 继续由既有逻辑改写

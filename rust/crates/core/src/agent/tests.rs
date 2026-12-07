@@ -4199,6 +4199,66 @@ async fn project_instructions_injected_per_request_not_recorded() {
     );
 }
 
+/// Plan 307: the memory index rides the synthetic prefix as its own segment and
+/// is frozen for the session. A write through the same store lands on disk but
+/// leaves the segment byte for byte unchanged; a newly opened snapshot sees it.
+#[test]
+fn project_memory_rides_the_prefix_and_stays_frozen() {
+    let root = crate::test_support::temp_dir("agent-memory");
+    let dir = root.path().join("memory");
+    crate::memory::MemoryStore::new(dir.clone())
+        .write(
+            "preference",
+            "the user wants concise replies",
+            crate::memory::MemoryType::User,
+            "Keep answers short.",
+        )
+        .unwrap();
+    let memory = crate::memory::ProjectMemory::open(dir).unwrap();
+    let mut cfg = crate::tools::testutil::TestConfig::new("agent-memory")
+        .build()
+        .test_clone();
+    cfg.project_memory = Some(memory);
+    let cfg = Arc::new(cfg);
+    let workspace = cfg.effective_workspace();
+    let segment = |cfg: &Config| {
+        super::injected_segments(cfg, &workspace, 0)
+            .into_iter()
+            .find(|(label, _)| *label == "project memory")
+            .map(|(_, text)| text)
+    };
+
+    let first = segment(&cfg).expect("the memory segment is injected");
+    assert!(first.starts_with("<project-memory>"), "{first}");
+    assert!(first.contains("preference"), "{first}");
+
+    cfg.project_memory
+        .as_ref()
+        .unwrap()
+        .store()
+        .write(
+            "new-fact",
+            "written later in this session",
+            crate::memory::MemoryType::Project,
+            "body",
+        )
+        .unwrap();
+    assert_eq!(
+        first,
+        segment(&cfg).unwrap(),
+        "a write during the session must not change the request prefix"
+    );
+
+    let reopened = crate::memory::ProjectMemory::open(root.path().join("memory")).unwrap();
+    let mut next = (*cfg).clone();
+    next.project_memory = Some(reopened);
+    let next = segment(&next).expect("the next session injects memory");
+    assert!(
+        next.contains("preference") && next.contains("new-fact"),
+        "{next}"
+    );
+}
+
 /// Plan 306: a subdirectory `AGENTS.md` attaches to the end of the file-tool
 /// result, never to the request prefix. Two rounds therefore share their first
 /// bytes, and the instruction is in history (so resume sees it) rather than in

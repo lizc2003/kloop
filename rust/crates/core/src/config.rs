@@ -306,6 +306,12 @@ pub struct Config {
     /// — never recorded to history, so resume rereads fresh files and
     /// compaction cannot swallow it. Sub-agents inherit it with the Config.
     pub project_instructions: Option<String>,
+    /// Project memory: the store the `memory` tool writes and the frozen index
+    /// this session sees (plan 307). The index is captured when the Config is
+    /// built, so a write during the session leaves the request prefix alone;
+    /// a new session (or `/clear`) reads the files again. None under `--mock`
+    /// or when the store could not be read.
+    pub project_memory: Option<crate::memory::ProjectMemory>,
     /// Optional sampling-round guardrail. Interactive/server turns and sub-agents
     /// leave this unset and run until the model finishes, the user interrupts, or
     /// an error ends the turn. Headless `--max-rounds` and an explicit run_agent
@@ -575,6 +581,7 @@ impl Config {
             system,
             cwd,
             project_instructions,
+            project_memory,
             max_rounds,
             offload_dir,
             sessions_dir,
@@ -618,6 +625,9 @@ impl Config {
             system: system.clone(),
             cwd: cwd.clone(),
             project_instructions: project_instructions.clone(),
+            project_memory: project_memory
+                .as_ref()
+                .map(crate::memory::ProjectMemory::reload),
             max_rounds: *max_rounds,
             offload_dir: offload_dir.clone(),
             sessions_dir: sessions_dir.clone(),

@@ -21,6 +21,9 @@ use kloop_core::project::WorkspaceIdentity;
 pub struct GatheredContext {
     pub system: String,
     pub instructions: Option<String>,
+    /// Project memory loaded for this session (plan 307). `prepare_workspace`
+    /// fills it after the session partition exists; `gather` leaves it empty.
+    pub memory: Option<kloop_core::memory::ProjectMemory>,
     /// Truncation/skip notices to surface at startup.
     pub warnings: Vec<String>,
 }
@@ -48,6 +51,7 @@ pub fn gather(cwd: &Path, base_system: &str, identity: &WorkspaceIdentity) -> Ga
     GatheredContext {
         system: assemble_system(base_system, &env, git.as_ref()),
         instructions: assembled.message,
+        memory: None,
         warnings,
     }
 }
@@ -58,6 +62,7 @@ pub fn mock(cwd: &Path) -> GatheredContext {
     GatheredContext {
         system: format!("{BASE_SYSTEM} Current working directory: {}", cwd.display()),
         instructions: None,
+        memory: None,
         warnings: Vec::new(),
     }
 }

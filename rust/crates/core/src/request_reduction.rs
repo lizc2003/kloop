@@ -473,7 +473,8 @@ fn kind(name: &str) -> Kind {
         | Builtin::StopWorkflow
         | Builtin::EnterWorktree
         | Builtin::ExitWorktree
-        | Builtin::Skill => Kind::Never,
+        | Builtin::Skill
+        | Builtin::Memory => Kind::Never,
     }
 }
 

@@ -111,6 +111,10 @@ pub(super) const CONTRACTS: &[(&str, &[&str])] = &[
     ("enter_worktree", &["name", "path"]),
     ("exit_worktree", &["action", "discard_changes"]),
     ("skill", &["name", "arguments"]),
+    (
+        "memory",
+        &["action", "name", "description", "type", "content"],
+    ),
 ];
 
 pub(super) fn keys(tool: &str) -> &'static [&'static str] {

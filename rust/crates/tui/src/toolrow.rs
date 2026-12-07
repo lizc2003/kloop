@@ -172,6 +172,25 @@ fn tool_label(name: &str, input: &str) -> (String, String) {
         "stop_workflow" => ("Stop Workflow".into(), s("workflow_id")),
         "tool_search" => ("ToolSearch".into(), s("query")),
         "skill" => ("Skill".into(), s("name")),
+        // Writes are the user-visible half of "no approval, but never silent":
+        // each one says what was remembered in the same line.
+        "memory" => {
+            let action = s("action");
+            let name = s("name");
+            let description = s("description");
+            let verb = match action.as_str() {
+                "write" => "Remember",
+                "delete" => "Forget",
+                "read" => "Recall",
+                _ => "Memories",
+            };
+            let detail = if action == "write" && !description.is_empty() {
+                format!("{name} — {description}")
+            } else {
+                name
+            };
+            (verb.into(), detail)
+        }
         // The mailbox: who it goes to, and the summary the sender wrote for
         // exactly this kind of one-line preview.
         "send_message" => {
@@ -926,6 +945,22 @@ mod tests {
                 "✓ Message main",
             ),
             ("list_agents", "{}", "✓ List Agents"),
+            (
+                "memory",
+                r#"{"action":"write","name":"short-answers","description":"the user wants concise replies","type":"user","content":"body"}"#,
+                "✓ Remember short-answers — the user wants concise replies",
+            ),
+            (
+                "memory",
+                r#"{"action":"delete","name":"short-answers"}"#,
+                "✓ Forget short-answers",
+            ),
+            (
+                "memory",
+                r#"{"action":"read","name":"short-answers"}"#,
+                "✓ Recall short-answers",
+            ),
+            ("memory", r#"{"action":"list"}"#, "✓ Memories"),
             (
                 "todo_write",
                 r#"{"todos":[{"subject":"drain the queue","status":"in_progress"}]}"#,

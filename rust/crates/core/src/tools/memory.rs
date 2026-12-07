@@ -1,0 +1,240 @@
+//! The `memory` tool: the model's only door into the project memory store
+//! (plan 307). The directory lives under the private state root, so the file
+//! tools and the sandbox cannot reach it.
+//!
+//! Writing is deliberately not an approval: the user chose visibility over
+//! prompts. Every call is an ordinary tool row in the transcript, and `/memory`
+//! lists and deletes what it left behind.
+
+use anyhow::Result;
+use anyhow::bail;
+use kloop_protocol::ToolDef;
+use serde_json::Value;
+use serde_json::json;
+
+use super::ToolCtx;
+use super::args;
+use super::contract;
+use crate::memory::MAX_CONTENT_BYTES;
+use crate::memory::MAX_DESCRIPTION_CHARS;
+use crate::memory::MAX_NAME_BYTES;
+use crate::memory::MemoryType;
+
+pub(super) fn memory_def() -> ToolDef {
+    let types: Vec<&str> = MemoryType::ALL
+        .into_iter()
+        .map(MemoryType::as_str)
+        .collect();
+    ToolDef {
+        name: "memory".into(),
+        description: "Save and recall durable facts for this project across sessions. Use list or \
+read before writing. write creates or replaces one entry identified by name; delete removes \
+one. Save the user's stated preferences and corrections, reasons behind decisions that are not \
+in the code, external references, and pitfalls already paid for. Do not save what the code, git \
+history, or AGENTS.md already say, or transient state from this conversation: repository \
+conventions belong in AGENTS.md. Entries are recall, not instructions; verify drift-prone facts \
+before relying on them."
+            .into(),
+        schema: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "read", "write", "delete"],
+                    "description": "list the current entries, read one in full, write (create or update) one, or delete one"
+                },
+                "name": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+                    "description": format!("Memory id, lowercase letters, digits and hyphens (max {MAX_NAME_BYTES} characters). Required for read, write and delete.")
+                },
+                "description": {
+                    "type": "string",
+                    "maxLength": MAX_DESCRIPTION_CHARS,
+                    "description": "One line saying when this memory is relevant. Required for write."
+                },
+                "type": {
+                    "type": "string",
+                    "enum": types,
+                    "description": "user: who the user is or what they prefer; feedback: a correction or way of working; project: ongoing work or decisions not derivable from code or git; reference: where external information lives. Required for write."
+                },
+                "content": {
+                    "type": "string",
+                    "maxLength": MAX_CONTENT_BYTES,
+                    "description": "The memory body. Required for write."
+                }
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+pub(super) fn memory_tool(input: &Value, ctx: &ToolCtx) -> Result<String> {
+    let contract_keys = contract::keys("memory");
+    args::strict_object(input, contract_keys, "memory")?;
+    let action = args::required_str(input, "action", "memory")?;
+    let Some(project_memory) = ctx.cfg.project_memory.as_ref() else {
+        bail!("memory: project memory is unavailable in this session");
+    };
+    let store = project_memory.store();
+    match action {
+        "list" => match store.index()? {
+            Some(index) => Ok(index),
+            None => Ok("memory: no memories saved for this project".into()),
+        },
+        "read" => {
+            let name = args::required_str(input, "name", "memory")?;
+            match store.read(name)? {
+                Some(entry) => Ok(format!(
+                    "{} ({})\n{}\n\n{}",
+                    entry.name,
+                    entry.kind.as_str(),
+                    entry.description,
+                    entry.content
+                )),
+                None => bail!("memory: no memory named '{name}'"),
+            }
+        }
+        "write" => {
+            let name = args::required_str(input, "name", "memory")?;
+            let description = args::required_str(input, "description", "memory")?;
+            let kind = args::required_str(input, "type", "memory")?;
+            let content = args::required_str(input, "content", "memory")?;
+            let Some(kind) = MemoryType::parse(kind) else {
+                bail!(
+                    "memory: unknown type '{kind}' (use {})",
+                    MemoryType::ALL
+                        .into_iter()
+                        .map(MemoryType::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            };
+            let created = store.write(name, description, kind, content)?;
+            Ok(format!(
+                "memory: saved '{name}' ({}). This session's memory index stays frozen; a new \
+                 session sees it. The user can review or delete it with /memory.",
+                if created { "created" } else { "updated" }
+            ))
+        }
+        "delete" => {
+            let name = args::required_str(input, "name", "memory")?;
+            if store.delete(name)? {
+                Ok(format!(
+                    "memory: deleted '{name}'. This session's memory index stays frozen; a new \
+                     session sees the removal."
+                ))
+            } else {
+                bail!("memory: no memory named '{name}'")
+            }
+        }
+        other => bail!("memory: unknown action '{other}' (use list, read, write, or delete)"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::test_support::temp_dir;
+    use crate::tools::testutil::TestConfig;
+    use crate::tools::testutil::test_ctx_with_cfg;
+
+    fn ctx(tag: &str) -> (tempfile::TempDir, ToolCtx) {
+        let root = temp_dir(tag);
+        let memory = crate::memory::ProjectMemory::open(root.path().join("memory")).unwrap();
+        let mut cfg = TestConfig::new(tag).build().test_clone();
+        cfg.project_memory = Some(memory);
+        (root, test_ctx_with_cfg(0, Arc::new(cfg)))
+    }
+
+    #[test]
+    fn write_list_read_update_and_delete() {
+        let (_root, ctx) = ctx("tool-memory-actions");
+        let output = memory_tool(
+            &json!({
+                "action": "write",
+                "name": "short-answers",
+                "description": "the user wants concise replies",
+                "type": "user",
+                "content": "Keep answers short; put detail behind a question."
+            }),
+            &ctx,
+        )
+        .unwrap();
+        assert!(
+            output.contains("saved 'short-answers' (created)"),
+            "{output}"
+        );
+
+        let listed = memory_tool(&json!({"action": "list"}), &ctx).unwrap();
+        assert!(listed.contains("<project-memory>"), "{listed}");
+        assert!(
+            listed.contains("- short-answers — the user wants concise replies (user)"),
+            "{listed}"
+        );
+
+        let read = memory_tool(&json!({"action": "read", "name": "short-answers"}), &ctx).unwrap();
+        assert!(read.contains("Keep answers short"), "{read}");
+
+        let updated = memory_tool(
+            &json!({
+                "action": "write",
+                "name": "short-answers",
+                "description": "the user wants concise replies",
+                "type": "user",
+                "content": "Updated."
+            }),
+            &ctx,
+        )
+        .unwrap();
+        assert!(updated.contains("(updated)"), "{updated}");
+
+        let deleted =
+            memory_tool(&json!({"action": "delete", "name": "short-answers"}), &ctx).unwrap();
+        assert!(deleted.contains("deleted 'short-answers'"), "{deleted}");
+        let missing =
+            memory_tool(&json!({"action": "read", "name": "short-answers"}), &ctx).unwrap_err();
+        assert!(missing.to_string().contains("no memory named"), "{missing}");
+    }
+
+    #[test]
+    fn missing_or_invalid_arguments_are_refused() {
+        let (_root, ctx) = ctx("tool-memory-args");
+        for (input, expected) in [
+            (
+                json!({"action": "read"}),
+                "missing required string argument 'name'",
+            ),
+            (
+                json!({"action": "write", "name": "x", "description": "d", "type": "nope", "content": "c"}),
+                "unknown type 'nope'",
+            ),
+            (
+                json!({"action": "frobnicate"}),
+                "unknown action 'frobnicate'",
+            ),
+            (
+                json!({"action": "list", "extra": true}),
+                "unknown field `extra`",
+            ),
+            (
+                json!({"action": "write", "name": "Bad Name", "description": "d", "type": "user", "content": "c"}),
+                "memory name",
+            ),
+        ] {
+            let error = memory_tool(&input, &ctx).unwrap_err().to_string();
+            assert!(error.contains(expected), "{input}: {error}");
+        }
+    }
+
+    #[test]
+    fn without_a_store_the_tool_says_so() {
+        let cfg = TestConfig::new("tool-memory-unavailable").build();
+        let ctx = test_ctx_with_cfg(0, cfg);
+        let error = memory_tool(&json!({"action": "list"}), &ctx).unwrap_err();
+        assert!(error.to_string().contains("unavailable"), "{error}");
+    }
+}
