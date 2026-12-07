@@ -2,7 +2,7 @@
 //! loading a file tool performs when it touches a path below the startup chain.
 //!
 //! The same discovery code serves both callers: startup assembles the chain
-//! from the git root down to cwd, while [`attach_subdirectory_instructions`]
+//! from the git root down to cwd, while [`discover_subdirectory_instructions`]
 //! walks from an accessed file's directory back to that same boundary. The
 //! safety rules are therefore literally shared: canonical paths, a boundary
 //! check on the resolved target, regular files only, bounded reads, and the
@@ -16,8 +16,10 @@ use std::time::Duration;
 
 use kloop_protocol::ContentBlock;
 use kloop_protocol::Message;
-use kloop_protocol::ToolResultContent;
+use kloop_protocol::SubdirectoryInstruction;
 use serde_json::Value;
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
 use crate::context::INSTRUCTIONS_MAX_BYTES;
 use crate::context::InstructionFile;
@@ -44,9 +46,10 @@ pub const SUBDIRECTORY_INSTRUCTIONS_MAX_BYTES: usize = 8 * 1024;
 /// present in history. Compaction drops attachments, which frees the budget.
 pub const SUBDIRECTORY_INSTRUCTIONS_SESSION_MAX_BYTES: usize = 32 * 1024;
 
-/// Marker around one lazily attached directory's instructions. The `dir`
-/// attribute is the canonical directory, and it is what later calls scan
-/// history for rather than keeping a separate loaded set.
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+// 超时只能结束等待，阻塞池的名额要跟着实际文件读取走。
+static DISCOVERY_SLOTS: Semaphore = Semaphore::const_new(4);
+
 const ATTACHMENT_OPEN: &str = "<subdirectory-instructions dir=\"";
 const ATTACHMENT_CLOSE: &str = "</subdirectory-instructions>";
 const TRUNCATION_MARKER: &str = "…[truncated to fit the subdirectory-instructions budget]";
@@ -184,10 +187,10 @@ impl Discovery {
             ));
             return false;
         }
-        // An instruction file or one of its imports must not be a way around
-        // the sensitive-read hard block. The canonical target is what the gate
-        // would judge, so a symlink into a credential file is caught here too.
-        if scope != InstructionScope::Global && crate::permissions::path_is_sensitive_read(&canon) {
+        if scope != InstructionScope::Global
+            && (crate::permissions::path_is_sensitive_read(path)
+                || crate::permissions::path_is_sensitive_read(&canon))
+        {
             self.warnings.push(format!(
                 "instruction file is a sensitive path, skipped: {}",
                 path.display()
@@ -197,7 +200,7 @@ impl Discovery {
         if !self.processed.insert(canon.clone()) {
             return false; // already loaded, or an import cycle
         }
-        let Some(content) = read_instruction_file(&canon) else {
+        let Some(content) = read_instruction_file(path, &canon) else {
             return false;
         };
         if content.trim().is_empty() {
@@ -238,12 +241,9 @@ impl Discovery {
     }
 }
 
-/// Read one instruction file with the startup rules: regular file only (a FIFO
-/// must not park the caller), bounded, UTF-8. The open is non-blocking on Unix
-/// so a path swapped to a FIFO between the metadata probe and the open still
-/// cannot block the reader.
-fn read_instruction_file(path: &Path) -> Option<String> {
-    let file = open_regular_file(path)?;
+fn read_instruction_file(path: &Path, canonical: &Path) -> Option<String> {
+    let file =
+        crate::tools::open_bound_read_target(path, canonical, &path.to_string_lossy()).ok()?;
     let mut bytes = Vec::new();
     file.take(MAX_INSTRUCTION_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
@@ -264,21 +264,6 @@ fn read_instruction_file(path: &Path) -> Option<String> {
         }
         Err(_) => None,
     }
-}
-
-fn open_regular_file(path: &Path) -> Option<std::fs::File> {
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(path)
-            .ok()?
-    };
-    #[cfg(not(unix))]
-    let file = std::fs::File::open(path).ok()?;
-    file.metadata().ok()?.is_file().then_some(file)
 }
 
 /// Collect `@import` targets from instruction text. A token counts only when
@@ -357,38 +342,57 @@ fn project_dirs(cwd: &Path, git_root: Option<&Path>) -> Vec<PathBuf> {
 /// session budget both come from history, so resume, fork and compaction need
 /// no extra state: a compaction that folds the attachment away makes the next
 /// access load the directory again.
-pub(crate) async fn attach_subdirectory_instructions(
+pub(crate) async fn discover_subdirectory_instructions(
     cwd: &Path,
     git_root: Option<&Path>,
     history: &[Message],
     calls: &[(String, String, Value)],
-    results: &mut [ContentBlock],
-) {
+    results: &[ContentBlock],
+    cancel: &CancellationToken,
+) -> Vec<SubdirectoryInstruction> {
     let targets = match_targets(cwd, calls, results);
     if targets.is_empty() {
-        return;
+        return Vec::new();
     }
     let (loaded, used) = loaded_subdirectories_and_bytes(history);
     if used >= SUBDIRECTORY_INSTRUCTIONS_SESSION_MAX_BYTES {
-        return;
+        return Vec::new();
     }
     let cwd = cwd.to_path_buf();
     let git_root = git_root.map(Path::to_path_buf);
-    let discovery = tokio::task::spawn_blocking(move || {
+    run_discovery(&DISCOVERY_SLOTS, DISCOVERY_TIMEOUT, cancel, move || {
         build_attachments(&cwd, git_root.as_deref(), loaded, used, targets)
-    });
-    // A read on a stalled mount must not hold the round's already-finished tool
-    // results out of history. The blocking task is left to finish on its own;
-    // the turn proceeds without this attachment.
-    let attachments = match tokio::time::timeout(Duration::from_secs(2), discovery).await {
-        Ok(Ok(attachments)) => attachments,
-        Ok(Err(_)) | Err(_) => Vec::new(),
+    })
+    .await
+}
+
+async fn run_discovery(
+    slots: &'static Semaphore,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    discover: impl FnOnce() -> Vec<SubdirectoryInstruction> + Send + 'static,
+) -> Vec<SubdirectoryInstruction> {
+    if cancel.is_cancelled() {
+        return Vec::new();
+    }
+    let Ok(slot) = slots.try_acquire() else {
+        return Vec::new();
     };
-    for (index, text) in attachments {
-        if let Some(result) = results.get_mut(index) {
-            append_attachment(result, &text);
+    let mut discovery = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        discover()
+    });
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {}
+        result = tokio::time::timeout(timeout, &mut discovery) => {
+            if let Ok(result) = result {
+                return result.unwrap_or_default();
+            }
         }
     }
+    discovery.abort();
+    Vec::new()
 }
 
 /// Pair each successful path-tool result with the absolute path it touched.
@@ -403,8 +407,7 @@ fn match_targets(
         .collect();
     results
         .iter()
-        .enumerate()
-        .filter_map(|(index, result)| {
+        .filter_map(|result| {
             let ContentBlock::ToolResult {
                 tool_use_id,
                 is_error,
@@ -423,7 +426,7 @@ fn match_targets(
                 _ => return None,
             };
             Some(Target {
-                index,
+                tool_use_id: tool_use_id.clone(),
                 path: crate::tools::resolve_path(cwd, raw),
                 base_chars: content.as_text().chars().count(),
             })
@@ -437,7 +440,7 @@ fn build_attachments(
     mut loaded: HashSet<PathBuf>,
     session_used: usize,
     targets: Vec<Target>,
-) -> Vec<(usize, String)> {
+) -> Vec<SubdirectoryInstruction> {
     let boundary = canonical_or_lexical(git_root.unwrap_or(cwd));
     let cwd = canonical_or_lexical(cwd);
     let startup: HashSet<PathBuf> =
@@ -451,6 +454,15 @@ fn build_attachments(
         if session_used >= SUBDIRECTORY_INSTRUCTIONS_SESSION_MAX_BYTES {
             break;
         }
+        // 已经超过单结果上限的正文会落盘，模型只收到简短预览。
+        let offload_room = if target.base_chars > crate::history::OFFLOAD_CAP_CHARS {
+            SUBDIRECTORY_INSTRUCTIONS_MAX_BYTES
+        } else {
+            crate::history::OFFLOAD_CAP_CHARS - target.base_chars
+        };
+        let mut budget = SUBDIRECTORY_INSTRUCTIONS_MAX_BYTES
+            .min(SUBDIRECTORY_INSTRUCTIONS_SESSION_MAX_BYTES - session_used)
+            .min(offload_room);
         let accessed = &target.path;
         let Some(file_dir) = resolve_file_dir(accessed) else {
             continue;
@@ -464,8 +476,10 @@ fn build_attachments(
         if let Ok(canon) = std::fs::canonicalize(accessed) {
             processed.insert(canon);
         }
-        let mut blocks = Vec::new();
         for dir in chain_to_boundary(&file_dir, &boundary) {
+            if budget <= ATTACHMENT_OPEN.len() + ATTACHMENT_CLOSE.len() {
+                break;
+            }
             if startup.contains(&dir) || loaded.contains(&dir) {
                 continue;
             }
@@ -478,62 +492,29 @@ fn build_attachments(
             };
             discovery.add_main_file(&dir, InstructionScope::Project);
             processed = discovery.processed;
-            if !discovery.files.is_empty() {
-                blocks.push(SubdirectoryBlock {
-                    dir,
-                    files: discovery.files,
-                });
-            }
+            let Some(text) = render_directory(&dir, &discovery.files, budget - 1) else {
+                continue;
+            };
+            let bytes = text.len() + 1;
+            budget -= bytes;
+            session_used += bytes;
+            loaded.insert(dir.clone());
+            attachments.push(SubdirectoryInstruction {
+                tool_use_id: target.tool_use_id.clone(),
+                directory: dir,
+                text,
+            });
         }
-        if blocks.is_empty() {
-            continue;
-        }
-        let remaining_session =
-            SUBDIRECTORY_INSTRUCTIONS_SESSION_MAX_BYTES.saturating_sub(session_used);
-        // Keep the annotated result under the per-result offload cap: an
-        // attachment that pushed a large read over it would be replaced by a
-        // head/tail preview, and the head of the attachment is exactly what the
-        // model would lose. `base_chars` is chars, so using it as a byte budget
-        // is conservative (every UTF-8 char is at least one byte).
-        let offload_room =
-            crate::history::OFFLOAD_CAP_CHARS.saturating_sub(target.base_chars.saturating_add(1));
-        let budget = SUBDIRECTORY_INSTRUCTIONS_MAX_BYTES
-            .min(remaining_session)
-            .min(offload_room);
-        if budget == 0 {
-            continue;
-        }
-        let Some(rendered) = render_subdirectory_instructions(&blocks, budget) else {
-            continue;
-        };
-        session_used += attached_bytes(&rendered.text);
-        for dir in rendered.dirs {
-            loaded.insert(dir);
-        }
-        attachments.push((target.index, rendered.text));
     }
     attachments
 }
 
-struct RenderedInstructions {
-    text: String,
-    /// Directories whose block made it into `text`. A directory the budget cut
-    /// before its open marker must stay unloaded so a later access in the same
-    /// round can still attach it.
-    dirs: Vec<PathBuf>,
-}
-
 struct Target {
-    index: usize,
+    tool_use_id: String,
     path: PathBuf,
     /// Chars already in the result before the attachment; the offload cap is
     /// counted in chars.
     base_chars: usize,
-}
-
-struct SubdirectoryBlock {
-    dir: PathBuf,
-    files: Vec<InstructionFile>,
 }
 
 /// The directory that contains `path`. For a new file (write_file) canonicalize
@@ -572,143 +553,64 @@ fn canonical_or_lexical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Render the blocks under one byte budget, truncating the file that crosses it
-/// and marking the cut. A block that cannot fit even its marker is left out and
-/// its directory is not reported as rendered.
-fn render_subdirectory_instructions(
-    blocks: &[SubdirectoryBlock],
-    max_bytes: usize,
-) -> Option<RenderedInstructions> {
-    let mut out = String::new();
-    let mut dirs = Vec::new();
-    for block in blocks {
-        let open = format!(
-            "{ATTACHMENT_OPEN}{}\">\nProject instructions for this directory:\n\n",
-            block.dir.display()
-        );
-        if out.len() + open.len() + ATTACHMENT_CLOSE.len() > max_bytes {
+/// 为单个目录保留完整外框，只有实际写入的目录参与历史去重。
+fn render_directory(dir: &Path, files: &[InstructionFile], max_bytes: usize) -> Option<String> {
+    if files.is_empty() {
+        return None;
+    }
+    let mut section = format!(
+        "{ATTACHMENT_OPEN}{}\">\nProject instructions for this directory:\n\n",
+        dir.display()
+    );
+    let content_start = section.len();
+    for file in files {
+        let label = format!("Contents of {} (project instructions):\n\n", file.path);
+        let reserved = section.len() + label.len() + 1 + ATTACHMENT_CLOSE.len();
+        if reserved >= max_bytes {
             break;
         }
-        let mut section = open;
-        let mut wrote = false;
-        for file in &block.files {
-            let content = file.content.trim();
-            if content.is_empty() {
-                continue;
-            }
-            let label = format!("Contents of {} (project instructions):\n\n", file.path);
-            let reserved = out.len() + section.len() + label.len() + 1 + ATTACHMENT_CLOSE.len();
-            if reserved >= max_bytes {
+        let mut available = max_bytes - reserved;
+        let content = file.content.trim();
+        let truncated = content.len() > available;
+        if truncated {
+            if available <= TRUNCATION_MARKER.len() + 1 {
                 break;
             }
-            let mut available = max_bytes - reserved;
-            let truncated = content.len() > available;
-            if truncated {
-                if available <= TRUNCATION_MARKER.len() + 1 {
-                    break;
-                }
-                available -= TRUNCATION_MARKER.len() + 1;
-            }
-            let kept = &content[..content.floor_char_boundary(available)];
-            section.push_str(&label);
-            section.push_str(kept);
+            available -= TRUNCATION_MARKER.len() + 1;
+        }
+        section.push_str(&label);
+        section.push_str(&content[..content.floor_char_boundary(available)]);
+        section.push('\n');
+        if truncated {
+            section.push_str(TRUNCATION_MARKER);
             section.push('\n');
-            if truncated {
-                section.push_str(TRUNCATION_MARKER);
-                section.push('\n');
-            }
-            wrote = true;
-            if truncated {
-                break;
-            }
-        }
-        if !wrote {
             break;
         }
-        section.push_str(ATTACHMENT_CLOSE);
-        if out.len() + section.len() > max_bytes {
-            break;
-        }
-        out.push_str(&section);
-        out.push('\n');
-        dirs.push(block.dir.clone());
     }
-    while out.ends_with('\n') {
-        out.pop();
+    if section.len() == content_start {
+        return None;
     }
-    (!out.is_empty()).then_some(RenderedInstructions { text: out, dirs })
+    section.push_str(ATTACHMENT_CLOSE);
+    Some(section)
 }
 
-fn append_attachment(result: &mut ContentBlock, text: &str) {
-    let ContentBlock::ToolResult { content, .. } = result else {
-        return;
-    };
-    match content {
-        ToolResultContent::Text(body) => {
-            body.push('\n');
-            body.push_str(text);
-        }
-        ToolResultContent::Blocks(blocks) => blocks.push(ContentBlock::Text {
-            text: text.to_string(),
-        }),
-    }
-}
-
-/// The directories already attached and the bytes they occupy, both read back
-/// from history so a resume, a fork or a compaction needs no side channel.
-///
-/// Only tool results are scanned: an attachment is always appended there, while
-/// user text, assistant prose and summaries are model- or user-controlled and
-/// must not be able to mark a directory loaded.
-pub(crate) fn loaded_subdirectories_and_bytes(messages: &[Message]) -> (HashSet<PathBuf>, usize) {
+fn loaded_subdirectories_and_bytes(messages: &[Message]) -> (HashSet<PathBuf>, usize) {
     let mut dirs = HashSet::new();
     let mut bytes = 0;
-    for message in messages {
-        for block in &message.content {
-            let ContentBlock::ToolResult { content, .. } = block else {
-                continue;
-            };
-            let text = content.as_text();
-            scan_attachments(text.as_ref(), &mut dirs, &mut bytes);
-        }
+    for attachment in messages
+        .iter()
+        .flat_map(|msg| &msg.subdirectory_instructions)
+    {
+        dirs.insert(attachment.directory.clone());
+        bytes += attachment.text.len() + 1;
     }
     (dirs, bytes)
-}
-
-fn attached_bytes(text: &str) -> usize {
-    let mut dirs = HashSet::new();
-    let mut bytes = 0;
-    scan_attachments(text, &mut dirs, &mut bytes);
-    bytes
-}
-
-fn scan_attachments(text: &str, dirs: &mut HashSet<PathBuf>, bytes: &mut usize) {
-    let mut rest = text;
-    while let Some(start) = rest.find(ATTACHMENT_OPEN) {
-        // A start marker without its end is a truncated preview or a quoted
-        // fragment, not an attachment we wrote. Check the close before
-        // registering the directory so it cannot consume the session budget.
-        let Some(end_rel) = rest[start..].find(ATTACHMENT_CLOSE) else {
-            break;
-        };
-        let end = start + end_rel + ATTACHMENT_CLOSE.len();
-        let block = &rest[start..end];
-        let Some(quote_rel) = block.find("\">") else {
-            rest = &rest[end..];
-            continue;
-        };
-        let dir = &block[ATTACHMENT_OPEN.len()..quote_rel];
-        if !dir.is_empty() && !dir.contains(['\n', '\r']) {
-            dirs.insert(PathBuf::from(dir));
-        }
-        *bytes += end - start;
-        rest = &rest[end..];
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kloop_protocol::ToolResultContent;
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -741,8 +643,10 @@ mod tests {
         (id.into(), "read_file".into(), json!({"path": path}))
     }
 
-    fn text_of(result: &ContentBlock) -> String {
-        let ContentBlock::ToolResult { content, .. } = result else {
+    fn text_of(message: &Message, index: usize) -> String {
+        let mut projected = message.clone();
+        projected.render_subdirectory_instructions();
+        let ContentBlock::ToolResult { content, .. } = &projected.content[index] else {
             panic!("expected a tool result");
         };
         content.as_text().into_owned()
@@ -911,6 +815,16 @@ mod tests {
         );
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn shared_read_binding_rejects_hardlinked_instruction_files() {
+        let root = test_tree("linked-instructions");
+        write(root.path(), "AGENTS.md", "ordinary rules");
+        std::fs::hard_link(root.path().join("AGENTS.md"), root.path().join("copy.md")).unwrap();
+        let discovered = discover_instruction_files(root.path(), None, None);
+        assert!(discovered.files.is_empty());
+    }
+
     /// A symlink is only a name: the boundary check runs on the canonical target,
     /// so every project/local entry point that resolves outside is skipped.
     #[cfg(unix)]
@@ -1035,14 +949,18 @@ mod tests {
         );
     }
 
-    async fn attach(
+    fn attach(
         cwd: &Path,
         root: Option<&Path>,
         history: &[Message],
         calls: &[(String, String, Value)],
-        results: &mut [ContentBlock],
-    ) {
-        attach_subdirectory_instructions(cwd, root, history, calls, results).await;
+        results: Vec<ContentBlock>,
+    ) -> Message {
+        let (loaded, used) = loaded_subdirectories_and_bytes(history);
+        let targets = match_targets(cwd, calls, &results);
+        let mut message = Message::tool_results(results);
+        message.subdirectory_instructions = build_attachments(cwd, root, loaded, used, targets);
+        message
     }
 
     #[tokio::test]
@@ -1054,9 +972,9 @@ mod tests {
         let cwd = canonical_or_lexical(root.path());
 
         let calls = vec![read_call("1", "pkg/src/lib.rs")];
-        let mut results = vec![tool_result("1", "file body")];
-        attach(&cwd, Some(&cwd), &[], &calls, &mut results).await;
-        let first = text_of(&results[0]);
+        let results = vec![tool_result("1", "file body")];
+        let results = attach(&cwd, Some(&cwd), &[], &calls, results);
+        let first = text_of(&results, 0);
         assert!(
             first.contains("<subdirectory-instructions dir=\""),
             "{first}"
@@ -1065,11 +983,11 @@ mod tests {
 
         // The next round's history carries the attachment; a sibling file in
         // the same directory must not add it a second time.
-        let history = vec![Message::tool_results(results.clone())];
+        let history = vec![results];
         let calls = vec![read_call("2", "pkg/src/other.rs")];
-        let mut results = vec![tool_result("2", "other body")];
-        attach(&cwd, Some(&cwd), &history, &calls, &mut results).await;
-        assert_eq!(text_of(&results[0]), "other body");
+        let results = vec![tool_result("2", "other body")];
+        let results = attach(&cwd, Some(&cwd), &history, &calls, results);
+        assert_eq!(text_of(&results, 0), "other body");
     }
 
     #[tokio::test]
@@ -1092,10 +1010,10 @@ mod tests {
                 json!({"notebook_path": "nb/new.ipynb"}),
             ),
         ];
-        let mut results = vec![tool_result("1", "created"), tool_result("2", "edited")];
-        attach(&cwd, Some(&cwd), &[], &calls, &mut results).await;
-        assert!(text_of(&results[0]).contains("pkg rules"));
-        assert!(text_of(&results[1]).contains("nb rules"));
+        let results = vec![tool_result("1", "created"), tool_result("2", "edited")];
+        let results = attach(&cwd, Some(&cwd), &[], &calls, results);
+        assert!(text_of(&results, 0).contains("pkg rules"));
+        assert!(text_of(&results, 1).contains("nb rules"));
     }
 
     #[tokio::test]
@@ -1110,32 +1028,30 @@ mod tests {
         let cwd = canonical_or_lexical(&repo.join("pkg"));
 
         let calls = vec![read_call("1", "lib.rs")];
-        let mut results = vec![tool_result("1", "pkg file")];
-        attach(
+        let results = vec![tool_result("1", "pkg file")];
+        let results = attach(
             &cwd,
             Some(&canonical_or_lexical(&repo)),
             &[],
             &calls,
-            &mut results,
-        )
-        .await;
+            results,
+        );
         assert_eq!(
-            text_of(&results[0]),
+            text_of(&results, 0),
             "pkg file",
             "pkg is on the startup chain"
         );
 
         let calls = vec![read_call("2", "sub/lib.rs")];
-        let mut results = vec![tool_result("2", "sub file")];
-        attach(
+        let results = vec![tool_result("2", "sub file")];
+        let results = attach(
             &cwd,
             Some(&canonical_or_lexical(&repo)),
             &[],
             &calls,
-            &mut results,
-        )
-        .await;
-        let text = text_of(&results[0]);
+            results,
+        );
+        let text = text_of(&results, 0);
         assert!(text.contains("sub rules"), "{text}");
         assert!(!text.contains("pkg rules"), "{text}");
         assert!(!text.contains("root rules"), "{text}");
@@ -1150,15 +1066,15 @@ mod tests {
         let cwd = canonical_or_lexical(root.path());
 
         let calls = vec![read_call("1", "pkg/lib.rs")];
-        let mut first = vec![tool_result("1", "body")];
-        attach(&cwd, Some(&cwd), &[], &calls, &mut first).await;
-        assert!(text_of(&first[0]).contains("pkg rules"));
+        let first = vec![tool_result("1", "body")];
+        let first = attach(&cwd, Some(&cwd), &[], &calls, first);
+        assert!(text_of(&first, 0).contains("pkg rules"));
 
-        // Compaction replaced the prefix: the marker is gone from history.
-        let mut second = vec![tool_result("2", "body again")];
+        // 压缩折叠前缀后，附件随原工具结果一起消失。
+        let second = vec![tool_result("2", "body again")];
         let calls = vec![read_call("2", "pkg/lib.rs")];
-        attach(&cwd, Some(&cwd), &[], &calls, &mut second).await;
-        assert!(text_of(&second[0]).contains("pkg rules"));
+        let second = attach(&cwd, Some(&cwd), &[], &calls, second);
+        assert!(text_of(&second, 0).contains("pkg rules"));
     }
 
     #[tokio::test]
@@ -1171,9 +1087,9 @@ mod tests {
         let cwd = canonical_or_lexical(root.path());
 
         let calls = vec![read_call("1", "pkg/lib.rs")];
-        let mut results = vec![tool_result("1", "body")];
-        attach(&cwd, Some(&cwd), &[], &calls, &mut results).await;
-        let text = text_of(&results[0]);
+        let results = vec![tool_result("1", "body")];
+        let results = attach(&cwd, Some(&cwd), &[], &calls, results);
+        let text = text_of(&results, 0);
         assert!(text.contains("pkg rules"), "{text}");
         assert!(text.contains("pkg extra"), "{text}");
     }
@@ -1193,9 +1109,9 @@ mod tests {
         let cwd = canonical_or_lexical(&repo);
 
         let calls = vec![read_call("1", "pkg/lib.rs")];
-        let mut results = vec![tool_result("1", "body")];
-        attach(&cwd, Some(&cwd), &[], &calls, &mut results).await;
-        assert_eq!(text_of(&results[0]), "body");
+        let results = vec![tool_result("1", "body")];
+        let results = attach(&cwd, Some(&cwd), &[], &calls, results);
+        assert_eq!(text_of(&results, 0), "body");
 
         std::fs::remove_file(repo.join("pkg/AGENTS.md")).unwrap();
         let status = std::process::Command::new("mkfifo")
@@ -1203,9 +1119,9 @@ mod tests {
             .status()
             .expect("mkfifo is available on Unix");
         assert!(status.success());
-        let mut results = vec![tool_result("2", "body")];
-        attach(&cwd, Some(&cwd), &[], &calls, &mut results).await;
-        assert_eq!(text_of(&results[0]), "body");
+        let results = vec![tool_result("2", "body")];
+        let results = attach(&cwd, Some(&cwd), &[], &calls, results);
+        assert_eq!(text_of(&results, 0), "body");
     }
 
     #[tokio::test]
@@ -1221,9 +1137,9 @@ mod tests {
         let cwd = canonical_or_lexical(root.path());
 
         let calls = vec![read_call("1", "pkg/lib.rs")];
-        let mut results = vec![tool_result("1", "body")];
-        attach(&cwd, Some(&cwd), &[], &calls, &mut results).await;
-        let text = text_of(&results[0]);
+        let results = vec![tool_result("1", "body")];
+        let results = attach(&cwd, Some(&cwd), &[], &calls, results);
+        let text = text_of(&results, 0);
         assert!(text.contains(TRUNCATION_MARKER), "{}", text.len());
         let attachment = text.strip_prefix("body\n").expect("the body comes first");
         assert!(
@@ -1249,16 +1165,16 @@ mod tests {
             read_call("1", "pkg/sub/a.rs"),
             read_call("2", "pkg/sub/b.rs"),
         ];
-        let mut results = vec![
+        let results = vec![
             tool_result("1", "first body"),
             tool_result("2", "second body"),
         ];
-        attach(&cwd, Some(&cwd), &[], &calls, &mut results).await;
+        let results = attach(&cwd, Some(&cwd), &[], &calls, results);
 
         // The parent consumed the first access's budget and the child block was
         // cut before its marker; the child must not be recorded as loaded.
-        assert!(!text_of(&results[0]).contains("sub rules"));
-        assert!(text_of(&results[1]).contains("sub rules"));
+        assert!(!text_of(&results, 0).contains("sub rules"));
+        assert!(text_of(&results, 1).contains("sub rules"));
     }
 
     #[tokio::test]
@@ -1273,11 +1189,19 @@ mod tests {
             "{ATTACHMENT_OPEN}/repo/other\">\n{}\n{ATTACHMENT_CLOSE}",
             "x".repeat(SUBDIRECTORY_INSTRUCTIONS_SESSION_MAX_BYTES)
         );
-        let history = vec![Message::tool_results(vec![tool_result("old", &full)])];
+        let mut recorded = Message::tool_results(vec![tool_result("old", "body")]);
+        recorded
+            .subdirectory_instructions
+            .push(SubdirectoryInstruction {
+                tool_use_id: "old".into(),
+                directory: "/repo/other".into(),
+                text: full,
+            });
+        let history = vec![recorded];
         let calls = vec![read_call("1", "pkg/lib.rs")];
-        let mut results = vec![tool_result("1", "body")];
-        attach(&cwd, Some(&cwd), &history, &calls, &mut results).await;
-        assert_eq!(text_of(&results[0]), "body");
+        let results = vec![tool_result("1", "body")];
+        let results = attach(&cwd, Some(&cwd), &history, &calls, results);
+        assert_eq!(text_of(&results, 0), "body");
     }
 
     #[tokio::test]
@@ -1294,9 +1218,9 @@ mod tests {
 
         let body = "x".repeat(crate::history::OFFLOAD_CAP_CHARS - 2_000);
         let calls = vec![read_call("1", "pkg/lib.rs")];
-        let mut results = vec![tool_result("1", &body)];
-        attach(&cwd, Some(&cwd), &[], &calls, &mut results).await;
-        let text = text_of(&results[0]);
+        let results = vec![tool_result("1", &body)];
+        let results = attach(&cwd, Some(&cwd), &[], &calls, results);
+        let text = text_of(&results, 0);
         assert!(text.contains(TRUNCATION_MARKER), "{}", text.len());
         assert!(
             text.chars().count() <= crate::history::OFFLOAD_CAP_CHARS,
@@ -1306,46 +1230,71 @@ mod tests {
     }
 
     #[test]
-    fn session_bytes_are_read_back_from_history_markers() {
-        let attachment = format!(
-            "{ATTACHMENT_OPEN}/repo/pkg\">\nContents of /repo/pkg/AGENTS.md\n{ATTACHMENT_CLOSE}"
+    fn only_structured_attachments_count_toward_the_session_budget() {
+        let full =
+            format!("{ATTACHMENT_OPEN}/repo/spoofed\">\nQuoted instructions\n{ATTACHMENT_CLOSE}");
+        let unclosed = format!("{ATTACHMENT_OPEN}/repo/unclosed\">");
+        let mut message =
+            Message::tool_results(vec![tool_result("1", &format!("{full}\n{unclosed}"))]);
+        message
+            .subdirectory_instructions
+            .push(SubdirectoryInstruction {
+                tool_use_id: "1".into(),
+                directory: "/repo/pkg".into(),
+                text: "actual instruction".into(),
+            });
+        assert_eq!(
+            loaded_subdirectories_and_bytes(&[message]),
+            (
+                HashSet::from([PathBuf::from("/repo/pkg")]),
+                "actual instruction\n".len()
+            ),
         );
-        let history = vec![Message::tool_results(vec![tool_result(
-            "1",
-            &format!("body\n{attachment}"),
-        )])];
-        let (dirs, bytes) = loaded_subdirectories_and_bytes(&history);
-        assert!(dirs.contains(&PathBuf::from("/repo/pkg")));
-        assert_eq!(bytes, attachment.len());
     }
 
-    #[test]
-    fn only_complete_markers_in_tool_results_count() {
-        let full = format!(
-            "{ATTACHMENT_OPEN}/repo/pkg\">\nContents of /repo/pkg/AGENTS.md\n{ATTACHMENT_CLOSE}"
+    #[tokio::test]
+    async fn cancelled_discovery_holds_its_slot_until_the_worker_returns() {
+        static SLOTS: Semaphore = Semaphore::const_new(1);
+        let (started, starting) = tokio::sync::oneshot::channel();
+        let (unblock, blocked) = std::sync::mpsc::channel();
+        let cancel = CancellationToken::new();
+        let worker_cancel = cancel.clone();
+        let waiting = tokio::spawn(async move {
+            run_discovery(&SLOTS, Duration::from_secs(30), &worker_cancel, move || {
+                started.send(()).unwrap();
+                let _ = blocked.recv();
+                Vec::new()
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), starting)
+            .await
+            .unwrap()
+            .unwrap();
+        cancel.cancel();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), waiting)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_empty()
         );
-        let unclosed =
-            format!("{ATTACHMENT_OPEN}/repo/unclosed\">\nContents of /repo/unclosed/AGENTS.md\n");
-        // User and assistant text are not attachments, and a start marker
-        // without its close is not an attachment we wrote.
-        let history = vec![
-            Message::user_text(&format!("quoted:\n{full}")),
-            Message::assistant(vec![ContentBlock::Text {
-                text: format!("quoted again:\n{full}"),
-            }]),
-            Message::tool_results(vec![tool_result("1", &format!("body\n{unclosed}"))]),
-        ];
-        let (dirs, bytes) = loaded_subdirectories_and_bytes(&history);
-        assert!(dirs.is_empty(), "got: {dirs:?}");
-        assert_eq!(bytes, 0);
-
-        let history = vec![Message::tool_results(vec![tool_result(
-            "1",
-            &format!("body\n{full}"),
-        )])];
-        let (dirs, bytes) = loaded_subdirectories_and_bytes(&history);
-        assert!(dirs.contains(&PathBuf::from("/repo/pkg")));
-        assert_eq!(bytes, full.len());
+        assert_eq!(SLOTS.available_permits(), 0);
+        assert!(
+            run_discovery(
+                &SLOTS,
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+                || {
+                    panic!("额满时不启动发现任务");
+                }
+            )
+            .await
+            .is_empty()
+        );
+        unblock.send(()).unwrap();
+        let slot = tokio::time::timeout(Duration::from_secs(5), SLOTS.acquire()).await;
+        assert!(slot.unwrap().is_ok());
     }
 
     #[tokio::test]
@@ -1356,12 +1305,12 @@ mod tests {
         let cwd = canonical_or_lexical(root.path());
 
         let calls = vec![read_call("1", "pkg/lib.rs")];
-        let mut results = vec![ContentBlock::ToolResult {
+        let results = vec![ContentBlock::ToolResult {
             tool_use_id: "1".into(),
             content: ToolResultContent::Text("denied".into()),
             is_error: true,
         }];
-        attach(&cwd, Some(&cwd), &[], &calls, &mut results).await;
-        assert_eq!(text_of(&results[0]), "denied");
+        let results = attach(&cwd, Some(&cwd), &[], &calls, results);
+        assert_eq!(text_of(&results, 0), "denied");
     }
 }

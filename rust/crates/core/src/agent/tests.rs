@@ -4245,10 +4245,8 @@ async fn subdirectory_instructions_attach_to_the_tool_result_not_the_prefix() {
             .all(|m| !format!("{m:?}").contains("pkg-local-rule")),
         "lazy instructions must not enter the request prefix"
     );
-    drop(seen);
-
-    let tool_result = history
-        .messages()
+    let tool_result = seen[1]
+        .messages
         .iter()
         .flat_map(|m| m.content.iter())
         .find_map(|block| match block {
@@ -4261,6 +4259,76 @@ async fn subdirectory_instructions_attach_to_the_tool_result_not_the_prefix() {
         tool_result.contains("<subdirectory-instructions dir="),
         "{tool_result}"
     );
+    let recorded = history
+        .messages()
+        .iter()
+        .find_map(|msg| msg.subdirectory_instructions.first())
+        .expect("the attachment was recorded");
+    assert_eq!(recorded.tool_use_id, "r1");
+    assert!(recorded.text.contains("pkg-local-rule"));
+}
+
+#[tokio::test]
+async fn subdirectory_instructions_skip_a_round_that_returns_to_its_original_worktree() {
+    let repo = crate::tools::testutil::temp_git_repo("lazy-worktree");
+    std::fs::create_dir_all(repo.join("pkg")).unwrap();
+    std::fs::write(repo.join("pkg/AGENTS.md"), "rules in the worktree").unwrap();
+    std::fs::write(repo.join("pkg/lib.rs"), "content from the worktree").unwrap();
+    for args in [&["add", "pkg"][..], &["commit", "-qm", "add package"]] {
+        assert!(
+            crate::git::hermetic_command(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::write(
+        repo.join("pkg/AGENTS.md"),
+        "rules in the original workspace",
+    )
+    .unwrap();
+    let (provider, seen) = Provider::mock_recording(vec![
+        MockTurn::Blocks(vec![
+            tool_use_named("enter", "enter_worktree", json!({"name": "swap"})),
+            tool_use_named("read", "read_file", json!({"path": "pkg/lib.rs"})),
+            tool_use_named("exit", "exit_worktree", json!({"action": "keep"})),
+        ]),
+        MockTurn::Blocks(text("done")),
+    ]);
+    let mut cfg = compaction_cfg(provider, 200_000, "lazy-worktree").test_clone();
+    cfg.permissions = Arc::new(
+        cfg.permissions
+            .for_workspace(crate::project::WorkspaceIdentity::resolve(&repo)),
+    );
+    cfg.cwd = repo.clone();
+    cfg.surface.worktree = true;
+    let cfg = Arc::new(cfg);
+    let ui: Arc<dyn Ui> = Arc::new(NullUi);
+    let mut history = History::new(cfg.offload_dir.clone());
+    history.record(Message::user_text("go"));
+    let outcome = run_turn(&cfg, &mut history, &ui, &CancellationToken::new(), 0).await;
+
+    assert_eq!(outcome.reason, EndReason::Completed);
+    assert_eq!(cfg.effective_workspace().cwd, repo);
+    assert_eq!(cfg.effective_workspace().workspace_epoch, 2);
+    let seen = seen.lock().unwrap();
+    let read = seen[1]
+        .messages
+        .iter()
+        .flat_map(|msg| &msg.content)
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error: false,
+            } if tool_use_id == "read" => Some(content.as_text()),
+            _ => None,
+        })
+        .expect("the read in the worktree succeeded");
+    assert!(read.contains("content from the worktree"));
+    assert!(!read.contains("subdirectory-instructions"));
+    std::fs::remove_dir_all(repo).unwrap();
 }
 
 /// Skills end to end over Mock: with a skill configured, every request

@@ -391,6 +391,15 @@ impl History {
         &self,
         attempt: &FrozenProviderAttempt,
     ) -> Result<Vec<Message>, kloop_provider::ProviderFailure> {
+        let mut view = self.request_messages(attempt)?;
+        render_instruction_attachments(&mut view);
+        Ok(view)
+    }
+
+    fn request_messages(
+        &self,
+        attempt: &FrozenProviderAttempt,
+    ) -> Result<Vec<Message>, kloop_provider::ProviderFailure> {
         let mut view = provider_request_view(&self.items, &self.provider_routes, attempt)?;
         if !self.staged.is_empty() {
             view.extend(provider_request_view(
@@ -410,7 +419,7 @@ impl History {
         attempt: &FrozenProviderAttempt,
         reduction: Option<&RequestReduction<'_>>,
     ) -> Result<Vec<Message>, kloop_provider::ProviderFailure> {
-        let mut view = self.provider_request_view(attempt)?;
+        let mut view = self.request_messages(attempt)?;
         if let Some(request) = reduction {
             let mut store = SessionStubStore {
                 offload_dir: &self.offload_dir,
@@ -418,6 +427,7 @@ impl History {
             };
             crate::request_reduction::reduce(&mut view, &mut self.reduction, request, &mut store);
         }
+        render_instruction_attachments(&mut view);
         Ok(view)
     }
 
@@ -431,6 +441,7 @@ impl History {
     pub fn messages_as_sent(&self) -> (Vec<Message>, ReductionStats) {
         let mut messages = self.items.clone();
         let stats = crate::request_reduction::apply_frozen(&mut messages, &self.reduction);
+        render_instruction_attachments(&mut messages);
         (messages, stats)
     }
 
@@ -439,7 +450,9 @@ impl History {
         messages: &[Message],
         attempt: &FrozenProviderAttempt,
     ) -> Result<Vec<Message>, kloop_provider::ProviderFailure> {
-        provider_request_view(messages, &self.provider_routes, attempt)
+        let mut view = provider_request_view(messages, &self.provider_routes, attempt)?;
+        render_instruction_attachments(&mut view);
+        Ok(view)
     }
 
     /// What a proposed route change would cost the request view: `Preserved`
@@ -1061,6 +1074,12 @@ impl std::fmt::Display for ProviderSwitchError {
 
 impl std::error::Error for ProviderSwitchError {}
 
+fn render_instruction_attachments(messages: &mut [Message]) {
+    for message in messages {
+        message.render_subdirectory_instructions();
+    }
+}
+
 fn provider_request_view(
     messages: &[Message],
     routes: &[ProviderRouteReceipt],
@@ -1246,6 +1265,9 @@ pub fn estimate_message_tokens(message: &Message) -> u64 {
     let _ = serde_json::to_writer(&mut counter, &message.role);
     for block in &message.content {
         count_block_tokens(&mut counter, block, &mut images);
+    }
+    for attachment in &message.subdirectory_instructions {
+        let _ = serde_json::to_writer(&mut counter, &attachment.text);
     }
     counter.tokens() + images * ESTIMATED_IMAGE_TOKENS
 }
@@ -1812,6 +1834,131 @@ mod tests {
             panic!("expected tool result");
         };
         content.as_text().into_owned()
+    }
+
+    #[test]
+    fn subdirectory_instructions_survive_round_offload_resume_and_fork() {
+        let (_, route) = signature_route(kloop_provider::ThinkingSignaturePolicy::Optional);
+        let dir = temp_dir("subdirectory-round-offload");
+        let session = dir.path().join("session.jsonl");
+        let mut history = History::new(dir.path().to_path_buf());
+        history.attach_rollout(Rollout::new_with_initial_route(session.clone(), &route).unwrap());
+        history.record(Message::user_text("read the files"));
+        let round = vec![
+            ("largest", "a".repeat(31_000)),
+            ("b", "b".repeat(27_000)),
+            ("c", "c".repeat(27_000)),
+            ("d", "d".repeat(27_000)),
+            ("e", "e".repeat(27_000)),
+        ];
+        history.record(Message::assistant(
+            round
+                .iter()
+                .map(|(id, _)| ContentBlock::ToolUse {
+                    id: (*id).into(),
+                    name: "read_file".into(),
+                    input: serde_json::json!({"path": id}),
+                })
+                .collect(),
+        ));
+        let mut results = tool_results(&round);
+        results
+            .subdirectory_instructions
+            .push(kloop_protocol::SubdirectoryInstruction {
+                tool_use_id: "largest".into(),
+                directory: dir.path().join("pkg"),
+                text: "run the package checks".repeat(40),
+            });
+        let instruction = results.subdirectory_instructions[0].text.clone();
+        history.record(results);
+        let ContentBlock::ToolResult { content, .. } = &history.messages()[2].content[0] else {
+            panic!("expected the largest result");
+        };
+        let preview = content.as_text();
+        assert!(preview.contains("Query it in place"));
+        let expected = format!("{preview}\n{instruction}");
+        let attempt = route.primary_attempt();
+        let check_request = |history: &History| {
+            let request = history.provider_request_view(&attempt).unwrap();
+            let ContentBlock::ToolResult { content, .. } = &request[2].content[0] else {
+                panic!("expected the largest result in the request");
+            };
+            assert_eq!(content.as_text(), expected);
+            assert!(request[2].subdirectory_instructions.is_empty());
+            assert_eq!(
+                &request[2].content[1..],
+                &history.messages()[2].content[1..]
+            );
+        };
+        check_request(&history);
+        drop(history);
+
+        let mut resumed = History::resume(
+            dir.path().to_path_buf(),
+            crate::rollout::resume_session(&session).unwrap(),
+        );
+        check_request(&resumed);
+        let fork = crate::rollout::fork_session(&session, None, dir.path()).unwrap();
+        let branched = resumed.branch(crate::rollout::resume_session(&fork).unwrap());
+        check_request(&branched);
+
+        resumed.replace_all(vec![Message::injected(
+            kloop_protocol::Injected::ContextSummary,
+            instruction,
+        )]);
+        assert!(resumed.messages()[0].subdirectory_instructions.is_empty());
+        let replayed = crate::rollout::load_session(&session).unwrap();
+        assert_eq!(replayed, resumed.messages());
+    }
+
+    #[test]
+    fn subdirectory_instructions_remain_in_the_request_after_a_read_is_stubbed() {
+        let (_, route) = signature_route(kloop_provider::ThinkingSignaturePolicy::Optional);
+        let dir = temp_dir("subdirectory-stub");
+        let mut history = History::new(dir.path().to_path_buf());
+        history.ensure_initial_provider_route(&route).unwrap();
+        let read = |id: &str| {
+            Message::assistant(vec![ContentBlock::ToolUse {
+                id: id.into(),
+                name: "read_file".into(),
+                input: serde_json::json!({"path": "pkg/main.rs"}),
+            }])
+        };
+        history.record(read("first"));
+        let file_body = "original contents ".repeat(512);
+        let mut first = tool_results(&[("first", file_body.clone())]);
+        first
+            .subdirectory_instructions
+            .push(kloop_protocol::SubdirectoryInstruction {
+                tool_use_id: "first".into(),
+                directory: dir.path().join("pkg"),
+                text: "run the package checks".into(),
+            });
+        history.record(first);
+        history.record(read("second"));
+        history.record(tool_results(&[("second", "new contents".into())]));
+        let attempt = route.primary_attempt();
+        let request = history
+            .request_view(
+                &attempt,
+                Some(&RequestReduction {
+                    cwd: dir.path(),
+                    now: std::time::SystemTime::now(),
+                    identity: attempt.identity(),
+                }),
+            )
+            .unwrap();
+        let ContentBlock::ToolResult { content, .. } = &request[1].content[0] else {
+            panic!("expected the stubbed result");
+        };
+        let visible = content.as_text();
+        assert!(visible.contains("superseded by a later read_file"));
+        assert!(visible.ends_with("\nrun the package checks"));
+        let ContentBlock::ToolResult { content, .. } = &history.messages()[1].content[0] else {
+            panic!("expected the recorded result");
+        };
+        assert_eq!(content.as_text(), file_body);
+        assert_eq!(history.messages_as_sent().0, request);
     }
 
     /// Ten results that each clear the per-result cap put 175 000 chars into
@@ -3046,6 +3193,7 @@ mod tests {
                 }],
                 provider_provenance: None,
                 injected: None,
+                subdirectory_instructions: Vec::new(),
             }
         );
     }

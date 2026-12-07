@@ -319,6 +319,18 @@ fn bind_read_target(
     resolved: PathBuf,
     display_path: &str,
 ) -> Result<PreparedRead> {
+    let file = open_bound_read_target(requested, &resolved, display_path)?;
+    Ok(PreparedRead {
+        path: resolved,
+        file,
+    })
+}
+
+pub(crate) fn open_bound_read_target(
+    requested: &Path,
+    resolved: &Path,
+    display_path: &str,
+) -> Result<std::fs::File> {
     let parent_path = resolved
         .parent()
         .with_context(|| format!("read_file: {display_path} has no parent directory"))?;
@@ -343,10 +355,7 @@ fn bind_read_target(
         }
         .into());
     }
-    Ok(PreparedRead {
-        path: resolved,
-        file,
-    })
+    Ok(file)
 }
 
 impl PreparedRead {

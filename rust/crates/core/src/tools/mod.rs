@@ -74,6 +74,7 @@ pub use catalog::tool_merge_warnings;
 pub(crate) use codemode::ProgramToolManifest;
 pub(crate) use codemode::capture_program_tool_manifest;
 pub use dispatch::dispatch_tools;
+pub(crate) use fs::open_bound_read_target;
 pub(crate) use paths::resolve_path;
 pub use tool_search::DeferredToolUnlocks;
 // Slash-path prompt injections (`!cmd` / `@file`) for `/name` commands; the

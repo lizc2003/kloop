@@ -1110,7 +1110,8 @@ impl Turn<'_> {
         };
         let (results, structured_output) =
             journal_tool_calls(self.history, journal_notes, dispatch).await;
-        let mut results = merge_invalid_results(blocks, invalid, results);
+        let results = merge_invalid_results(blocks, invalid, results);
+        let mut message = Message::tool_results(results);
         let lazy_calls = crate::tools::normalize_tool_uses(
             blocks
                 .iter()
@@ -1123,21 +1124,22 @@ impl Turn<'_> {
                 .collect(),
         );
         let current = self.cfg.effective_workspace();
-        let workspace_unchanged = current.cwd == workspace.cwd
-            && current.identity.git_root() == workspace.identity.git_root();
+        let workspace_unchanged = current.workspace_epoch == workspace.workspace_epoch;
         if workspace_unchanged && !self.cancel.is_cancelled() {
-            crate::instructions::attach_subdirectory_instructions(
-                &workspace.cwd,
-                workspace.identity.git_root(),
-                self.history.messages(),
-                &lazy_calls,
-                &mut results,
-            )
-            .await;
+            message.subdirectory_instructions =
+                crate::instructions::discover_subdirectory_instructions(
+                    &workspace.cwd,
+                    workspace.identity.git_root(),
+                    self.history.messages(),
+                    &lazy_calls,
+                    &message.content,
+                    self.cancel,
+                )
+                .await;
         }
         // Record results BEFORE checking cancellation so every tool_use has a
         // paired tool_result and history stays legal for the next request.
-        self.history.record(Message::tool_results(results));
+        self.history.record(message);
         // Tool-hook stdout follows the results it commented on, as extra
         // user-message context.
         for text in std::mem::take(&mut *ctx.hook_context.lock().unwrap_or_else(|e| e.into_inner()))

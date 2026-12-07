@@ -11,6 +11,7 @@ use serde::de::Error as _;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -764,6 +765,16 @@ pub struct Message {
     /// What put this message here, when it was not the user typing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub injected: Option<Injected>,
+    /// kloop 写入的子目录说明，随对应工具结果所在的消息一起回放和压缩。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subdirectory_instructions: Vec<SubdirectoryInstruction>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubdirectoryInstruction {
+    pub tool_use_id: String,
+    pub directory: PathBuf,
+    pub text: String,
 }
 
 /// What put a user-role message into the history, when the user did not type it.
@@ -831,6 +842,7 @@ impl Message {
             content: vec![ContentBlock::Text { text: text.into() }],
             provider_provenance: None,
             injected: None,
+            subdirectory_instructions: Vec::new(),
         }
     }
 
@@ -860,6 +872,7 @@ impl Message {
             content,
             provider_provenance: None,
             injected: None,
+            subdirectory_instructions: Vec::new(),
         }
     }
 
@@ -869,6 +882,7 @@ impl Message {
             content,
             provider_provenance: None,
             injected: None,
+            subdirectory_instructions: Vec::new(),
         }
     }
 
@@ -881,6 +895,7 @@ impl Message {
             content,
             provider_provenance: Some(provenance),
             injected: None,
+            subdirectory_instructions: Vec::new(),
         }
     }
 
@@ -890,11 +905,35 @@ impl Message {
             content: results,
             provider_provenance: None,
             injected: None,
+            subdirectory_instructions: Vec::new(),
         }
     }
 
     pub fn has_reasoning(&self) -> bool {
         self.content.iter().any(ContentBlock::has_reasoning)
+    }
+
+    pub fn render_subdirectory_instructions(&mut self) {
+        for attachment in std::mem::take(&mut self.subdirectory_instructions) {
+            let result = self.content.iter_mut().find_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error: false,
+                } if *tool_use_id == attachment.tool_use_id => Some(content),
+                _ => None,
+            });
+            match result {
+                Some(ToolResultContent::Text(body)) => {
+                    body.push('\n');
+                    body.push_str(&attachment.text);
+                }
+                Some(ToolResultContent::Blocks(blocks)) => blocks.push(ContentBlock::Text {
+                    text: attachment.text,
+                }),
+                None => {}
+            }
+        }
     }
 
     /// Display-safe history: provider identity and opaque payloads stay
@@ -925,6 +964,7 @@ impl Message {
 
         self.content = self.content.into_iter().filter_map(project_block).collect();
         self.provider_provenance = None;
+        self.render_subdirectory_instructions();
         self
     }
 }
@@ -1370,6 +1410,7 @@ mod tests {
                 model: "model-a".into(),
             }),
             injected: None,
+            subdirectory_instructions: Vec::new(),
         };
         let wire = serde_json::to_string(&msg).unwrap();
         let back: Message = serde_json::from_str(&wire).unwrap();
@@ -1533,6 +1574,7 @@ mod tests {
             ],
             provider_provenance: None,
             injected: None,
+            subdirectory_instructions: Vec::new(),
         };
         let wire = serde_json::to_string(&msg).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&wire).unwrap(), msg);
@@ -1566,6 +1608,7 @@ mod tests {
                 ],
                 provider_provenance: None,
                 injected: None,
+                subdirectory_instructions: Vec::new(),
             }
         );
         // Empty text contributes no text block: an image-only message.
@@ -1576,6 +1619,7 @@ mod tests {
                 content: vec![img],
                 provider_provenance: None,
                 injected: None,
+                subdirectory_instructions: Vec::new(),
             }
         );
     }

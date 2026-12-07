@@ -171,6 +171,7 @@ async fn request_body_carries_cache_breakpoints() {
             ],
             provider_provenance: None,
             injected: None,
+            subdirectory_instructions: Vec::new(),
         },
     ];
     let mut rx = provider.stream("test-model", "be brief", &messages, &tools);

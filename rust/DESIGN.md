@@ -3144,37 +3144,19 @@ At startup kloop assembles what the model knows about where it is:
   can't swallow the rules. The overflow prediction accounts for it separately.
   Subdirectory `AGENTS.md` takes the other route and is recorded with the tool
   result, as the next bullet describes.
-- **Subdirectory `AGENTS.md` loads on access (plan 306)**: a successful
-  `read_file`, `edit_file`, `write_file`, or `notebook_edit` under the git root
-  (or cwd without one) attaches the `AGENTS.md` of every directory between the
-  file's directory and the startup chain that has not been loaded yet. The
-  attachment is appended to that tool result inside
-  `<subdirectory-instructions dir="…">…</subdirectory-instructions>`, so it is
-  persisted with history and never enters the system prompt or the synthetic
-  first message — the request prefix stays byte-identical between rounds. Only
-  `AGENTS.md` participates; `.kloop/rules/*.md` and `AGENTS.local.md` remain
-  startup-only, while `@import` expands under the same rules. Startup-chain
-  directories are skipped, siblings under the git root are eligible, and paths
-  outside the boundary are never read. The loaded set is derived by scanning
-  tool-result text only, and a directory is registered only after its closing
-  marker is seen — user text, assistant prose, summaries and truncated previews
-  cannot mark a directory loaded or consume the session budget. Resume and fork
-  need no extra state, and a compaction that folds an attachment lets the
-  directory load again. Budget: 8 KiB per access and 32 KiB across attachments
-  currently in history; an over-budget file is truncated with a marker, and the
-  annotated result is kept under `OFFLOAD_CAP_CHARS` so the attachment is not
-  replaced by a head/tail preview. Discovery uses the same code as startup
-  (`core/src/instructions.rs`): canonical target and boundary, regular files
-  only, bounded non-blocking reads, identical `@import` handling, and the
-  permission gate's sensitive-read predicate, so a project `@import` cannot
-  reach `.env`, key material or VCS internals that `read_file` would refuse.
-  A round that changed the workspace (enter/exit worktree) attaches nothing,
-  because one snapshot cannot label every call in it. Discovery is skipped once
-  the session budget is spent and waits at most two seconds; a stalled mount
-  loses the attachment, not the already-finished tool results. Lazy loading
-  follows the same trust decision as the startup chain: an interactive
-  directory is trusted before any front end reads it, while `--serve` and
-  `--headless` remain launch-owned exactly as they are today.
+- **子目录 `AGENTS.md` 按需加载（plan 306）**。成功的 `read_file`、`edit_file`、
+  `write_file` 或 `notebook_edit` 会检查目标所在目录至启动链之间的目录。边界是 Git 根，
+  无 Git 根时取 cwd，兄弟目录也在范围内。子目录加载只认 `AGENTS.md`，`@import` 沿用
+  启动加载规则。说明与工具结果同条入历史，结构化字段存工具调用 ID、目录和正文。
+  单次 8 KiB，会话 32 KiB，计入分隔符。接近单结果上限时收紧附件，已经超限的
+  工具正文会先落盘。请求在工具正文落盘、精简之后，将说明渲染到对应结果末尾。
+  请求前缀继续由启动链提供。恢复与分叉保留附件，压缩折掉消息后释放目录和预算。
+  已加载集合与已用字节只从附件字段推导。
+- 启动与按需加载共用普通文件、有界 UTF-8 读取和目录约束。项目及本地说明读取前
+  检查原路径和规范路径的敏感性，复用文件工具的句柄校验与硬链接拒绝。全局层由用户
+  配置。交互入口先确认工作区信任，`--serve` 和 `--headless` 由启动方负责信任决定。
+  按需发现比较派发前后的工作树世代，发生切换时本轮跳过附件。发现任务最多并行四个，
+  名额持有到任务退出。额满、等待两秒或取消时跳过附件，已完成的工具结果照常入历史。
 
 项目指令的纯组装位于 `core/src/context.rs`，无需文件系统即可测试；指令文件的发现
 （启动链与按需加载共用一套安全规则）位于 `core/src/instructions.rs`；`cli/src/context.rs`

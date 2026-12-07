@@ -739,6 +739,7 @@ mod tests {
             ],
             provider_provenance: None,
             injected: None,
+            subdirectory_instructions: Vec::new(),
         }];
         assert_eq!(
             messages_value(&messages, true, ThinkingSignaturePolicy::Required).unwrap(),

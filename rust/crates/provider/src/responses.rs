@@ -1482,6 +1482,7 @@ mod tests {
                 ],
                 provider_provenance: None,
                 injected: None,
+                subdirectory_instructions: Vec::new(),
             },
         ];
         assert_eq!(
@@ -1546,6 +1547,7 @@ mod tests {
             ],
             provider_provenance: None,
             injected: None,
+            subdirectory_instructions: Vec::new(),
         }];
         assert_eq!(
             to_input_items(&messages).unwrap(),

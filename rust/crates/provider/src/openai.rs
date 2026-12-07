@@ -578,6 +578,7 @@ mod tests {
                 ],
                 provider_provenance: None,
                 injected: None,
+                subdirectory_instructions: Vec::new(),
             },
             Message {
                 role: Role::User,
@@ -593,6 +594,7 @@ mod tests {
                 ],
                 provider_provenance: None,
                 injected: None,
+                subdirectory_instructions: Vec::new(),
             },
             Message {
                 role: Role::User,
@@ -603,6 +605,7 @@ mod tests {
                 }],
                 provider_provenance: None,
                 injected: None,
+                subdirectory_instructions: Vec::new(),
             },
         ];
         assert_eq!(
@@ -643,6 +646,7 @@ mod tests {
                 content: vec![ContentBlock::RedactedThinking { data: "d".into() }],
                 provider_provenance: None,
                 injected: None,
+                subdirectory_instructions: Vec::new(),
             },
         ];
         let error = to_openai_messages("s", &messages).unwrap_err();
@@ -683,6 +687,7 @@ mod tests {
             ],
             provider_provenance: None,
             injected: None,
+            subdirectory_instructions: Vec::new(),
         }];
         assert_eq!(
             to_openai_messages("s", &messages).unwrap(),
