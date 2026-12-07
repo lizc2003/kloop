@@ -1,0 +1,90 @@
+# Plan 309 — 运行中输入先暂存，送达模型时才进对话记录
+
+> 2026-12-07 立，待实现。来源：用户贴了 codex TUI 的截图（运行中输入的消息先显示在输入框上方，
+> 标题是「Messages to be submitted after next tool call」），问 kloop 能不能这样做。用户定：第一版不做撤回或编辑
+> 排队消息；在新会话实现。
+
+## 现状
+
+- 运行中按 Enter，`App::submit_draft`（`tui/src/app.rs`）立刻往 `cells` 推一个 `Cell::User`，`on_command` 的
+  `Command::Steer`（`tui/src/lib.rs`）再把 `InboxItem::Steer` 推进 inbox。模型要到下一个 round 边界才读到它，
+  在这之前本轮的工具调用和助手文字都排在这条 User cell 后面。对话记录里的顺序和模型实际看到的顺序不一致，
+  恢复会话时 `cells_from_history` 按历史回放，位置又和实时显示的不同。
+- 只有 `core/src/agent.rs` 的 `inject_pending` 会把 inbox 条目送达模型。round 顶的 `drain_inbox` 和收尾的
+  `keep_going_for_late_work` 都调用它，其余 `inbox.drain()` 只出现在测试里。它把条目记进历史，但不发事件，
+  前端无从得知哪一条已经送达。
+- Esc 现在的效果已经是「打断并立即发送」。输入框为空时 Esc 会打断本轮，steer 仍留在 inbox。
+  `SessionDriver::reannounce_if_owed` 看到这是本轮期间新到的条目，重新发出通知，`autowake_ready` 随即成立，
+  投递 turn 在 round 顶把它送出。`/compact` 等命令运行期间输入的也是这样处理。本计划不改按键行为，只让提示如实说明。
+
+## 1. core：送达事件
+
+1. `Event` 加 `SteerDelivered { text: String }`。`inject_pending` 每记录一条 `InboxItem::Steer`，就紧接着 emit 一次。
+   `text` 取条目里的原文，与 `into_user_message` 使用的是同一份，不带 framing。同一批有多条时，按队列顺序各发一次。
+2. 事件在本轮工具结果之后、下一次采样之前发出；如果由收尾 guard 吸收，则在模型最后一段文字之后发出。
+   前端按事件到达顺序放 User cell，顺序就与历史以及恢复会话时的回放一致。
+3. 其他前端都不处理这个事件：
+   - `kloop_server::project_event` 返回 `None`。server 受理 `turn/steer` 时已经调用了 `record_input`，本计划不改 server 投影。
+     headless JSON 也走 `project_event`，同样不输出。
+   - `Event::as_note` 返回 `None`。
+   - plain 前端的 `StdoutUi` 忽略它。
+
+## 2. TUI：待发区
+
+1. `App` 增加 `pending_steers: VecDeque<String>`。运行中提交时不再推 `Cell::User`，改为把原来要回显的文字
+   （`sub.text.trim()`）放到队尾。`Command::Steer` 和推入 inbox 的逻辑不变。两步都在 UI 线程里同步完成，
+   所以事件不会先于队列条目到达。
+2. 收到 `Event::SteerDelivered { text }` 时，弹出队首，推入 `Cell::User(text.trim())`。如果队列意外为空，
+   照样推入 cell，不要 panic。TUI 是它这个 inbox 唯一的 steer 来源，队列和 inbox 都是 FIFO，正常情况下不会为空。
+3. 渲染。待发区属于 live chrome，放在 todo 列表之后，紧贴输入框上方：
+   - 标题行是 `Queued — sent when the current step finishes`，dim。只有 Esc 此时会打断本轮时，才在后面追加
+     ` (esc to interrupt and send now)`。判断条件与 `esc_action` 一致：正在运行、输入框为空、没有面板。
+   - 每条消息加 `  ↳ ` 前缀，dim，按宽度折行，每条最多 3 行，超出时补一行 `    …`。整个区域连标题最多 8 行，
+     放不下的条目合并成一行 `    +N more`。
+   - 让位条件与 todo 面板相同。有审批或提问面板、rewind 或 provider picker、补全菜单时不显示。行数预算先给待发区，
+     剩下的再给 todo 列表。
+   - 行数计入 `LiveChromeLayout::reserved_rows`。`live_chrome_layout_with` 和 `draw` 用同一份布局，保证提交到
+     scrollback 时不会把待发区卷走，这是 plan 99、103、263 的约束。
+4. 换会话时，`switch_session` 清空队列。`/clear` 或 rewind 运行期间输入的普通文本会进入旧会话的 inbox，
+   而新会话的 inbox 是新建的（`Config::fresh_session`），所以这些条目会随旧会话一起丢失。`Cleared` 和 `Forked`
+   重建 `cells` 之后，追加一条 System，说明这几条没有发送并附上原文，避免静默丢失。这个问题现在就存在，
+   只是以前被清屏盖住了。
+5. 以下行为保持不变：held command（运行中输入的已知 `/命令` 留在输入框）、steer 携带图片、粘贴内容展开、
+   恢复会话时的回放。
+
+## 3. 文档
+
+- `rust/DESIGN.md` 有三段要更新，改之前先确认每段现在是否仍然成立：
+  - Steering 一节写着 TUI 的 steer 会立即显示成 User cell，改为先进待发区、送达时才进入对话记录。
+  - 按键一节（Enter steers）补充待发区。
+  - live chrome 那段说面板和 activity、todo 共用同一份预算，补上待发区。
+- 完成后本文件标 ✅，HANDOFF 顶部的待实现记录改成完成记录。
+
+## 不做
+
+- 撤回或编辑排队消息（codex 用 Shift+← 实现）。这需要给 `Inbox` 加撤回接口，还要和 round 边界的 drain
+  在同一把锁里决定先后。用户 2026-12-07 定第一版不做。
+- server `turn/steer` 的投影时机，以及 plain 前端的运行中输入。
+
+## 验收
+
+- core（`agent/tests.rs`，沿用 `steering_delivered_at_next_boundary_not_mid_request` 和
+  `late_steering_keeps_the_turn_going` 的夹具）：
+  - 第一轮工具执行期间推入 steer，事件序列中 `SteerDelivered` 排在该轮工具的 `ItemCompleted` 之后、
+    下一条助手消息之前。
+  - 收尾 guard 吸收的 steer 也会发事件。
+  - 两条 steer 按顺序各发一次。
+- TUI `app.rs`：
+  - 运行中按 Enter 后 `cells` 不变，队列里有这条消息。
+  - 收到 `SteerDelivered` 后队列为空，`cells` 末尾是对应的 User cell。
+  - 两条消息按 FIFO 送达。
+  - `Cleared` 和 `Forked` 清空队列，并留下说明。
+  - 改写现有的 `steering_while_running_queues_without_a_new_turn`，以及粘贴展开和带图 steer 的回显断言。
+- TUI `render.rs`：
+  - 有待发消息时，`reserved_rows` 与实际画出的行数一致。
+  - Esc 提示只在输入框为空且正在运行时出现。
+  - 面板出现时待发区让位。
+  - 长文本截断为 `…`，条目过多时显示 `+N more`。
+- server：`project_event(&Event::SteerDelivered { .. })` 返回 `None`。
+- 只运行相关用例：core 的 steering 相关测试、`cargo test -p kloop-tui --lib`、server 那一条。
+  在真实终端人工走一遍三个场景：长工具调用期间输入两条、Esc 打断后立即发出、`/compact` 期间输入。
