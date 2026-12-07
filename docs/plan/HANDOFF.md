@@ -5,8 +5,17 @@
 完整检查只在明确要求或有具体覆盖缺口时执行，详见根 `AGENTS.md`。历史条目中的全量
 验证记录保留为当时事实，不代表当前提交要求。配置文件注释使用英文。教训 351。
 
-**Plan 309 待实现（2026-12-07 立）**：TUI 运行中输入的消息先显示在输入框上方的待发区，送达模型时才写进
-对话记录。core 在 `inject_pending` 补一个送达事件。第一版不做撤回（用户定）。开工读 plan 文件。
+**Plan 309 ✅：TUI 运行中输入先进入待发区（2026-12-07）**。core 的 `inject_pending` 在把 steer
+记进历史后发 `Event::SteerDelivered { text }`，按队列顺序逐条；server 与 `as_note` 不投影。
+TUI 用 `App::pending_steers` 保存运行中提交的文字，收到送达事件才推入 `Cell::User`，所以实时顺序、
+模型看到的顺序和恢复会话的回放一致。待发区在 todo 之后、输入框上方，标题
+`Queued — sent when the current step finishes`，输入框为空且运行中时追加 Esc 提示；每条最多 3 行
+加 `…`，整区最多 8 行，其余合并为 `+N more`，有面板或选择器时让位，行数计入
+`LiveChromeLayout::reserved_rows`。切换会话时取走剩余队列，`/clear` 与 rewind 重建 transcript
+后追加 System 行说明未发送。验证：`cargo test -p kloop-core --lib` 1555 项、
+`cargo test -p kloop-tui --lib` 408 项、`cargo test -p kloop-server --lib` 29 项、
+`cargo fmt --all`；`cargo check` 三个 crate 通过；未跑 `make check`、parity、真实 API，
+真实终端人工验收未做。
 
 **前台 Bash 沙箱拒绝去重卡顿修复（2026-12-04）**。监听时逐行解析，用保序的哈希集合按操作与路径去重。
 超过 256 条不同写拒绝即结束读取并报告超限，保留首条证据，沿用无法提议目录时的审批流程。教训 464。

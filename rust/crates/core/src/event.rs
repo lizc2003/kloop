@@ -182,6 +182,13 @@ pub enum Event {
     /// One local peer message changed delivery state. This is independent of
     /// both the sender and recipient Agent lifecycle and never carries the body.
     AgentMessageUpdated(AgentMessageUpdate),
+    /// A queued steer has been recorded to history and joined the conversation.
+    /// `text` is the user's own text, without framing; a front-end that showed
+    /// it as pending can now move it into the transcript at the same position
+    /// the model and a resume see.
+    SteerDelivered {
+        text: String,
+    },
     /// Owner-scoped scheduler lifecycle. Like background work this is session
     /// scoped and may arrive without the turn that created the job.
     ScheduledTaskUpdated(ScheduledTask),
@@ -432,6 +439,14 @@ mod tests {
                 status: ItemStatus::Completed,
                 output: Some("file.txt".into()),
             },
+        };
+        assert_eq!(ev.as_note(), None);
+    }
+
+    #[test]
+    fn steer_delivery_has_no_note() {
+        let ev = Event::SteerDelivered {
+            text: "also check the logs".into(),
         };
         assert_eq!(ev.as_note(), None);
     }

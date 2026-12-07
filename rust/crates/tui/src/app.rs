@@ -614,6 +614,10 @@ pub struct App {
     /// instead of the idle hints, and input is ignored except for quitting.
     pub startup: Option<String>,
     pub interactions: VecDeque<PendingInteraction>,
+    /// Steer text submitted while a turn runs, in queue order. It is shown in
+    /// the live chrome until core reports the matching `SteerDelivered`; only
+    /// then does it become a transcript Cell, at the position the model saw it.
+    pub pending_steers: VecDeque<String>,
     turn_notifications: VecDeque<Notification>,
     /// One waiting alert for as long as the interaction queue stays nonempty.
     waiting_notified: bool,
@@ -725,6 +729,7 @@ impl App {
             running: false,
             startup: None,
             interactions: VecDeque::new(),
+            pending_steers: VecDeque::new(),
             turn_notifications: VecDeque::new(),
             waiting_notified: false,
             turn_outcome: ProgramStatus::Idle,
@@ -854,7 +859,11 @@ impl App {
 
     /// Mirror a session the worker switched to, and drop every piece of view
     /// state that belonged to the old one. The caller fills the transcript.
-    fn switch_session(&mut self, session: crate::events::SessionSwitch) {
+    ///
+    /// Returns steer text that was still waiting: the new session has a fresh
+    /// inbox, so those entries belong to the old one and are gone. The caller
+    /// says so in the rebuilt transcript instead of letting them disappear.
+    fn switch_session(&mut self, session: crate::events::SessionSwitch) -> Vec<String> {
         let crate::events::SessionSwitch {
             session_id,
             route,
@@ -865,6 +874,9 @@ impl App {
             todos,
             report: _,
         } = session;
+        let unsent = std::mem::take(&mut self.pending_steers)
+            .into_iter()
+            .collect();
         self.session_id = session_id;
         self.accept_selected_route(route, context_window);
         self.mode = mode;
@@ -896,6 +908,24 @@ impl App {
         // Tab and desktop state belonged to the old session too.
         self.turn_outcome = ProgramStatus::Idle;
         self.turn_notifications.clear();
+        unsent
+    }
+
+    /// The transcript line for steers a session switch stranded, so they are
+    /// visible rather than silently lost with the old session's inbox.
+    fn push_unsent_steers(&mut self, unsent: Vec<String>) {
+        if unsent.is_empty() {
+            return;
+        }
+        let mut note = format!(
+            "{} queued message(s) were not sent — the session changed:",
+            unsent.len()
+        );
+        for text in unsent {
+            note.push_str("\n  ↳ ");
+            note.push_str(&text);
+        }
+        self.cells.push(Cell::System(note));
     }
 
     pub fn apply(&mut self, event: AgentEvent) {
@@ -951,8 +981,9 @@ impl App {
                     note.push('\n');
                     note.push_str(line);
                 }
-                self.switch_session(session);
+                let unsent = self.switch_session(session);
                 self.cells = vec![header, Cell::System(note)];
+                self.push_unsent_steers(unsent);
                 self.context_used = 0;
             }
             // The UI loop intercepts Quit before apply; this arm only keeps the
@@ -971,7 +1002,7 @@ impl App {
             }
             AgentEvent::Forked { session, messages } => {
                 let report = session.report.clone();
-                self.switch_session(session);
+                let unsent = self.switch_session(session);
                 // The fork's content, rebuilt exactly like resuming into a session.
                 self.cells = cells_from_history(&messages);
                 // cells_from_history tags the tail "resumed session"; relabel it
@@ -989,6 +1020,7 @@ impl App {
                 if !report.is_empty() {
                     self.cells.push(Cell::System(report.join("\n")));
                 }
+                self.push_unsent_steers(unsent);
                 self.fork_picker = None;
             }
             AgentEvent::Confirm { req, reply } => {
@@ -1047,6 +1079,15 @@ impl App {
             }
             Event::BackgroundTaskUpdated(task) => self.apply_background_task(task),
             Event::AgentMessageUpdated(message) => self.apply_agent_message(message),
+            Event::SteerDelivered { text } => {
+                // The front-end put the message in the live queued area when it
+                // was submitted; core now says it is in history, so it joins the
+                // transcript at the point the model (and a resume) sees it.
+                self.pending_steers.pop_front();
+                self.assistant_open = false;
+                self.thinking_open = false;
+                self.cells.push(Cell::User(text.trim().to_string()));
+            }
             Event::ScheduledTaskUpdated(task) => {
                 let event = Event::ScheduledTaskUpdated(task);
                 if let Some(note) = event.as_note() {
@@ -1970,10 +2011,13 @@ impl App {
                 return Command::None;
             }
             // Steering: the text and the images it names ride the running turn
-            // (absorbed at its next round boundary). No new turn starts. The echo
-            // is the text alone, as a resumed steer replays.
+            // (absorbed at its next round boundary). No new turn starts, and the
+            // text does not enter the transcript yet: it waits in the queued
+            // area until core says it was delivered, so the transcript order
+            // matches the model's and a resume's. The echo is the text alone,
+            // as a resumed steer replays.
             let sub = self.composer.submit().expect("checked not blank");
-            self.cells.push(Cell::User(sub.text.trim().to_string()));
+            self.pending_steers.push_back(sub.text.trim().to_string());
             self.submit_images = sub.images;
             return Command::Steer(sub.text);
         }
@@ -3376,20 +3420,20 @@ mod tests {
         assert_eq!(app.composer.text(), "");
         assert_eq!(app.cells, vec![Cell::User("你x好b".into())]);
 
-        // While running, Enter steers instead of starting a new turn.
+        // While running, Enter steers instead of starting a new turn. The text
+        // waits in the queued area, not in the transcript, until delivery.
         type_str(&mut app, "next");
         assert_eq!(
             app.on_key(80, key(KeyCode::Enter)),
             Command::Steer("next".into())
         );
-        assert_eq!(
-            app.cells,
-            vec![Cell::User("你x好b".into()), Cell::User("next".into())]
-        );
+        assert_eq!(app.cells, vec![Cell::User("你x好b".into())]);
+        assert_eq!(app.pending_steers, VecDeque::from(["next".into()]));
     }
 
-    /// Steering (Enter while a turn runs) queues the text as Command::Steer and
-    /// shows it as a User cell without ending or restarting the turn.
+    /// Steering (Enter while a turn runs) queues the text as Command::Steer
+    /// without ending the turn and without entering the transcript; the
+    /// delivery event is what moves it into the cells, in FIFO order.
     #[test]
     fn steering_while_running_queues_without_a_new_turn() {
         let mut app = App::new("s".into());
@@ -3404,13 +3448,53 @@ mod tests {
         assert_eq!(cmd, Command::Steer("also do X".into()));
         assert!(app.running, "steering does not end or restart the turn");
         assert_eq!(app.composer.text(), "");
-        assert_eq!(app.cells, vec![Cell::User("also do X".into())]);
+        assert!(
+            app.cells.is_empty(),
+            "nothing joins the transcript before delivery"
+        );
+        assert_eq!(
+            app.pending_steers,
+            VecDeque::from(["also do X".to_string()])
+        );
         assert_eq!(app.todos.as_ref().unwrap().revision, 4);
         assert_eq!(
             app.todos.as_ref().unwrap().todos[0].subject,
             "Retained while steering"
         );
         assert!(!app.show_todos);
+
+        // Two waiting messages are delivered one event at a time, in order.
+        type_str(&mut app, "and then Y");
+        assert_eq!(
+            app.on_key(80, key(KeyCode::Enter)),
+            Command::Steer("and then Y".into())
+        );
+        app.apply(AgentEvent::Core(Event::SteerDelivered {
+            text: "also do X".into(),
+        }));
+        assert_eq!(app.cells, vec![Cell::User("also do X".into())]);
+        assert_eq!(
+            app.pending_steers,
+            VecDeque::from(["and then Y".to_string()])
+        );
+        app.apply(AgentEvent::Core(Event::SteerDelivered {
+            text: "and then Y".into(),
+        }));
+        assert_eq!(
+            app.cells,
+            vec![
+                Cell::User("also do X".into()),
+                Cell::User("and then Y".into()),
+            ]
+        );
+        assert!(app.pending_steers.is_empty());
+
+        // An unexpected empty queue must not lose the delivery: the event is
+        // still the transcript's source of truth.
+        app.apply(AgentEvent::Core(Event::SteerDelivered {
+            text: "from elsewhere".into(),
+        }));
+        assert_eq!(app.cells.last(), Some(&Cell::User("from elsewhere".into())));
     }
 
     fn png(data: &str) -> ImageSource {
@@ -3482,11 +3566,12 @@ mod tests {
         );
         assert_eq!(app.take_submit_images(), vec![png("two")]);
         assert_eq!(
-            app.cells,
-            vec![
-                Cell::User("[Image #1] look".into()),
-                Cell::User("[Image #1]".into()),
-            ]
+            app.pending_steers,
+            VecDeque::from(["[Image #1] look".to_string(), "[Image #1]".to_string()])
+        );
+        assert!(
+            app.cells.is_empty(),
+            "the echoes wait in the queued area until delivery"
         );
     }
 
@@ -3510,10 +3595,8 @@ mod tests {
             app.on_key(80, key(KeyCode::Enter)),
             Command::Steer("/cost".into())
         );
-        assert_eq!(
-            app.cells,
-            vec![Cell::User("/help".into()), Cell::User("/cost".into())]
-        );
+        assert_eq!(app.cells, vec![Cell::User("/help".into())]);
+        assert_eq!(app.pending_steers, VecDeque::from(["/cost".to_string()]));
     }
 
     /// A skill's expanded prompt is not the user's input: interrupted before the
@@ -3785,6 +3868,7 @@ mod tests {
         app.mode = Mode::Plan;
         app.cwd = "~/repo/.kloop/worktrees/wt".into();
         app.context_used = 50_000;
+        app.pending_steers.push_back("queued while clearing".into());
         // A prompt raised by the old session's background work.
         let (reply, answer) = oneshot::channel();
         app.apply(AgentEvent::Confirm {
@@ -3815,8 +3899,13 @@ mod tests {
                 Cell::System(
                     "conversation cleared — new session new\nstopped 1 background task(s)".into()
                 ),
+                Cell::System(
+                    "1 queued message(s) were not sent — the session changed:\n  ↳ queued while clearing"
+                        .into()
+                ),
             ]
         );
+        assert!(app.pending_steers.is_empty());
         assert!(app.tool_cells.is_empty());
         assert!(app.background_task_cells.is_empty());
         assert!(app.frozen_background_tasks.is_empty());
@@ -4363,6 +4452,7 @@ mod tests {
         app.frozen_background_tasks.insert("program-old".into());
         app.todos = Some(todo_snapshot(7, "Old registry"));
         app.show_todos = false;
+        app.pending_steers.push_back("lost with the rewind".into());
         app.apply(AgentEvent::Forked {
             session: switch("new", &["stopped 2 background task(s)"]),
             messages: vec![
@@ -4380,8 +4470,13 @@ mod tests {
                 Cell::Assistant("done".into()),
                 Cell::Note("rewound — 2 message(s) kept".into()),
                 Cell::System("stopped 2 background task(s)".into()),
+                Cell::System(
+                    "1 queued message(s) were not sent — the session changed:\n  ↳ lost with the rewind"
+                        .into()
+                ),
             ]
         );
+        assert!(app.pending_steers.is_empty());
         assert!(app.fork_picker.is_none());
         assert!(app.background_task_cells.is_empty());
         assert!(app.frozen_background_tasks.is_empty());
@@ -4568,13 +4663,10 @@ mod tests {
         assert_eq!(app.submit_draft(), Command::Submit(expanded.clone()));
         assert_eq!(app.cells, vec![Cell::User(expanded.trim().to_string())]);
 
-        // Steering echoes it in full too.
+        // Steering echoes it in full too — once the delivery event lands.
         app.paste_text(&pasted);
         assert_eq!(app.submit_draft(), Command::Steer(pasted.clone()));
-        assert_eq!(
-            app.cells.last(),
-            Some(&Cell::User(pasted.trim().to_string()))
-        );
+        assert_eq!(app.pending_steers.back(), Some(&pasted.trim().to_string()));
     }
 
     /// A plan cell is written when the prompt is queued and stamped when it is

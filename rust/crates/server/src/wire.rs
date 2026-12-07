@@ -301,6 +301,10 @@ pub fn project_event(ev: &Event, turn_id: u64) -> Option<(&'static str, Value)> 
         Event::CwdChanged { cwd, branch } => {
             Some(("thread/cwd/updated", json!({"cwd": cwd, "branch": branch})))
         }
+        // A steer's delivery position is a TUI display fact. `turn/steer`
+        // already recorded the input on acceptance; the model's transcript is
+        // the server's own history.
+        Event::SteerDelivered { .. } => None,
         // The todo snapshot is an internal TUI projection. todo_write keeps
         // their ordinary tool_call lifecycle, with no public list notification.
         Event::TodoUpdated(_) => None,
@@ -519,6 +523,14 @@ mod tests {
                 status: kloop_core::tools::TodoStatus::Pending,
             }],
         });
+        assert_eq!(project_event(&event, 2), None);
+    }
+
+    #[test]
+    fn steer_delivery_has_no_public_wire_projection() {
+        let event = Event::SteerDelivered {
+            text: "also check the logs".into(),
+        };
         assert_eq!(project_event(&event, 2), None);
     }
 

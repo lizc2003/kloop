@@ -70,6 +70,10 @@ pub struct Hud {
 
 const TODO_PANEL_MAX_ROWS: usize = 8;
 const TODO_PANEL_COMPLETED_LIMIT: usize = 3;
+/// The queued-steer area and its item wrapping are bounded like the todo panel:
+/// a burst of steering must not push the conversation off screen.
+const QUEUED_MAX_ROWS: usize = 8;
+const QUEUED_ITEM_MAX_ROWS: usize = 3;
 
 #[derive(Debug)]
 pub struct LiveChromeLayout {
@@ -79,6 +83,9 @@ pub struct LiveChromeLayout {
     /// hint renders as one more row under the activity line.
     pub held_command_visible: bool,
     pub todo_lines: Vec<Line<'static>>,
+    /// Steering submitted while the turn runs. It stays chrome until core says
+    /// the matching steer was delivered; then it becomes a transcript Cell.
+    pub queued_lines: Vec<Line<'static>>,
     /// The inline choice panel — an approval, a question, a picker — laid out to
     /// the rows it may occupy. None when nothing owns the keyboard. It is chrome
     /// like the rest: it never enters native scrollback, and its rows must be in
@@ -92,6 +99,7 @@ impl LiveChromeLayout {
             + usize::from(self.activity_spacer)
             + usize::from(self.held_command_visible)
             + self.todo_lines.len()
+            + self.queued_lines.len()
             // The panel carries one blank row above it, separating it from the
             // transcript.
             + self.panel.as_ref().map_or(0, |panel| panel.lines.len() + 1)
@@ -110,6 +118,78 @@ fn todo_panel_allowed(app: &App) -> bool {
         && app.provider_picker.is_none()
         && app.popup.is_none()
         && app.live_todos().is_some()
+}
+
+/// The queued area yields to exactly the overlays the todo panel does. It is
+/// only shown while a message is waiting, so it needs no `show_*` preference.
+fn queued_panel_allowed(app: &App) -> bool {
+    !app.pending_steers.is_empty()
+        && app.interactions.is_empty()
+        && app.fork_picker.is_none()
+        && app.provider_picker.is_none()
+        && app.popup.is_none()
+}
+
+/// Esc reaches the running turn only from an empty composer; that is when the
+/// queued title may promise it will interrupt and send right away.
+fn queued_interrupt_hint(app: &App) -> bool {
+    app.running && app.composer.is_blank() && !app.interaction_active()
+}
+
+/// One queued message: `  ↳ ` on the first wrapped row, an indent under it, at
+/// most [`QUEUED_ITEM_MAX_ROWS`] rows of text, then `    …` when it was cut.
+fn queued_item_lines(text: &str, width: usize) -> Vec<Line<'static>> {
+    const PREFIX: &str = "  ↳ ";
+    let body_width = width.saturating_sub(display_width(PREFIX)).max(1);
+    let wrapped = wrap_prefix(text, body_width, QUEUED_ITEM_MAX_ROWS + 1);
+    let truncated = wrapped.len() > QUEUED_ITEM_MAX_ROWS;
+    let mut lines = Vec::new();
+    for (index, row) in wrapped.iter().take(QUEUED_ITEM_MAX_ROWS).enumerate() {
+        let lead = if index == 0 { PREFIX } else { "    " };
+        lines.push(Line::from(Span::styled(
+            truncate(&format!("{lead}{row}"), width),
+            DIM,
+        )));
+    }
+    if truncated {
+        lines.push(Line::from(Span::styled(truncate("    …", width), DIM)));
+    }
+    lines
+}
+
+/// The queued area: a title, then each waiting message, bounded to `max_rows`
+/// including the title. Messages that do not fit collapse into `+N more`.
+fn queued_area_lines(app: &App, width: usize, max_rows: usize) -> Vec<Line<'static>> {
+    if !queued_panel_allowed(app) || max_rows == 0 {
+        return Vec::new();
+    }
+    let mut title = "Queued — sent when the current step finishes".to_string();
+    if queued_interrupt_hint(app) {
+        title.push_str(" (esc to interrupt and send now)");
+    }
+    let mut lines = vec![Line::from(Span::styled(truncate(&title, width), DIM))];
+    let budget = max_rows.saturating_sub(1);
+    let mut shown = 0;
+    let mut used = 0;
+    while shown < app.pending_steers.len() {
+        let item = queued_item_lines(&app.pending_steers[shown], width);
+        // Keep one row for the "+N more" line while messages would remain.
+        let reserve = usize::from(shown + 1 < app.pending_steers.len());
+        if used + item.len() + reserve > budget {
+            break;
+        }
+        used += item.len();
+        lines.extend(item);
+        shown += 1;
+    }
+    if shown < app.pending_steers.len() && used < budget {
+        let remaining = app.pending_steers.len() - shown;
+        lines.push(Line::from(Span::styled(
+            truncate(&format!("    +{remaining} more"), width),
+            DIM,
+        )));
+    }
+    lines
 }
 
 /// Compute all mutable chrome that lives between transcript cells and the
@@ -145,10 +225,23 @@ fn live_chrome_layout_with(app: &App, viewport: Rect, composer_rows: usize) -> L
         choice::panel_lines(&panel, width, rows, app.panel_scroll)
     });
     let panel_rows = panel.as_ref().map_or(0, |panel| panel.lines.len() + 1);
+    // The queued area is the user's own pending input, so it takes its rows
+    // before the todo list's read-only view.
+    let max_queued_rows = transcript_capacity
+        .saturating_sub(activity_rows)
+        .saturating_sub(panel_rows)
+        .saturating_sub(1)
+        .min(QUEUED_MAX_ROWS);
+    let queued_lines = if queued_panel_allowed(app) && max_queued_rows > 0 {
+        queued_area_lines(app, width, max_queued_rows)
+    } else {
+        Vec::new()
+    };
     let max_todo_rows = transcript_capacity
         .saturating_sub(activity_rows)
         .saturating_sub(panel_rows)
         .saturating_sub(1)
+        .saturating_sub(queued_lines.len())
         .min(TODO_PANEL_MAX_ROWS);
     let todo_lines = if todo_panel_allowed(app) && max_todo_rows > 0 {
         todo_panel_lines(
@@ -164,6 +257,7 @@ fn live_chrome_layout_with(app: &App, viewport: Rect, composer_rows: usize) -> L
         activity_spacer,
         held_command_visible,
         todo_lines,
+        queued_lines,
         panel,
     }
 }
@@ -1274,6 +1368,9 @@ pub fn draw(f: &mut Frame, app: &mut App, hud: &Hud, plan: &FramePlan) {
         lines.push(held);
     }
     lines.extend(chrome.todo_lines.iter().cloned());
+    // Waiting steering sits directly above the composer, after the read-only
+    // todo list, until core reports it delivered.
+    lines.extend(chrome.queued_lines.iter().cloned());
     // The choice panel closes the transcript: a blank row, then its own rows, so
     // it sits directly on the composer's top rule — the eye is already there.
     let panel_rows = chrome.panel.as_ref().map_or(0, |panel| panel.lines.len());
@@ -1822,6 +1919,130 @@ mod tests {
                 .map(line_text)
                 .collect::<Vec<_>>(),
             vec!["⎿ ✔ Done 1", "  ✔ Done 2", "  ✔ Done 3", "  … +2 completed"]
+        );
+    }
+
+    /// Waiting steering is live chrome just above the composer: its rows are in
+    /// the frozen-height budget, and the Esc hint appears only when Esc would
+    /// really reach the running turn.
+    #[test]
+    fn queued_steers_render_above_the_composer_and_reserve_their_rows() {
+        let mut app = App::new("s".into());
+        app.cells.push(Cell::Assistant("transcript".into()));
+        app.running = true;
+        app.pending_steers.push_back("first".into());
+        app.pending_steers.push_back("second".into());
+        let viewport = Rect::new(0, 0, 80, 24);
+        let chrome = live_chrome_layout(&app, viewport);
+        let texts = chrome
+            .queued_lines
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            texts,
+            vec![
+                "Queued — sent when the current step finishes (esc to interrupt and send now)",
+                "  ↳ first",
+                "  ↳ second",
+            ]
+        );
+        // The activity line, its spacer, and the three queued rows.
+        assert_eq!(chrome.reserved_rows(), 5);
+
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| draw_planned(f, &mut app, &Hud::default()))
+            .unwrap();
+        let screen = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(screen.contains("Queued — sent when the current step finishes"));
+        assert!(screen.contains("  ↳ first"), "{screen}");
+        assert!(screen.contains("  ↳ second"), "{screen}");
+    }
+
+    #[test]
+    fn queued_steer_esc_hint_needs_an_empty_composer_and_a_running_turn() {
+        let mut app = App::new("s".into());
+        app.running = true;
+        app.pending_steers.push_back("msg".into());
+        let viewport = Rect::new(0, 0, 80, 24);
+        let title = |app: &App| line_text(&live_chrome_layout(app, viewport).queued_lines[0]);
+
+        assert!(title(&app).ends_with("(esc to interrupt and send now)"));
+        app.composer.insert_char('x');
+        assert!(
+            !title(&app).contains("esc to interrupt"),
+            "a draft makes Esc clear the input first"
+        );
+        app.composer.clear();
+        app.running = false;
+        assert!(!title(&app).contains("esc to interrupt"));
+    }
+
+    #[test]
+    fn queued_steers_yield_to_overlays_like_the_todo_panel() {
+        use crate::events::AgentEvent;
+        use kloop_core::permissions::ConfirmRequest;
+
+        let mut app = App::new("s".into());
+        app.pending_steers.push_back("waiting".into());
+        app.todos = Some(todo_snapshot(vec![todo("Visible", TodoStatus::Pending)]));
+        let viewport = Rect::new(0, 0, 80, 24);
+        assert_eq!(live_chrome_layout(&app, viewport).queued_lines.len(), 2);
+
+        let (reply, _rx) = tokio::sync::oneshot::channel();
+        app.apply(AgentEvent::Confirm {
+            req: ConfirmRequest {
+                description: "confirm".into(),
+                ..Default::default()
+            },
+            reply,
+        });
+        let chrome = live_chrome_layout(&app, viewport);
+        assert!(chrome.queued_lines.is_empty());
+        assert!(chrome.todo_lines.is_empty());
+        assert_eq!(
+            chrome.reserved_rows(),
+            chrome.panel.as_ref().unwrap().lines.len() + 1
+        );
+    }
+
+    #[test]
+    fn queued_steer_long_text_marks_the_cut_and_many_items_collapse() {
+        let mut app = App::new("s".into());
+        app.pending_steers.push_back("x".repeat(300));
+        let viewport = Rect::new(0, 0, 20, 24);
+        let chrome = live_chrome_layout(&app, viewport);
+        let texts = chrome
+            .queued_lines
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>();
+        assert_eq!(texts.len(), QUEUED_ITEM_MAX_ROWS + 2, "title + 3 rows + …");
+        assert_eq!(texts.last().map(String::as_str), Some("    …"));
+
+        let mut app = App::new("s".into());
+        for i in 0..12 {
+            app.pending_steers.push_back(format!("m{i}"));
+        }
+        let chrome = live_chrome_layout(&app, Rect::new(0, 0, 80, 24));
+        let texts = chrome
+            .queued_lines
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>();
+        assert_eq!(texts.len(), QUEUED_MAX_ROWS);
+        assert_eq!(texts.last().map(String::as_str), Some("    +6 more"));
+        assert!(
+            texts.iter().all(|line| display_width(line) <= 80),
+            "{texts:?}"
         );
     }
 

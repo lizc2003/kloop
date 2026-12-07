@@ -5167,6 +5167,108 @@ async fn steering_delivered_at_next_boundary_not_mid_request() {
     );
 }
 
+/// The front-end is told when a steer actually joins the conversation, in the
+/// same order the model and a resumed transcript see it: after the round's tool
+/// results and before the next assistant message.
+#[tokio::test]
+async fn steer_delivery_is_announced_in_order_at_the_round_boundary() {
+    use kloop_provider::MockTurn;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    struct SteerAndRecordUi {
+        inbox: Arc<Inbox>,
+        fired: AtomicBool,
+        events: std::sync::Mutex<Vec<Event>>,
+    }
+    impl Ui for SteerAndRecordUi {
+        fn emit(&self, ev: &Event) {
+            self.events.lock().unwrap().push(ev.clone());
+            if matches!(
+                ev,
+                Event::ItemStarted {
+                    item: Item::ToolCall { .. },
+                    ..
+                }
+            ) && !self.fired.swap(true, Ordering::SeqCst)
+            {
+                self.inbox.push(InboxItem::steer("first"));
+                self.inbox.push(InboxItem::steer("second"));
+            }
+        }
+    }
+
+    let (provider, _) = Provider::mock_recording(vec![
+        MockTurn::Blocks(vec![tool_use("t1", "echo hi")]),
+        MockTurn::Blocks(text("done")),
+    ]);
+    let cfg = compaction_cfg(provider, 200_000, "steer-events");
+    let recorder = Arc::new(SteerAndRecordUi {
+        inbox: cfg.inbox.clone(),
+        fired: AtomicBool::new(false),
+        events: std::sync::Mutex::new(Vec::new()),
+    });
+    let ui: Arc<dyn Ui> = recorder.clone();
+    let mut history = History::new(cfg.offload_dir.clone());
+    history.record(Message::user_text("go"));
+
+    let outcome = run_turn(&cfg, &mut history, &ui, &CancellationToken::new(), 0).await;
+
+    assert_eq!(outcome.reason, EndReason::Completed);
+    let events = recorder.events.lock().unwrap();
+    let delivered = events
+        .iter()
+        .filter_map(|ev| match ev {
+            Event::SteerDelivered { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        delivered,
+        ["first", "second"],
+        "one event each, in queue order"
+    );
+    let tool_done = events
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                Event::ItemCompleted {
+                    item: Item::ToolCall { .. },
+                    ..
+                }
+            )
+        })
+        .expect("the tool completed");
+    let first_delivery = events
+        .iter()
+        .position(|ev| matches!(ev, Event::SteerDelivered { .. }))
+        .expect("delivery was announced");
+    let assistant = events
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                Event::ItemStarted {
+                    item: Item::AssistantMessage { .. },
+                    ..
+                } | Event::ItemCompleted {
+                    item: Item::AssistantMessage { .. },
+                    ..
+                }
+            )
+        })
+        .expect("the next round answered");
+    assert!(
+        tool_done < first_delivery,
+        "the tool result comes before the steer"
+    );
+    assert!(
+        first_delivery < assistant,
+        "the steer is in history before the next assistant message"
+    );
+}
+
 #[tokio::test]
 async fn peer_message_delivered_at_next_boundary_not_mid_request() {
     use kloop_provider::MockTurn;
@@ -5335,9 +5437,11 @@ async fn late_steering_keeps_the_turn_going() {
     struct SteerOnTextUi {
         inbox: Arc<Inbox>,
         fired: AtomicBool,
+        events: std::sync::Mutex<Vec<Event>>,
     }
     impl Ui for SteerOnTextUi {
         fn emit(&self, ev: &Event) {
+            self.events.lock().unwrap().push(ev.clone());
             if matches!(
                 ev,
                 Event::ItemDelta {
@@ -5356,10 +5460,12 @@ async fn late_steering_keeps_the_turn_going() {
         MockTurn::Blocks(text("addressed the steer")),
     ]);
     let cfg = compaction_cfg(provider, 200_000, "steer-late");
-    let ui: Arc<dyn Ui> = Arc::new(SteerOnTextUi {
+    let recorder = Arc::new(SteerOnTextUi {
         inbox: cfg.inbox.clone(),
         fired: AtomicBool::new(false),
+        events: std::sync::Mutex::new(Vec::new()),
     });
+    let ui: Arc<dyn Ui> = recorder.clone();
     let mut history = History::new(cfg.offload_dir.clone());
     history.record(Message::user_text("start"));
 
@@ -5374,6 +5480,13 @@ async fn late_steering_keeps_the_turn_going() {
     let steer = crate::inbox::InboxItem::steer("wait, also do Y").into_user_message();
     assert!(history.messages().contains(&steer));
     assert!(cfg.inbox.is_empty(), "the queue was drained");
+    assert!(
+        recorder.events.lock().unwrap().iter().any(|ev| matches!(
+            ev,
+            Event::SteerDelivered { text } if text == "wait, also do Y"
+        )),
+        "the guard reports the steer it absorbed"
+    );
 }
 
 /// A steer admitted into a turn's window during its final sampling is the

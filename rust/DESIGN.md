@@ -1859,9 +1859,9 @@ always the last row — No (which ends the turn), or cancel. Approvals keep thei
 letters for fingers that know them. The diff keeps its GitHub-style `+N -M`
 summary (green/red) above the line-numbered body (plan 38 slice 6) and scrolls
 with PgUp/PgDn, while the header, subject, options and key hint stay put. The
-panel is live chrome, counted in the same frozen-height budget as the activity
-and todo rows, so a scrollback commit can never scroll it away — and so the
-commit does not pause for it: what an open panel pushes off the top of the tail
+panel is live chrome, counted in the same frozen-height budget as the activity,
+todo, and queued-steer rows, so a scrollback commit can never scroll it away —
+and so the commit does not pause for it: what an open panel pushes off the top of the tail
 goes to scrollback like anything else (plan 215; holding it back left the top of
 a long answer above a bash approval on no screen and in no scrollback). The cost:
 when the panel closes, the rows it frees stay blank at the top of the viewport
@@ -2160,8 +2160,10 @@ held Enter can never answer an approval that appeared while the bytes were
 loading.
 
 Keys follow Claude Code: Enter sends when idle, or **steers** while a turn runs
-(see below); **Esc** is about the composer first: while it holds anything (text
-or an attached image) Esc is a **two-tap clear** — the first press arms a "press
+(the text waits in a queued area above the composer until the model actually
+receives it — see below); **Esc** is about the composer first: while it holds
+anything (text or an attached image) Esc is a **two-tap clear** — the first
+press arms a "press
 esc again to clear input" hint, the second clears, any other key disarms, the
 same shape as Ctrl+C. Only once there is nothing left to lose does Esc reach the
 running turn, where it interrupts on the **first** press (nothing to confirm).
@@ -4916,13 +4918,22 @@ tool results with regular text — the ordering constraint both cc and codex cal
 out.
 
 Each **sub-agent gets its own fresh queue** (the `run_agent` tool resets it on the
-cloned Config), so a running sub-agent never drains the parent's steering. TUI enqueues on Enter-while-running (the raw text shows as
-a User cell) together with the images its `[Image #N]` placeholders name —
-`InboxItem::Steer { text, images }` becomes the framed text followed by the
-images, the same shape as an ordinary turn's user message (plan 242); server mode enqueues via `turn/steer {thread_id, input}` (while a
-turn runs it folds in at the next round boundary; while idle the thread worker's
-inbox-activity branch allocates a delivery turn), carrying image parts the
-same way.
+cloned Config), so a running sub-agent never drains the parent's steering. TUI
+enqueues on Enter-while-running together with the images its `[Image #N]`
+placeholders name — `InboxItem::Steer { text, images }` becomes the framed text
+followed by the images, the same shape as an ordinary turn's user message (plan
+242). The text does **not** enter the transcript when it is submitted: it waits
+in the live queued area above the composer, and `inject_pending` emits
+`Event::SteerDelivered { text }` at the moment it records the item to history
+(`text` is the user's own words, without framing). The TUI moves the matching
+queued entry into a User cell on that event, so live order, the model's order,
+and a resume's replay of the same history agree. A session switch (`/clear` or
+rewind) discards the old queue and appends a System line naming the messages
+that were not sent. Server mode enqueues via `turn/steer {thread_id, input}`
+(while a turn runs it folds in at the next round boundary; while idle the thread
+worker's inbox-activity branch allocates a delivery turn), carrying image parts
+the same way; its `record_input` already places the steer, so the delivery event
+has no server or headless projection.
 
 **The steer window (plan 198).** A steer that arrives just as a turn is ending
 has a gap to fall into: after the turn's last drain (the end guard above) and

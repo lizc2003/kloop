@@ -1,8 +1,22 @@
 # Plan 309 — 运行中输入先暂存，送达模型时才进对话记录
 
-> 2026-12-07 立，待实现。来源：用户贴了 codex TUI 的截图（运行中输入的消息先显示在输入框上方，
+> 2026-12-07 立。来源：用户贴了 codex TUI 的截图（运行中输入的消息先显示在输入框上方，
 > 标题是「Messages to be submitted after next tool call」），问 kloop 能不能这样做。用户定：第一版不做撤回或编辑
 > 排队消息；在新会话实现。
+> 状态：✅ 已实现（2026-12-07）。
+
+## 实现记录
+
+- core 新增 `Event::SteerDelivered { text }`，`inject_pending` 在把 `InboxItem::Steer`
+  记进历史后按队列顺序逐条发出；server `project_event` 与 `Event::as_note` 都不投影它。
+- TUI `App::pending_steers` 保存待发文字。运行中提交不再推 `Cell::User`；收到送达事件时弹出队首
+  并推入 User cell，队列意外为空也照样推入。`switch_session` 取走剩余队列，`/clear` 与 rewind
+  重建 transcript 后追加 System 行说明这些消息没有发送。
+- 待发区放在 todo 列表之后、输入框上方：标题固定，Esc 提示只在运行中且输入框为空时追加；
+  每条最多 3 行加一行 `…`，整个区域（含标题）最多 8 行，放不下的条目合并为 `+N more`；
+  有审批/提问面板、rewind/provider picker、补全菜单时让位，行数计入 `LiveChromeLayout::reserved_rows`。
+
+实现前的现状与设计见下。
 
 ## 现状
 
@@ -88,3 +102,12 @@
 - server：`project_event(&Event::SteerDelivered { .. })` 返回 `None`。
 - 只运行相关用例：core 的 steering 相关测试、`cargo test -p kloop-tui --lib`、server 那一条。
   在真实终端人工走一遍三个场景：长工具调用期间输入两条、Esc 打断后立即发出、`/compact` 期间输入。
+
+## 验证（2026-12-07）
+
+- `cargo check -p kloop-core -p kloop-tui -p kloop-server` 通过。
+- `cargo test -p kloop-core --lib`：1555 项通过（含新增的送达事件顺序与 guard 事件）。
+- `cargo test -p kloop-tui --lib`：408 项通过。
+- `cargo test -p kloop-server --lib`：29 项通过（含新增的 projection 用例）。
+- `cargo fmt --all`、`git diff --check` 通过。
+- 未跑 `make check`、parity、真实 API；真实终端三个场景的人工验收未做。

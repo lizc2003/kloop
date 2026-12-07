@@ -1559,6 +1559,10 @@ fn inject_pending(
             },
             other => other,
         };
+        let delivered = match &item {
+            crate::inbox::InboxItem::Steer { text, .. } => Some(text.clone()),
+            _ => None,
+        };
         match &item {
             crate::inbox::InboxItem::ScheduledPrompt {
                 id,
@@ -1588,6 +1592,9 @@ fn inject_pending(
             _ => {}
         }
         history.record(item.into_user_message());
+        if let Some(text) = delivered {
+            ui.emit(&Event::SteerDelivered { text });
+        }
     }
     true
 }

@@ -1862,8 +1862,8 @@ impl UiState {
             }
             Command::Steer(text) => {
                 // Enqueue for the running turn; the agent loop drains it at the
-                // next round boundary. The user's raw text already showed as a
-                // User cell.
+                // next round boundary and reports the delivery, which is when
+                // the App moves the text from its queued area into the cells.
                 let images = self.app.take_submit_images();
                 self.inbox.push(InboxItem::Steer { text, images });
             }
