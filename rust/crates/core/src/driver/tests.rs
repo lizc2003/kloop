@@ -353,6 +353,45 @@ async fn reannouncement_distinguishes_a_command_from_a_drained_turn() {
     assert!(activity.has_changed().unwrap());
 }
 
+/// A delivery turn that aborts before draining still owns its queue. Dispatch
+/// consumed the activity that started it, so the abort must re-arm the signal or
+/// the server never starts another delivery turn.
+#[tokio::test]
+async fn an_interrupted_delivery_turn_rearms_the_inbox_activity() {
+    let ui: Arc<dyn Ui> = Arc::new(NoUi);
+    let mut cfg = mock_config(Provider::mock(vec![vec![text_block("summary")]]));
+    cfg.context_window = Some(30_000);
+    let cfg = Arc::new(cfg);
+    let mut history = History::new(cfg.offload_dir.clone());
+    history.record(Message::user_text("earlier"));
+    history.record(Message::assistant(vec![ContentBlock::Text {
+        text: "ok".into(),
+    }]));
+    let mut driver = SessionDriver::new(Arc::clone(&cfg), history, Vec::new()).unwrap();
+    // Enough pending text to make the predictive check run, so the turn can be
+    // interrupted before the drain.
+    driver
+        .cfg()
+        .inbox
+        .push(InboxItem::steer("x".repeat(40_000)));
+    let activity = driver.cfg().inbox.subscribe_activity();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let report = driver.dispatch(Input::Wake, &ui, &cancel).await;
+
+    assert!(matches!(report, Report::Turn(Some(_))));
+    assert!(
+        !driver.cfg().inbox.is_empty(),
+        "the interrupted delivery did not consume its batch"
+    );
+    driver.reannounce_if_owed(report.drained_inbox());
+    assert!(
+        activity.has_changed().unwrap(),
+        "the front-end is told the queue still needs a delivery turn"
+    );
+}
+
 /// The idle provider transaction reports a refusal without touching the
 /// session's route, and reports a no-op as a no-op.
 #[tokio::test]

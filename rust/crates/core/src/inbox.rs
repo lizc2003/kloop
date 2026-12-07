@@ -285,6 +285,90 @@ impl InboxItem {
     }
 }
 
+/// Fixed framing overhead of one injected user message. The exact frame is
+/// short; this keeps payload-only estimates from rounding a batch down to zero.
+const ITEM_FRAME_TOKENS: u64 = 16;
+
+/// What a result over the offload cap actually costs in context: a bounded
+/// preview plus a pointer, not the full text.
+const OFFLOADED_RESULT_TOKENS: u64 = 1_000;
+
+/// Count machine text the way `inject_pending` will record it: oversized
+/// summaries are offloaded, so their raw size never reaches the request.
+fn estimated_machine_text(text: &str) -> u64 {
+    let too_large = text.len() > crate::history::OFFLOAD_CAP_CHARS.saturating_mul(4)
+        || text.chars().count() > crate::history::OFFLOAD_CAP_CHARS;
+    if too_large {
+        OFFLOADED_RESULT_TOKENS
+    } else {
+        crate::history::estimate_text_tokens(text)
+    }
+}
+
+/// A conservative token estimate for one queued item, mirroring the message
+/// `into_user_message` will build. Images are counted at the same fixed cost as
+/// history's message estimate; the frame and identity strings are included so a
+/// batch of many tiny items does not disappear from the sum.
+fn estimated_item_tokens(item: &InboxItem) -> u64 {
+    use crate::history::estimate_text_tokens as text;
+    let payload = match item {
+        InboxItem::Steer { text: body, images } => {
+            return ITEM_FRAME_TOKENS
+                + text(body)
+                + images.len() as u64 * crate::history::ESTIMATED_IMAGE_TOKENS;
+        }
+        InboxItem::SubAgentResult { label, summary } => {
+            text(label) + estimated_machine_text(summary)
+        }
+        InboxItem::ProgramResult {
+            label,
+            run_id,
+            summary,
+        } => text(label) + text(run_id) + estimated_machine_text(summary),
+        InboxItem::WorkflowResult {
+            task_id,
+            run_id,
+            summary,
+            output_path,
+        } => text(task_id) + text(run_id) + text(summary) + text(output_path),
+        InboxItem::ShellResult {
+            id,
+            status,
+            output_path,
+            summary,
+        } => text(id) + text(status) + text(output_path) + text(summary),
+        InboxItem::ScheduledPrompt {
+            id,
+            origin,
+            reason,
+            prompt,
+            ..
+        } => text(id) + text(origin.label()) + reason.as_deref().map_or(0, text) + text(prompt),
+        InboxItem::SchedulerFailure { summary } => text(summary),
+        InboxItem::AgentMessage(message) => {
+            text(message.message_id.as_str())
+                + text(message.from.as_str())
+                + text(&message.summary)
+                + text(message.text_body())
+        }
+        InboxItem::AgentMessageUndeliverable { failures, reason } => {
+            text(reason)
+                + failures
+                    .iter()
+                    .map(|failure| {
+                        text(failure.to.as_str())
+                            + failure
+                                .message_ids
+                                .iter()
+                                .map(|id| text(id.as_str()))
+                                .sum::<u64>()
+                    })
+                    .sum::<u64>()
+        }
+    };
+    payload + ITEM_FRAME_TOKENS
+}
+
 /// A step-boundary injection queue that also signals waiters. Pushing advances
 /// an activity generation observed by `wait_for_activity`; unlike a stored
 /// `Notify` permit, an activity already consumed by the agent loop cannot wake a
@@ -438,6 +522,16 @@ impl Inbox {
         }
     }
 
+    /// Approximate tokens the queued items will add once injected. The round-top
+    /// drain runs after predictive compaction, so without this the compaction
+    /// check would plan the request without the queue that is about to join it.
+    /// It is an estimate on the same char heuristic history uses, not a second
+    /// request; oversized machine results are counted at their offloaded size.
+    pub(crate) fn pending_token_estimate(&self) -> u64 {
+        let pending = self.pending.lock().unwrap();
+        pending.items.iter().map(estimated_item_tokens).sum()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.pending.lock().unwrap().items.is_empty()
             && self.local_pending.load(Ordering::Acquire) == 0
@@ -561,6 +655,36 @@ mod tests {
         inbox.add_local_pending(2);
         inbox.remove_local_pending(2);
         assert!(inbox.is_empty());
+    }
+
+    /// The predictive check runs before the queue is drained, so it must count
+    /// what is waiting. Long steering and its images count at full size; a
+    /// machine result that will be offloaded counts only its preview.
+    #[test]
+    fn pending_token_estimate_counts_queued_work_and_caps_offloaded_results() {
+        let inbox = Inbox::default();
+        inbox.push(InboxItem::Steer {
+            text: "x".repeat(40_000),
+            images: vec![ImageSource::Base64 {
+                media_type: "image/png".into(),
+                data: "one".into(),
+            }],
+        });
+        let estimate = inbox.pending_token_estimate();
+        assert!(
+            estimate >= 10_000 + crate::history::ESTIMATED_IMAGE_TOKENS,
+            "{estimate}"
+        );
+
+        let inbox = Inbox::default();
+        inbox.push(InboxItem::SubAgentResult {
+            label: "agent-1".into(),
+            summary: "y".repeat(1_000_000),
+        });
+        assert!(
+            inbox.pending_token_estimate() < 2_000,
+            "an offloaded summary is counted at its preview, not its raw size"
+        );
     }
 
     /// 带图的 steer 与普通 turn 的用户消息同形：框定文本在前，图片按占位先后跟在后面。

@@ -11,6 +11,9 @@
   记进历史后按队列顺序逐条发出；server `project_event` 与 `Event::as_note` 都不投影它。
   本轮顶部的 inbox drain 移到预测性压缩之后：压缩期间按 Esc 会留下 inbox 条目，交给空闲投递轮次，
   不会出现「历史里已记录、但没有任何请求看过」的 steer。收尾 guard 只判断、不 drain，同样保留队列。
+  压缩返回后再检查一次取消，覆盖摘要尾部恢复文件时被 Esc 缩短、压缩仍返回 Applied 的路径。
+  预测性检查加上 `Inbox::pending_token_estimate()`，长文本、图片和后台结果按它们真正进入历史的
+  大小计入（会被 offload 的结果只算预览），不会因为 drain 后移而漏掉本应触发的压缩。
 - TUI `App::pending_steers` 保存待发文字。运行中提交不再推 `Cell::User`；收到送达事件时弹出队首
   并推入 User cell，队列意外为空也照样推入。`switch_session` 取走剩余队列，`/clear` 与 rewind
   重建 transcript 后追加 System 行说明这些消息没有发送（rewind 期间 `submit_draft` 直接返回，
@@ -95,6 +98,9 @@
   - 两条 steer 按顺序各发一次。
   - 预测性压缩期间 steer 仍留在 inbox；压缩被 Esc 打断时不发 `SteerDelivered`、不写历史，
     留给空闲投递轮次。
+  - 压缩返回后才发现取消时同样在 drain 前结束，steer 留在 inbox。
+  - 待发文本计入预测性检查；超限的后台结果按 offload 预览计，不按原始大小。
+  - 空闲投递轮次被中断时 driver 重新发出 inbox 活动信号，server 会再启动投递轮次。
 - TUI `app.rs`：
   - 运行中按 Enter 后 `cells` 不变，队列里有这条消息。
   - 收到 `SteerDelivered` 后队列为空，`cells` 末尾是对应的 User cell。
@@ -113,7 +119,7 @@
 ## 验证（2026-12-07）
 
 - `cargo check -p kloop-core -p kloop-tui -p kloop-server` 通过。
-- `cargo test -p kloop-core --lib`：1556 项通过（含新增的送达顺序、压缩中断与 guard 事件）。
+- `cargo test -p kloop-core --lib`：1559 项通过（含送达顺序、压缩中断、待发估算与 driver 重发信号）。
 - `cargo test -p kloop-tui --lib`：409 项通过。
 - `cargo test -p kloop-server --lib`：29 项通过（含新增的 projection 用例）。
 - `cargo fmt --all`、`git diff --check` 通过。

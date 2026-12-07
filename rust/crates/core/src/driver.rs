@@ -226,7 +226,7 @@ impl SessionDriver {
         // Anything already pending belongs to the batch this operation starts
         // for (or to a turn that already drained it), not to this operation.
         let _ = self.activity.borrow_and_update();
-        match input {
+        let report = match input {
             Input::Message { text, images } => {
                 Report::Turn(Some(self.run_message(text, images, ui, cancel).await))
             }
@@ -242,7 +242,14 @@ impl SessionDriver {
                     entered_loop: true,
                 }))
             }
+        };
+        // A delivery turn that was interrupted before its first drain still owns
+        // the queue, but dispatch already consumed the activity that started it.
+        // Without a fresh signal the idle front-end would never look again.
+        if report.reason() == EndReason::Aborted && !self.cfg.inbox.is_empty() {
+            self.cfg.inbox.notify_activity();
         }
+        report
     }
 
     /// Whether an idle front-end should re-announce the inbox after an

@@ -14,8 +14,11 @@ TUI 用 `App::pending_steers` 保存运行中提交的文字，收到送达事�
 `LiveChromeLayout::reserved_rows`。切换会话时取走剩余队列，`/clear` 与 rewind 重建 transcript
 后追加 System 行说明未发送；rewind 摘要期间 `submit_draft` 直接返回，输入留在输入框，不会新增
 队列。复审修正：本轮顶部的 steering drain 移到预测性压缩之后，收尾 guard 只判断、不 drain，
-压缩期间按 Esc 时 steer 仍留在 inbox，交给空闲投递轮次，而不是写进没有请求看过的历史。
-验证：`cargo test -p kloop-core --lib` 1556 项、`cargo test -p kloop-tui --lib` 409 项、
+压缩期间按 Esc 时 steer 仍留在 inbox，交给空闲投递轮次，而不是写进没有请求看过的历史；压缩返回后
+再检查一次取消，覆盖文件恢复尾部被缩短但仍返回 Applied 的路径。预测性检查加上待发队列的估算
+（长文本、图片、offload 预览），避免漏掉本应触发的压缩。被中断且仍留下 inbox 的 turn 会重新
+发出活动信号，server 的空闲投递轮次不会搁浅。
+验证：`cargo test -p kloop-core --lib` 1559 项、`cargo test -p kloop-tui --lib` 409 项、
 `cargo test -p kloop-server --lib` 29 项、`cargo fmt --all`；`cargo check` 三个 crate 通过；
 未跑 `make check`、parity、真实 API，真实终端人工验收未做。
 

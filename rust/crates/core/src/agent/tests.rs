@@ -5362,6 +5362,49 @@ async fn a_steer_stays_queued_while_predictive_compaction_runs() {
     );
 }
 
+/// An interrupt detected after the predictive check (the compaction tail can
+/// finish `Applied` even when it was shortened by Esc) still stops before the
+/// drain, so the steer is not announced for a request that never goes out.
+#[tokio::test]
+async fn an_interrupt_after_predictive_compaction_leaves_the_steer_queued() {
+    struct RecordUi(std::sync::Mutex<Vec<Event>>);
+    impl Ui for RecordUi {
+        fn emit(&self, ev: &Event) {
+            self.0.lock().unwrap().push(ev.clone());
+        }
+    }
+
+    let cfg = compaction_cfg(
+        Provider::mock(vec![]),
+        30_000,
+        "steer-post-compaction-cancel",
+    );
+    cfg.inbox.push(InboxItem::steer("keep me"));
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let recorder = Arc::new(RecordUi(std::sync::Mutex::new(Vec::new())));
+    let ui: Arc<dyn Ui> = recorder.clone();
+    let mut history = History::new(cfg.offload_dir.clone());
+    history.record(Message::user_text("go"));
+
+    let outcome = run_turn(&cfg, &mut history, &ui, &cancel, 0).await;
+
+    assert_eq!(outcome.reason, EndReason::Aborted);
+    assert!(
+        !cfg.inbox.is_empty(),
+        "the steer stays queued for the idle delivery turn"
+    );
+    assert!(
+        recorder
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|ev| !matches!(ev, Event::SteerDelivered { .. })),
+        "no delivery is announced"
+    );
+}
+
 #[tokio::test]
 async fn peer_message_delivered_at_next_boundary_not_mid_request() {
     use kloop_provider::MockTurn;

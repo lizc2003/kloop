@@ -4908,7 +4908,14 @@ no tool calls, a late ordinary Inbox item keeps the turn going instead of
 ending it. The guard decides without draining: the item stays queued for the
 next round's drain, so an interruption after the guard but before that sampling
 leaves a non-empty inbox for the idle delivery turn rather than a message in
-history that no request carried. Peer-message pending state is checked by
+history that no request carried. The predictive check adds `Inbox`'s estimate of
+the queued items — long text, images, and machine results at the size they will
+actually enter history (offloaded ones as a bounded preview) — so the drain
+being later does not let a large steer bypass the compaction it would trigger.
+After predictive compaction returns, the turn checks cancellation once more
+before draining: the summary tail restores dropped files and can finish
+`Applied` even when Esc shortened it, and the main request has still not gone
+out at that point. Peer-message pending state is checked by
 the same final gate but claimed only at the next round top, so one provider
 sampling sees at most one bounded FIFO batch (8 messages / 32 KiB) and no message
 is inserted into an in-flight request. Each injected item has producer-specific
@@ -5638,7 +5645,10 @@ easy to lose, so the session driver owns the re-check rule
 (`reannounce_if_owed`): an operation that was not a model turn — a command
 drains nothing — always re-announces a non-empty inbox, while a model turn
 re-announces only what arrived *during* it. Re-announcing the batch a failed
-pre-turn turn started for would retry it forever. The TUI also re-checks at its
+pre-turn turn started for would retry it forever. The exception is an
+interrupted turn: if it left the inbox non-empty, dispatch re-arms the activity
+it consumed at the start, so a delivery turn cut short during predictive
+compaction still gets another attempt. The TUI also re-checks at its
 own event boundary, which closes the same window for events queued behind
 `TurnEnded`. Headless one-shot execution remains bounded and does not expose
 this idle session surface; its teardown nevertheless reuses the selected

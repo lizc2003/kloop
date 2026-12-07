@@ -1230,9 +1230,24 @@ async fn turn_rounds(
         // One build for the whole round: the predictive estimate, the ceiling
         // estimate, the request and the usage line all describe this request.
         turn.injected = injected_context(cfg, &workspace, depth);
-        let predicted = turn.next_request_estimate();
+        let predicted = turn
+            .next_request_estimate()
+            .saturating_add(cfg.inbox.pending_token_estimate());
         if let Some(ending) = turn.compact_predictively(predicted, round).await {
             break 'turn ending;
+        }
+        // Predictive compaction runs its own request and then restores files it
+        // dropped; an interrupt can land during that tail and still leave the
+        // compaction `Applied`. Stop before draining so the steer stays in the
+        // inbox for the idle delivery turn instead of being announced for a
+        // request that never goes out.
+        if cancel.is_cancelled() {
+            break 'turn Ending {
+                reason: EndReason::Aborted,
+                text: None,
+                rounds: round,
+                structured: None,
+            };
         }
         // Step-boundary steering: deliver anything the user typed during the
         // previous round (tool execution / sampling) as a user message before
