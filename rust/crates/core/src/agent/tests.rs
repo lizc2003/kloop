@@ -4199,6 +4199,70 @@ async fn project_instructions_injected_per_request_not_recorded() {
     );
 }
 
+/// Plan 306: a subdirectory `AGENTS.md` attaches to the end of the file-tool
+/// result, never to the request prefix. Two rounds therefore share their first
+/// bytes, and the instruction is in history (so resume sees it) rather than in
+/// the synthetic first message.
+#[tokio::test]
+async fn subdirectory_instructions_attach_to_the_tool_result_not_the_prefix() {
+    let dir = tempfile::Builder::new()
+        .prefix("kloop-lazy-subdir-")
+        .tempdir()
+        .expect("create a temporary directory");
+    std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
+    std::fs::write(dir.path().join("pkg/AGENTS.md"), "pkg-local-rule").unwrap();
+    std::fs::write(dir.path().join("pkg/lib.rs"), "fn x() {}\n").unwrap();
+
+    let (provider, seen) = Provider::mock_recording(vec![
+        MockTurn::Blocks(vec![tool_use_named(
+            "r1",
+            "read_file",
+            json!({"path": "pkg/lib.rs"}),
+        )]),
+        MockTurn::Blocks(text("done")),
+    ]);
+    let mut cfg = compaction_cfg(provider, 200_000, "lazy-subdir").test_clone();
+    cfg.cwd = dir.path().to_path_buf();
+    cfg.project_instructions = Some("chain-instructions".into());
+    let cfg = Arc::new(cfg);
+    let ui: Arc<dyn Ui> = Arc::new(NullUi);
+    let mut history = History::new(cfg.offload_dir.clone());
+    history.record(Message::user_text("go"));
+
+    let outcome = run_turn(&cfg, &mut history, &ui, &CancellationToken::new(), 0).await;
+    assert_eq!(outcome.reason, EndReason::Completed);
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(
+        seen[0].messages[..2],
+        seen[1].messages[..2],
+        "the round prefix must not change"
+    );
+    assert!(
+        seen[1].messages[..2]
+            .iter()
+            .all(|m| !format!("{m:?}").contains("pkg-local-rule")),
+        "lazy instructions must not enter the request prefix"
+    );
+    drop(seen);
+
+    let tool_result = history
+        .messages()
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .find_map(|block| match block {
+            ContentBlock::ToolResult { content, .. } => Some(content.as_text()),
+            _ => None,
+        })
+        .expect("the read result was recorded");
+    assert!(tool_result.contains("pkg-local-rule"), "{tool_result}");
+    assert!(
+        tool_result.contains("<subdirectory-instructions dir="),
+        "{tool_result}"
+    );
+}
+
 /// Skills end to end over Mock: with a skill configured, every request
 /// advertises the `skill` tool and carries the skills catalog in the
 /// injected first message (progressive disclosure — only name+description,

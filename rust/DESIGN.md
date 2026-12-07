@@ -3137,17 +3137,51 @@ At startup kloop assembles what the model knows about where it is:
   and would otherwise bypass the sandbox's private-state denial. Sharing one
   rules file across repositories means placing it in the global layer, not
   linking outside the tree.
-- Following cc and codex, instruction files do **not** go into the system
-  prompt: they ride every sampling request as a synthetic first user message
-  (`<project-instructions>…</project-instructions>`) that is never recorded
-  to history — so `--resume` picks up fresh edits and compaction can't
-  swallow the rules. The overflow prediction accounts for it separately.
+- Following cc and codex, startup-chain instruction files do **not** go into
+  the system prompt: they ride every sampling request as a synthetic first user
+  message (`<project-instructions>…</project-instructions>`) that is never
+  recorded to history — so `--resume` picks up fresh edits and compaction
+  can't swallow the rules. The overflow prediction accounts for it separately.
+  Subdirectory `AGENTS.md` takes the other route and is recorded with the tool
+  result, as the next bullet describes.
+- **Subdirectory `AGENTS.md` loads on access (plan 306)**: a successful
+  `read_file`, `edit_file`, `write_file`, or `notebook_edit` under the git root
+  (or cwd without one) attaches the `AGENTS.md` of every directory between the
+  file's directory and the startup chain that has not been loaded yet. The
+  attachment is appended to that tool result inside
+  `<subdirectory-instructions dir="…">…</subdirectory-instructions>`, so it is
+  persisted with history and never enters the system prompt or the synthetic
+  first message — the request prefix stays byte-identical between rounds. Only
+  `AGENTS.md` participates; `.kloop/rules/*.md` and `AGENTS.local.md` remain
+  startup-only, while `@import` expands under the same rules. Startup-chain
+  directories are skipped, siblings under the git root are eligible, and paths
+  outside the boundary are never read. The loaded set is derived by scanning
+  tool-result text only, and a directory is registered only after its closing
+  marker is seen — user text, assistant prose, summaries and truncated previews
+  cannot mark a directory loaded or consume the session budget. Resume and fork
+  need no extra state, and a compaction that folds an attachment lets the
+  directory load again. Budget: 8 KiB per access and 32 KiB across attachments
+  currently in history; an over-budget file is truncated with a marker, and the
+  annotated result is kept under `OFFLOAD_CAP_CHARS` so the attachment is not
+  replaced by a head/tail preview. Discovery uses the same code as startup
+  (`core/src/instructions.rs`): canonical target and boundary, regular files
+  only, bounded non-blocking reads, identical `@import` handling, and the
+  permission gate's sensitive-read predicate, so a project `@import` cannot
+  reach `.env`, key material or VCS internals that `read_file` would refuse.
+  A round that changed the workspace (enter/exit worktree) attaches nothing,
+  because one snapshot cannot label every call in it. Discovery is skipped once
+  the session budget is spent and waits at most two seconds; a stalled mount
+  loses the attachment, not the already-finished tool results. Lazy loading
+  follows the same trust decision as the startup chain: an interactive
+  directory is trusted before any front end reads it, while `--serve` and
+  `--headless` remain launch-owned exactly as they are today.
 
-系统正文与项目指令的纯组装位于 `core/src/context.rs`，无需文件系统即可测试；项目
-文件发现和 Git 采集位于 `cli/src/context.rs`。基础正文由 CLI 启动层按全局配置读取，
-普通会话与服务端共用同一份快照；服务端各线程按自己的 cwd 收集项目指令、环境与 Git
-状态。普通子 agent 随 Config 继承正文，自定义 agent 类型的 `system` 仍整体覆盖；
-worktree 继续由既有逻辑改写工作目录。
+项目指令的纯组装位于 `core/src/context.rs`，无需文件系统即可测试；指令文件的发现
+（启动链与按需加载共用一套安全规则）位于 `core/src/instructions.rs`；`cli/src/context.rs`
+只采集环境与 Git 快照。基础正文由 CLI 启动层按全局配置读取，普通会话与服务端共用
+同一份快照；服务端各线程按自己的 cwd 收集项目指令、环境与 Git 状态。普通子 agent 随
+Config 继承正文，自定义 agent 类型的 `system` 仍整体覆盖；worktree 继续由既有逻辑改写
+工作目录。
 `--mock` 保持隔离，不读取配置或提示词文件，也不运行 Git，始终使用内置正文与工作目录行。
 
 ## File tools (Plans 49, 57, and 61)

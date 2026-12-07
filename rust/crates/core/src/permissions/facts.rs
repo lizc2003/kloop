@@ -1509,6 +1509,18 @@ fn path_sensitivity(normalized: &Path, access: Access) -> Option<Sensitivity> {
     found
 }
 
+/// Whether a content read of `path` would hit the sensitive-read hard block.
+/// Instruction discovery calls this for project/local files and their imports,
+/// so an `@import` cannot pull credential files, key material or VCS internals
+/// past the same gate `read_file` enforces. Global instruction files are the
+/// user's own configuration and keep their old "import from anywhere" rule.
+pub(crate) fn path_is_sensitive_read(path: &Path) -> bool {
+    matches!(
+        path_sensitivity(path, Access::Read),
+        Some(Sensitivity::Secret | Sensitivity::Vcs)
+    )
+}
+
 /// 这个 `.kloop` 目录能否证明不是私有状态根：真实存在，且与 `~/.kloop` 不是同一个
 /// 文件（按 dev+inode 比，firmlink、bind mount 也认得出）。证明不了按状态根处理。
 fn kloop_dir_is_elsewhere(dir: &Path) -> bool {

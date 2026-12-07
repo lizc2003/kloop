@@ -75,6 +75,7 @@ pub(crate) use describe::network_programs;
 mod describe;
 mod facts;
 pub(crate) use facts::bash_protection_requirement;
+pub(crate) use facts::path_is_sensitive_read;
 pub use verdict::Protection;
 pub use verdict::SandboxGrants;
 pub use verdict::SandboxPlan;

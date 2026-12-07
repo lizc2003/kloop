@@ -29,6 +29,7 @@ pub mod history;
 pub mod hooks;
 pub mod image;
 pub mod inbox;
+pub mod instructions;
 pub mod interaction;
 pub mod mention;
 mod path_resolve;

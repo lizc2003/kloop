@@ -1,7 +1,7 @@
 # Plan 306 — 子目录的 AGENTS.md 按需加载
 
 > 2026-11-20 立。来源：功能缺口核对（HANDOFF「〇⁶」节）；接 plan 32 片 3 的挂账。
-> 状态：待实现。行号是 2026-11-20 的读数。
+> 状态：✅ 2026-12-07。完成记录见文末；行号是 2026-11-20 的读数。
 
 ## 问题
 
@@ -40,3 +40,77 @@ plan 32 当年把这一片挂账，原因是 kloop 的指令放在"每次请求�
 - 单测：读子目录文件时附上该目录的说明，且只附一次；启动链上已加载的不重复；压缩后再次访问会重新附上；
   出界符号链接与 FIFO 被拒；预算截断有标记；连续两轮请求的前缀字节不变。
 - cli context、core 文件工具局部用例。
+
+## 实施记录（2026-12-07）
+
+开工时三个问题按用户决定收敛：
+
+1. **只加载 `AGENTS.md`**。`.kloop/rules/*.md` 与 `AGENTS.local.md` 仍只在启动链上生效。
+2. **范围**：git 根以内（无 git 根则 cwd）；启动链上的目录跳过；cwd 是子目录时兄弟目录也算。
+   出界路径（含符号链接解析后的目标）不读。
+3. **预算**：单次 8 KiB、会话 32 KiB，按历史里当前仍存在的附件字节计；压缩折掉后额度
+   自动释放。
+
+实现：
+
+- 指令发现从 `cli/src/context.rs` 移到 `core/src/instructions.rs`，启动链与按需加载共用
+  同一套代码；`discover_instruction_files` 仍按原顺序和警告输出。读取改为普通文件检查 +
+  有界读 + Unix 非阻塞打开，FIFO、目录、非 UTF-8 一律跳过；有界读在字符中间截断时只接受
+  尾部不完整序列（这是截断造成的），中间坏字节仍整份跳过。`cli/src/context.rs` 只保留
+  环境、Git 快照与 `gather`。
+- 懒加载在 `agent::Turn::dispatch_round` 里、工具结果落历史之前执行。只认成功的
+  `read_file`/`edit_file`/`write_file`/`notebook_edit`，路径经 `normalize_tool_uses` 取
+  `path`/`notebook_path`。每个目录的 `AGENTS.md`（展开 `@import`）渲染成
+  `<subdirectory-instructions dir="…">…</subdirectory-instructions>`，附在该工具结果末尾。
+  同一目录只附一次；已加载集合与已用字节都从历史里的标记扫描得到，不另存状态。
+- 附件预算先按单次 8 KiB/会话 32 KiB 取，再按
+  `OFFLOAD_CAP_CHARS - 结果已有字符数 - 1` 收紧，避免附件把大读取推过落盘阈值、
+  使模型只看到头尾预览。截断落在字符边界，带 `…[truncated to fit the
+  subdirectory-instructions budget]` 标记。
+- 请求前缀不变：附件只改工具结果，不进系统提示或每次请求的合成首条消息；resume/fork
+  直接读历史里的附件，压缩后下次访问会重新加载。
+- 未做 cc 的 conditional rules 与 frontmatter `paths` glob（不在本 plan 范围）。
+
+验证：
+
+- `cargo test -p kloop-core --lib instructions::` 24 项：启动链发现（含 `@import`、边界、
+  符号链接、rules/local 顺序）、懒加载只附一次、启动链不重复、兄弟/子目录范围、压缩后
+  重载、出界符号链接与 FIFO、单次预算截断、大结果仍内联、历史标记回读、失败调用不附。
+- 新增 agent 端到端测试：两轮请求的 `messages[..2]` 字节相同，懒加载内容只出现在
+  tool_result 里，不进请求前缀。
+- `cargo test -p kloop-core --lib` 1587 项、`cargo test -p kloop-server --lib` 29 项、
+  `cargo test -p kloop-tui --lib` 409 项、CLI `context::tests` 2 项、`cargo fmt --all`
+  通过；三个 crate 的 `cargo check` 通过。未跑 `make check`、parity、真实 API。
+
+## 复审修正（2026-12-07，第二轮）
+
+已修（便宜且直接）：
+
+- **敏感路径**：项目/本地说明及其 `@import` 在 canonicalize 之后、读取之前复用权限门的
+  `path_sensitivity(Read)`；命中 `.env*`、凭据目录、rc 文件或 VCS 内部就跳过并告警。
+  全局层仍是用户自己的配置，保留原规则。这样仓库不能借 `@import` 绕过 `read_file`
+  的硬拒绝。
+- **历史扫描**：只扫工具结果，不扫用户/模型正文或摘要；并且先找到结束标记才登记目录。
+  没有结束标记的预览或引文既不标记已加载，也不占会话额度。
+- **工作区快照**：附件发现改用派发前的 workspace。若这一轮真的切换了 worktree
+  （派发前后 cwd/git 根不同），整轮跳过懒加载——无法判断哪个调用属于哪棵树时，
+  宁可不附，也不把一棵树的说明挂到另一棵树的文件结果上。
+- **预算登记**：渲染器返回实际写进附件的目录，只有这些目录登记为已加载。被预算整个
+  截掉的子目录留给同轮下一次访问，不再被父目录的附件冒充。
+- **发现阻塞**：会话额度耗尽时在进入 `spawn_blocking` 前直接返回；发现任务最多等
+  2 秒，超时就放弃本轮附件，已完成的工具结果照常入历史。取消的轮次不再启动发现。
+
+按代价暂缓（已记录，不在本 plan 内硬做）：
+
+- **整轮 128,000 字符落盘与请求精简**：单结果上限已经挡住单次大读取；但一轮内多次
+  大读取仍可能被整轮预算换成预览，请求精简也会把旧结果换成占位文本。彻底修法要让
+  `history`/`request_reduction` 在落盘和 stub 时保留附件后缀，或把附件改成独立的
+  `Injected` 消息。前者要改两个核心机制的预算语义，后者要新增 `Injected` 变体并过
+  所有重放/投影点；两者都不适合作为本轮的小修。
+- **`run_program` 内层文件调用**：脚本里的 `read_file` 结果不直接进历史，附件要么
+  被脚本看到、要么得从程序输出里回传。需要先定“program 内层说明是否属于模型上下文”
+  这个语义，再动工具桥接；当前只在模型直接发起文件工具时附。
+
+本轮验证：`cargo test -p kloop-core --lib instructions::` 29 项、
+`cargo test -p kloop-core --lib` 1592 项、CLI `context::tests` 2 项、`cargo fmt --all`
+与 `cargo check -p kloop-core` 通过。

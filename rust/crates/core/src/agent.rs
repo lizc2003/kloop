@@ -1077,6 +1077,12 @@ impl Turn<'_> {
                 | ContentBlock::ToolResult { .. } => None,
             })
             .collect();
+        // Freeze the workspace before dispatch, at the same point each call
+        // takes its own snapshot. If the round changes it (enter/exit
+        // worktree), no single snapshot can label every result, so the lazy
+        // attach below is skipped rather than attaching one tree's
+        // instructions to another tree's files.
+        let workspace = self.cfg.effective_workspace();
         let (journal, journal_notes) = ToolJournal::channel(self.history.approval_backlog());
         let ctx = ToolCtx {
             cfg: self.cfg.clone(),
@@ -1104,7 +1110,31 @@ impl Turn<'_> {
         };
         let (results, structured_output) =
             journal_tool_calls(self.history, journal_notes, dispatch).await;
-        let results = merge_invalid_results(blocks, invalid, results);
+        let mut results = merge_invalid_results(blocks, invalid, results);
+        let lazy_calls = crate::tools::normalize_tool_uses(
+            blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::ToolUse { id, name, input } => {
+                        Some((id.clone(), name.clone(), input.clone()))
+                    }
+                    _ => None,
+                })
+                .collect(),
+        );
+        let current = self.cfg.effective_workspace();
+        let workspace_unchanged = current.cwd == workspace.cwd
+            && current.identity.git_root() == workspace.identity.git_root();
+        if workspace_unchanged && !self.cancel.is_cancelled() {
+            crate::instructions::attach_subdirectory_instructions(
+                &workspace.cwd,
+                workspace.identity.git_root(),
+                self.history.messages(),
+                &lazy_calls,
+                &mut results,
+            )
+            .await;
+        }
         // Record results BEFORE checking cancellation so every tool_use has a
         // paired tool_result and history stays legal for the next request.
         self.history.record(Message::tool_results(results));
