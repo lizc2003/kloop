@@ -9,9 +9,12 @@
 
 - core 新增 `Event::SteerDelivered { text }`，`inject_pending` 在把 `InboxItem::Steer`
   记进历史后按队列顺序逐条发出；server `project_event` 与 `Event::as_note` 都不投影它。
+  本轮顶部的 inbox drain 移到预测性压缩之后：压缩期间按 Esc 会留下 inbox 条目，交给空闲投递轮次，
+  不会出现「历史里已记录、但没有任何请求看过」的 steer。收尾 guard 只判断、不 drain，同样保留队列。
 - TUI `App::pending_steers` 保存待发文字。运行中提交不再推 `Cell::User`；收到送达事件时弹出队首
   并推入 User cell，队列意外为空也照样推入。`switch_session` 取走剩余队列，`/clear` 与 rewind
-  重建 transcript 后追加 System 行说明这些消息没有发送。
+  重建 transcript 后追加 System 行说明这些消息没有发送（rewind 期间 `submit_draft` 直接返回，
+  新输入留在输入框，不会新增队列）。
 - 待发区放在 todo 列表之后、输入框上方：标题固定，Esc 提示只在运行中且输入框为空时追加；
   每条最多 3 行加一行 `…`，整个区域（含标题）最多 8 行，放不下的条目合并为 `+N more`；
   有审批/提问面板、rewind/provider picker、补全菜单时让位，行数计入 `LiveChromeLayout::reserved_rows`。
@@ -59,10 +62,12 @@
      剩下的再给 todo 列表。
    - 行数计入 `LiveChromeLayout::reserved_rows`。`live_chrome_layout_with` 和 `draw` 用同一份布局，保证提交到
      scrollback 时不会把待发区卷走，这是 plan 99、103、263 的约束。
-4. 换会话时，`switch_session` 清空队列。`/clear` 或 rewind 运行期间输入的普通文本会进入旧会话的 inbox，
-   而新会话的 inbox 是新建的（`Config::fresh_session`），所以这些条目会随旧会话一起丢失。`Cleared` 和 `Forked`
-   重建 `cells` 之后，追加一条 System，说明这几条没有发送并附上原文，避免静默丢失。这个问题现在就存在，
-   只是以前被清屏盖住了。
+4. 换会话时，`switch_session` 清空队列。`/clear` 运行期间输入的普通文本会进入旧会话的 inbox
+   （命令不 drain inbox），而新会话的 inbox 是新建的（`Config::fresh_session`），所以这些条目会随
+   旧会话一起丢失。rewind 的摘要阶段 `rewinding` 为 true，`submit_draft` 提前返回，输入留在输入框，
+   不会排进旧会话；但切换前可能已有遗留队列。`Cleared` 和 `Forked` 重建 `cells` 之后，追加一条
+   System，说明遗留队列里的消息没有发送并附上原文，避免静默丢失。这个问题在 `/clear` 场景现在
+   就存在，只是以前被清屏盖住了。
 5. 以下行为保持不变：held command（运行中输入的已知 `/命令` 留在输入框）、steer 携带图片、粘贴内容展开、
    恢复会话时的回放。
 
@@ -86,13 +91,15 @@
   `late_steering_keeps_the_turn_going` 的夹具）：
   - 第一轮工具执行期间推入 steer，事件序列中 `SteerDelivered` 排在该轮工具的 `ItemCompleted` 之后、
     下一条助手消息之前。
-  - 收尾 guard 吸收的 steer 也会发事件。
+  - 收尾 guard 保留的 steer 在下一轮 drain 时也会发事件。
   - 两条 steer 按顺序各发一次。
+  - 预测性压缩期间 steer 仍留在 inbox；压缩被 Esc 打断时不发 `SteerDelivered`、不写历史，
+    留给空闲投递轮次。
 - TUI `app.rs`：
   - 运行中按 Enter 后 `cells` 不变，队列里有这条消息。
   - 收到 `SteerDelivered` 后队列为空，`cells` 末尾是对应的 User cell。
   - 两条消息按 FIFO 送达。
-  - `Cleared` 和 `Forked` 清空队列，并留下说明。
+  - `Cleared` 和 `Forked` 清空队列，并留下说明；rewind 摘要期间按 Enter 不提交，草稿留在输入框。
   - 改写现有的 `steering_while_running_queues_without_a_new_turn`，以及粘贴展开和带图 steer 的回显断言。
 - TUI `render.rs`：
   - 有待发消息时，`reserved_rows` 与实际画出的行数一致。
@@ -106,8 +113,8 @@
 ## 验证（2026-12-07）
 
 - `cargo check -p kloop-core -p kloop-tui -p kloop-server` 通过。
-- `cargo test -p kloop-core --lib`：1555 项通过（含新增的送达事件顺序与 guard 事件）。
-- `cargo test -p kloop-tui --lib`：408 项通过。
+- `cargo test -p kloop-core --lib`：1556 项通过（含新增的送达顺序、压缩中断与 guard 事件）。
+- `cargo test -p kloop-tui --lib`：409 项通过。
 - `cargo test -p kloop-server --lib`：29 项通过（含新增的 projection 用例）。
 - `cargo fmt --all`、`git diff --check` 通过。
 - 未跑 `make check`、parity、真实 API；真实终端三个场景的人工验收未做。

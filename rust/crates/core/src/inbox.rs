@@ -422,16 +422,20 @@ impl Inbox {
         std::mem::take(&mut self.pending.lock().unwrap().items)
     }
 
-    /// The last drain of a turn that is about to end: take everything, and if
-    /// there was nothing, close the steer window in the same critical section.
-    /// Anything taken keeps the turn going, so the window stays open.
-    pub(crate) fn drain_or_close_steer_window(&self) -> Vec<InboxItem> {
+    /// The end guard's question, decided without draining: is there queued work
+    /// that keeps this turn going? When there is none, close the steer window in
+    /// the same critical section — past this point the turn will not look again.
+    /// Pending items stay for the next round top, which runs after predictive
+    /// compaction; an interruption before that leaves them for the idle
+    /// delivery turn instead of recording a message no request carried.
+    pub(crate) fn keeps_turn_going(&self) -> bool {
         let mut pending = self.pending.lock().unwrap();
-        let items = std::mem::take(&mut pending.items);
-        if items.is_empty() {
+        if pending.items.is_empty() {
             pending.steer_window = None;
+            false
+        } else {
+            true
         }
-        items
     }
 
     pub fn is_empty(&self) -> bool {
@@ -509,26 +513,23 @@ mod tests {
         );
     }
 
-    /// The window closes in the same critical section as the drain that found
-    /// nothing, so a steer after it is refused instead of being acknowledged
-    /// for a turn that will not look again. A drain that finds something keeps
-    /// the turn going, and the window with it.
+    /// The guard closes the window in the same critical section as the decision
+    /// that finds nothing, so a steer after it is refused instead of being
+    /// acknowledged for a turn that will not look again. Pending work keeps the
+    /// turn going, the window open, and stays queued for the next round.
     #[test]
-    fn the_final_drain_closes_the_window_only_when_it_ends_the_turn() {
+    fn the_final_guard_closes_the_window_only_when_it_ends_the_turn() {
         let inbox = Inbox::default();
         inbox.open_steer_window(7);
         inbox.push(InboxItem::steer("keep going"));
-        assert_eq!(
-            inbox.drain_or_close_steer_window(),
-            vec![InboxItem::steer("keep going")]
-        );
+        assert!(inbox.keeps_turn_going());
         assert_eq!(
             inbox.push_steer("still 7".into(), Vec::new(), Some(7)),
             Ok(Some(7))
         );
-        assert_eq!(inbox.drain().len(), 1);
+        assert_eq!(inbox.drain().len(), 2);
 
-        assert_eq!(inbox.drain_or_close_steer_window(), Vec::new());
+        assert!(!inbox.keeps_turn_going());
         assert_eq!(
             inbox.push_steer("too late".into(), Vec::new(), Some(7)),
             Err(SteerRefused::NoActiveTurn)

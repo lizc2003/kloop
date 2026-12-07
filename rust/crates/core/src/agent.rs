@@ -1006,19 +1006,22 @@ impl Turn<'_> {
     /// A steer that landed during this round, or a local agent that is not
     /// allowed to finish on its own, both mean the turn is not over.
     ///
-    /// The inbox drain goes last and closes the steer window when it finds
-    /// nothing: past it the turn only winds down, so a steer naming this turn
-    /// must be refused rather than acknowledged and left for the next one.
+    /// The guard decides without draining: pending inbox work stays queued for
+    /// the next round top, which runs after predictive compaction. If the turn
+    /// is interrupted before that round, the idle front-end still sees a
+    /// non-empty inbox and starts a delivery turn; draining here used to record
+    /// the message in a history that no request ever carried. When nothing is
+    /// pending, the same critical section closes the steer window: past this
+    /// point the turn only winds down, so a steer naming it must be refused
+    /// rather than acknowledged and left for the next one.
     fn keep_going_for_late_work(&mut self) -> Option<RoundStep> {
         if !self.cfg.local_agent.can_finish_naturally() {
-            drain_inbox(&self.cfg.inbox, self.history, self.ui);
             return Some(RoundStep::Retry);
         }
-        let pending = self.cfg.inbox.drain_or_close_steer_window();
-        if inject_pending(pending, self.history, self.ui) {
-            return Some(RoundStep::Retry);
-        }
-        None
+        self.cfg
+            .inbox
+            .keeps_turn_going()
+            .then_some(RoundStep::Retry)
     }
 
     /// A structured turn that produced no structured output: ask again, three
@@ -1210,11 +1213,12 @@ async fn turn_rounds(
         }
         let round = turn.rounds;
         turn.rounds += 1;
-        // Step-boundary steering: deliver anything the user typed during the
-        // previous round (tool execution / sampling) as a user message before
-        // this round's request. At round 0 the queue is empty (the turn just
-        // started) so this is a no-op. Never touches an in-flight request.
-        drain_inbox(&cfg.inbox, turn.history, ui);
+        // Round-boundary work that may be reviewed or rewritten by compaction:
+        // peer messages, reminders, and the injected context. Steering is
+        // deliberately NOT drained here — it waits until after predictive
+        // compaction (below), so an interrupt during that summary leaves it in
+        // the inbox for the idle delivery turn instead of recording a message
+        // no request carried.
         drain_local_mailbox(cfg, turn.history, ui);
         remind_todos(cfg, turn.history, depth);
         remind_changed_reads(cfg, turn.history).await;
@@ -1230,6 +1234,13 @@ async fn turn_rounds(
         if let Some(ending) = turn.compact_predictively(predicted, round).await {
             break 'turn ending;
         }
+        // Step-boundary steering: deliver anything the user typed during the
+        // previous round (tool execution / sampling) as a user message before
+        // this round's request. At round 0 the queue is empty (the turn just
+        // started) so this is a no-op. Never touches an in-flight request.
+        // Draining after predictive compaction is what keeps a cancelled
+        // compaction from announcing a steer that no request saw.
+        drain_inbox(&cfg.inbox, turn.history, ui);
         remind_background_shells(cfg, turn.history);
         // Measure the request that is actually about to go out: predictive
         // compaction may have rewritten history, and the reminder above may
@@ -1523,10 +1534,12 @@ limit. Continue exactly where you left off; break the remaining work into smalle
 
 /// Drain the step-boundary injection queue into history as user messages, each
 /// framed by its own kind ([`InboxItem::into_message`]: steering, detached-task
-/// results, or a background-shell terminal notification). Returns true if anything was injected. Called only at
-/// round boundaries (top of the loop, and just before the turn would end) —
-/// never mid-request, so an in-flight sampling never sees a partial write and
-/// tool_result blocks are never interleaved with the injected user message.
+/// results, or a background-shell terminal notification). Returns true if anything was injected. Called at
+/// the top of a round, after predictive compaction and before sampling — never
+/// mid-request, so an in-flight sampling never sees a partial write and
+/// tool_result blocks are never interleaved with the injected user message. The
+/// end guard deliberately does not drain (it only checks); see
+/// [`Turn::keep_going_for_late_work`].
 fn drain_inbox(inbox: &Inbox, history: &mut History, ui: &Arc<dyn Ui>) -> bool {
     inject_pending(inbox.drain(), history, ui)
 }

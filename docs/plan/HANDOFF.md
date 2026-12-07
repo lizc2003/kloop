@@ -12,10 +12,12 @@ TUI 用 `App::pending_steers` 保存运行中提交的文字，收到送达事�
 `Queued — sent when the current step finishes`，输入框为空且运行中时追加 Esc 提示；每条最多 3 行
 加 `…`，整区最多 8 行，其余合并为 `+N more`，有面板或选择器时让位，行数计入
 `LiveChromeLayout::reserved_rows`。切换会话时取走剩余队列，`/clear` 与 rewind 重建 transcript
-后追加 System 行说明未发送。验证：`cargo test -p kloop-core --lib` 1555 项、
-`cargo test -p kloop-tui --lib` 408 项、`cargo test -p kloop-server --lib` 29 项、
-`cargo fmt --all`；`cargo check` 三个 crate 通过；未跑 `make check`、parity、真实 API，
-真实终端人工验收未做。
+后追加 System 行说明未发送；rewind 摘要期间 `submit_draft` 直接返回，输入留在输入框，不会新增
+队列。复审修正：本轮顶部的 steering drain 移到预测性压缩之后，收尾 guard 只判断、不 drain，
+压缩期间按 Esc 时 steer 仍留在 inbox，交给空闲投递轮次，而不是写进没有请求看过的历史。
+验证：`cargo test -p kloop-core --lib` 1556 项、`cargo test -p kloop-tui --lib` 409 项、
+`cargo test -p kloop-server --lib` 29 项、`cargo fmt --all`；`cargo check` 三个 crate 通过；
+未跑 `make check`、parity、真实 API，真实终端人工验收未做。
 
 **前台 Bash 沙箱拒绝去重卡顿修复（2026-12-04）**。监听时逐行解析，用保序的哈希集合按操作与路径去重。
 超过 256 条不同写拒绝即结束读取并报告超限，保留首条证据，沿用无法提议目录时的审批流程。教训 464。

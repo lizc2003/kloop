@@ -4902,9 +4902,13 @@ framing.
 The mechanism is a straight drain of `Config.inbox` plus its typed Local Agent
 Mailbox at round boundaries in the agent loop (`core/src/agent.rs`): at the
 **top of each round** (delivering steers and peer messages that arrived during
-the previous round before the next sampling), and again in an **end guard** —
-when the model returns no tool calls, a late ordinary Inbox item is absorbed and
-the turn continues instead of ending. Peer-message pending state is checked by
+the previous round before the next sampling; the steering drain runs after
+predictive compaction), and again in an **end guard** — when the model returns
+no tool calls, a late ordinary Inbox item keeps the turn going instead of
+ending it. The guard decides without draining: the item stays queued for the
+next round's drain, so an interruption after the guard but before that sampling
+leaves a non-empty inbox for the idle delivery turn rather than a message in
+history that no request carried. Peer-message pending state is checked by
 the same final gate but claimed only at the next round top, so one provider
 sampling sees at most one bounded FIFO batch (8 messages / 32 KiB) and no message
 is inserted into an in-flight request. Each injected item has producer-specific
@@ -4927,9 +4931,12 @@ in the live queued area above the composer, and `inject_pending` emits
 `Event::SteerDelivered { text }` at the moment it records the item to history
 (`text` is the user's own words, without framing). The TUI moves the matching
 queued entry into a User cell on that event, so live order, the model's order,
-and a resume's replay of the same history agree. A session switch (`/clear` or
-rewind) discards the old queue and appends a System line naming the messages
-that were not sent. Server mode enqueues via `turn/steer {thread_id, input}`
+and a resume's replay of the same history agree. A session switch discards any
+queue left from the old session and appends a System line naming the messages
+that were not sent. Typing during `/clear` can add to that queue (the command
+never drains the inbox); typing during a summarizing rewind stays in the
+composer, because `submit_draft` refuses to submit while `rewinding`. Server
+mode enqueues via `turn/steer {thread_id, input}`
 (while a turn runs it folds in at the next round boundary; while idle the thread
 worker's inbox-activity branch allocates a delivery turn), carrying image parts
 the same way; its `record_input` already places the steer, so the delivery event

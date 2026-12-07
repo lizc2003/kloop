@@ -5269,6 +5269,99 @@ async fn steer_delivery_is_announced_in_order_at_the_round_boundary() {
     );
 }
 
+/// A steer typed before a round that predicts overflow waits in the inbox
+/// while the summary request runs. If that summary is cancelled, the steer must
+/// not be recorded into history: the idle front-end still sees a non-empty
+/// inbox and can deliver it in a fresh turn.
+#[tokio::test]
+async fn a_steer_stays_queued_while_predictive_compaction_runs() {
+    use kloop_provider::MockTurn;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    struct SteerOnToolUi {
+        inbox: Arc<Inbox>,
+        fired: AtomicBool,
+        events: std::sync::Mutex<Vec<Event>>,
+    }
+    impl Ui for SteerOnToolUi {
+        fn emit(&self, ev: &Event) {
+            self.events.lock().unwrap().push(ev.clone());
+            if matches!(
+                ev,
+                Event::ItemStarted {
+                    item: Item::ToolCall { .. },
+                    ..
+                }
+            ) && !self.fired.swap(true, Ordering::SeqCst)
+            {
+                self.inbox.push(InboxItem::steer("answer this next"));
+            }
+        }
+    }
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (_release_tx, release_rx) = tokio::sync::oneshot::channel();
+    // The first response is large enough that the next round predicts overflow.
+    let mut first = text(&"x".repeat(40_000));
+    first.push(tool_use("t1", "echo hi"));
+    let provider = Provider::mock_scripted(vec![
+        MockTurn::Blocks(first),
+        MockTurn::Gate {
+            started: started_tx,
+            release: release_rx,
+            blocks: text("summary"),
+        },
+    ]);
+    let cfg = compaction_cfg(provider, 30_000, "steer-predictive-cancel");
+    let cancel = CancellationToken::new();
+    let recorder = Arc::new(SteerOnToolUi {
+        inbox: cfg.inbox.clone(),
+        fired: AtomicBool::new(false),
+        events: std::sync::Mutex::new(Vec::new()),
+    });
+    let ui: Arc<dyn Ui> = recorder.clone();
+    let mut history = History::new(cfg.offload_dir.clone());
+    history.record(Message::user_text("go"));
+
+    let child_cancel = cancel.clone();
+    let handle = tokio::spawn(async move {
+        let outcome = run_turn(&cfg, &mut history, &ui, &child_cancel, 0).await;
+        (outcome, history)
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), started_rx)
+        .await
+        .expect("predictive compaction did not start")
+        .expect("summary gate dropped");
+    assert!(
+        !recorder.inbox.is_empty(),
+        "the steer waits until the round commits to sampling"
+    );
+    assert!(
+        recorder
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|ev| !matches!(ev, Event::SteerDelivered { .. })),
+        "the steer is not announced before the request that carries it"
+    );
+
+    cancel.cancel();
+    let (outcome, history) = handle.await.unwrap();
+
+    assert_eq!(outcome.reason, EndReason::Aborted);
+    assert!(
+        !recorder.inbox.is_empty(),
+        "the cancelled round leaves the steer for a delivery turn"
+    );
+    let steer = InboxItem::steer("answer this next").into_user_message();
+    assert!(
+        !history.messages().contains(&steer),
+        "a steer no request saw is not recorded"
+    );
+}
+
 #[tokio::test]
 async fn peer_message_delivered_at_next_boundary_not_mid_request() {
     use kloop_provider::MockTurn;

@@ -3497,6 +3497,20 @@ mod tests {
         assert_eq!(app.cells.last(), Some(&Cell::User("from elsewhere".into())));
     }
 
+    /// A rewind that is summarizing takes the keyboard like a command, not like
+    /// a turn: Enter does nothing and the draft stays in the composer. It is
+    /// never queued as steering into the session being left.
+    #[test]
+    fn typing_during_a_rewind_stays_in_the_composer() {
+        let mut app = App::new("s".into());
+        app.running = true;
+        app.rewinding = true;
+        type_str(&mut app, "keep this draft");
+        assert_eq!(app.on_key(80, key(KeyCode::Enter)), Command::None);
+        assert_eq!(app.composer.text(), "keep this draft");
+        assert!(app.pending_steers.is_empty());
+    }
+
     fn png(data: &str) -> ImageSource {
         ImageSource::Base64 {
             media_type: "image/png".into(),
@@ -3868,6 +3882,8 @@ mod tests {
         app.mode = Mode::Plan;
         app.cwd = "~/repo/.kloop/worktrees/wt".into();
         app.context_used = 50_000;
+        // Text typed while the `/clear` command runs is steering into the old
+        // session's inbox; the new session never drains it.
         app.pending_steers.push_back("queued while clearing".into());
         // A prompt raised by the old session's background work.
         let (reply, answer) = oneshot::channel();
@@ -4452,6 +4468,8 @@ mod tests {
         app.frozen_background_tasks.insert("program-old".into());
         app.todos = Some(todo_snapshot(7, "Old registry"));
         app.show_todos = false;
+        // A queue can still be waiting when a rewind starts; the rewind itself
+        // refuses new input, but the old session's queue must not vanish.
         app.pending_steers.push_back("lost with the rewind".into());
         app.apply(AgentEvent::Forked {
             session: switch("new", &["stopped 2 background task(s)"]),
