@@ -74,11 +74,19 @@ pub(super) fn memory_tool(input: &Value, ctx: &ToolCtx) -> Result<String> {
     let contract_keys = contract::keys("memory");
     args::strict_object(input, contract_keys, "memory")?;
     let action = args::required_str(input, "action", "memory")?;
-    if ctx.depth > 0 && matches!(action, "write" | "delete") {
-        bail!(
-            "memory: only the main agent can write or delete project memories; report the fact \
-             to the main agent instead"
-        );
+    if matches!(action, "write" | "delete") {
+        if ctx.from_program {
+            bail!(
+                "memory: write/delete from run_program would not be recorded as its own \
+                 transcript row; call memory directly so the user can see it after resume"
+            );
+        }
+        if ctx.depth > 0 {
+            bail!(
+                "memory: only the main agent can write or delete project memories; report the \
+                 fact to the main agent instead"
+            );
+        }
     }
     let Some(project_memory) = ctx.cfg.project_memory.as_ref() else {
         bail!("memory: project memory is unavailable in this session");
@@ -120,7 +128,7 @@ pub(super) fn memory_tool(input: &Value, ctx: &ToolCtx) -> Result<String> {
                  session sees it. The user can review or delete it with /memory.",
                 if created { "created" } else { "updated" }
             );
-            if let Some((_, omitted)) = store.index_report()?
+            if let Some((_, omitted)) = store.index_report().ok().flatten()
                 && omitted > 0
             {
                 message.push_str(&format!(
@@ -276,6 +284,21 @@ mod tests {
             store.read("preference").unwrap().is_some(),
             "a refused sub-agent delete must not remove the entry"
         );
+    }
+
+    #[test]
+    fn program_calls_cannot_write_or_delete() {
+        let (_root, mut ctx) = ctx("tool-memory-program");
+        ctx.from_program = true;
+        let listed = memory_tool(&json!({"action": "list"}), &ctx).unwrap();
+        assert!(listed.contains("no memories"), "{listed}");
+        for input in [
+            json!({"action": "write", "name": "x", "description": "d", "type": "user", "content": "c"}),
+            json!({"action": "delete", "name": "x"}),
+        ] {
+            let error = memory_tool(&input, &ctx).unwrap_err().to_string();
+            assert!(error.contains("run_program"), "{input}: {error}");
+        }
     }
 
     #[test]

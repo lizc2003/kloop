@@ -40,11 +40,16 @@ name/description/type），启动扫描生成索引，Config 构建时冻结；`
 sub-agent 只读；索引按 mtime 倒序、超预算整条丢最旧，`list` 返回完整列表。`~/.kloop` 仍硬拦
 文件工具与沙箱（补了记忆目录回归）。上限：描述 200 字符、正文 16 KiB、索引 8 KiB；目录 0700、
 文件 0600、原子写、锁、拒绝符号链接。未做用户级全局层与后台抽取。
-验证：`cargo test -p kloop-core --lib` 1620 项（含存储/工具/命令/注入/权限）、
+验证：`cargo test -p kloop-core --lib` 1623 项（含存储/工具/命令/注入/权限）、
 `cargo test -p kloop-tui --lib` 409 项、`cargo test -p kloop --bin kloop` 184 项、
-`cargo check --workspace --all-targets`、`cargo fmt --all`；未跑 `make check`、parity、真实 API。
-2026-12-08 复审修订 R1–R5 已落地（plan mode 拦写、只有主 agent 能写、索引边界不可伪造、
-描述写事实本身、`list` 不截断、索引按 mtime 排序并从最旧处截断），详见 plan 307「复审修订」。
+`cargo check --workspace --all-targets`、`cargo fmt --all`、`cargo xwin check -p kloop-core
+--target x86_64-pc-windows-msvc --lib`；未跑 `make check`、parity、真实 API。
+`make check-windows` 被 `kloop-mcp` 已有的 clippy 错误挡住，不是本次改动。
+2026-12-08 复审修订 R1–R5 已落地（plan mode 拦写、只有主 agent 的**直接调用**能写、索引边界
+不可伪造、描述写事实本身、`list` 不截断、索引按 mtime 排序并从最旧处截断），详见 plan 307
+「复审修订」。随后的小修也已完成：Windows 目录同步用 `FILE_FLAG_BACKUP_SEMANTICS`；写后索引
+提示失败不再误报写入失败；`list` 跳过并发删除的单条目错误；读取拒绝符号链接的 `memory/` 目录；
+解析侧补描述上限；索引预算计入截断提示；sub-agent 的内存段带只读提示。
 真实 API 两会话验收仍未运行，需要用户提供代理和 key。教训：会跨会话注入上下文的私有状态不能
 按 todo 那样归为只读，应照 cron 归为「非只读、第 7 层自动放行」；「可见」只对有独立 transcript
 行的调用者成立，sub-agent 的调用会折进 Agent 行。

@@ -122,8 +122,9 @@
 ### 落地结果（2026-12-08）
 
 - R1：`CallFacts` 增加派生的 `memory_mutation`，`Builtin::readonly` 对它返回
-  `!memory_mutation`；权限门第 7 层加入 `memory`；工具内 `ctx.depth > 0` 时拒绝 `write`/`delete`，
-  `list`/`read` 仍可用。plan mode、deny、显式 ask 均优先。
+  `!memory_mutation`；权限门第 7 层加入 `memory`；工具内 `ctx.depth > 0` 或
+  `ctx.from_program` 时拒绝 `write`/`delete`（前者是 sub-agent，后者是 run_program 内层调用，
+  两者都不会有独立的持久 transcript 行），`list`/`read` 仍可用。plan mode、deny、显式 ask 均优先。
 - R2：写入与解析两侧都拒绝/跳过带边界标签的描述。
 - R3：工具描述、`description` 字段说明与基础正文 `# Memory` 都改为“描述写事实本身，正文放理由与细节”。
 - R4：`MemoryStore::index_report` 按 mtime 倒序生成索引并从最旧处整条截断；`render_list` 给工具
@@ -132,12 +133,26 @@
   字节上限；`ProjectMemory::open_unindexed` 在打开失败时保留 store，`/clear` 的
   `fresh_session` 会重新读取索引；补了对应测试。
 
+### 复审后的小修（2026-12-08）
+
+- Windows 目录同步：`replace_atomically` 的 `sync_dir` 走 `sync_directory`，Windows 用
+  `FILE_FLAG_BACKUP_SEMANTICS` 打开目录再同步；避免已落盘的写入被报成失败。
+- 写入后的索引提示改为 best-effort：`index_report()` 失败只丢提示，不把成功写入报成失败；
+  `list()` 跳过并发删除导致的单条目错误，与“坏条目不能拖垮其余条目”的注释一致。
+- 读取方向也拒绝符号链接的 `memory/` 目录，避免项目 A 的目录指向项目 B 时把 B 的描述注入 A。
+- 解析侧补描述 200 字符上限；一条手改的超长描述不再能把整个有效索引挤空。
+- 索引预算把截断提示和闭合标签一起计入，注入块严格不超过 8 KiB。
+- sub-agent 的 project memory 段追加“只读，事实交回主 agent”，避免白调用一次 `write`。
+- 测试改名：`index_orders_newest_first`，丢弃行为由 `the_index_omits_the_oldest_entries_but_list_keeps_them` 覆盖。
+
 ### 修订验收
 
 - 单测（已通过）：plan mode 拒绝 `write`/`delete`、放行 `list`/`read`；depth 1 写删报错、读可用；
   manual 模式写入不弹审批；带边界标签的描述被拒、磁盘上的同类文件被跳过；`list` 超过索引预算仍完整；
-  索引按修改时间排序并从最旧处截断；超预算时 `write` 结果带提示；`delete` 不建目录；打开失败后
-  store 可恢复；`fresh_session` 看见本会话写入。
+  索引按修改时间排序并从最旧处截断且不超过 8 KiB；超预算时 `write` 结果带提示；`delete` 不建目录；
+  打开失败后 store 可恢复；`fresh_session` 看见本会话写入；run_program 写删被拒；符号链接的
+  memory 目录不被读取；超长手改描述被跳过；sub-agent 段带只读提示。Windows 目录同步用例只在
+  Windows 目标上运行。
 - 真实 API（待运行，需要代理和 key）：连续两个会话，第一个会话里用户说出一个偏好并由模型写入；
   第二个会话里模型不读正文、只凭索引就按该偏好行事。
 

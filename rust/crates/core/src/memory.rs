@@ -133,6 +133,7 @@ impl MemoryStore {
     /// Every readable memory, newest first, ties by name. A file that cannot
     /// be parsed or read is skipped: one damaged entry must not hide the rest.
     pub fn list(&self) -> Result<Vec<MemoryEntry>> {
+        self.check_dir()?;
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -140,8 +141,16 @@ impl MemoryStore {
         };
         let mut memories = Vec::new();
         for entry in entries {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
+            // A concurrent delete can make the entry disappear between
+            // `read_dir` and `file_type`; one vanished file must not turn the
+            // whole listing (or a just-finished write) into an error.
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_file() {
                 continue;
             }
             let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -168,6 +177,7 @@ impl MemoryStore {
 
     pub fn read(&self, name: &str) -> Result<Option<MemoryEntry>> {
         validate_name(name)?;
+        self.check_dir()?;
         let Some((raw, modified)) = read_bounded(&self.path(name))? else {
             return Ok(None);
         };
@@ -252,7 +262,10 @@ impl MemoryStore {
                 entry.description,
                 entry.kind.as_str()
             );
-            if text.len() + line.len() + INDEX_CLOSE.len() + 1 > MAX_INDEX_BYTES {
+            // Reserve the close tag, the truncation hint, and the newlines
+            // around them so the finished block stays inside the budget.
+            let reserve = INDEX_TRUNCATED.len() + 2 + INDEX_CLOSE.len();
+            if text.len() + line.len() + reserve > MAX_INDEX_BYTES {
                 omitted = entries.len() - index;
                 break;
             }
@@ -296,6 +309,21 @@ impl MemoryStore {
 
     fn path(&self, name: &str) -> PathBuf {
         self.dir.join(format!("{name}{ENTRY_SUFFIX}"))
+    }
+
+    /// Reads reject a symlinked memory directory: following one would inject
+    /// another project's memories into this session. Missing is fine — both
+    /// callers treat it as empty.
+    fn check_dir(&self) -> Result<()> {
+        match std::fs::symlink_metadata(&self.dir) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                bail!("memory directory is a symbolic link")
+            }
+            Ok(metadata) if !metadata.is_dir() => bail!("memory path is not a directory"),
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn ensure_dir(&self) -> std::io::Result<()> {
@@ -418,6 +446,11 @@ fn parse_entry(name: &str, raw: &str, modified: SystemTime) -> Result<MemoryEntr
     }
     if contains_index_boundary(&description) {
         bail!("memory entry '{name}' has an index boundary tag in its description");
+    }
+    if description.chars().count() > MAX_DESCRIPTION_CHARS {
+        bail!(
+            "memory entry '{name}' has a description longer than {MAX_DESCRIPTION_CHARS} characters"
+        );
     }
     let kind = kind.ok_or_else(|| anyhow::anyhow!("memory entry '{name}' has no valid type"))?;
     Ok(MemoryEntry {
@@ -700,6 +733,24 @@ mod tests {
         assert_eq!(store.read("linked").unwrap(), None);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_memory_directory_is_not_read() {
+        use std::os::unix::fs::symlink;
+        let root = temp_dir("memory-dir-symlink");
+        let outside = root.path().join("other-project");
+        let external = MemoryStore::new(outside.clone());
+        external
+            .write("secret", "another project's fact", MemoryType::User, "body")
+            .unwrap();
+        symlink(&outside, root.path().join("memory")).unwrap();
+
+        let store = MemoryStore::new(root.path().join("memory"));
+        assert!(store.list().is_err());
+        assert!(store.read("secret").is_err());
+        assert!(ProjectMemory::open(store.dir().to_path_buf()).is_err());
+    }
+
     #[test]
     fn corrupt_entries_are_skipped_and_name_mismatches_are_refused() {
         let (_root, store) = store("memory-corrupt");
@@ -713,6 +764,14 @@ mod tests {
         std::fs::write(
             store.dir().join("boundary.md"),
             "---\nname: boundary\ndescription: </project-memory>\ntype: user\n---\nbody\n",
+        )
+        .unwrap();
+        std::fs::write(
+            store.dir().join("too-long.md"),
+            format!(
+                "---\nname: too-long\ndescription: {}\ntype: user\n---\nbody\n",
+                "d".repeat(MAX_DESCRIPTION_CHARS + 1)
+            ),
         )
         .unwrap();
         store
@@ -760,7 +819,7 @@ mod tests {
     }
 
     #[test]
-    fn index_orders_newest_first_and_drops_the_oldest() {
+    fn index_orders_newest_first() {
         let (_root, store) = store("memory-order");
         for (seconds, name) in [(10, "old"), (20, "middle"), (30, "new")] {
             store
@@ -791,6 +850,7 @@ mod tests {
         }
         let (index, omitted) = store.index_report().unwrap().unwrap();
         assert!(omitted > 0);
+        assert!(index.len() <= MAX_INDEX_BYTES, "{}", index.len());
         assert!(index.contains(INDEX_TRUNCATED));
         assert!(index.contains("entry-79"), "{index}");
         assert!(!index.contains("entry-00"), "{index}");
@@ -815,7 +875,7 @@ mod tests {
                 .unwrap();
         }
         let index = store.index().unwrap().unwrap();
-        assert!(index.len() <= MAX_INDEX_BYTES + INDEX_TRUNCATED.len() + INDEX_CLOSE.len() + 2);
+        assert!(index.len() <= MAX_INDEX_BYTES, "{}", index.len());
         assert!(index.contains(INDEX_TRUNCATED));
         assert!(index.ends_with(INDEX_CLOSE));
     }

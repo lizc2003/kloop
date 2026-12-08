@@ -4257,6 +4257,16 @@ fn project_memory_rides_the_prefix_and_stays_frozen() {
         next.contains("preference") && next.contains("new-fact"),
         "{next}"
     );
+
+    let child = injected_segments(&cfg, &workspace, 1)
+        .into_iter()
+        .find(|(label, _)| *label == "project memory")
+        .map(|(_, text)| text)
+        .expect("a sub-agent still receives the memory index");
+    assert!(
+        child.contains("sub-agent") && child.contains("read-only"),
+        "{child}"
+    );
 }
 
 /// Plan 306: a subdirectory `AGENTS.md` attaches to the end of the file-tool

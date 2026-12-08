@@ -114,7 +114,7 @@ pub(crate) fn replace_atomically(
         file.sync_all()?;
         std::fs::rename(&temp, target)?;
         if sync_dir {
-            std::fs::File::open(dir)?.sync_all()?;
+            sync_directory(dir)?;
         }
         Ok(())
     })();
@@ -122,6 +122,28 @@ pub(crate) fn replace_atomically(
         let _ = std::fs::remove_file(temp);
     }
     result
+}
+
+/// Sync the directory entry so the rename itself survives a crash. Windows
+/// needs `FILE_FLAG_BACKUP_SEMANTICS` to open a directory at all; without it a
+/// write that already landed would be reported as failed.
+#[cfg(not(windows))]
+fn sync_directory(dir: &Path) -> io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(windows)]
+fn sync_directory(dir: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)?;
+    file.sync_all()
 }
 
 fn create_file_with(
@@ -220,5 +242,16 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("taken.txt")).unwrap(), b"original");
         assert_eq!(std::fs::read(path).unwrap(), b"new");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Windows can only open a directory with `FILE_FLAG_BACKUP_SEMANTICS`;
+    /// the memory store writes with `sync_dir = true`, so this path must work
+    /// there too.
+    #[test]
+    fn an_atomic_replace_can_sync_its_parent_directory() {
+        let dir = crate::test_support::temp_dir("resource-sync");
+        let target = dir.path().join("value");
+        replace_atomically(dir.path(), ".sync-", &target, b"x", true).unwrap();
+        assert_eq!(std::fs::read(target).unwrap(), b"x");
     }
 }

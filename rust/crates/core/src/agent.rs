@@ -1822,6 +1822,9 @@ fn injected_context(
     (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
+const SUBAGENT_MEMORY_NOTE: &str = "This is a sub-agent: project memory is read-only here. \
+Report any fact worth keeping to the main agent; it owns the write.";
+
 /// The parts of [`injected_context`], labeled, in request order. `/context`
 /// reads the same list, so the breakdown cannot drift from what is sent.
 pub(crate) fn injected_segments(
@@ -1834,16 +1837,23 @@ pub(crate) fn injected_segments(
     let skills_catalog = (depth == 0)
         .then(|| crate::skills::skills_catalog(&cfg.skills))
         .flatten();
+    let project_memory = cfg.project_memory.as_ref().and_then(|memory| {
+        let mut text = memory.index().map(str::to_owned);
+        if depth > 0 {
+            match text.as_mut() {
+                Some(text) => {
+                    text.push_str("\n\n");
+                    text.push_str(SUBAGENT_MEMORY_NOTE);
+                }
+                None => text = Some(SUBAGENT_MEMORY_NOTE.to_string()),
+            }
+        }
+        text
+    });
     [
         ("plan-mode reminder", plan_reminder),
         ("project instructions", cfg.project_instructions.clone()),
-        (
-            "project memory",
-            cfg.project_memory
-                .as_ref()
-                .and_then(crate::memory::ProjectMemory::index)
-                .map(str::to_owned),
-        ),
+        ("project memory", project_memory),
         ("skills catalog", skills_catalog),
         ("deferred-tool notice", crate::tools::deferred_notice(cfg)),
     ]
