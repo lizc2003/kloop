@@ -1,0 +1,41 @@
+# Plan 315 — 不受信文件读取的防护补齐（剪贴板、拖入路径、技能与命令文件）
+
+> 2026-12-08 立；待实现。来源：2026-12-08 代码扫描（HANDOFF 〇⁷）。第 1、3 条已读代码复核；第 2 条待复核。
+> 前例：plan 295 已给"粘贴图片路径"补了 NONBLOCK、`is_file` 与有界读取，这里补的是当时没走那条路径的入口。
+
+## 1. Ctrl+V 粘贴剪贴板里的文件
+
+- `tui/src/clipboard.rs` 的 `clipboard_image` 对 `file_list()` 里的每个文件直接 `std::fs::read`：
+  不限大小、不查文件类型，调用处（`tui/src/lib.rs` 里的 spawn_blocking）也没有超时、不占读取槽。
+- 场景：
+  - 复制一个几 GB 的文件再按 Ctrl+V，整个文件读进内存；
+  - 文件在挂死的网络卷上，读取永远不返回；
+  - FIFO 会卡住。
+- 做法：逐个文件走 `tui/src/lib.rs` 的 `read_image_bytes`（NONBLOCK 打开、`is_file`、按 `MAX_IMAGE_BYTES` 有界读取），
+  外面包 `paste_read_with_timeout`，与拖放粘贴共用同一套。
+
+## 2. 拖入的路径含转义空格或 `file://`（待复核）
+
+- `tui/src/lib.rs` 的 `image_paste_path` 只去首尾引号。很多终端拖入文件时把空格转义成 `\ `，或给出 `file://` URL。
+  macOS 截图默认文件名带空格，所以拖入截图这条主路径识别不了。
+- 开工第一步：在 Terminal.app、iTerm2 和 Ghostty 各拖一次带空格的截图，记下实际粘贴进来的文本。确认后再改：
+  - 没加引号时把 `\<char>` 反转义；
+  - 识别 `file://` 并做百分号解码。
+  不成立就在本文件划掉。
+
+## 3. 项目内的 SKILL.md 与命令文件
+
+- `cli/src/startup.rs` 的 `skills_from_roots` 与 `commands_from_roots` 用 `std::fs::read_to_string` 读取。
+  只判断技能目录 `is_dir()`，文件本身跟随链接、不查类型、不限大小。
+- 场景：
+  - 项目 `.kloop/skills/x/SKILL.md` 是 FIFO，启动卡死；
+  - 链接指向 `/dev/zero`，内存耗尽。
+  `--headless` / `--serve` 不经过交互式 trust 询问，打开就会读。
+- 做法：抽一个与 `system_prompt_file` 同样打开方式的 helper（NONBLOCK 打开、fstat 是普通文件），再加读取上限。
+  技能正文会进 prompt，几百 KiB 足够，具体值开工时定。技能与命令都走它。超限或非普通文件进现有的 warnings。
+
+## 验收
+
+- TUI 单测：剪贴板文件列表里有超限文件、FIFO、目录时都跳过；不会无界读取。
+- CLI 单测：SKILL.md 是 FIFO、超限文件、指向目录的链接时产生 warning 并跳过，其它技能照常加载。
+- 第 2 条按复核结果补单测。

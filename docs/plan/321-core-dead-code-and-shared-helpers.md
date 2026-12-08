@@ -1,0 +1,54 @@
+# Plan 321 — core 整理：死代码与重复的 helper
+
+> 2026-12-08 立；待实现。来源：2026-12-08 代码扫描（HANDOFF 〇⁷）。调用点用脚本列出后逐个 grep 核对过；本 plan 不改行为。
+
+## 1. 没人调用、或只为测试存在的公开函数
+
+- 全仓零调用，直接删：
+  - `Config::effective_permissions`、`Config::effective_sandbox`；
+  - `protocol` 的 `requires_exact_reasoning_replay`、`matches_attempt`。
+- `compact::run_compaction` 与 `CompactionStats`：注释自称"兼容旧的只返回统计的公开 API"，生产路径全走 `compact_once`，
+  与"不考虑兼容性"相违。测试改调 `compact_once` 后删掉。
+- 只被测试调用、未标 `#[cfg(test)]`，逐个改 `#[cfg(test)]` 或删（开工时重新跑一遍调用点核对，行号会漂）：
+  - `Config::effective_system`、`Config::base_workspace`；
+  - `diff::file_change_preview`、`History::rebase`、`Permissions::sandbox_escalation_remembered`；
+  - `WorkspaceIdentity::project_available`、`SessionProviderState::set_effort`；
+  - `Rollout::new_with_runtime`、`new_with_runtime_and_route`、`new_subagent`；
+  - `sessions` 的 `repair_stats`、`shell::strip_wrappers`、`sandbox::seatbelt_profile`、`Scheduler::with_clock`。
+  集成测试 crate 需要的公开函数（web `with_base`、provider `mock_recording` 等）不动。
+
+## 2. 重复的 helper
+
+- `create_private_dir_all`：`memory.rs` 与 `session_store.rs` 逐字相同。保留 `session_store` 那份（它有"只限制新建层级"的注释），
+  改成 `pub(crate)`。
+- "replace the symlink … with a real directory" 文案：`session_store::linked_private_dir` 与 `cli/src/project_store.rs` 各写一遍，
+  测试里还有三处字面量。core 导出 `linked_private_dir_fix(path) -> String`，CLI 与测试都调用它。
+- 单复数拼接：`tools/search.rs` 有私有的 `plural`；`memory.rs`、`commands/memory.rs`、`worktree.rs`（两个函数里 file / commit
+  各写两遍）、`cli/src/project_store.rs`、`cli/src/mcp_auth.rs`、`tui/src/session_picker.rs` 都是手写。
+  放到 kloop-protocol 的展示 helper 旁（与 `clip_chars` 同处），各处复用。
+  `worktree.rs` 的 `remove_for_session` 与 `format_remove_message` 共用一个 `describe_changes`。
+- 有界读取（保留前缀、统计总量、截掉半个 UTF-8、capped 标志）：`hooks.rs` 的 `read_capped` 与 `tools/bash.rs` 的
+  `BoundedStream::push` 逻辑和注释几乎逐句相同。抽 `CappedPrefix`。
+- 后台执行收尾（`finish_registration`、投递或 notify、`background_registry::emit`）：`tools/codemode.rs`、`tools/subagent.rs`、
+  `tools/workflow.rs` 各一遍。`BackgroundExecutions` 提供 `finish_and_deliver`，各处只构造自己的 `InboxItem`。
+- `agent.rs` 里"未开始就结束"的 `TurnOutcome` 字面量重复（driver 里也有一份），十余处 `Ending { text: None, structured: None, … }`。
+  加 `TurnOutcome::not_started(reason)` 与 `Ending::stop(reason, rounds)`。
+- `agent/sampling.rs`：`finish_open_items(…, Failed)` 三处相同调用；`open_item` 的空 AssistantMessage / Reasoning 构造各两处。
+- 日期：`context::utc_timestamp` 与 `rollout/sessions::timestamp_id` 各自从秒数拆时分秒；`civil_from_days` 放在 `rollout/sessions.rs`
+  却被 `context` 用。收到一个小模块。
+
+## 3. 零碎
+
+- `agent.rs` 的 `dispatch_round` 对同一批 blocks 两次 filter_map ToolUse 加 normalize；`dispatch_structured_tools` 与
+  `dispatch_tools` 又各 normalize 一次。改成先收集一次。
+- `remind_todos`、`remind_changed_reads`、`remind_background_shells`、`drain_local_mailbox` 返回 bool，调用方全部忽略。
+  若测试也不用，就改成 `()`。
+- `Event::as_note` 末尾是 `TodoUpdated(_) => None, _ => None`，通配符违背"match 尽量穷尽"，新增事件会默认静默。改成穷尽列举。
+- `tools/fs.rs` 的文本读取上限、edit 读取上限借用的是 `image::MAX_IMAGE_BYTES`。独立出 `MAX_TEXT_READ_BYTES`，值不变。
+- `shell.rs` 的 `tree_writes` 与 `permissions/argv_roles.rs` 的通用遍历器 + TREE spec，是同一份选项表上的两个遍历器，
+  目前都偏保守、没发现分歧。可选：让 `tree_writes` 复用通用遍历器。
+
+## 验收
+
+- 只做整理：编译加相关模块的现有测试；不新增行为测试，被删除的测试 helper 的调用点改到新位置。
+- 提交信息写明删除了哪些公开函数。

@@ -1,0 +1,41 @@
+# Plan 310 — `/provider` 收成一份实现
+
+> 2026-12-08 立；待实现。来源：2026-12-08 代码扫描（HANDOFF 〇⁷）。主问题已读代码复核，未运行。
+
+## 问题
+
+- `/provider` 有两份实现：
+  - TUI 与 plain 经 `commands::run_with_provider_state` 走 `core/src/commands/provider.rs` 的 `run` + `apply`；
+  - server 的 `ThreadWorkerMsg::ProviderCommand`（`server/src/worker.rs`）走 `core/src/driver.rs` 的
+    `SessionDriver::provider_command`。
+- `apply` 切换前检查目标模型声明的 effort 列表（`catalog().effort_supported`），不支持就当场拒绝。注释写明了原因：
+  放过去要到回合中途才收到 400。driver 版直接调 `history.switch_provider`，没有这一步。
+- 场景：某模型声明 `efforts = ["low", "medium"]`，server 客户端发 `/provider p m high`。切换成功并落一条路由修订，
+  下一回合请求被 provider 拒绝。同样的输入在 TUI 里会被当场拒绝。
+- 其余重复：driver 的 `parse_effort_level` 与 `commands::provider::parse_level` 逐字相同；USAGE 与
+  "provider unchanged / switched / switch failed" 三种输出文案各写一遍。
+
+## 做法
+
+1. `commands::provider` 的 `parse_level` 与 `apply` 放宽到 `pub(crate)`。再抽一个把 `SwitchOutcome` 渲染成那三种文案的函数，
+   两边共用。
+2. `SessionDriver::provider_command` 只保留 driver 自己的职责：
+   - 解析参数个数；
+   - 调 `apply`；
+   - 成功时 `clone_with_provider_route`，并返回 public route。
+   删除 `parse_effort_level`。
+3. `apply` 在时间线为空时先补初始路由。server 建线程时已经调过 `adopt_or_initialize_provider_route`，这一步对它是
+   no-op，不改变行为。
+
+## 开工时定
+
+- `server/src/methods/turn.rs` 对 `/provider` 形式的 `turn/start` 仍分配并返回一个 turn id，注释说明这是有意的：
+  没有事件会携带它。但按"等 `turn/completed`"约定等待的客户端会挂住。是否改响应形状（例如 `turn: null` 或
+  `"command": "provider"`），属于协议变化，**问用户**。不改就在 DESIGN 的 server 协议段写明。
+
+## 验收
+
+- server 集成测试：目标模型声明的 efforts 不含所选级别时，`/provider` 返回拒绝文案，且不追加路由修订。
+  现有的"先发路由再发成功行"测试仍通过。
+- core 单测：driver 与 commands 两条入口对同一组输入给出相同文案。
+- DESIGN 中 `/provider` 段改为"单一实现，两种前端共用"。
