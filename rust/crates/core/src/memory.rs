@@ -250,36 +250,7 @@ impl MemoryStore {
         if entries.is_empty() {
             return Ok(None);
         }
-        let mut text = String::from(INDEX_OPEN);
-        text.push('\n');
-        text.push_str(INDEX_HEADER);
-        text.push_str("\n\n");
-        let mut omitted = 0;
-        for (index, entry) in entries.iter().enumerate() {
-            let line = format!(
-                "- {} — {} ({})\n",
-                entry.name,
-                entry.description,
-                entry.kind.as_str()
-            );
-            // Reserve the close tag, the truncation hint, and the newlines
-            // around them so the finished block stays inside the budget.
-            let reserve = INDEX_TRUNCATED.len() + 2 + INDEX_CLOSE.len();
-            if text.len() + line.len() + reserve > MAX_INDEX_BYTES {
-                omitted = entries.len() - index;
-                break;
-            }
-            text.push_str(&line);
-        }
-        if omitted > 0 {
-            text.push('\n');
-            text.push_str(INDEX_TRUNCATED);
-        }
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(INDEX_CLOSE);
-        Ok(Some((text, omitted)))
+        Ok(Some(index_for(&entries)))
     }
 
     /// The complete entry list for the `memory` tool's `list` action. It is
@@ -315,6 +286,7 @@ impl MemoryStore {
     /// another project's memories into this session. Missing is fine — both
     /// callers treat it as empty.
     fn check_dir(&self) -> Result<()> {
+        self.check_parent()?;
         match std::fs::symlink_metadata(&self.dir) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 bail!("memory directory is a symbolic link")
@@ -326,7 +298,28 @@ impl MemoryStore {
         }
     }
 
+    /// The project partition is created by kloop; a symlink there would make
+    /// both reads and the first write target another partition. Ancestors
+    /// above it are still path-based, like the rest of the private store.
+    fn check_parent(&self) -> std::io::Result<()> {
+        let Some(parent) = self.dir.parent() else {
+            return Ok(());
+        };
+        match std::fs::symlink_metadata(parent) {
+            Ok(metadata) if metadata.file_type().is_symlink() => Err(std::io::Error::other(
+                "memory project directory is a symbolic link",
+            )),
+            Ok(metadata) if !metadata.is_dir() => Err(std::io::Error::other(
+                "memory project path is not a directory",
+            )),
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     fn ensure_dir(&self) -> std::io::Result<()> {
+        self.check_parent()?;
         match std::fs::symlink_metadata(&self.dir) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 Err(std::io::Error::other("memory directory is a symbolic link"))
@@ -339,6 +332,48 @@ impl MemoryStore {
             Err(error) => Err(error),
         }
     }
+}
+
+/// Two passes: first see whether every entry fits with only the closing block
+/// reserved. Only when something must be dropped do we reserve the truncation
+/// hint too; otherwise an index that fits perfectly would lose its oldest
+/// entry just to leave room for a hint it never prints.
+fn index_for(entries: &[MemoryEntry]) -> (String, usize) {
+    let (text, omitted) = render_index(entries, INDEX_CLOSE.len() + 1);
+    if omitted == 0 {
+        return (text, 0);
+    }
+    render_index(entries, INDEX_TRUNCATED.len() + 2 + INDEX_CLOSE.len())
+}
+
+fn render_index(entries: &[MemoryEntry], reserve: usize) -> (String, usize) {
+    let mut text = String::from(INDEX_OPEN);
+    text.push('\n');
+    text.push_str(INDEX_HEADER);
+    text.push_str("\n\n");
+    let mut omitted = 0;
+    for (index, entry) in entries.iter().enumerate() {
+        let line = format!(
+            "- {} — {} ({})\n",
+            entry.name,
+            entry.description,
+            entry.kind.as_str()
+        );
+        if text.len() + line.len() + reserve > MAX_INDEX_BYTES {
+            omitted = entries.len() - index;
+            break;
+        }
+        text.push_str(&line);
+    }
+    if omitted > 0 {
+        text.push('\n');
+        text.push_str(INDEX_TRUNCATED);
+    }
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(INDEX_CLOSE);
+    (text, omitted)
 }
 
 fn validate_name(name: &str) -> Result<()> {
@@ -524,6 +559,16 @@ mod tests {
 
     use super::*;
     use crate::test_support::temp_dir;
+
+    fn memory_entry(name: &str, description: &str) -> MemoryEntry {
+        MemoryEntry {
+            name: name.to_string(),
+            description: description.to_string(),
+            kind: MemoryType::Project,
+            content: String::new(),
+            modified: UNIX_EPOCH,
+        }
+    }
 
     fn set_mtime(store: &MemoryStore, name: &str, seconds: u64) {
         let file = std::fs::File::options()
@@ -751,6 +796,29 @@ mod tests {
         assert!(ProjectMemory::open(store.dir().to_path_buf()).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_project_partition_is_not_used() {
+        use std::os::unix::fs::symlink;
+        let root = temp_dir("memory-parent-symlink");
+        let target = root.path().join("other-project");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = root.path().join("project");
+        symlink(&target, &link).unwrap();
+
+        let store = MemoryStore::new(link.join("memory"));
+        assert!(store.list().is_err());
+        assert!(
+            store
+                .write("x", "a fact", MemoryType::User, "body")
+                .is_err()
+        );
+        assert!(
+            !target.join("memory").exists(),
+            "a write must not follow the parent symlink"
+        );
+    }
+
     #[test]
     fn corrupt_entries_are_skipped_and_name_mismatches_are_refused() {
         let (_root, store) = store("memory-corrupt");
@@ -816,6 +884,50 @@ mod tests {
                 .unwrap()
                 .contains("- recovered — a fact (user)")
         );
+    }
+
+    #[test]
+    fn a_full_index_is_not_truncated_for_an_unprinted_hint() {
+        let name = "entry-00";
+        let full_desc = "d".repeat(MAX_DESCRIPTION_CHARS);
+        let line_len = |description: &str| format!("- {name} — {description} (project)\n").len();
+        let header = format!("{INDEX_OPEN}\n{INDEX_HEADER}\n\n").len();
+        let hint = 1 + INDEX_TRUNCATED.len() + 1;
+        let mut entries = Vec::new();
+        let mut len = header + INDEX_CLOSE.len();
+        while len + line_len(&full_desc) <= MAX_INDEX_BYTES {
+            entries.push(memory_entry(name, &full_desc));
+            len += line_len(&full_desc);
+        }
+        let mut found = false;
+        while !entries.is_empty() && !found {
+            let remaining = MAX_INDEX_BYTES - len;
+            for desc_len in 1..=MAX_DESCRIPTION_CHARS {
+                let description = "d".repeat(desc_len);
+                let line = line_len(&description);
+                if line <= remaining && line + hint > remaining {
+                    entries.push(memory_entry(name, &description));
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                let popped = entries.pop().unwrap();
+                len -= line_len(&popped.description);
+            }
+        }
+        assert!(found, "could not construct a near-budget index");
+        let (full, omitted) = render_index(&entries, INDEX_CLOSE.len() + 1);
+        assert_eq!(omitted, 0);
+        assert!(full.len() <= MAX_INDEX_BYTES);
+        let (_, strict_omitted) =
+            render_index(&entries, INDEX_TRUNCATED.len() + 2 + INDEX_CLOSE.len());
+        assert!(strict_omitted > 0, "the hint reserve must not fit");
+
+        let (index, omitted) = index_for(&entries);
+        assert_eq!(omitted, 0, "a full index must not be truncated");
+        assert_eq!(index, full);
+        assert!(!index.contains(INDEX_TRUNCATED));
     }
 
     #[test]

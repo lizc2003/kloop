@@ -114,7 +114,11 @@ pub(crate) fn replace_atomically(
         file.sync_all()?;
         std::fs::rename(&temp, target)?;
         if sync_dir {
-            sync_directory(dir)?;
+            // The rename already landed. A directory fsync can be refused by
+            // network/FUSE filesystems; that means durability is unconfirmed,
+            // not that the write failed. Reporting failure here would send the
+            // model to retry a write that already happened.
+            let _ = sync_directory(dir);
         }
         Ok(())
     })();
@@ -124,9 +128,9 @@ pub(crate) fn replace_atomically(
     result
 }
 
-/// Sync the directory entry so the rename itself survives a crash. Windows
-/// needs `FILE_FLAG_BACKUP_SEMANTICS` to open a directory at all; without it a
-/// write that already landed would be reported as failed.
+/// Best-effort sync of the directory entry so the rename survives a crash.
+/// Windows needs `FILE_FLAG_BACKUP_SEMANTICS` to open a directory at all; the
+/// caller deliberately ignores a sync error because the rename already landed.
 #[cfg(not(windows))]
 fn sync_directory(dir: &Path) -> io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
