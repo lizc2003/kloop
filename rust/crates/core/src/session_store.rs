@@ -135,6 +135,15 @@ impl SessionStore {
                 let partition = identity.session_partition();
                 let dir = partition_dir(root, &partition);
                 create_private_dir_all(&dir)?;
+                if std::fs::symlink_metadata(&dir)?.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "session project directory '{}' is a symbolic link",
+                            dir.display()
+                        ),
+                    ));
+                }
                 write_project_label(&dir, &partition, identity.partition_anchor())?;
                 dirs_under(&dir)
             }
@@ -471,6 +480,29 @@ mod tests {
             std::fs::read(partition.join(PROJECT_LABEL)).unwrap(),
             granted
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_project_partition_is_rejected_before_writing_its_label() {
+        let source = init_repository("linked-partition");
+        let target = init_repository("linked-partition-target");
+        let root = temp_dir("linked-partition-root");
+        let store = SessionStore::global(root.path().to_path_buf());
+        let target_dirs = store.ensure(target.path()).unwrap();
+        let target_partition = target_dirs.sessions.parent().unwrap();
+        let target_label = target_partition.join(PROJECT_LABEL);
+        let original = std::fs::read(&target_label).unwrap();
+
+        let identity = WorkspaceIdentity::resolve(source.path());
+        let source_partition = partition_dir(root.path(), &identity.session_partition());
+        std::os::unix::fs::symlink(target_partition, source_partition).unwrap();
+
+        let result = store.ensure_with(&identity);
+        assert_eq!(std::fs::read(target_label).unwrap(), original);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("is a symbolic link"));
     }
 
     /// Self-healing survives that: a label naming another project, one naming

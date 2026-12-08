@@ -339,7 +339,7 @@ impl MemoryStore {
 /// hint too; otherwise an index that fits perfectly would lose its oldest
 /// entry just to leave room for a hint it never prints.
 fn index_for(entries: &[MemoryEntry]) -> (String, usize) {
-    let (text, omitted) = render_index(entries, INDEX_CLOSE.len() + 1);
+    let (text, omitted) = render_index(entries, INDEX_CLOSE.len());
     if omitted == 0 {
         return (text, 0);
     }
@@ -887,46 +887,23 @@ mod tests {
     }
 
     #[test]
-    fn a_full_index_is_not_truncated_for_an_unprinted_hint() {
-        let name = "entry-00";
-        let full_desc = "d".repeat(MAX_DESCRIPTION_CHARS);
-        let line_len = |description: &str| format!("- {name} — {description} (project)\n").len();
-        let header = format!("{INDEX_OPEN}\n{INDEX_HEADER}\n\n").len();
-        let hint = 1 + INDEX_TRUNCATED.len() + 1;
-        let mut entries = Vec::new();
-        let mut len = header + INDEX_CLOSE.len();
-        while len + line_len(&full_desc) <= MAX_INDEX_BYTES {
-            entries.push(memory_entry(name, &full_desc));
-            len += line_len(&full_desc);
-        }
-        let mut found = false;
-        while !entries.is_empty() && !found {
-            let remaining = MAX_INDEX_BYTES - len;
-            for desc_len in 1..=MAX_DESCRIPTION_CHARS {
-                let description = "d".repeat(desc_len);
-                let line = line_len(&description);
-                if line <= remaining && line + hint > remaining {
-                    entries.push(memory_entry(name, &description));
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                let popped = entries.pop().unwrap();
-                len -= line_len(&popped.description);
-            }
-        }
-        assert!(found, "could not construct a near-budget index");
-        let (full, omitted) = render_index(&entries, INDEX_CLOSE.len() + 1);
-        assert_eq!(omitted, 0);
-        assert!(full.len() <= MAX_INDEX_BYTES);
-        let (_, strict_omitted) =
-            render_index(&entries, INDEX_TRUNCATED.len() + 2 + INDEX_CLOSE.len());
-        assert!(strict_omitted > 0, "the hint reserve must not fit");
+    fn an_index_at_the_byte_limit_keeps_every_entry() {
+        let block_overhead = format!("{INDEX_OPEN}\n{INDEX_HEADER}\n\n{INDEX_CLOSE}").len();
+        let line_overhead = "- entry-00 —  (project)\n".len();
+        let entries_budget = MAX_INDEX_BYTES - block_overhead;
+        let entry_count = entries_budget.div_ceil(line_overhead + MAX_DESCRIPTION_CHARS);
+        let description_budget = entries_budget - entry_count * line_overhead;
+        let entries: Vec<_> = (0..entry_count)
+            .map(|index| {
+                let description_len = description_budget / entry_count
+                    + usize::from(index < description_budget % entry_count);
+                memory_entry(&format!("entry-{index:02}"), &"d".repeat(description_len))
+            })
+            .collect();
 
         let (index, omitted) = index_for(&entries);
-        assert_eq!(omitted, 0, "a full index must not be truncated");
-        assert_eq!(index, full);
+        assert_eq!(omitted, 0);
+        assert_eq!(index.len(), MAX_INDEX_BYTES);
         assert!(!index.contains(INDEX_TRUNCATED));
     }
 
