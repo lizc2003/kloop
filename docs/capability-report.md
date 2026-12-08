@@ -5,7 +5,7 @@
 > 正文却已经销账到 plan 156。精确 Claude Code 2.1.220 parity 的取证与验收见
 > Plan 48–59 各自的计划文件。
 > 用途:**补齐能力时对着本报告挑项**——每项差距标了出处、收敛强度、补齐路径与触发
-> 条件;完成后在对应行销账(标日期)。项目状态细节在 `docs/plan/HANDOFF.md`,
+> 条件;完成后在对应行销账(标日期)。项目状态细节在 `docs/plan/HANDOFF.md`(能力清单在 `docs/plan/CAPABILITIES.md`),
 > 参考库知识在 `refs/README.md`,本文件只管"差在哪、补不补、何时补"。
 
 ## 一、总评
@@ -24,7 +24,7 @@
 | 反超点 | 参考的对应弱点 | 出处 |
 |---|---|---|
 | predictive 压缩负阈值守卫 | cc 小窗口时"永远压缩"盲点 | 教训 4;refs/README 压缩节 |
-| web_fetch SSRF 逐地址查 | cc 只做段数检查 | HANDOFF web 工具条 |
+| web_fetch SSRF 逐地址查 | cc 只做段数检查 | CAPABILITIES web 工具条 |
 | 子会话血缘到**行级**(`subagent_of`) | cc/codex 只到 session 级 | 教训 22 |
 | code mode 用 QuickJS + 内存硬限 | codex V8 包袱且恰缺内存上限 | 教训 17 |
 | sandbox denial 判定含 DNS 失败 | codex 关键词表自身的洞 | 教训 15 |
@@ -349,7 +349,7 @@ codex 拉取式增量观察。
 
 | 差距项 | 收敛 | 补齐路径 | 触发条件 |
 |---|---|---|---|
-| responses 轨两条回放契约销账 | — | HANDOFF 挂账 | **拿到官方 OpenAI key** |
+| responses 轨两条回放契约销账 | — | HANDOFF 历史挂账(`archive/HANDOFF-history.md`) | **拿到官方 OpenAI key** |
 | OpenAI-compat reasoning 出站 | — | 备选池 | 副轨模型需要时 |
 | bedrock/vertex 企业后端 | cc 单家 | 不立(定位外) | 定位变化 |
 | model_info 多模型工具画像 | codex 单家 | 未立 | 第三轨模型形态冲突时 |
@@ -404,7 +404,7 @@ codex 拉取式增量观察。
 | TUI 模式/档位状态栏显示 | 两家皆有 | **✅ Plan 37 + Plan 38 HUD** | 已完成 |
 | Task graph TUI live projection | — | **✅ Plan 74（2026-08-11）**：revisioned full snapshot、composer 上方 non-Cell live chrome、Ctrl+T、blocked hint 与有界折叠；plain/server/headless 无 checklist/native wire | 已完成 |
 | TUI grapheme / visual-row / paste-atom correctness | kloop native correctness surface | **✅ Plan 76（2026-08-11）**：strong byte ranges、whole-grapheme edit/Delete、canonical hard+soft row layout、exact-width EOL cursor、exact completion target、stable paste atom、completed-frame viewport geometry；cross-platform unit/TestBackend，real-binary PTY 仅 Unix | 已完成；本次 macOS 实跑，不外推 ConPTY/native scrollback parity |
-| server 不转发 thinking delta | — | HANDOFF 记录在案 | client 需要时 |
+| server 不转发 thinking delta | — | CAPABILITIES 记录在案 | client 需要时 |
 | scheduled prompt 空闲投递 | kloop 原生；CC timed runtime 证据仍有 unknown | **✅ Plan 58（2026-08-03）**：TUI idle Wake、plain stdin/Inbox select、server single-flight 完整 turn；不伪造 `turnId:0` | 已完成 |
 | `--resume` 挑会话:全屏 picker 而非编号列表 | cc 单家 | **✅ Plan 162(2026-09-18)**:全屏卡片 + 输入即搜 + `↑↓`/Enter/Esc;底部那排(跨项目/分支/worktree/预览/重命名)未做 | 已完成 |
 | 选 provider / model / effort 的统一入口 | cc 有 `/model`;codex 有 profile 切换 | **✅ Plan 159(2026-09-17)**:picker 补第三级 effort,新 `/model` 入口,三个命令按起始层级分工 | 已完成 |
@@ -462,8 +462,8 @@ repo 性能、并发边角、UI 体感只有用出来。**收敛路径 = dogfood
 - 每完成一个 plan:对应行销账(✅ + 日期),T0 队列前移。
 - dogfood 出的新痛点:先进对应域的明细表(标"痛感已现"),再决定立不立 plan。
 - 新回源发现改变收敛强度时(如教训 32 的否定断言翻转):当行更新并注日期。
-- 本报告与 HANDOFF 分工:HANDOFF 记"已有什么、怎么实现的",本报告记"缺什么、
-  何时补";能力落地后细节归 HANDOFF,本报告只留销账行。
+- 本报告与 CAPABILITIES 分工:CAPABILITIES(`docs/plan/CAPABILITIES.md`)记"已有什么、怎么实现的",本报告记"缺什么、
+  何时补";能力落地后细节归 CAPABILITIES 或 DESIGN,本报告只留销账行。
 - **2026-09-21 对齐 plan 157–175**:这一批多数是 dogfood 驱动的设计修正与轨道
   稳健性(config 字段审计、effort 单旋钮、凭证收口、chat/responses 三次线上报错、
   Makefile),**不对应本报告的任何差距行**——它们不是"参考项目有而 kloop 缺"。

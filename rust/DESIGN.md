@@ -6975,7 +6975,7 @@ executes it on Linux or Windows; the native Windows evidence on record comes fro
 a manual Windows 10 x64 run, from lifting a module into a scratch crate for a
 `--target x86_64-pc-windows-msvc` check, and from whole-workspace
 `cargo clippy --target x86_64-pc-windows-msvc` with a stand-in C compiler for that
-triple (HANDOFF lesson 201) — which type-checks every `cfg(windows)` line but
+triple (lesson 201 in `docs/plan/LESSONS.md`) — which type-checks every `cfg(windows)` line but
 neither links nor runs anything. The real-binary TUI PTY
 harness is `cfg(unix)` with Unix-only dev
 dependencies: it proves CPR, input/resize, terminal mode sequences, and the
