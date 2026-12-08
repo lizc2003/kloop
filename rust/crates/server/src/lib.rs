@@ -361,9 +361,11 @@ enum ThreadWorkerMsg {
         cancel: CancellationToken,
     },
     /// `/provider ...` on the idle-transaction path: no turn bracket and no
-    /// turn in the event projection, just the command's bounded result.
+    /// turn in the event projection, just the command's bounded result. The
+    /// worker answers `request_id` after releasing the thread's gate.
     ProviderCommand {
         text: String,
+        request_id: RequestId,
     },
     SwitchProvider {
         provider_id: String,
@@ -693,12 +695,27 @@ impl Server {
             }
             return;
         }
+        // `turn/start` usually answers here, but a `/provider` input is an idle
+        // transaction: its response comes from the worker after the thread's
+        // single-flight gate is released, exactly like `thread/provider/switch`.
+        if method == "turn/start" {
+            match self.turn_start(id.clone(), &params) {
+                Ok(Some(result)) => self.send(Outgoing::Response { id, result }),
+                Ok(None) => {}
+                Err((code, message)) => self.send(Outgoing::Error {
+                    id: Some(id),
+                    code,
+                    message,
+                    data: None,
+                }),
+            }
+            return;
+        }
         let result = match method {
             "initialize" => self.initialize(&params),
             "thread/events/sync" => self.thread_events_sync(&params),
             "provider/catalog/read" => self.provider_catalog_read(&params),
             "mcp_server_status/list" => self.mcp_server_status_list(&params),
-            "turn/start" => self.turn_start(&params),
             "turn/interrupt" => self.turn_interrupt(&params),
             _ => Err((wire::METHOD_NOT_FOUND, format!("unknown method '{method}'"))),
         };

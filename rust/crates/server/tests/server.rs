@@ -1490,13 +1490,13 @@ async fn a_provider_command_publishes_the_route_before_its_success_line() {
     );
     let thread_id = client.init_and_start().await;
 
-    client
+    let start = client
         .request(
             "turn/start",
             json!({"thread_id": thread_id, "input": "/provider b shared"}),
         )
         .await;
-    let log = client.recv_until(|m| m["method"] == "system").await;
+    let log = client.recv_until(|m| m["id"] == start).await;
     let changed = log
         .iter()
         .position(|m| m["method"] == "thread/provider/changed")
@@ -1510,6 +1510,15 @@ async fn a_provider_command_publishes_the_route_before_its_success_line() {
         "the route must be visible before the success line: {log:?}"
     );
     assert_eq!(log[changed]["params"]["route"]["provider_id"], "b");
+    let response = log
+        .iter()
+        .position(|m| m["id"] == start)
+        .expect("turn/start is answered");
+    assert!(
+        response > success,
+        "the answer comes after the command's result, once the thread is free: {log:?}"
+    );
+    assert_eq!(log[response]["result"], json!({"turn": null}));
 
     client
         .request("thread/read", json!({"thread_id": thread_id}))
@@ -4811,14 +4820,18 @@ async fn slash_commands_surface_as_system_notifications() {
 
     // Provider control commands use the idle switch transaction directly: they
     // emit one bounded system result, not a turn bracket or usage event.
-    client
+    let provider_start = client
         .request(
             "turn/start",
             json!({"thread_id": tid, "input": "/provider"}),
         )
         .await;
-    let provider_log = client.recv_until(|m| m["method"] == "system").await;
+    let provider_log = client.recv_until(|m| m["id"] == provider_start).await;
     assert_eq!(methods_for_thread(&provider_log, &tid), vec!["system"]);
+    assert_eq!(
+        provider_log.last().unwrap()["result"],
+        json!({"turn": null})
+    );
     let provider_message = provider_log
         .iter()
         .find(|message| message["method"] == "system")
@@ -4912,7 +4925,7 @@ async fn provider_command_creates_no_turn_in_the_event_projection() {
             json!({"thread_id": thread_id, "input": "/provider"}),
         )
         .await;
-    let log = client.recv_until(|m| m["method"] == "system").await;
+    let log = client.recv_until(|m| m["id"] == start).await;
     let response = log
         .iter()
         .find(|m| m["id"] == start)
@@ -4951,13 +4964,13 @@ async fn a_provider_command_refuses_an_effort_the_target_model_does_not_declare(
     let mut client = start_server(narrow_effort_factory(dirs.offload.clone()), &dirs);
     let thread_id = client.init_and_start().await;
 
-    client
+    let start = client
         .request(
             "turn/start",
             json!({"thread_id": thread_id, "input": "/provider mock model-a high"}),
         )
         .await;
-    let log = client.recv_until(|m| m["method"] == "system").await;
+    let log = client.recv_until(|m| m["id"] == start).await;
     let text = log
         .iter()
         .find(|m| m["method"] == "system")

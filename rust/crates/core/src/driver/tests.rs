@@ -437,10 +437,12 @@ async fn an_idle_provider_switch_refuses_and_no_ops_without_moving_the_route() {
     assert_eq!(driver.cfg().provider_route.public_route(), before);
 }
 
-/// The server's idle `/provider` transaction and the local command are one
-/// implementation: the same input must produce the same answer either way.
-#[test]
-fn the_idle_provider_transaction_and_the_command_share_one_answer() {
+/// The server's idle `/provider` transaction and the local command path are one
+/// implementation: the same line must produce the same answer either way. The
+/// local side enters through the real dispatcher, so command recognition and
+/// argument splitting are covered too.
+#[tokio::test]
+async fn the_idle_provider_transaction_and_the_command_share_one_answer() {
     for line in [
         "/provider",
         "/provider mock",
@@ -457,8 +459,15 @@ fn the_idle_provider_transaction_and_the_command_share_one_answer() {
         let cfg = Arc::new(mock_config(Provider::mock(Vec::new())));
         let mut history = History::new(std::env::temp_dir().join("kloop-driver-offload"));
         let state = crate::driver::provider_state_for(&cfg, &history).unwrap();
-        let from_command =
-            crate::commands::run_provider(&args.join(" "), &mut history, &cfg, state.as_ref());
+        let from_command = crate::commands::run_with_provider_state(
+            line,
+            &mut history,
+            &cfg,
+            state.as_ref(),
+            &NoUi,
+            &CancellationToken::new(),
+        )
+        .await;
 
         assert_eq!(from_driver.output, from_command.output, "{line}");
         assert_eq!(

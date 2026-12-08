@@ -7,6 +7,7 @@ use kloop_protocol::ContentBlock;
 use serde_json::Value;
 use serde_json::json;
 
+use crate::RequestId;
 use crate::Server;
 use crate::ThreadWorkerMsg;
 use crate::Turn;
@@ -18,7 +19,15 @@ use crate::wire;
 use crate::worker::provider_command_args;
 
 impl Server {
-    pub(crate) fn turn_start(&mut self, params: &Value) -> MethodResult {
+    /// Starts a turn, or enqueues a `/provider` idle transaction. The latter
+    /// answers `None`: the worker sends `{"turn": null}` itself once it has
+    /// released the thread's single-flight gate, so a client acting on that
+    /// answer cannot be told the thread is still busy.
+    pub(crate) fn turn_start(
+        &mut self,
+        request_id: RequestId,
+        params: &Value,
+    ) -> Result<Option<Value>, (i64, String)> {
         let thread_id = str_param(params, "thread_id")?;
         let (text, images) = parse_input(params)?;
         let handle = self.threads.get(thread_id).ok_or_else(|| {
@@ -40,13 +49,14 @@ impl Server {
         if images.is_empty() && provider_command_args(&text).is_some() {
             if handle
                 .turn_tx
-                .send(ThreadWorkerMsg::ProviderCommand { text })
+                .send(ThreadWorkerMsg::ProviderCommand { text, request_id })
                 .is_err()
             {
                 handle.running.store(false, Ordering::SeqCst);
                 return Err((wire::SERVER_ERROR, "thread worker is gone".into()));
             }
-            return Ok(json!({"turn": null}));
+            // The worker answers, after `running` is false.
+            return Ok(None);
         }
         // Allocate the turn id and publish it before the worker picks up the
         // turn, so a `turn/steer` racing in sees the running turn's id.
@@ -78,7 +88,7 @@ impl Server {
             handle.projection.discard_turn(turn_id);
             return Err((wire::SERVER_ERROR, "thread worker is gone".into()));
         }
-        Ok(json!({"turn": {"id": turn_id}}))
+        Ok(Some(json!({"turn": {"id": turn_id}})))
     }
 
     /// Enqueue steering typed while a turn runs (or between turns): its text,

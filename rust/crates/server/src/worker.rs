@@ -103,7 +103,7 @@ pub(super) async fn thread_worker(
             // The queue is the input: nothing is recorded as a new user
             // message, and the turn drains what is already there.
             ThreadWorkerMsg::Wake { id, cancel } => (id, cancel, Input::Wake),
-            ThreadWorkerMsg::ProviderCommand { text } => {
+            ThreadWorkerMsg::ProviderCommand { text, request_id } => {
                 let args = provider_command_args(&text).unwrap_or_default();
                 let report = driver.provider_command(&args);
                 // The client may read config/events the moment it sees the
@@ -121,6 +121,16 @@ pub(super) async fn thread_worker(
                 inbox.close_steer_window();
                 *current_cancel.lock().unwrap() = None;
                 running.store(false, Ordering::SeqCst);
+                // Answer only now: a client that acts on `turn: null` by
+                // starting the next operation must not be told the thread is
+                // still busy. `turn: null` also says no turn bracket is coming.
+                let _ = ui.out.send(
+                    Outgoing::Response {
+                        id: request_id,
+                        result: json!({"turn": null}),
+                    }
+                    .into_bytes(),
+                );
                 driver.reannounce_if_owed(false);
                 continue;
             }

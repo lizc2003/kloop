@@ -28,8 +28,10 @@
 `commands::provider::run`（经 `commands::run_provider` 重导出），删掉 driver 里逐字重复的参数解析、
 USAGE 和三种结果文案；server 因此也执行目标模型声明的 effort 校验，bare `/provider` 也打印完整
 provider 列表。用户定不考虑兼容性，`/provider` 形式的 `turn/start` 返回 `{"turn": null}`，不再分配
-无人使用的 turn id。验证：core driver 定向 10 项（含 effort 拒绝、两条入口同文案）、server
-`provider_command` 定向 4 项（含 effort 拒绝与 `turn: null`），`cargo fmt --all`；未跑全量测试。
+无人使用的 turn id。复审后 `/provider` 的响应改由 worker 在释放 running 后发出，避免客户端收到结果后
+紧接的请求撞上 busy；方法表与入口一致性测试也已补齐。验证：core driver 定向 10 项（含 effort 拒绝、
+两条入口同文案）、server `provider_command` 定向 4 项（含 effort 拒绝与 `turn: null`），`cargo fmt --all`；
+未跑全量测试。
 
 **Plan 309 ✅：TUI 运行中输入先进入待发区（2026-12-07）**。core 把 steer 记进历史后按队列顺序逐条发
 `Event::SteerDelivered { text }`。Server 与 `as_note` 不投影。
