@@ -324,6 +324,48 @@ fn factory(turns: Vec<Vec<AssistantBlock>>, offload: PathBuf, gated: bool) -> Co
     })
 }
 
+/// [`factory`] whose catalog declares that `model-a` accepts only `low` and
+/// `medium`: the target model's claim `/provider` has to check before it
+/// commits a switch.
+fn narrow_effort_factory(offload: PathBuf) -> ConfigFactory {
+    let inner = factory(Vec::new(), offload, false);
+    Arc::new(move |options, catalog, approver, questioner, notify| {
+        let mut cfg = inner(options, catalog, approver, questioner, notify)?;
+        let provider = Provider::mock(Vec::new());
+        let entry = kloop_core::provider_route::ProviderCatalogEntry {
+            id: "mock".into(),
+            api_family: kloop_protocol::ProviderApiFamily::Mock,
+            endpoint_fingerprint: provider.endpoint_fingerprint(),
+            default_model: "mock".into(),
+            models: vec!["mock".into(), "model-a".into()],
+            context_window: None,
+            max_output_tokens: None,
+            availability: kloop_protocol::ProviderAvailabilityCode::Ready,
+            default_effort: None,
+            factory: Arc::new(|| Ok(Provider::mock(Vec::new()))),
+        };
+        let catalog = Arc::new(
+            kloop_core::provider_route::ProviderCatalog::new(vec![entry])
+                .map_err(anyhow::Error::msg)?
+                .with_model_knowledge(std::collections::BTreeMap::from([(
+                    "model-a".to_string(),
+                    kloop_core::provider_route::ModelKnowledge {
+                        efforts: Some(vec![
+                            kloop_protocol::ReasoningEffort::Low,
+                            kloop_protocol::ReasoningEffort::Medium,
+                        ]),
+                        ..Default::default()
+                    },
+                )])),
+        );
+        cfg.provider_route = catalog
+            .initial_route("mock", Some("mock"))
+            .map_err(anyhow::Error::new)?;
+        cfg.provider_catalog = catalog;
+        Ok(cfg)
+    })
+}
+
 /// [`factory`] with a real delay in front: what the CLI's factory does
 /// (project context, sandbox, skills, git probes) is synchronous filesystem
 /// work worth hundreds of milliseconds in a slow workspace, and a test needs
@@ -4853,8 +4895,8 @@ async fn slash_commands_surface_as_system_notifications() {
 }
 
 /// `/provider` uses the idle provider transaction, so it must not leave a turn
-/// id in the event projection that never completes. The id still comes back on
-/// the `turn/start` response its client sent.
+/// id in the event projection that never completes. Its `turn/start` response
+/// says so directly: `turn` is null, and no bracket event ever follows.
 #[tokio::test]
 async fn provider_command_creates_no_turn_in_the_event_projection() {
     let dirs = test_dirs("provider-command-projection");
@@ -4871,10 +4913,14 @@ async fn provider_command_creates_no_turn_in_the_event_projection() {
         )
         .await;
     let log = client.recv_until(|m| m["method"] == "system").await;
-    assert!(
-        log.iter()
-            .any(|m| m["id"] == start && m["result"]["turn"]["id"].is_u64()),
-        "turn/start is still answered: {log:?}"
+    let response = log
+        .iter()
+        .find(|m| m["id"] == start)
+        .expect("turn/start is answered");
+    assert_eq!(
+        response["result"],
+        json!({"turn": null}),
+        "a provider command opens no turn to return an id for: {response}"
     );
     assert!(
         !log.iter().any(|m| m["method"] == "turn/started"),
@@ -4890,6 +4936,56 @@ async fn provider_command_creates_no_turn_in_the_event_projection() {
         snapshot["result"]["snapshot"]["tail"]["turns"],
         json!([]),
         "a provider command must not leave an in_progress turn: {snapshot}"
+    );
+
+    client.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dirs.root);
+}
+
+/// A `/provider …` input runs the same effort check as the TUI/plain command:
+/// a level the target model did not declare is refused before a route revision
+/// lands, instead of failing the next request halfway into a turn.
+#[tokio::test]
+async fn a_provider_command_refuses_an_effort_the_target_model_does_not_declare() {
+    let dirs = test_dirs("provider-command-effort");
+    let mut client = start_server(narrow_effort_factory(dirs.offload.clone()), &dirs);
+    let thread_id = client.init_and_start().await;
+
+    client
+        .request(
+            "turn/start",
+            json!({"thread_id": thread_id, "input": "/provider mock model-a high"}),
+        )
+        .await;
+    let log = client.recv_until(|m| m["method"] == "system").await;
+    let text = log
+        .iter()
+        .find(|m| m["method"] == "system")
+        .and_then(|m| m["params"]["text"].as_str())
+        .expect("the refusal is reported");
+    assert_eq!(
+        text,
+        "provider switch failed: 'high' is not among the efforts declared for model 'model-a' (low, medium)"
+    );
+    assert!(
+        !log.iter().any(|m| m["method"] == "thread/provider/changed"),
+        "a refused switch publishes no route: {log:?}"
+    );
+
+    client
+        .request("thread/read", json!({"thread_id": thread_id}))
+        .await;
+    let read = client.recv().await;
+    assert_eq!(
+        read["result"]["thread"]["route"],
+        json!({
+            "revision": 1,
+            "provider_id": "mock",
+            "api_family": "mock",
+            "model": "mock",
+            "continuity": "preserved",
+        }),
+        "a refused switch leaves the route untouched: {read}"
     );
 
     client.shutdown().await;

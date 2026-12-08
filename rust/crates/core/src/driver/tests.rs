@@ -2,10 +2,12 @@
 //! operation decides the idle-inbox debt. The front-end projections are tested
 //! where they live.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use kloop_protocol::Message;
+use kloop_protocol::ReasoningEffort;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::EndReason;
@@ -18,6 +20,7 @@ use crate::event::Event;
 use crate::history::History;
 use crate::history::ProviderSwitchError;
 use crate::inbox::InboxItem;
+use crate::provider_route::ModelKnowledge;
 use crate::provider_route::ProviderCatalog;
 use crate::provider_route::SwitchError;
 use crate::skills::Skill;
@@ -40,8 +43,25 @@ fn text_block(text: &str) -> AssistantBlock {
 }
 
 fn mock_config(provider: Provider) -> Config {
+    mock_config_with_knowledge(provider, BTreeMap::new())
+}
+
+fn mock_config_with_knowledge(
+    provider: Provider,
+    knowledge: BTreeMap<String, ModelKnowledge>,
+) -> Config {
     let (provider_catalog, provider_route) =
         ProviderCatalog::from_provider("mock", provider, "mock", vec!["mock".into()]).unwrap();
+    let provider_catalog = if knowledge.is_empty() {
+        provider_catalog
+    } else {
+        // The factory just built it, so this Arc is unshared.
+        Arc::new(
+            Arc::try_unwrap(provider_catalog)
+                .expect("fresh catalog")
+                .with_model_knowledge(knowledge),
+        )
+    };
     let inbox = Arc::new(crate::inbox::Inbox::default());
     Config {
         provider_catalog,
@@ -415,6 +435,73 @@ async fn an_idle_provider_switch_refuses_and_no_ops_without_moving_the_route() {
         .expect("the configured route is a no-op");
     assert!(!report.changed);
     assert_eq!(driver.cfg().provider_route.public_route(), before);
+}
+
+/// The server's idle `/provider` transaction and the local command are one
+/// implementation: the same input must produce the same answer either way.
+#[test]
+fn the_idle_provider_transaction_and_the_command_share_one_answer() {
+    for line in [
+        "/provider",
+        "/provider mock",
+        "/provider mock mock",
+        "/provider mock mock low",
+        "/provider mock mock nope",
+        "/provider mock mock low extra",
+        "/provider nope",
+    ] {
+        let args: Vec<&str> = line.split_whitespace().skip(1).collect();
+        let mut driver = driver(Provider::mock(Vec::new()));
+        let from_driver = driver.provider_command(&args);
+
+        let cfg = Arc::new(mock_config(Provider::mock(Vec::new())));
+        let mut history = History::new(std::env::temp_dir().join("kloop-driver-offload"));
+        let state = crate::driver::provider_state_for(&cfg, &history).unwrap();
+        let from_command =
+            crate::commands::run_provider(&args.join(" "), &mut history, &cfg, state.as_ref());
+
+        assert_eq!(from_driver.output, from_command.output, "{line}");
+        assert_eq!(
+            from_driver.route.is_some(),
+            from_command.route_changed,
+            "{line}"
+        );
+    }
+}
+
+/// The idle transaction checks the target model's declared effort list just as
+/// the local command does: refusing here costs one line, while letting it
+/// through costs a provider 400 halfway into the next turn.
+#[test]
+fn a_provider_command_refuses_an_effort_the_target_model_does_not_declare() {
+    let cfg = Arc::new(mock_config_with_knowledge(
+        Provider::mock(Vec::new()),
+        BTreeMap::from([(
+            "mock".to_string(),
+            ModelKnowledge {
+                efforts: Some(vec![ReasoningEffort::Low, ReasoningEffort::Medium]),
+                ..Default::default()
+            },
+        )]),
+    ));
+    let mut driver = SessionDriver::new(
+        cfg,
+        History::new(std::env::temp_dir().join("kloop-driver-offload")),
+        Vec::new(),
+    )
+    .expect("a fresh history starts from the config's route");
+
+    let report = driver.provider_command(&["mock", "mock", "high"]);
+    assert!(report.route.is_none());
+    assert_eq!(
+        report.output,
+        "provider switch failed: 'high' is not among the efforts declared for model 'mock' (low, medium)"
+    );
+    assert!(
+        driver.history().provider_routes().is_empty(),
+        "a refusal writes no route revision"
+    );
+    assert_eq!(driver.provider_state().active_route().revision, 1);
 }
 
 /// `/clear` swaps in a session whose history starts empty, and the driver

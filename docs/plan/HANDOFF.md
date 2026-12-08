@@ -24,6 +24,13 @@
 
 ## 最近完成
 
+**Plan 310 ✅：`/provider` 收成一份实现（2026-12-08）**。`SessionDriver::provider_command` 直接调
+`commands::provider::run`（经 `commands::run_provider` 重导出），删掉 driver 里逐字重复的参数解析、
+USAGE 和三种结果文案；server 因此也执行目标模型声明的 effort 校验，bare `/provider` 也打印完整
+provider 列表。用户定不考虑兼容性，`/provider` 形式的 `turn/start` 返回 `{"turn": null}`，不再分配
+无人使用的 turn id。验证：core driver 定向 10 项（含 effort 拒绝、两条入口同文案）、server
+`provider_command` 定向 4 项（含 effort 拒绝与 `turn: null`），`cargo fmt --all`；未跑全量测试。
+
 **Plan 309 ✅：TUI 运行中输入先进入待发区（2026-12-07）**。core 把 steer 记进历史后按队列顺序逐条发
 `Event::SteerDelivered { text }`。Server 与 `as_note` 不投影。
 TUI 用 `App::pending_steers` 保存运行中提交的文字，收到送达事件才推入 `Cell::User`，所以实时顺序、
@@ -106,7 +113,7 @@ sub-agent 只读；索引按 mtime 倒序、超预算整条丢最旧，`list` �
 
 | plan | 一句话 | 规模 | 确认程度 |
 |---|---|---|---|
-| **310** `/provider` 收成一份 | server 走的 driver 版漏了"目标模型声明的 effort"校验；解析与文案两份 | 小 | 已复核；turn id 形状待用户定 |
+| **310** ✅ `/provider` 收成一份 | server 走的 driver 版漏了"目标模型声明的 effort"校验；解析与文案两份 | 小 | 已复核；`turn/start` 已定返回 `turn: null` |
 | **311** 请求瘦身的 ReadSpan | 参数解析与 `read_file` 不一致，局部重读被判成"已被取代"；大 limit 溢出 | 小中 | 已复核 |
 | **312** 调度器停摆 + 文件锁 | store 读失败一次后 worker 不再醒来；四份文件锁收成 std `File::lock`；CLI 私有存储整理 | 中 | 停摆为读代码推断；锁重复已核对 |
 | **313** Windows 命令名解析 | 不找 `.cmd`/`.bat`（`npx` 起不来）；先查 cwd 再查 PATH | 小 | 已复核；Windows 实机待测 |

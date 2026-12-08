@@ -300,71 +300,22 @@ impl SessionDriver {
     }
 
     /// `/provider …` on the idle path: no turn, no projected turn, just the
-    /// command's bounded answer. Mirrors the parsed forms the worker's
-    /// classifier accepts.
+    /// command's bounded answer. Runs the same implementation the TUI and plain
+    /// REPL dispatch to, so the argument grammar, the target model's declared
+    /// effort check, and the three outcome sentences cannot drift from it.
     pub fn provider_command(&mut self, args: &[&str]) -> ProviderCommandReport {
-        const USAGE: &str = "usage: /provider <provider> [model] [effort]";
-        let Some(provider_id) = args.first().copied() else {
-            let route = self.provider.active_route();
-            return ProviderCommandReport {
-                output: format!(
-                    "active: {} {} (revision {})",
-                    route.provider_id, route.model, route.revision
-                ),
-                route: None,
-            };
-        };
-        if args.len() > 3 {
-            return ProviderCommandReport {
-                output: USAGE.into(),
-                route: None,
-            };
-        }
-        let model = args.get(1).copied();
-        let effort = match args.get(2).copied().map(parse_effort_level).transpose() {
-            Ok(level) => level.map_or(EffortRequest::Inherit, EffortRequest::Set),
-            Err(error) => {
-                return ProviderCommandReport {
-                    output: format!("{error}\n{USAGE}"),
-                    route: None,
-                };
-            }
-        };
-        let expected_revision = self.provider.active_route().revision;
-        match self.history.switch_provider(
+        let result = commands::run_provider(
+            &args.join(" "),
+            &mut self.history,
+            &self.cfg,
             self.provider.as_ref(),
-            expected_revision,
-            provider_id,
-            model,
-            effort,
-        ) {
-            Ok(SwitchOutcome::NoOp(route)) => ProviderCommandReport {
-                output: format!(
-                    "provider unchanged: {} {} (revision {})",
-                    route.provider_id(),
-                    route.model(),
-                    route.revision()
-                ),
-                route: None,
-            },
-            Ok(SwitchOutcome::Changed { route, continuity }) => {
-                let public = route.public_route();
-                let provider_name = route.provider_id().to_string();
-                let model_name = route.model().to_string();
-                let revision = route.revision();
-                let effort_label = kloop_protocol::ReasoningEffort::choice_str(route.effort());
-                self.cfg = Arc::new(self.cfg.clone_with_provider_route(route));
-                ProviderCommandReport {
-                    output: format!(
-                        "provider switched: {provider_name} {model_name} (revision {revision}, reasoning continuity: {continuity:?}, effort: {effort_label})",
-                    ),
-                    route: Some(public),
-                }
-            }
-            Err(error) => ProviderCommandReport {
-                output: format!("provider switch failed: {error}"),
-                route: None,
-            },
+        );
+        if result.route_changed {
+            self.cfg = Arc::new(self.cfg.clone_with_provider_route(self.provider.freeze()));
+        }
+        ProviderCommandReport {
+            output: result.output,
+            route: result.route_changed.then(|| self.provider.active_route()),
         }
     }
 
@@ -539,17 +490,6 @@ pub(crate) fn provider_state_for(
     } else {
         SessionProviderState::from_timeline(catalog, history.provider_routes()).map(Arc::new)
     }
-}
-
-/// `unset` is kloop's word for "send no effort field at all" and is not a wire
-/// value, so it is matched before the level vocabulary.
-fn parse_effort_level(
-    raw: &str,
-) -> Result<Option<kloop_protocol::ReasoningEffort>, kloop_protocol::UnknownReasoningEffort> {
-    if raw.eq_ignore_ascii_case("unset") {
-        return Ok(None);
-    }
-    raw.parse::<kloop_protocol::ReasoningEffort>().map(Some)
 }
 
 /// Stop everything `cfg` still runs, then leave its worktree. Background work

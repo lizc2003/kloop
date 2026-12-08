@@ -1,6 +1,6 @@
-# Plan 310 — `/provider` 收成一份实现
+# Plan 310 — `/provider` 收成一份实现 ✅
 
-> 2026-12-08 立；待实现。来源：2026-12-08 代码扫描（HANDOFF 〇⁷）。主问题已读代码复核，未运行。
+> 2026-12-08 立，同日完成。来源：2026-12-08 代码扫描（HANDOFF 〇⁷）。主问题已读代码复核，未运行。
 
 ## 问题
 
@@ -39,3 +39,14 @@
   现有的"先发路由再发成功行"测试仍通过。
 - core 单测：driver 与 commands 两条入口对同一组输入给出相同文案。
 - DESIGN 中 `/provider` 段改为"单一实现，两种前端共用"。
+
+## 完成（2026-12-08）
+
+- `SessionDriver::provider_command` 直接调 `commands::provider::run`（`commands` 里以 `run_provider` 重导出），删除 driver 中
+  逐字重复的 `parse_effort_level`、USAGE 和三种结果文案。没有按原计划放宽 `apply`/`parse_level` 可见性：整个命令只有一份，
+  比把内部函数拆给 driver 更少重复。server 因此也做目标模型的 effort 校验；bare `/provider` 在 server 上同样打印 provider 列表，
+  与本地一致。
+- 用户定：不考虑兼容性，`/provider` 形式的 `turn/start` 返回 `{"turn": null}`，不再分配一个无人使用的 turn id。
+- 测试：core driver 定向 10 项（含新用例 effort 拒绝、两条入口同文案）；server `provider_command` 定向 4 项（含新用例 effort 拒绝），
+  "先发路由再发成功行"仍通过。
+- DESIGN：`rust/design/tui.md` 的协议段、`rust/design/skills-commands-hooks.md` 的 `/provider` 段已同步。

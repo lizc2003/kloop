@@ -39,6 +39,11 @@ mod model;
 mod provider;
 mod skills;
 
+/// `/provider`, shared by the dispatch below and the server's idle provider
+/// transaction ([`crate::driver::SessionDriver::provider_command`]): both
+/// front-ends must refuse the same arguments for the same reason.
+pub(crate) use provider::run as run_provider;
+
 /// What a command produced. `output` is shown to the user as-is.
 #[derive(Debug, PartialEq, Eq)]
 pub struct SlashResult {

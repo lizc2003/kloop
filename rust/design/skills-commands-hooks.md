@@ -101,7 +101,9 @@ rest — and neither tells the user the command did not take them.
   opened, so `/effort` never drops into a model list nobody asked for. The walk
   sends **one** command line, because provider, model and effort are one decision
   and belong on one route revision. Arguments still work and skip the picker
-  entirely; `/effort unset` sends no effort field at all.
+  entirely; `/effort unset` sends no effort field at all. The command has one
+  implementation: the server's idle `/provider` transaction runs the same
+  parser, target-model effort check, and wording as the local REPL.
 - `/cost` — the current model and context-window estimate (`~used / window
   tokens (pct%)`, the same `context_estimate` the gauge shows), plus
   durable provider-reported usage across all models in the current transcript:
