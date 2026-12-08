@@ -17,6 +17,7 @@ use anyhow::Result;
 use serde::Deserialize;
 use serde::Serialize;
 
+use kloop_core::paths::shell_path;
 use kloop_core::permissions::ProjectAllowRules;
 use kloop_core::permissions::ProjectPermissionWriter;
 use kloop_core::permissions::ProjectPolicySnapshot;
@@ -322,30 +323,6 @@ struct StoreFile {
     project_id: String,
     revision: u64,
     allow: Vec<String>,
-}
-
-/// 给用户照抄进终端的路径：家目录缩成 `~/`；剩下的部分只要有白名单之外的字符就整体加单引号
-/// （`~/` 留在引号外才会展开）。白名单之外包括空白、引号和全部 shell 元字符，也包括非 ASCII 字符。
-/// POSIX 的写法只在 unix 上用；其它平台给原生路径（`chmod` 修法本来也只在 unix 出现）。
-pub(crate) fn shell_path(path: &Path) -> String {
-    if !cfg!(unix) {
-        return path.display().to_string();
-    }
-    let (prefix, rest) = match std::env::home_dir()
-        .and_then(|home| path.strip_prefix(&home).ok().map(Path::to_path_buf))
-        .filter(|relative| !relative.as_os_str().is_empty())
-    {
-        Some(relative) => ("~/", relative.display().to_string()),
-        None => ("", path.display().to_string()),
-    };
-    let plain = rest.chars().all(|c| {
-        c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | '@' | ':' | ',')
-    });
-    if plain {
-        format!("{prefix}{rest}")
-    } else {
-        format!("{prefix}'{}'", rest.replace('\'', "'\\''"))
-    }
 }
 
 /// 权限文件里有非法规则。显示时只说有非法规则（不复述规则原文）；逐条修法给加载失败的警告用。
@@ -995,31 +972,6 @@ mod tests {
         assert_eq!(number_ranges(&[1, 2, 3, 5]), "1–3, 5");
         assert_eq!(number_ranges(&[4, 5, 9]), "4, 5, 9");
         assert_eq!(number_ranges(&[7]), "7");
-    }
-
-    /// 修法里的路径要能原样贴进 shell：白名单之外的字符一律整体加单引号，家目录缩成 `~/`。
-    #[cfg(unix)]
-    #[test]
-    fn shell_paths_quote_anything_outside_a_safe_set() {
-        assert_eq!(
-            shell_path(Path::new("/tmp/a-b_c.d/x+y@z:1,2")),
-            "/tmp/a-b_c.d/x+y@z:1,2"
-        );
-        for (raw, quoted) in [
-            ("/tmp/work(1)/p", "'/tmp/work(1)/p'"),
-            ("/tmp/a&b", "'/tmp/a&b'"),
-            ("/tmp/dir[1]", "'/tmp/dir[1]'"),
-            ("/tmp/a*b?c", "'/tmp/a*b?c'"),
-            ("/tmp/#x ~y !z", "'/tmp/#x ~y !z'"),
-            ("/tmp/项目", "'/tmp/项目'"),
-            ("/tmp/it's", "'/tmp/it'\\''s'"),
-        ] {
-            assert_eq!(shell_path(Path::new(raw)), quoted, "{raw}");
-        }
-        if let Some(home) = std::env::home_dir() {
-            assert_eq!(shell_path(&home.join(".kloop/x")), "~/.kloop/x");
-            assert_eq!(shell_path(&home.join("a b")), "~/'a b'");
-        }
     }
 
     #[tokio::test]

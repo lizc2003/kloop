@@ -44,6 +44,32 @@ pub fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
     }
 }
 
+/// Render a path for a fix a human will paste into a shell: contract the
+/// process home to `~/` and quote the remainder as one POSIX word when it
+/// contains anything outside a small safe set (whitespace, quotes, shell
+/// metacharacters and non-ASCII included). Other platforms get the native
+/// path, matching the `chmod`/symlink fixes that only appear on Unix.
+pub fn shell_path(path: &Path) -> String {
+    if !cfg!(unix) {
+        return path.display().to_string();
+    }
+    let (prefix, rest) = match std::env::home_dir()
+        .and_then(|home| path.strip_prefix(&home).ok().map(Path::to_path_buf))
+        .filter(|relative| !relative.as_os_str().is_empty())
+    {
+        Some(relative) => ("~/", relative.display().to_string()),
+        None => ("", path.display().to_string()),
+    };
+    let plain = rest.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | '@' | ':' | ',')
+    });
+    if plain {
+        format!("{prefix}{rest}")
+    } else {
+        format!("{prefix}'{}'", rest.replace('\'', "'\\''"))
+    }
+}
+
 /// `path` with the process home directory written as `~`, for banners and
 /// listings. This uses `std::env::home_dir()` like the rest of kloop — on Unix
 /// that reads `$HOME`, on Windows `USERPROFILE` — so the banner names the same
@@ -99,6 +125,31 @@ mod tests {
             PathBuf::from("~other/file")
         );
         assert_eq!(expand_tilde("~/repo", None), PathBuf::from("~/repo"));
+    }
+
+    /// 修法里的路径要能原样贴进 shell：白名单之外的字符一律整体加单引号，家目录缩成 `~/`。
+    #[cfg(unix)]
+    #[test]
+    fn shell_paths_quote_anything_outside_a_safe_set() {
+        assert_eq!(
+            shell_path(Path::new("/tmp/a-b_c.d/x+y@z:1,2")),
+            "/tmp/a-b_c.d/x+y@z:1,2"
+        );
+        for (raw, quoted) in [
+            ("/tmp/work(1)/p", "'/tmp/work(1)/p'"),
+            ("/tmp/a&b", "'/tmp/a&b'"),
+            ("/tmp/dir[1]", "'/tmp/dir[1]'"),
+            ("/tmp/a*b?c", "'/tmp/a*b?c'"),
+            ("/tmp/#x ~y !z", "'/tmp/#x ~y !z'"),
+            ("/tmp/项目", "'/tmp/项目'"),
+            ("/tmp/it's", "'/tmp/it'\\''s'"),
+        ] {
+            assert_eq!(shell_path(Path::new(raw)), quoted, "{raw}");
+        }
+        if let Some(home) = std::env::home_dir() {
+            assert_eq!(shell_path(&home.join(".kloop/x")), "~/.kloop/x");
+            assert_eq!(shell_path(&home.join("a b")), "~/'a b'");
+        }
     }
 
     #[test]

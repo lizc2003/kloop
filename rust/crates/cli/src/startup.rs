@@ -1497,7 +1497,7 @@ powershell = 'C:\Program Files\PowerShell\7\pwsh.exe'
         assert!(
             notes[0].contains(&format!(
                 "\n  file: {}",
-                crate::project_store::shell_path(&path)
+                kloop_core::paths::shell_path(&path)
             )),
             "{}",
             notes[0]

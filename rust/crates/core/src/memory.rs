@@ -803,7 +803,7 @@ mod tests {
     fn linked_message(path: &Path) -> String {
         format!(
             "replace the symlink {} with a real directory (kloop does not follow links in its private state)",
-            path.display()
+            crate::paths::shell_path(path)
         )
     }
 

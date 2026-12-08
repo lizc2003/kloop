@@ -70,7 +70,7 @@ pub(crate) fn linked_private_dir(path: &Path) -> io::Error {
         io::ErrorKind::InvalidInput,
         format!(
             "replace the symlink {} with a real directory (kloop does not follow links in its private state)",
-            path.display()
+            crate::paths::shell_path(path)
         ),
     )
 }
@@ -491,6 +491,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_linked_private_dir_message_uses_a_shell_safe_path() {
+        assert_eq!(
+            linked_private_dir(Path::new("/tmp/a b")).to_string(),
+            "replace the symlink '/tmp/a b' with a real directory (kloop does not follow links in its private state)"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_symlinked_project_partition_is_rejected_before_writing_its_label() {
         let source = init_repository("linked-partition");
         let target = init_repository("linked-partition-target");
@@ -513,7 +522,7 @@ mod tests {
             error.to_string(),
             format!(
                 "replace the symlink {} with a real directory (kloop does not follow links in its private state)",
-                source_partition.display()
+                crate::paths::shell_path(&source_partition)
             )
         );
     }
