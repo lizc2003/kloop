@@ -42,6 +42,11 @@ name/description/type），启动扫描生成索引，Config 构建时冻结；`
 验证：`cargo test -p kloop-core --lib` 1612 项（含存储/工具/命令/注入/权限）、
 `cargo test -p kloop-tui --lib` 409 项、`cargo test -p kloop --bin kloop` 184 项、
 `cargo check --workspace --all-targets`、`cargo fmt --all`；未跑 `make check`、parity、真实 API。
+2026-12-08 复审：骨架保留，修订 R1–R5 待实现（按动作判只读、plan mode 拦写、只有主 agent
+能写、索引边界不可伪造、描述写事实本身、`list` 不截断、索引按修改时间排序），并补真实 API
+两会话验收，详见 plan 307「复审修订」。教训：会跨会话注入上下文的私有状态不能按 todo 那样
+归为只读，应照 cron 归为「非只读、第 7 层自动放行」；「可见」只对有独立 transcript 行的调用者
+成立，sub-agent 的调用会折进 Agent 行。
 
 **Plan 306 ✅：子目录 `AGENTS.md` 按需加载（2026-12-07）**。文件工具成功访问 git 根内路径时，
 把该文件目录到启动链之间未加载目录的 `AGENTS.md` 附在工具结果末尾。子目录加载只认
