@@ -24,6 +24,14 @@
 
 ## 最近完成
 
+**Plan 311 ✅：请求瘦身按实际读到的行判断"已被取代"（2026-12-08）**。`read_file` 的覆盖判断不再从调用参数
+推断范围，改用输出里的行号：`displayed_range` 从 `compact/restore` 提到 `tools/fs.rs` 共用，
+`request_reduction::ReadSpan` 变成 `{ path, range: Range<usize> }`，`Calls` 记下成功文本结果供后续读取
+比对，范围运算用 `Range` 不再裸加 `limit`。字符串/浮点参数、`limit: 0`、字符预算截断都不会再被误判，
+无行号的结果（图片、空文件、offset 越界、未读完整的超长行）既不产生桩也不判定覆盖，极大 `limit`
+不再溢出。验证：core `request_reduction` 定向 27 项、`compact::restore` 16 项、`history::` 40 项、
+`cargo clippy -p kloop-core --lib --all-features`（仅既有告警）、`cargo fmt --all`；未跑全量测试。
+
 **Plan 310 ✅：`/provider` 收成一份实现（2026-12-08）**。`SessionDriver::provider_command` 直接调
 `commands::provider::run`（经 `commands::run_provider` 重导出），删掉 driver 里逐字重复的参数解析、
 USAGE 和三种结果文案；server 因此也执行目标模型声明的 effort 校验，bare `/provider` 也打印完整
@@ -116,7 +124,7 @@ sub-agent 只读；索引按 mtime 倒序、超预算整条丢最旧，`list` �
 | plan | 一句话 | 规模 | 确认程度 |
 |---|---|---|---|
 | **310** ✅ `/provider` 收成一份 | server 走的 driver 版漏了"目标模型声明的 effort"校验；解析与文案两份 | 小 | 已复核；`turn/start` 已定返回 `turn: null` |
-| **311** 请求瘦身的 ReadSpan | 参数解析与 `read_file` 不一致，局部重读被判成"已被取代"；大 limit 溢出 | 小中 | 已复核 |
+| **311** ✅ 请求瘦身的 ReadSpan | 参数解析与 `read_file` 不一致，局部重读被判成"已被取代"；大 limit 溢出 | 小中 | 已复核 |
 | **312** 调度器停摆 + 文件锁 | store 读失败一次后 worker 不再醒来；四份文件锁收成 std `File::lock`；CLI 私有存储整理 | 中 | 停摆为读代码推断；锁重复已核对 |
 | **313** Windows 命令名解析 | 不找 `.cmd`/`.bat`（`npx` 起不来）；先查 cwd 再查 PATH | 小 | 已复核；Windows 实机待测 |
 | **314** web HTML 转文本 | 任何 `<` 都当标签吞正文；截断误报非法字节；标签扫描两份 | 小 | 第 1 条已复核 |

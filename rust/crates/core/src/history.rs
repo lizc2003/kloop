@@ -1925,7 +1925,13 @@ mod tests {
             }])
         };
         history.record(read("first"));
-        let file_body = "original contents ".repeat(512);
+        let numbered = |content: &str| {
+            (1..=100)
+                .map(|line| format!("{line}\t{content}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let file_body = numbered(&"original contents ".repeat(4));
         let mut first = tool_results(&[("first", file_body.clone())]);
         first
             .subdirectory_instructions
@@ -1936,7 +1942,7 @@ mod tests {
             });
         history.record(first);
         history.record(read("second"));
-        history.record(tool_results(&[("second", "new contents".into())]));
+        history.record(tool_results(&[("second", numbered("new contents"))]));
         let attempt = route.primary_attempt();
         let request = history
             .request_view(

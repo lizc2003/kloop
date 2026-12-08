@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::io::Write as _;
+use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -586,6 +587,39 @@ fn numbered_text_page(
         ));
     }
     (out, observed_end)
+}
+
+/// The 0-based line range a text result actually shows, read off the numbering
+/// [`numbered_text_page`] wrote. `None` when the output carries no numbering —
+/// an image, an empty file, an offset past the end, a line truncated within
+/// itself — so callers must treat the range as unknown rather than guess it
+/// from the call's arguments, which `read_file` parses more loosely.
+pub(crate) fn displayed_range(text: &str) -> Option<Range<usize>> {
+    let first = text
+        .lines()
+        .next()?
+        .split_once('\t')?
+        .0
+        .parse::<usize>()
+        .ok()?;
+    let mut count = 0;
+    for line in text.lines() {
+        let numbered = line
+            .split_once('\t')
+            .and_then(|(number, _)| number.parse::<usize>().ok());
+        if numbered != first.checked_add(count) {
+            break;
+        }
+        count += 1;
+    }
+    if text
+        .lines()
+        .any(|line| line.starts_with("[read output truncated within line "))
+    {
+        count = count.saturating_sub(1);
+    }
+    let start = first.saturating_sub(1);
+    (count > 0).then(|| start..start.saturating_add(count))
 }
 
 pub(super) async fn prepare_mutation_input(

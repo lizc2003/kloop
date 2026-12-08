@@ -1,6 +1,6 @@
-# Plan 311 — 请求瘦身按实际读到的行判断"已被取代"
+# Plan 311 — 请求瘦身按实际读到的行判断"已被取代" ✅
 
-> 2026-12-08 立；待实现。来源：2026-12-08 代码扫描（HANDOFF 〇⁷）。读代码确认，未运行。
+> 2026-12-08 立；已实现。来源：2026-12-08 代码扫描（HANDOFF 〇⁷）。读代码确认，未运行。
 
 ## 问题
 
@@ -39,3 +39,19 @@ lines"的桩，而实际上只重读了 50 行。
   - 极大 limit 不 panic；
   - 真正覆盖同一范围的重读仍被替换。
 - `compact/restore` 现有测试不变。
+
+## 完成记录
+
+- `displayed_range` 移到 `tools/fs.rs`（紧邻 `numbered_text_page`，即它解析的输出格式），
+  经 `tools::displayed_range` 共用于 `compact/restore` 与 `request_reduction`。
+- `request_reduction::ReadSpan` 改为 `{ path, range: Range<usize> }`，范围取自两个结果各自的
+  行号；`covers` 用 `Range` 比较，`describe` 用 `saturating_add`。`Calls` 增加成功文本结果的
+  索引，供后续读取取自己的输出；无编号的结果（图片、空文件、offset 越界、未读完整的超长行）
+  按"无法判定"处理，既不产生桩也不判定覆盖。
+- 测试：`a_read_made_stale_by_a_later_edit_...` 与重读判定用例改用带行号的真实输出；`history`
+  中验证子目录说明随桩保留的用例同步改成带行号输出。新增字符串/浮点参数、`limit: 0`、
+  `u64::MAX` limit、无行号后续读取、自身输出无法定位五个用例。
+  验证：`cargo test -p kloop-core --lib request_reduction`（27 项）、
+  `cargo test -p kloop-core --lib compact::restore`（16 项）、`cargo test -p kloop-core --lib history::`
+  （40 项）、`cargo clippy -p kloop-core --lib --all-features`（仅既有告警）、`cargo fmt --all`；
+  未跑全量测试。

@@ -155,21 +155,27 @@ to think.
 What is stubbed (thresholds are chord's, bytes read as chars — tune from
 dogfood): `read_file` over 3000 chars once **stale** (a later successful
 `edit_file`/`write_file`/`notebook_edit` of the same normalized path) or
-**superseded** (a later successful read covering its lines) — a still-valid read
-is never stubbed; `grep`/`glob` and `bash`/`powershell`/`bash_output` over 3000
-chars at age ≥ 2; anything not built in (MCP, web) and `call_tool` over 1500
-chars at age ≥ 3; a failed call of any of these at age ≥ 4. Age is the number
-of assistant messages after the result, so parallel calls share it. Everything
-else — `skill`, sub-agent results, answers, edits' own results, image-bearing
-results, offload previews — is never touched. Validity is judged **from history
-alone**, never the disk, so resume re-derives the same answer; external changes
-are `remind_changed_reads`' job. Each stub keeps what lets the model continue
-without the original (read: path, line range, size, why; search: up to 20 file
-names and the line count; shell: the last 20 lines ≤ 1500 chars; external: the
-first 500 chars) and points at the original, written through the offload
-store's `off-*.txt` naming so the permission/sandbox exemption above covers
-it. A stub is a pure function of the result and the call — nothing time-relative
-in it. If the original cannot be written the result goes out whole, as with the
+**superseded** (a later successful read whose displayed lines cover its own) —
+a still-valid read is never stubbed. Both spans come from each result's line
+numbering, never from the call's arguments: `read_file` accepts string and
+float numbers, treats `limit: 0` as the whole file, and the arguments say
+nothing about character-budget truncation, so they cannot stand in for what
+was shown. A result that carries no numbering is left alone — it neither earns
+a stub nor supersedes one. `grep`/`glob` and `bash`/`powershell`/`bash_output`
+over 3000 chars at age ≥ 2; anything not built in (MCP, web) and `call_tool`
+over 1500 chars at age ≥ 3; a failed call of any of these at age ≥ 4. Age is
+the number of assistant messages after the result, so parallel calls share it.
+Everything else — `skill`, sub-agent results, answers, edits' own results,
+image-bearing results, offload previews — is never touched. Validity is judged
+**from history alone**, never the disk, so resume re-derives the same answer;
+external changes are `remind_changed_reads`' job. Each stub keeps what lets the
+model continue without the original (read: path, its displayed line range,
+size, why; search: up to 20 file names and the line count; shell: the last 20
+lines ≤ 1500 chars; external: the first 500 chars) and points at the original,
+written through the offload store's `off-*.txt` naming so the
+permission/sandbox exemption above covers it. A stub is a pure function of the
+result and the call — nothing time-relative in it. If the original cannot be
+written the result goes out whole, as with the
 round budget.
 
 An identical `grep`/`glob`/external call issued after its stub was sent means

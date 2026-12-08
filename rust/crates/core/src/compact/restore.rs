@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::Config;
 use crate::history::estimate_text_tokens;
 use crate::tools::ToolCtx;
+use crate::tools::displayed_range;
 
 const HEADER: &str = "[Files that were in use before this compaction, re-read just now]";
 const MAX_FILES: usize = 5;
@@ -157,34 +158,6 @@ fn successful_reads(messages: &[Message], cwd: &Path) -> Vec<ReadSpan> {
         }
     }
     reads
-}
-
-fn displayed_range(text: &str) -> Option<Range<usize>> {
-    let first = text
-        .lines()
-        .next()?
-        .split_once('\t')?
-        .0
-        .parse::<usize>()
-        .ok()?;
-    let mut count = 0;
-    for line in text.lines() {
-        let numbered = line
-            .split_once('\t')
-            .and_then(|(number, _)| number.parse::<usize>().ok());
-        if numbered != first.checked_add(count) {
-            break;
-        }
-        count += 1;
-    }
-    if text
-        .lines()
-        .any(|line| line.starts_with("[read output truncated within line "))
-    {
-        count = count.saturating_sub(1);
-    }
-    let start = first.saturating_sub(1);
-    (count > 0).then(|| start..start.saturating_add(count))
 }
 
 fn uncovered(range: Range<usize>, mut covered: Vec<Range<usize>>) -> Vec<Range<usize>> {

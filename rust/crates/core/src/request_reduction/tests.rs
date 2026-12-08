@@ -133,12 +133,21 @@ fn big(chars: usize) -> String {
     "x".repeat(chars)
 }
 
+/// What `read_file` actually writes: one `number\tline` per line shown.
+fn numbered(first: usize, lines: usize, pad: usize) -> String {
+    (0..lines)
+        .map(|index| format!("{}\t{}", first + index, "x".repeat(pad)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 const ADVICE: &str = "query it in place (bash with grep or `python3 -c '...'` over that path, \
                       printing only what you need) instead of reading it back";
 
 #[test]
 fn a_read_made_stale_by_a_later_edit_is_stubbed_with_path_range_and_reason() {
-    let original = big(5000);
+    let original = numbered(10, 40, 100);
+    let chars = original.chars().count();
     let mut view = vec![Message::user_text("go")];
     view.push(call(
         "r1",
@@ -162,7 +171,7 @@ fn a_read_made_stale_by_a_later_edit_is_stubbed_with_path_range_and_reason() {
     assert_eq!(
         text_of(&sent, "r1"),
         format!(
-            "[read_file src/a.rs (lines 10-49, 5000 chars) removed from this request: stale, \
+            "[read_file src/a.rs (lines 10-49, {chars} chars) removed from this request: stale, \
              changed by a later edit_file. The original result is saved to \
              /offload/off-0001.txt; {ADVICE}. For the file as it is now, read_file it again.]"
         )
@@ -171,29 +180,31 @@ fn a_read_made_stale_by_a_later_edit_is_stubbed_with_path_range_and_reason() {
 }
 
 #[test]
-fn a_read_is_judged_only_by_the_calls_after_it() {
-    let original = big(5000);
-    let read = |id: &str, input: Value| {
-        vec![
-            call(id, "read_file", input),
-            result(id, original.clone(), false),
-        ]
+fn a_read_is_judged_by_the_lines_later_reads_showed() {
+    let covered = numbered(10, 20, 200);
+    let kept = numbered(1, 20, 200);
+    let partial = numbered(1, 5, 50);
+    let full = numbered(1, 100, 40);
+    let read = |id: &str, input: Value, text: String| {
+        vec![call(id, "read_file", input), result(id, text, false)]
     };
     let mut view = Vec::new();
-    // Superseded: a later full read covers lines 10-29.
+    // Superseded: a later full read showed lines 1-100, which covers 10-29.
     view.extend(read(
         "covered",
         json!({"path": "/w/a.rs", "offset": 10, "limit": 20}),
+        covered.clone(),
     ));
-    // A failed edit changed nothing; a later partial read does not cover it.
-    view.extend(read("kept", json!({"path": "/w/b.rs"})));
+    // A failed edit changed nothing; a later partial read showed only lines 1-5.
+    view.extend(read("kept", json!({"path": "/w/b.rs"}), kept.clone()));
     view.push(call("bad-edit", "write_file", json!({"path": "/w/b.rs"})));
     view.push(result("bad-edit", "denied", true));
     view.extend(read(
         "partial",
         json!({"path": "/w/b.rs", "offset": 1, "limit": 5}),
+        partial.clone(),
     ));
-    view.extend(read("full", json!({"path": "/w/a.rs"})));
+    view.extend(read("full", json!({"path": "/w/a.rs"}), full.clone()));
     view.extend(std::iter::repeat_with(reply).take(10));
 
     let sent = send(
@@ -207,15 +218,164 @@ fn a_read_is_judged_only_by_the_calls_after_it() {
     assert_eq!(
         text_of(&sent, "covered"),
         format!(
-            "[read_file /w/a.rs (lines 10-29, 5000 chars) removed from this request: superseded \
+            "[read_file /w/a.rs (lines 10-29, {} chars) removed from this request: superseded \
              by a later read_file of the same lines. The original result is saved to \
-             /offload/off-0001.txt; {ADVICE}. For the file as it is now, read_file it again.]"
+             /offload/off-0001.txt; {ADVICE}. For the file as it is now, read_file it again.]",
+            covered.chars().count()
         )
     );
     // Still the model's current view of their lines, however old.
-    for id in ["kept", "partial", "full"] {
-        assert_eq!(text_of(&sent, id), original, "{id}");
+    assert_eq!(text_of(&sent, "kept"), kept);
+    assert_eq!(text_of(&sent, "partial"), partial);
+    assert_eq!(text_of(&sent, "full"), full);
+}
+
+/// The bug this guards: the call's arguments alone can say "whole file" when
+/// the output showed one page, and `read_file` parses them more loosely than
+/// `as_u64` (string and float numbers are accepted).
+#[test]
+fn a_later_read_is_judged_by_what_it_showed_not_by_its_arguments() {
+    let first = numbered(1, 400, 10);
+    for input in [
+        json!({"path": "/w/a.rs", "offset": "1900", "limit": "50"}),
+        json!({"path": "/w/a.rs", "offset": 1900.0, "limit": 50.0}),
+    ] {
+        let mut view = vec![call(
+            "r1",
+            "read_file",
+            json!({"path": "/w/a.rs", "limit": 4000}),
+        )];
+        view.push(result("r1", first.clone(), false));
+        view.push(call("r2", "read_file", input));
+        view.push(result("r2", numbered(1900, 50, 20), false));
+        view.extend(std::iter::repeat_with(reply).take(2));
+
+        let sent = send(
+            &view,
+            &mut ReductionState::default(),
+            &mut MemSink::default(),
+            &anthropic(),
+            0,
+        );
+        assert_eq!(text_of(&sent, "r1"), first);
     }
+}
+
+#[test]
+fn a_read_with_limit_zero_is_the_page_its_output_showed() {
+    let first = numbered(10, 20, 200);
+    let mut view = vec![call(
+        "r1",
+        "read_file",
+        json!({"path": "/w/a.rs", "offset": 10, "limit": 20}),
+    )];
+    view.push(result("r1", first, false));
+    view.push(call(
+        "r2",
+        "read_file",
+        json!({"path": "/w/a.rs", "limit": 0}),
+    ));
+    view.push(result("r2", numbered(1, 100, 40), false));
+    view.extend(std::iter::repeat_with(reply).take(2));
+
+    let sent = send(
+        &view,
+        &mut ReductionState::default(),
+        &mut MemSink::default(),
+        &anthropic(),
+        0,
+    );
+
+    assert!(
+        text_of(&sent, "r1").contains("superseded by a later read_file"),
+        "{}",
+        text_of(&sent, "r1")
+    );
+}
+
+#[test]
+fn a_huge_limit_does_not_overflow_the_coverage_check() {
+    let page = numbered(2, 20, 200);
+    let mut view = vec![call(
+        "r1",
+        "read_file",
+        json!({"path": "/w/a.rs", "offset": 2, "limit": 20}),
+    )];
+    view.push(result("r1", page.clone(), false));
+    view.push(call(
+        "r2",
+        "read_file",
+        json!({"path": "/w/a.rs", "offset": 2, "limit": u64::MAX}),
+    ));
+    view.push(result("r2", page, false));
+    view.extend(std::iter::repeat_with(reply).take(2));
+
+    let sent = send(
+        &view,
+        &mut ReductionState::default(),
+        &mut MemSink::default(),
+        &anthropic(),
+        0,
+    );
+
+    assert!(
+        text_of(&sent, "r1").contains("superseded by a later read_file"),
+        "{}",
+        text_of(&sent, "r1")
+    );
+}
+
+#[test]
+fn a_later_read_without_line_numbers_leaves_the_earlier_one_alone() {
+    let first = numbered(1, 20, 200);
+    let mut view = vec![call("r1", "read_file", json!({"path": "/w/a.rs"}))];
+    view.push(result("r1", first.clone(), false));
+    view.push(call(
+        "r2",
+        "read_file",
+        json!({"path": "/w/a.rs", "offset": 9000}),
+    ));
+    view.push(result(
+        "r2",
+        "<system-reminder>Warning: the file exists but is shorter than the provided offset \
+         (9000). The file has 20 lines.</system-reminder>",
+        false,
+    ));
+    view.extend(std::iter::repeat_with(reply).take(2));
+
+    let sent = send(
+        &view,
+        &mut ReductionState::default(),
+        &mut MemSink::default(),
+        &anthropic(),
+        0,
+    );
+
+    assert_eq!(text_of(&sent, "r1"), first);
+}
+
+#[test]
+fn a_read_whose_own_output_cannot_be_located_is_never_stubbed() {
+    let truncated = format!(
+        "1\t{}\n\n[read output truncated within line 1 of 10; its tail is not shown. Use grep or a \
+         narrower reader to inspect it]",
+        big(5000)
+    );
+    let mut view = vec![call("r1", "read_file", json!({"path": "/w/a.rs"}))];
+    view.push(result("r1", truncated.clone(), false));
+    view.push(call("e1", "edit_file", json!({"path": "/w/a.rs"})));
+    view.push(result("e1", "edited", false));
+    view.extend(std::iter::repeat_with(reply).take(2));
+
+    let sent = send(
+        &view,
+        &mut ReductionState::default(),
+        &mut MemSink::default(),
+        &anthropic(),
+        0,
+    );
+
+    assert_eq!(text_of(&sent, "r1"), truncated);
 }
 
 #[test]
