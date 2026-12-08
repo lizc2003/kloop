@@ -1,7 +1,7 @@
 # HANDOFF — 当前状态与会话交接
 
 **本文件只放开工要看的入口**（2026-12-08 起；之前的完整版已按原文拆进下面三个文件）。全局约束（定位、工作方式、
-风格、偏好）在根目录 `AGENTS.md`；行为规格在 `rust/DESIGN.md`；参考库知识在 `refs/README.md`；与 cc/codex 的能力差距在
+风格、偏好）在根目录 `AGENTS.md`；行为规格在 `rust/design/`（索引 `rust/DESIGN.md`）；参考库知识在 `refs/README.md`；与 cc/codex 的能力差距在
 `docs/capability-report.md`。
 
 - 本文件：最近完成的几项、未完成的批次表（〇⁷）、挂着的零散条目、已拍板的架构决定。
