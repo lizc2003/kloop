@@ -19,10 +19,8 @@ use crate::wire;
 use crate::worker::provider_command_args;
 
 impl Server {
-    /// Starts a turn, or enqueues a `/provider` idle transaction. The latter
-    /// answers `None`: the worker sends `{"turn": null}` itself once it has
-    /// released the thread's single-flight gate, so a client acting on that
-    /// answer cannot be told the thread is still busy.
+    /// 启动轮次，或将 `/provider` 空闲事务入队。入队时返回 `None`，由 worker 在释放
+    /// 本次命令对线程的占用后发送 `{"turn": null}`。
     pub(crate) fn turn_start(
         &mut self,
         request_id: RequestId,

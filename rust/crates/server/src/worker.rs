@@ -121,9 +121,7 @@ pub(super) async fn thread_worker(
                 inbox.close_steer_window();
                 *current_cancel.lock().unwrap() = None;
                 running.store(false, Ordering::SeqCst);
-                // Answer only now: a client that acts on `turn: null` by
-                // starting the next operation must not be told the thread is
-                // still busy. `turn: null` also says no turn bracket is coming.
+                // RPC 回包标记本次命令完成。排队的投递随后可以启动新轮次。
                 let _ = ui.out.send(
                     Outgoing::Response {
                         id: request_id,

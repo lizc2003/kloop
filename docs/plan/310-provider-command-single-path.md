@@ -54,8 +54,9 @@
 ### 复审修订（2026-12-08）
 
 - `turn/start` 的 `/provider` 响应改由 worker 发出：`turn_start` 返回 `Ok(None)`，worker 在
-  `running.store(false)` 之后发送 `{"turn": null}`，与 `thread/provider/switch` 同一模式。客户端拿到响应后
-  立刻发下一个请求，不会再落进释放线程前的 busy 窗口。
+  `running.store(false)` 之后发送 `{"turn": null}`，与 `thread/provider/switch` 同一模式。客户端按请求 ID
+  匹配回包来判断命令完成。先发的 `system` 通知承载输出，排队的投递仍可能先于客户端的下一条请求占用线程。
+  这两点已同步到协议说明和代码注释。教训 467。
 - 方法表补上 `turn/start → {turn:null}`，不必读到后面的命令段才知道。
 - 入口一致性测试的本地一侧改走 `commands::run_with_provider_state` 完整派发，覆盖命令识别与参数拆分。
 - 测试：core driver 10 项、server 集成 60 项通过（含响应排在 system 结果之后的新断言）。

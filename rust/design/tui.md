@@ -710,7 +710,13 @@ status:"scheduled"|"fired"|"cancelled"|"failed", scheduled_for_ms?, reason?, det
 for owner-scoped scheduler lifecycle (**no `turn_id`**),
 `thread/token_usage/updated {token_usage:{total}}`, `note {text}`,
 `thread/cwd/updated {cwd, branch}`; and `turn/completed {turn:{id, status,
-error?}}`. A `turn/start` whose input is a slash command (`/help`, `/cost`, `/context`, `/compact`, `/clear`, and an inert `/exit`) runs the command instead of the model: its output comes back as a `system` notification, `/clear` is refused with a `system` note pointing at `thread/start` (a thread is one session addressed by its id; switching the session under that id is what `thread/start` exists to avoid), `/compact` emits a `note` before it starts (its result exists only once the summary request is over, which is the whole wait), and the turn bracket is unchanged. `/provider` is the exception: it uses the idle provider transaction directly — the same command implementation the local REPL runs, minus the turn bracket — emits the bounded provider result (and `thread/provider/changed` on a real switch), and creates no turn bracket, no projected turn, no steering window, and no usage event. The `turn/start` response answers `{"turn": null}` — from the worker, once the thread's single-flight gate is released, so a client that immediately sends the next operation cannot be told the thread is still busy — and no `turn/started` or `turn/completed` will ever carry an id for it, nor does `thread/events/sync` show an `in_progress` turn for the command. `/effort` and `/model` run on the ordinary command path but likewise re-freeze the session route, so a new `effort` or model reaches the next turn and the published route.
+error?}}`. A `turn/start` whose input is a slash command (`/help`, `/cost`, `/context`, `/compact`, `/clear`, and an inert `/exit`) runs the command instead of the model: its output comes back as a `system` notification, `/clear` is refused with a `system` note pointing at `thread/start` (a thread is one session addressed by its id; switching the session under that id is what `thread/start` exists to avoid), `/compact` emits a `note` before it starts (its result exists only once the summary request is over, which is the whole wait), and the turn bracket is unchanged. `/effort` and `/model` run on the ordinary command path but likewise re-freeze the session route, so a new `effort` or model reaches the next turn and the published route.
+
+`/provider` 走空闲事务，和本地 REPL 共用命令实现。命令结果经 `system` 通知发送，实际切换时先发
+`thread/provider/changed`。该命令没有轮次、steering 窗口或用量事件，`thread/events/sync` 也不会为它
+返回 `in_progress` 轮次。客户端以原请求 ID 对应的 `{"turn": null}` 回包判断本次命令已完成。
+`system` 通知先发，worker 释放本次命令对线程的占用后才发回包。排队的 steer 或定时投递可能在
+下一条请求到达前启动新轮次，使该请求收到 busy 错误。
 
 **Event recovery.** `thread/events/sync {thread_id, event_cursor?}` is the one
 atomic recovery entry point for an active thread. The typed cursor is
