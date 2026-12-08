@@ -131,20 +131,28 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn shell_paths_quote_anything_outside_a_safe_set() {
-        assert_eq!(
-            shell_path(Path::new("/tmp/a-b_c.d/x+y@z:1,2")),
-            "/tmp/a-b_c.d/x+y@z:1,2"
-        );
-        for (raw, quoted) in [
-            ("/tmp/work(1)/p", "'/tmp/work(1)/p'"),
-            ("/tmp/a&b", "'/tmp/a&b'"),
-            ("/tmp/dir[1]", "'/tmp/dir[1]'"),
-            ("/tmp/a*b?c", "'/tmp/a*b?c'"),
-            ("/tmp/#x ~y !z", "'/tmp/#x ~y !z'"),
-            ("/tmp/项目", "'/tmp/项目'"),
-            ("/tmp/it's", "'/tmp/it'\\''s'"),
-        ] {
-            assert_eq!(shell_path(Path::new(raw)), quoted, "{raw}");
+        // A container or CI may set HOME to /tmp or /; then /tmp is contracted
+        // rather than quoted and the expected strings below do not apply.
+        let tmp_is_outside_home = match std::env::home_dir() {
+            Some(home) => !Path::new("/tmp").starts_with(&home),
+            None => true,
+        };
+        if tmp_is_outside_home {
+            assert_eq!(
+                shell_path(Path::new("/tmp/a-b_c.d/x+y@z:1,2")),
+                "/tmp/a-b_c.d/x+y@z:1,2"
+            );
+            for (raw, quoted) in [
+                ("/tmp/work(1)/p", "'/tmp/work(1)/p'"),
+                ("/tmp/a&b", "'/tmp/a&b'"),
+                ("/tmp/dir[1]", "'/tmp/dir[1]'"),
+                ("/tmp/a*b?c", "'/tmp/a*b?c'"),
+                ("/tmp/#x ~y !z", "'/tmp/#x ~y !z'"),
+                ("/tmp/项目", "'/tmp/项目'"),
+                ("/tmp/it's", "'/tmp/it'\\''s'"),
+            ] {
+                assert_eq!(shell_path(Path::new(raw)), quoted, "{raw}");
+            }
         }
         if let Some(home) = std::env::home_dir() {
             assert_eq!(shell_path(&home.join(".kloop/x")), "~/.kloop/x");

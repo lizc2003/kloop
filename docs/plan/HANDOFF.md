@@ -50,12 +50,12 @@ sub-agent 只读；索引按 mtime 倒序、超预算整条丢最旧，`list` �
 「复审修订」。随后的小修也已完成：Windows 目录同步用 `FILE_FLAG_BACKUP_SEMANTICS`，且 rename
 落地后的目录同步改成 best-effort；写后索引提示失败不再误报写入失败；`list` 跳过并发删除的单条目
 错误；会话存储在写项目标签前拒绝符号链接的项目分区，记忆存储也拒绝这类项目分区和
-`memory/` 目录；符号链接报错共用 `linked_private_dir`，路径统一走 `paths::shell_path`
-（家目录缩成 `~/`，需要时加 shell 引号）；解析侧补描述上限；索引预算分两遍，恰好 8 KiB 的
-完整索引也保留全部条目；sub-agent 的内存段带只读提示。DESIGN 把检查与打开之间的路径竞态
-只归到会话/记忆的路径检查；项目存储用目录句柄逐级打开，不受这条竞态影响。分区链接和索引
-边界修正通过 paths、memory 与 session_store 定向测试共 38 项。Windows 同步用例跨平台运行，本机
-验证了 Unix 分支，Windows 分支只做了 `cargo xwin check` 编译。
+`memory/` 目录；符号链接报错共用 `linked_private_dir`，Unix 上路径统一走 `paths::shell_path`
+（家目录缩成 `~/`，需要时加 shell 引号），Windows 用原生路径；解析侧补描述上限；索引预算
+分两遍，恰好 8 KiB 的完整索引也保留全部条目；sub-agent 的内存段带只读提示。DESIGN 把检查与
+打开之间的路径竞态只归到会话/记忆的路径检查；项目存储用目录句柄逐级打开，不受这条竞态影响。
+分区链接和索引边界修正通过 paths、memory 与 session_store 定向测试共 38 项。Windows 同步用例
+跨平台运行，本机验证了 Unix 分支，Windows 分支只做了 `cargo xwin check` 编译。
 真实 API 两会话验收仍未运行，需要用户提供代理和 key。教训：会跨会话注入上下文的私有状态不能
 按 todo 那样归为只读，应照 cron 归为「非只读、第 7 层自动放行」；「可见」只对有独立 transcript
 行的调用者成立，sub-agent 的调用会折进 Agent 行。运行时有一行不等于历史里有一行：判断「用户

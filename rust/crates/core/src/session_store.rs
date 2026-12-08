@@ -62,9 +62,10 @@ pub enum SessionStore {
     Hermetic(PathBuf),
 }
 
-/// A symlink where kloop's private state expects a real directory. The wording
-/// matches the CLI project store's, so the user reads the same fix whichever
-/// store meets the link first.
+/// A symlink where kloop's private state expects a real directory. On Unix the
+/// wording and path rendering match the CLI project store's, so the user reads
+/// the same fix whichever store meets the link first; Windows gets the native
+/// path and has no project-store fix list to match.
 pub(crate) fn linked_private_dir(path: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -492,8 +493,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_linked_private_dir_message_uses_a_shell_safe_path() {
+        let path = Path::new("/tmp/a b");
+        // A container or CI may set HOME to /tmp or /; then shell_path contracts
+        // this path instead of quoting it, and the expected message differs.
+        if std::env::home_dir().is_some_and(|home| path.starts_with(home)) {
+            return;
+        }
         assert_eq!(
-            linked_private_dir(Path::new("/tmp/a b")).to_string(),
+            linked_private_dir(path).to_string(),
             "replace the symlink '/tmp/a b' with a real directory (kloop does not follow links in its private state)"
         );
     }

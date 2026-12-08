@@ -150,9 +150,10 @@
 - 测试改名：`index_orders_newest_first`，丢弃行为由 `the_index_omits_the_oldest_entries_but_list_keeps_them` 覆盖。
 - 符号链接报错统一：会话存储与记忆存储共用 `session_store::linked_private_dir`，文案与 CLI 项目存储
   相同（"replace the symlink … with a real directory (kloop does not follow links in its private
-  state)"）；路径统一走 core 的 `paths::shell_path`（家目录缩成 `~/`，需要时加 shell 引号），
-  不再各说各的。DESIGN「Where sessions live」补上 `memory/` 目录和分区不跟随链接的规则，并明确
-  路径竞态只属于会话/记忆的路径检查；项目存储用目录句柄，不受这条竞态影响。
+  state)"）；Unix 上路径统一走 core 的 `paths::shell_path`（家目录缩成 `~/`，需要时加 shell
+  引号），Windows 用原生路径且项目存储不生成这条逐项修复提示。DESIGN「Where sessions live」
+  补上 `memory/` 目录和分区不跟随链接的规则，并明确路径竞态只属于会话/记忆的路径检查；
+  项目存储用目录句柄，不受这条竞态影响。
 
 ### 修订验收
 
