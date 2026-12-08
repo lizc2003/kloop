@@ -289,7 +289,7 @@ impl MemoryStore {
         self.check_parent()?;
         match std::fs::symlink_metadata(&self.dir) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                bail!("memory directory is a symbolic link")
+                Err(crate::session_store::linked_private_dir(&self.dir).into())
             }
             Ok(metadata) if !metadata.is_dir() => bail!("memory path is not a directory"),
             Ok(_) => Ok(()),
@@ -306,9 +306,9 @@ impl MemoryStore {
             return Ok(());
         };
         match std::fs::symlink_metadata(parent) {
-            Ok(metadata) if metadata.file_type().is_symlink() => Err(std::io::Error::other(
-                "memory project directory is a symbolic link",
-            )),
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                Err(crate::session_store::linked_private_dir(parent))
+            }
             Ok(metadata) if !metadata.is_dir() => Err(std::io::Error::other(
                 "memory project path is not a directory",
             )),
@@ -322,7 +322,7 @@ impl MemoryStore {
         self.check_parent()?;
         match std::fs::symlink_metadata(&self.dir) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                Err(std::io::Error::other("memory directory is a symbolic link"))
+                Err(crate::session_store::linked_private_dir(&self.dir))
             }
             Ok(metadata) if metadata.is_dir() => Ok(()),
             Ok(_) => Err(std::io::Error::other("memory path is not a directory")),
@@ -791,9 +791,20 @@ mod tests {
         symlink(&outside, root.path().join("memory")).unwrap();
 
         let store = MemoryStore::new(root.path().join("memory"));
-        assert!(store.list().is_err());
+        assert_eq!(
+            store.list().unwrap_err().to_string(),
+            linked_message(store.dir())
+        );
         assert!(store.read("secret").is_err());
         assert!(ProjectMemory::open(store.dir().to_path_buf()).is_err());
+    }
+
+    #[cfg(unix)]
+    fn linked_message(path: &Path) -> String {
+        format!(
+            "replace the symlink {} with a real directory (kloop does not follow links in its private state)",
+            path.display()
+        )
     }
 
     #[cfg(unix)]
@@ -807,11 +818,13 @@ mod tests {
         symlink(&target, &link).unwrap();
 
         let store = MemoryStore::new(link.join("memory"));
-        assert!(store.list().is_err());
-        assert!(
+        assert_eq!(store.list().unwrap_err().to_string(), linked_message(&link));
+        assert_eq!(
             store
                 .write("x", "a fact", MemoryType::User, "body")
-                .is_err()
+                .unwrap_err()
+                .to_string(),
+            linked_message(&link)
         );
         assert!(
             !target.join("memory").exists(),

@@ -148,6 +148,9 @@
   全部记录。超过上限时才计入截断提示并重算。
 - sub-agent 的 project memory 段追加“只读，事实交回主 agent”，避免白调用一次 `write`。
 - 测试改名：`index_orders_newest_first`，丢弃行为由 `the_index_omits_the_oldest_entries_but_list_keeps_them` 覆盖。
+- 符号链接报错统一：会话存储与记忆存储共用 `session_store::linked_private_dir`，文案与 CLI 项目存储
+  相同（"replace the symlink … with a real directory (kloop does not follow links in its private
+  state)"），不再各说各的。DESIGN「Where sessions live」补上 `memory/` 目录和分区不跟随链接的规则。
 
 ### 修订验收
 

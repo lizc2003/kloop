@@ -601,6 +601,8 @@ directory (`crates/core/src/session_store.rs`):
                           a human answered yes here
     sessions/{id}.jsonl   transcripts, including `{parent}-{agent-*}` sub-agents
     offload/              off-*.txt and background shell bg-*.out
+    memory/               project memory, one {name}.md per entry (plan 307);
+                          created on its first write
     program-runs/         run_program artifacts (RunStore anchors on offload's
     workflow-runs/        parent, so run state follows the session store)
 ```
@@ -620,6 +622,13 @@ Base36 编码，分别加 `p1_` / `w1_` 前缀，目录名共 28 字符。
 不读取或迁移旧格式目录。`project.json` 的标签与信任时间更新
 共用 `project.lock`，在锁内读改写，再以排他创建的临时文件原子替换，避免多个
 实例丢掉对方刚写的 `granted_at`。
+
+分区目录不能是符号链接。私有状态不跟随链接是项目存储（`permissions.json` 与信任记录）
+早已定下的规矩，会话存储和项目记忆照同一条执行：`ensure_with` 在写 `project.json`
+之前拒绝符号链接的分区，否则启动会把链接目标的标签改写成本项目，连同对方的
+`granted_at` 一起带过来；记忆存储在读写时同样拒绝符号链接的分区和 `memory/` 目录。
+三处报同一句话，提示把链接换成真实目录。这些都是路径检查，检查之后目录被替换的竞态
+不在覆盖范围内。
 
 所有 Git 调用都经 `crates/core/src/git.rs`：统一加 `-C <目录>`，清掉从 hook 或
 包装器继承的仓库选择变量（`GIT_DIR`、`GIT_WORK_TREE`、`GIT_INDEX_FILE`、
@@ -3182,8 +3191,8 @@ At startup kloop assembles what the model knows about where it is:
   transcript 里是普通工具行，`/memory` 列出、显示、删除。上限：名称 64 字节、描述 200 字符、
   正文 16 KiB、索引 8 KiB。目录 0700、文件 0600，临时文件 rename 原子写；rename 落地后的
   父目录同步是 best-effort（Windows 用 backup semantics 打开目录），失败只表示持久性未确认，
-  不算写入失败。会话存储在写 `project.json` 前拒绝符号链接的项目分区。记忆写入/删除持锁，
-  读取按路径检查并拒绝符号链接的 `memory/` 目录和项目分区，跳过符号链接条目、非普通文件和坏文件。
+  不算写入失败。记忆写入/删除持锁；读写都拒绝符号链接的 `memory/` 目录和项目分区（规则见
+  「Where sessions live」），读取跳过符号链接条目、非普通文件和坏文件。
   `delete` 不因一次空删除创建目录或锁；启动时索引读失败仍保留 store 并警告，`/clear` 后可重读。
   默认基础正文新增 `# Memory` 说明什么值得记、什么不记；索引本身注明这是回忆不是指令，
   漂移事实先核实。

@@ -62,6 +62,19 @@ pub enum SessionStore {
     Hermetic(PathBuf),
 }
 
+/// A symlink where kloop's private state expects a real directory. The wording
+/// matches the CLI project store's, so the user reads the same fix whichever
+/// store meets the link first.
+pub(crate) fn linked_private_dir(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "replace the symlink {} with a real directory (kloop does not follow links in its private state)",
+            path.display()
+        ),
+    )
+}
+
 fn ensure_hermetic(root: &Path) -> io::Result<SessionDirs> {
     let dirs = dirs_under(root);
     create_private_dir_all(root)?;
@@ -136,13 +149,7 @@ impl SessionStore {
                 let dir = partition_dir(root, &partition);
                 create_private_dir_all(&dir)?;
                 if std::fs::symlink_metadata(&dir)?.file_type().is_symlink() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "session project directory '{}' is a symbolic link",
-                            dir.display()
-                        ),
-                    ));
+                    return Err(linked_private_dir(&dir));
                 }
                 write_project_label(&dir, &partition, identity.partition_anchor())?;
                 dirs_under(&dir)
@@ -496,13 +503,19 @@ mod tests {
 
         let identity = WorkspaceIdentity::resolve(source.path());
         let source_partition = partition_dir(root.path(), &identity.session_partition());
-        std::os::unix::fs::symlink(target_partition, source_partition).unwrap();
+        std::os::unix::fs::symlink(target_partition, &source_partition).unwrap();
 
         let result = store.ensure_with(&identity);
         assert_eq!(std::fs::read(target_label).unwrap(), original);
         let error = result.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert!(error.to_string().contains("is a symbolic link"));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "replace the symlink {} with a real directory (kloop does not follow links in its private state)",
+                source_partition.display()
+            )
+        );
     }
 
     /// Self-healing survives that: a label naming another project, one naming
