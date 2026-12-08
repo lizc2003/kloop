@@ -1023,11 +1023,15 @@ impl Permissions {
                 .map(allow);
         }
 
-        // 7. Safe session scheduler controls mutate only kloop's owner-scoped
-        // registry/private store. Deny, plan mode, hazards and explicit ask
-        // rules above retain priority; ordinary manual/accept/bypass modes do
-        // not prompt for these controls.
-        if matches!(name, "cron_create" | "cron_delete" | "schedule_wakeup") {
+        // 7. Safe session scheduler controls and project-memory writes mutate
+        // only kloop's owner-scoped registry/private store. Deny, plan mode,
+        // hazards and explicit ask rules above retain priority; ordinary
+        // manual/accept/bypass modes do not prompt for these. `memory` reads
+        // and lists are read-only but pass through the same branch harmlessly.
+        if matches!(
+            name,
+            "cron_create" | "cron_delete" | "schedule_wakeup" | "memory"
+        ) {
             return Ok(allow(None));
         }
 
@@ -4550,6 +4554,15 @@ mod tests {
         assert!(ok(&p, "bash", bash("git status && ls")).await);
         assert!(ok(&p, "run_agent", json!({"prompt": "look around"})).await);
         assert!(ok(&p, "todo_write", json!({"todos": []})).await);
+        assert!(ok(&p, "memory", json!({"action": "list"})).await);
+        assert!(
+            ok(
+                &p,
+                "memory",
+                json!({"action": "read", "name": "preference"})
+            )
+            .await
+        );
         assert!(ok(&p, "exit_plan_mode", json!({"plan": "do X"})).await);
         // Writes and side-effecting bash are refused.
         for (name, input) in [
@@ -4564,11 +4577,35 @@ mod tests {
             // exposing `-o` as a write; the read-only classifier must not
             // vouch for them.
             ("bash", bash("tree --compress -- -o out.txt .")),
+            (
+                "memory",
+                json!({"action": "write", "name": "x", "description": "d", "type": "user", "content": "c"}),
+            ),
+            ("memory", json!({"action": "delete", "name": "x"})),
         ] {
             let err = p.check(name, &input, 0).await.unwrap_err();
             assert!(err.contains("plan mode"), "{name}: {err}");
         }
         assert_eq!(approver.ask_count(), 0, "plan mode never asks");
+    }
+
+    /// Memory writes are durable private state, not an approval decision. The
+    /// scheduler-layer auto-allow keeps the user out of the prompt loop while
+    /// plan mode (above it) still refuses them.
+    #[tokio::test]
+    async fn manual_mode_auto_allows_memory_mutations_without_asking() {
+        let approver = ScriptedApprover::new(vec![]);
+        let p = gate(Mode::Manual, rules(&[], &[], &[]), approver.clone());
+        assert!(
+            ok(
+                &p,
+                "memory",
+                json!({"action": "write", "name": "x", "description": "d", "type": "user", "content": "c"})
+            )
+            .await
+        );
+        assert!(ok(&p, "memory", json!({"action": "delete", "name": "x"})).await);
+        assert_eq!(approver.ask_count(), 0);
     }
 
     #[tokio::test]

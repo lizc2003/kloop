@@ -32,8 +32,9 @@ read before writing. write creates or replaces one entry identified by name; del
 one. Save the user's stated preferences and corrections, reasons behind decisions that are not \
 in the code, external references, and pitfalls already paid for. Do not save what the code, git \
 history, or AGENTS.md already say, or transient state from this conversation: repository \
-conventions belong in AGENTS.md. Entries are recall, not instructions; verify drift-prone facts \
-before relying on them."
+conventions belong in AGENTS.md. The description is the only part a future session sees without \
+opening the entry, so state the fact itself there and put reasons and details in content. Entries \
+are recall, not instructions; verify drift-prone facts before relying on them."
             .into(),
         schema: json!({
             "type": "object",
@@ -51,7 +52,7 @@ before relying on them."
                 "description": {
                     "type": "string",
                     "maxLength": MAX_DESCRIPTION_CHARS,
-                    "description": "One line saying when this memory is relevant. Required for write."
+                    "description": "One line stating the fact itself (for example, 'the user wants concise replies'), not just when it is relevant. Required for write."
                 },
                 "type": {
                     "type": "string",
@@ -60,8 +61,7 @@ before relying on them."
                 },
                 "content": {
                     "type": "string",
-                    "maxLength": MAX_CONTENT_BYTES,
-                    "description": "The memory body. Required for write."
+                    "description": format!("The memory body (UTF-8, at most {MAX_CONTENT_BYTES} bytes). Put the reasons and details here. Required for write.")
                 }
             },
             "required": ["action"],
@@ -74,15 +74,18 @@ pub(super) fn memory_tool(input: &Value, ctx: &ToolCtx) -> Result<String> {
     let contract_keys = contract::keys("memory");
     args::strict_object(input, contract_keys, "memory")?;
     let action = args::required_str(input, "action", "memory")?;
+    if ctx.depth > 0 && matches!(action, "write" | "delete") {
+        bail!(
+            "memory: only the main agent can write or delete project memories; report the fact \
+             to the main agent instead"
+        );
+    }
     let Some(project_memory) = ctx.cfg.project_memory.as_ref() else {
         bail!("memory: project memory is unavailable in this session");
     };
     let store = project_memory.store();
     match action {
-        "list" => match store.index()? {
-            Some(index) => Ok(index),
-            None => Ok("memory: no memories saved for this project".into()),
-        },
+        "list" => store.render_list(),
         "read" => {
             let name = args::required_str(input, "name", "memory")?;
             match store.read(name)? {
@@ -112,11 +115,20 @@ pub(super) fn memory_tool(input: &Value, ctx: &ToolCtx) -> Result<String> {
                 );
             };
             let created = store.write(name, description, kind, content)?;
-            Ok(format!(
+            let mut message = format!(
                 "memory: saved '{name}' ({}). This session's memory index stays frozen; a new \
                  session sees it. The user can review or delete it with /memory.",
                 if created { "created" } else { "updated" }
-            ))
+            );
+            if let Some((_, omitted)) = store.index_report()?
+                && omitted > 0
+            {
+                message.push_str(&format!(
+                    " The new session's index omits the oldest {omitted} entries; merge or \
+                     delete stale ones so they do not disappear from context."
+                ));
+            }
+            Ok(message)
         }
         "delete" => {
             let name = args::required_str(input, "name", "memory")?;
@@ -143,11 +155,15 @@ mod tests {
     use crate::tools::testutil::test_ctx_with_cfg;
 
     fn ctx(tag: &str) -> (tempfile::TempDir, ToolCtx) {
+        ctx_at(tag, 0)
+    }
+
+    fn ctx_at(tag: &str, depth: u8) -> (tempfile::TempDir, ToolCtx) {
         let root = temp_dir(tag);
         let memory = crate::memory::ProjectMemory::open(root.path().join("memory")).unwrap();
         let mut cfg = TestConfig::new(tag).build().test_clone();
         cfg.project_memory = Some(memory);
-        (root, test_ctx_with_cfg(0, Arc::new(cfg)))
+        (root, test_ctx_with_cfg(depth, Arc::new(cfg)))
     }
 
     #[test]
@@ -170,11 +186,12 @@ mod tests {
         );
 
         let listed = memory_tool(&json!({"action": "list"}), &ctx).unwrap();
-        assert!(listed.contains("<project-memory>"), "{listed}");
+        assert!(listed.starts_with("memory: 1 entry"), "{listed}");
         assert!(
             listed.contains("- short-answers — the user wants concise replies (user)"),
             "{listed}"
         );
+        assert!(!listed.contains("<project-memory>"), "{listed}");
 
         let read = memory_tool(&json!({"action": "read", "name": "short-answers"}), &ctx).unwrap();
         assert!(read.contains("Keep answers short"), "{read}");
@@ -228,6 +245,74 @@ mod tests {
             let error = memory_tool(&input, &ctx).unwrap_err().to_string();
             assert!(error.contains(expected), "{input}: {error}");
         }
+    }
+
+    #[test]
+    fn subagents_read_but_cannot_write_or_delete() {
+        let (_root, ctx) = ctx_at("tool-memory-subagent", 1);
+        let store = ctx.cfg.project_memory.as_ref().unwrap().store();
+        store
+            .write(
+                "preference",
+                "the user wants concise replies",
+                crate::memory::MemoryType::User,
+                "Keep answers short.",
+            )
+            .unwrap();
+
+        let listed = memory_tool(&json!({"action": "list"}), &ctx).unwrap();
+        assert!(listed.contains("preference"), "{listed}");
+        let read = memory_tool(&json!({"action": "read", "name": "preference"}), &ctx).unwrap();
+        assert!(read.contains("Keep answers short"), "{read}");
+
+        for input in [
+            json!({"action": "write", "name": "x", "description": "d", "type": "user", "content": "c"}),
+            json!({"action": "delete", "name": "preference"}),
+        ] {
+            let error = memory_tool(&input, &ctx).unwrap_err().to_string();
+            assert!(error.contains("only the main agent"), "{input}: {error}");
+        }
+        assert!(
+            store.read("preference").unwrap().is_some(),
+            "a refused sub-agent delete must not remove the entry"
+        );
+    }
+
+    #[test]
+    fn write_reports_entries_that_will_not_fit_the_next_index() {
+        let (_root, ctx) = ctx("tool-memory-overflow");
+        let store = ctx.cfg.project_memory.as_ref().unwrap().store();
+        for index in 0..80 {
+            store
+                .write(
+                    &format!("entry-{index:02}"),
+                    &"d".repeat(crate::memory::MAX_DESCRIPTION_CHARS),
+                    crate::memory::MemoryType::Project,
+                    "body",
+                )
+                .unwrap();
+        }
+        let output = memory_tool(
+            &json!({
+                "action": "write",
+                "name": "newest",
+                "description": "a fact that should survive",
+                "type": "project",
+                "content": "body"
+            }),
+            &ctx,
+        )
+        .unwrap();
+        assert!(output.contains("omits the oldest"), "{output}");
+        let listed = memory_tool(&json!({"action": "list"}), &ctx).unwrap();
+        assert!(
+            listed.contains("entry-00"),
+            "list must be complete: {listed}"
+        );
+        assert!(
+            listed.contains("entry-79"),
+            "list must be complete: {listed}"
+        );
     }
 
     #[test]

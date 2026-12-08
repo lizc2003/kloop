@@ -587,7 +587,7 @@ impl Builtin {
 
     /// Whether this call is read-only in the permission sense: nothing on the
     /// user's system to sign off on, so plan mode admits it and the gate does
-    /// not prompt. Two tools answer from the call itself rather than the name.
+    /// not prompt. A few tools answer from the call itself rather than the name.
     pub(crate) fn readonly(self, call: &crate::permissions::CallFacts) -> bool {
         match self {
             Self::ReadFile | Self::Grep | Self::Glob => true,
@@ -630,10 +630,12 @@ impl Builtin {
             // activate one); tools those instructions later prompt are gated
             // on their own.
             Self::Skill => true,
-            // Private project state, the same kind of side effect as the todo
-            // list: nothing on the user's filesystem that needs a signature.
-            // The transcript row and `/memory` are the visibility instead.
-            Self::Memory => true,
+            // A memory write is durable private state that a future session
+            // injects, not session-local like the todo list. Plan mode must
+            // refuse it; in ordinary modes the permission gate auto-allows it
+            // at the scheduler layer instead, so no approval appears while the
+            // transcript row and `/memory` keep it visible.
+            Self::Memory => !call.memory_mutation,
             // Writing a cron entry or a wake-up arms future unattended work.
             // The scheduler gate below (`Permissions` layer 7) is what decides
             // whether these prompt; they are not read-only.

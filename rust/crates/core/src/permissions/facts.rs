@@ -34,10 +34,10 @@ pub(super) enum ShellFacts {
     PowerShellOpaque,
 }
 
-/// The decomposition one tool call is judged on, gathered once per call. Two
+/// The decomposition one tool call is judged on, gathered once per call. A few
 /// built-ins answer [`Builtin::readonly`] from the call rather than the name,
-/// so exactly those two facts are visible to the crate; the rest belong to this
-/// module's gate.
+/// so exactly those derived facts are visible to the crate; the rest belong to
+/// this module's gate.
 pub(crate) struct CallFacts {
     pub(super) shell: Option<ShellFacts>,
     /// Shell 解析树与局部事实是否完整；语法错误或节点上限为 false。
@@ -63,6 +63,11 @@ pub(crate) struct CallFacts {
     powershell_sensitive: bool,
     entering_existing_worktree: bool,
     pub(crate) removing_worktree: bool,
+    /// A `memory` call that creates, updates, or deletes an entry. It is a
+    /// durable write that future sessions inject, unlike the session-local
+    /// todo list, so plan mode must refuse it and ordinary modes auto-allow it
+    /// at the scheduler layer.
+    pub(crate) memory_mutation: bool,
     /// Present only when the bash analysis gave up: with no argv to key on, the
     /// script's own text is what rules and session memories are written about.
     pub(super) opaque_script: Option<OpaqueScript>,
@@ -290,6 +295,8 @@ impl CallFacts {
                 && input.get("path").is_some_and(Value::is_string),
             removing_worktree: name == "exit_worktree"
                 && input["action"].as_str() == Some("remove"),
+            memory_mutation: name == "memory"
+                && matches!(input["action"].as_str(), Some("write" | "delete")),
             opaque_script,
             cwd: cwd.to_path_buf(),
             canonical_cwd: canonical,

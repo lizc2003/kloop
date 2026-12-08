@@ -1053,11 +1053,16 @@ pub(crate) fn prepare_workspace(
         .ensure_with(identity)
         .context("cannot create the session directory")?;
     if !args.mock {
-        match kloop_core::memory::ProjectMemory::open(session_store.memory_dir_with(identity)) {
+        let dir = session_store.memory_dir_with(identity);
+        match kloop_core::memory::ProjectMemory::open(dir.clone()) {
             Ok(memory) => project.memory = Some(memory),
-            Err(error) => warn(&kloop_core::event::warning_note(&format!(
-                "project memory could not be read ({error:#}); the memory tool is unavailable this session"
-            ))),
+            Err(error) => {
+                warn(&kloop_core::event::warning_note(&format!(
+                    "project memory could not be read ({error:#}); the session starts without an \
+                     index, and the memory tool will report the path error until it is fixed"
+                )));
+                project.memory = Some(kloop_core::memory::ProjectMemory::open_unindexed(dir));
+            }
         }
     }
     let sandbox = build_sandbox(args, cwd, runtime, &session_dirs.offload, warn)?;

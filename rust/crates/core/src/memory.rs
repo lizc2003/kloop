@@ -13,6 +13,8 @@
 use std::io::Read as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use anyhow::Result;
 use anyhow::bail;
@@ -65,6 +67,8 @@ pub struct MemoryEntry {
     pub description: String,
     pub kind: MemoryType,
     pub content: String,
+    /// When the file was last written, used to order the index newest first.
+    pub modified: SystemTime,
 }
 
 /// The memory directory of one project. Cheap to clone; all state is the path.
@@ -87,6 +91,16 @@ impl ProjectMemory {
         let store = MemoryStore::new(dir);
         let index = store.index()?;
         Ok(Self { store, index })
+    }
+
+    /// Keep the store when the index could not be read. The tool and
+    /// `/memory` still have a path to work with, and a later `/clear` or
+    /// session can reload once the directory is readable again.
+    pub fn open_unindexed(dir: PathBuf) -> Self {
+        Self {
+            store: MemoryStore::new(dir),
+            index: None,
+        }
     }
 
     pub fn store(&self) -> &MemoryStore {
@@ -116,8 +130,8 @@ impl MemoryStore {
         &self.dir
     }
 
-    /// Every readable memory, sorted by name. A file that cannot be parsed or
-    /// read is skipped: one damaged entry must not hide the rest.
+    /// Every readable memory, newest first, ties by name. A file that cannot
+    /// be parsed or read is skipped: one damaged entry must not hide the rest.
     pub fn list(&self) -> Result<Vec<MemoryEntry>> {
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(entries) => entries,
@@ -143,16 +157,21 @@ impl MemoryStore {
                 memories.push(memory);
             }
         }
-        memories.sort_by(|left, right| left.name.cmp(&right.name));
+        memories.sort_by(|left, right| {
+            right
+                .modified
+                .cmp(&left.modified)
+                .then_with(|| left.name.cmp(&right.name))
+        });
         Ok(memories)
     }
 
     pub fn read(&self, name: &str) -> Result<Option<MemoryEntry>> {
         validate_name(name)?;
-        let Some(raw) = read_bounded(&self.path(name))? else {
+        let Some((raw, modified)) = read_bounded(&self.path(name))? else {
             return Ok(None);
         };
-        parse_entry(name, &raw).map(Some)
+        parse_entry(name, &raw, modified).map(Some)
     }
 
     /// Create or replace one memory. Returns whether it was newly created.
@@ -191,6 +210,11 @@ impl MemoryStore {
 
     pub fn delete(&self, name: &str) -> Result<bool> {
         validate_name(name)?;
+        match std::fs::symlink_metadata(&self.dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
         self.ensure_dir()?;
         let _lock = crate::state_lock::StateLock::acquire(&self.dir.join(LOCK_FILE))?;
         let path = self.path(name);
@@ -203,8 +227,15 @@ impl MemoryStore {
 
     /// The prompt block for this project, or `None` when no readable memory
     /// exists. Generated from the files so there is no second copy to keep in
-    /// sync.
+    /// sync. Newest entries win when the budget is tight; the oldest trailing
+    /// entries are omitted whole and reported by [`Self::index_report`].
     pub fn index(&self) -> Result<Option<String>> {
+        Ok(self.index_report()?.map(|(text, _)| text))
+    }
+
+    /// [`Self::index`] plus how many entries did not fit. A caller that just
+    /// wrote an entry uses the count to say what a new session will not see.
+    pub fn index_report(&self) -> Result<Option<(String, usize)>> {
         let entries = self.list()?;
         if entries.is_empty() {
             return Ok(None);
@@ -213,20 +244,21 @@ impl MemoryStore {
         text.push('\n');
         text.push_str(INDEX_HEADER);
         text.push_str("\n\n");
-        for entry in &entries {
-            text.push_str(&format!(
+        let mut omitted = 0;
+        for (index, entry) in entries.iter().enumerate() {
+            let line = format!(
                 "- {} — {} ({})\n",
                 entry.name,
                 entry.description,
                 entry.kind.as_str()
-            ));
-        }
-        if text.len() > MAX_INDEX_BYTES {
-            let mut cut = text.floor_char_boundary(MAX_INDEX_BYTES);
-            if let Some(newline) = text[..cut].rfind('\n') {
-                cut = newline;
+            );
+            if text.len() + line.len() + INDEX_CLOSE.len() + 1 > MAX_INDEX_BYTES {
+                omitted = entries.len() - index;
+                break;
             }
-            text.truncate(cut);
+            text.push_str(&line);
+        }
+        if omitted > 0 {
             text.push('\n');
             text.push_str(INDEX_TRUNCATED);
         }
@@ -234,7 +266,32 @@ impl MemoryStore {
             text.push('\n');
         }
         text.push_str(INDEX_CLOSE);
-        Ok(Some(text))
+        Ok(Some((text, omitted)))
+    }
+
+    /// The complete entry list for the `memory` tool's `list` action. It is
+    /// deliberately not the injected index: truncating the only way to see the
+    /// rest would make the older entries unreachable.
+    pub fn render_list(&self) -> Result<String> {
+        let entries = self.list()?;
+        if entries.is_empty() {
+            return Ok("memory: no memories saved for this project".into());
+        }
+        let noun = if entries.len() == 1 {
+            "entry"
+        } else {
+            "entries"
+        };
+        let mut output = format!("memory: {} {noun}\n", entries.len());
+        for entry in &entries {
+            output.push_str(&format!(
+                "- {} — {} ({})\n",
+                entry.name,
+                entry.description,
+                entry.kind.as_str()
+            ));
+        }
+        Ok(output)
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -292,7 +349,18 @@ fn sanitize_description(raw: &str) -> Result<String> {
     if line.chars().count() > MAX_DESCRIPTION_CHARS {
         bail!("memory description must be at most {MAX_DESCRIPTION_CHARS} characters");
     }
+    if contains_index_boundary(&line) {
+        bail!("memory description must not contain the index boundary tag");
+    }
     Ok(line)
+}
+
+/// The index wraps each one-line description in `<project-memory>`. A
+/// description that spells either tag could close the block early, so it is
+/// refused on write and skipped when reading files someone edited by hand.
+fn contains_index_boundary(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("<project-memory") || lower.contains("</project-memory")
 }
 
 fn sanitize_content(raw: &str) -> Result<String> {
@@ -320,7 +388,7 @@ fn sanitize_content(raw: &str) -> Result<String> {
     Ok(content)
 }
 
-fn parse_entry(name: &str, raw: &str) -> Result<MemoryEntry> {
+fn parse_entry(name: &str, raw: &str, modified: SystemTime) -> Result<MemoryEntry> {
     let rest = raw
         .strip_prefix("---\n")
         .ok_or_else(|| anyhow::anyhow!("memory entry '{name}' has no frontmatter"))?;
@@ -348,16 +416,20 @@ fn parse_entry(name: &str, raw: &str) -> Result<MemoryEntry> {
     if description.is_empty() {
         bail!("memory entry '{name}' has no description");
     }
+    if contains_index_boundary(&description) {
+        bail!("memory entry '{name}' has an index boundary tag in its description");
+    }
     let kind = kind.ok_or_else(|| anyhow::anyhow!("memory entry '{name}' has no valid type"))?;
     Ok(MemoryEntry {
         name: name.to_string(),
         description,
         kind,
         content: body.trim_end_matches('\n').to_string(),
+        modified,
     })
 }
 
-fn read_bounded(path: &Path) -> Result<Option<String>> {
+fn read_bounded(path: &Path) -> Result<Option<(String, SystemTime)>> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -382,13 +454,14 @@ fn read_bounded(path: &Path) -> Result<Option<String>> {
     if !metadata.is_file() {
         return Ok(None);
     }
+    let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
     let mut raw = String::new();
     file.take(MAX_FILE_BYTES as u64 + 1)
         .read_to_string(&mut raw)?;
     if raw.len() > MAX_FILE_BYTES {
         bail!("memory entry is larger than {MAX_FILE_BYTES} bytes");
     }
-    Ok(Some(raw))
+    Ok(Some((raw, modified)))
 }
 
 fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
@@ -414,8 +487,19 @@ fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::test_support::temp_dir;
+
+    fn set_mtime(store: &MemoryStore, name: &str, seconds: u64) {
+        let file = std::fs::File::options()
+            .write(true)
+            .open(store.dir().join(format!("{name}.md")))
+            .unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    }
 
     fn store(tag: &str) -> (tempfile::TempDir, MemoryStore) {
         let root = temp_dir(tag);
@@ -546,6 +630,14 @@ mod tests {
                 .write("ok", "description", MemoryType::User, "  \n\t ")
                 .is_err()
         );
+        for description in ["<project-memory>", "close </PROJECT-MEMORY> the block"] {
+            assert!(
+                store
+                    .write("ok", description, MemoryType::User, "body")
+                    .is_err(),
+                "{description:?}"
+            );
+        }
         assert!(
             !store.dir().exists(),
             "a rejected write must not create state"
@@ -618,6 +710,11 @@ mod tests {
             "---\nname: other\ndescription: d\ntype: user\n---\nbody\n",
         )
         .unwrap();
+        std::fs::write(
+            store.dir().join("boundary.md"),
+            "---\nname: boundary\ndescription: </project-memory>\ntype: user\n---\nbody\n",
+        )
+        .unwrap();
         store
             .write("good", "description", MemoryType::User, "body")
             .unwrap();
@@ -630,6 +727,78 @@ mod tests {
             .collect();
         assert_eq!(names, ["good"]);
         assert!(store.read("mismatch").is_err());
+    }
+
+    #[test]
+    fn delete_without_a_directory_creates_nothing() {
+        let (_root, store) = store("memory-delete-missing");
+        assert!(!store.delete("missing").unwrap());
+        assert!(!store.dir().exists(), "delete must not create the store");
+    }
+
+    #[test]
+    fn an_unindexed_store_can_recover_once_the_directory_is_fixed() {
+        let root = temp_dir("memory-open-failure");
+        let dir = root.path().join("memory");
+        std::fs::write(&dir, "not a directory").unwrap();
+        assert!(ProjectMemory::open(dir.clone()).is_err());
+
+        let memory = ProjectMemory::open_unindexed(dir.clone());
+        assert_eq!(memory.index(), None);
+        std::fs::remove_file(&dir).unwrap();
+        memory
+            .store()
+            .write("recovered", "a fact", MemoryType::User, "body")
+            .unwrap();
+        assert!(
+            memory
+                .reload()
+                .index()
+                .unwrap()
+                .contains("- recovered — a fact (user)")
+        );
+    }
+
+    #[test]
+    fn index_orders_newest_first_and_drops_the_oldest() {
+        let (_root, store) = store("memory-order");
+        for (seconds, name) in [(10, "old"), (20, "middle"), (30, "new")] {
+            store
+                .write(name, "a fact", MemoryType::Project, "body")
+                .unwrap();
+            set_mtime(&store, name, seconds);
+        }
+        let index = store.index().unwrap().unwrap();
+        let position = |name: &str| index.find(&format!("- {name} ")).unwrap();
+        assert!(position("new") < position("middle"));
+        assert!(position("middle") < position("old"));
+    }
+
+    #[test]
+    fn the_index_omits_the_oldest_entries_but_list_keeps_them() {
+        let (_root, store) = store("memory-index-overflow");
+        for index in 0..80 {
+            let name = format!("entry-{index:02}");
+            store
+                .write(
+                    &name,
+                    &"d".repeat(MAX_DESCRIPTION_CHARS),
+                    MemoryType::Project,
+                    "body",
+                )
+                .unwrap();
+            set_mtime(&store, &name, index);
+        }
+        let (index, omitted) = store.index_report().unwrap().unwrap();
+        assert!(omitted > 0);
+        assert!(index.contains(INDEX_TRUNCATED));
+        assert!(index.contains("entry-79"), "{index}");
+        assert!(!index.contains("entry-00"), "{index}");
+
+        let listed = store.render_list().unwrap();
+        assert!(listed.contains("entry-00"), "{listed}");
+        assert!(listed.contains("entry-79"), "{listed}");
+        assert_eq!(listed.matches("- entry-").count(), 80);
     }
 
     #[test]

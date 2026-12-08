@@ -1179,3 +1179,68 @@ mod context_budget_tests {
         );
     }
 }
+
+/// `/clear` and rewind build a fresh session from the same Config. Project
+/// memory is the one piece that must re-read disk there: writes from the
+/// session being replaced have to be visible to the one replacing it.
+#[cfg(test)]
+mod project_memory_session_tests {
+    use crate::test_support::temp_dir;
+
+    #[test]
+    fn fresh_session_reloads_project_memory() {
+        let root = temp_dir("config-memory-reload");
+        let dir = root.path().join("memory");
+        let store = crate::memory::MemoryStore::new(dir.clone());
+        store
+            .write(
+                "before",
+                "written before the session opened",
+                crate::memory::MemoryType::User,
+                "body",
+            )
+            .unwrap();
+        let mut cfg = crate::tools::testutil::TestConfig::new("config-memory-reload")
+            .build()
+            .test_clone();
+        cfg.project_memory = Some(crate::memory::ProjectMemory::open(dir).unwrap());
+        assert!(
+            cfg.project_memory
+                .as_ref()
+                .unwrap()
+                .index()
+                .unwrap()
+                .contains("before")
+        );
+
+        store
+            .write(
+                "after",
+                "written during the old session",
+                crate::memory::MemoryType::Project,
+                "body",
+            )
+            .unwrap();
+        assert!(
+            !cfg.project_memory
+                .as_ref()
+                .unwrap()
+                .index()
+                .unwrap()
+                .contains("after"),
+            "the open session keeps its snapshot"
+        );
+
+        let fresh = cfg.fresh_session("sess-memory-fresh".into()).unwrap();
+        let index = fresh
+            .project_memory
+            .as_ref()
+            .expect("the store survives /clear")
+            .index()
+            .unwrap();
+        assert!(
+            index.contains("before") && index.contains("after"),
+            "{index}"
+        );
+    }
+}
