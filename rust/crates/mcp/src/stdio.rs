@@ -6,6 +6,10 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+#[cfg(any(windows, test))]
+use std::ffi::OsStr;
+#[cfg(any(windows, test))]
+use std::ffi::OsString;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -157,14 +161,18 @@ impl Drop for StdioTransport {
 /// The value the child will actually receive for `name`. The child environment
 /// is merged as a case-insensitive map in `env`'s ascending key order, so when
 /// two spellings are configured the last one wins.
-fn configured_env<'a>(
-    env: &'a BTreeMap<String, String>,
-    name: &str,
-) -> Option<&'a std::ffi::OsStr> {
+#[cfg(any(windows, test))]
+fn configured_env<'a>(env: &'a BTreeMap<String, String>, name: &str) -> Option<&'a OsStr> {
     env.iter()
         .rev()
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| std::ffi::OsStr::new(value))
+        .map(|(_, value)| OsStr::new(value))
+}
+
+#[cfg(any(windows, test))]
+fn absolute_search_path(path: &OsStr) -> Result<OsString> {
+    std::env::join_paths(std::env::split_paths(path).filter(|dir| dir.is_absolute()))
+        .context("cannot construct Windows MCP PATH")
 }
 
 impl StdioTransport {
@@ -176,21 +184,29 @@ impl StdioTransport {
         // group / Job Object: shutting down an `npx`-style launcher must take
         // the grandchild server with it, not leave it as an orphan.
         let cwd = std::env::current_dir().context("mcp server working directory")?;
-        // A configured PATH replaces the inherited one for the child, so it is
-        // also what a bare command must be resolved against; the same goes for
-        // PATHEXT.
-        let resolved = kloop_process_spawn::resolve_program(
-            program,
-            &cwd,
-            configured_env(env, "PATH"),
-            configured_env(env, "PATHEXT"),
-        );
-        let mut spec = ProcessSpec::new(resolved, cwd);
+        let mut spec = ProcessSpec::new(program, cwd);
         for arg in args {
             spec.arg(arg);
         }
         for (name, value) in env {
             spec.env(name, value);
+        }
+        #[cfg(windows)]
+        {
+            let path = configured_env(env, "PATH")
+                .map(OsStr::to_os_string)
+                .or_else(|| std::env::var_os("PATH"))
+                .unwrap_or_default();
+            let path = absolute_search_path(&path)?;
+            spec.executable = kloop_process_spawn::resolve_program(
+                program,
+                &spec.cwd,
+                Some(&path),
+                configured_env(env, "PATHEXT"),
+            );
+            // 脚本内部也会按 PATH 查找裸命令，因此子进程要用同一份值。
+            // 最后写入以覆盖配置中的所有 PATH 拼写，包括过滤结果为空时。
+            spec.env("PATH", path);
         }
         spec.stdin = ProcessStdio::Pipe;
         spec.stdout = ProcessStdio::Pipe;
@@ -663,6 +679,7 @@ async fn read_loop(
 
 #[cfg(test)]
 mod wire_tests {
+    use super::absolute_search_path;
     use super::configured_env;
     use super::read_bounded_line;
     use tokio::io::AsyncWriteExt;
@@ -678,6 +695,65 @@ mod wire_tests {
             Some(std::ffi::OsStr::new(".EXE"))
         );
         assert_eq!(configured_env(&env, "PATH"), None);
+    }
+
+    #[test]
+    fn absolute_search_path_keeps_only_absolute_entries_in_order() {
+        use std::path::PathBuf;
+
+        let root = std::env::temp_dir();
+        let first = root.join("first");
+        let second = root.join("second");
+        let mut dirs = vec![PathBuf::from("."), first.clone(), PathBuf::from("tools")];
+        #[cfg(windows)]
+        dirs.extend([PathBuf::from(r"D:tools"), PathBuf::from(r"\tools")]);
+        dirs.extend([second.clone(), PathBuf::new()]);
+        let input = std::env::join_paths(dirs).unwrap();
+
+        let filtered = absolute_search_path(&input).unwrap();
+
+        assert_eq!(
+            std::env::split_paths(&filtered).collect::<Vec<_>>(),
+            [first, second]
+        );
+        let relative_only = std::env::join_paths([".", "tools"]).unwrap();
+        assert!(absolute_search_path(&relative_only).unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn batch_server_uses_the_filtered_path_for_its_own_lookup() {
+        use super::StdioTransport;
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+
+        let bin = std::env::temp_dir().join(format!("kloop-mcp-path-{}", std::process::id()));
+        std::fs::create_dir_all(&bin).unwrap();
+        let server = concat!(
+            "@echo off\r\n",
+            "if /i not \"%PATH%\"==\"%KLOOP_EXPECTED_PATH%\" exit /b 7\r\n",
+            "call kloop-mcp-path-helper.cmd\r\n",
+            "if errorlevel 1 exit /b 8\r\n",
+            "exit /b 0\r\n",
+        );
+        std::fs::write(bin.join("kloop-mcp-path-server.cmd"), server).unwrap();
+        std::fs::write(bin.join("kloop-mcp-path-helper.cmd"), b"@exit /b 0\r\n").unwrap();
+        let input = std::env::join_paths([std::path::Path::new("."), &bin]).unwrap();
+        let expected = std::env::join_paths([&bin]).unwrap();
+        let env = BTreeMap::from([
+            ("Path".to_owned(), input.into_string().unwrap()),
+            ("PATHEXT".to_owned(), ".CMD".to_owned()),
+            (
+                "KLOOP_EXPECTED_PATH".to_owned(),
+                expected.into_string().unwrap(),
+            ),
+        ]);
+        let transport = StdioTransport::spawn(&["kloop-mcp-path-server".to_owned()], &env).unwrap();
+        let mut child = transport.child.lock().unwrap().take().unwrap();
+        let exit = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+        drop(child);
+        std::fs::remove_dir_all(bin).unwrap();
+        assert_eq!(exit.unwrap().unwrap().code(), Some(0));
     }
 
     #[tokio::test]

@@ -813,8 +813,8 @@ crates/process-spawn/ process-wide child-creation gate + owned process trees
     windows.rs      suspended CreateProcessW, stdio handle list (including the
                     stdin pipe), Job Object RAII, descendant debugging; batch
                     scripts launch through cmd.exe with `batch.rs`'s command line
-                    and `NoDefaultCurrentDirectoryInExePath`, so the script's own
-                    bare commands do not pick up an executable from the cwd
+                    and `NoDefaultCurrentDirectoryInExePath` to disable cmd's
+                    implicit cwd search
 
 crates/core/        kloop-core — the agent, network-free
   src/config.rs     Config (construction is the caller's concern)
@@ -910,7 +910,9 @@ crates/mcp/         kloop-mcp — MCP wire client, stdio + streamable HTTP + OAu
                     task, responses routed to pending requests by id, request
                     deadline shared by the write and the reply; the child is
                     spawned as a whole process tree so shutdown has no orphans,
-                    with the configured PATH used to resolve a bare command
+                    and on Windows the configured or inherited PATH is filtered
+                    to absolute entries in order. Bare command resolution and the
+                    child process use that same PATH, including an empty result
   src/http.rs       streamable HTTP transport: one POST per request,
                     Mcp-Session-Id sessions, re-handshake on 404, replay only
                     when the server cannot have run the operation

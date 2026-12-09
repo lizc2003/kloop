@@ -85,3 +85,17 @@
 `configured_env_matches_the_value_the_child_keeps` 通过；`cargo fmt --check`、process-spawn
 clippy `-D warnings`、`cargo xwin check --all-targets` 通过。盘符相对项没有能在本机运行的分支测试，
 只有交叉编译；Windows 实机仍未跑。
+
+## 复审修订三（2026-12-09）
+
+Windows stdio MCP 启动时从配置或父进程取生效的 `PATH`，保留绝对目录及其原有顺序。裸名解析和
+子进程环境共用过滤后的值。全部目录被过滤时传空值，避免重新继承原来的 `PATH`。显式命令路径
+仍可相对项目目录。
+
+回归覆盖绝对目录顺序、空项和各类相对目录过滤，以及 Windows 上 batch 服务器收到的 `PATH`
+和脚本内部的裸命令查找。batch 回归可在 Windows 上用
+`cargo test --locked -p kloop-mcp --lib batch_server_uses_the_filtered_path_for_its_own_lookup` 运行。
+
+验证：macOS 上 `cargo test --locked -p kloop-mcp --lib stdio::wire_tests` 通过 12 项，
+`cargo fmt -p kloop-mcp --check` 和 `cargo xwin check --locked -p kloop-mcp --target
+x86_64-pc-windows-msvc --all-targets` 通过。Windows batch 回归已交叉编译，实机待运行。
