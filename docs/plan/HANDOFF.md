@@ -29,9 +29,9 @@
 `request_reduction::ReadSpan` 变成 `{ path, range: Option<Range<usize>> }`，行段在索引时给每条读取算一次，
 范围运算用 `Range` 不再裸加 `limit`。字符串/浮点参数、`limit: 0`、字符预算截断都不会再被误判，极大 `limit`
 不再溢出。没有行号的结果（notebook 的 cell、未读完整的超长行等）不能参与读取之间的覆盖比较，但后续编辑
-仍足以让它成桩，桩里省略行段。worktree 切换后相对路径仍按请求时的 cwd 归属（历史不记录执行时 cwd），
-保留为已知边界。验证：core `request_reduction` 定向 28 项、`compact::restore` 16 项、`history::` 40 项、
-`cargo clippy -p kloop-core --lib --all-features`（仅既有告警）、`cargo fmt --all`；未跑全量测试。
+仍足以让它成桩，桩里省略行段。2026-12-09 复审后，按历史中的 worktree 进出调用分段，跨段比较涉及相对路径时保留原文。
+本次定向测试通过，`request_reduction` 30 项、`history::` 40 项，另通过 `cargo fmt -p kloop-core --check`。
+此前验证见 plan 311 完成记录。
 
 **Plan 310 ✅：`/provider` 收成一份实现（2026-12-08）**。`SessionDriver::provider_command` 直接调
 `commands::provider::run`（经 `commands::run_provider` 重导出），删掉 driver 里逐字重复的参数解析、

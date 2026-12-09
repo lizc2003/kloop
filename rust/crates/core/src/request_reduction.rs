@@ -276,6 +276,7 @@ struct Call<'a> {
     message: usize,
     /// Position among all calls, for "later than".
     order: usize,
+    worktree_segment: usize,
 }
 
 struct Calls<'a> {
@@ -298,10 +299,23 @@ impl<'a> Calls<'a> {
         let mut ordered = Vec::new();
         let mut outcomes = HashMap::new();
         let mut read_ranges = HashMap::new();
+        let mut worktree_segment = 0;
         for (message_index, message) in view.iter().enumerate() {
             for block in &message.content {
                 match block {
                     ContentBlock::ToolUse { id, name, input } => {
+                        let invoked = if name == Builtin::CallTool.name() {
+                            input["tool_name"].as_str().unwrap_or(name)
+                        } else {
+                            name
+                        };
+                        if matches!(
+                            Builtin::from_name(invoked),
+                            Some(Builtin::EnterWorktree | Builtin::ExitWorktree)
+                        ) {
+                            // 退出可能已切回原目录，再以错误或中断结束。
+                            worktree_segment += 1;
+                        }
                         by_id.insert(
                             id.as_str(),
                             Call {
@@ -309,6 +323,7 @@ impl<'a> Calls<'a> {
                                 input,
                                 message: message_index,
                                 order: ordered.len(),
+                                worktree_segment,
                             },
                         );
                         ordered.push(id.as_str());
@@ -544,10 +559,14 @@ fn propose<'a>(
             if is_error || chars <= LOCAL_MIN_CHARS {
                 return None;
             }
-            let read = ReadSpan::of(call.input, calls.read_range(id), cwd)?;
+            let path = call.input.get("path")?.as_str()?;
+            let read = ReadSpan {
+                path: Path::new(path),
+                range: calls.read_range(id),
+            };
             let why = read_invalidated_by(call, &read, calls, cwd)?;
             Some(Proposal::Read {
-                path: call.input.get("path")?.as_str()?,
+                path,
                 range: read.describe(),
                 chars,
                 why,
@@ -650,27 +669,12 @@ impl Proposal<'_> {
 /// cells, a line cut inside itself): an edit still makes such a read stale —
 /// it is the path that matters there — but it can neither supersede nor be
 /// superseded by another read, because their line ranges are not comparable.
-struct ReadSpan {
-    path: PathBuf,
+struct ReadSpan<'a> {
+    path: &'a Path,
     range: Option<Range<usize>>,
 }
 
-impl ReadSpan {
-    fn of(input: &Value, range: Option<Range<usize>>, cwd: &Path) -> Option<Self> {
-        let path = input.get("path")?.as_str()?;
-        Some(Self {
-            path: crate::paths::lexically_normalize(cwd, Path::new(path)),
-            range,
-        })
-    }
-
-    fn covers(&self, other: &Self) -> bool {
-        let (Some(mine), Some(theirs)) = (self.range.as_ref(), other.range.as_ref()) else {
-            return false;
-        };
-        self.path == other.path && mine.start <= theirs.start && mine.end >= theirs.end
-    }
-
+impl ReadSpan<'_> {
     fn describe(&self) -> Option<String> {
         self.range
             .as_ref()
@@ -684,32 +688,41 @@ impl ReadSpan {
 /// current view of those lines — such a read is never stubbed.
 fn read_invalidated_by(
     call: &Call<'_>,
-    read: &ReadSpan,
+    read: &ReadSpan<'_>,
     calls: &Calls<'_>,
     cwd: &Path,
 ) -> Option<String> {
+    let read_path = crate::paths::lexically_normalize(cwd, read.path);
     for (id, later) in calls.later(call) {
         if !calls.succeeded(id) {
             continue;
         }
-        let path_key = match Builtin::from_name(later.name) {
-            Some(Builtin::EditFile | Builtin::WriteFile) => "path",
+        let builtin = Builtin::from_name(later.name);
+        let path_key = match builtin {
+            Some(Builtin::ReadFile | Builtin::EditFile | Builtin::WriteFile) => "path",
             Some(Builtin::NotebookEdit) => "notebook_path",
-            Some(Builtin::ReadFile) => {
-                // Reads without line numbering cannot be compared by range.
-                let later = ReadSpan::of(later.input, calls.read_range(id), cwd);
-                if later.is_some_and(|span| span.covers(read)) {
-                    return Some("superseded by a later read_file of the same lines".into());
-                }
-                continue;
-            }
             _ => continue,
         };
         let Some(path) = later.input.get(path_key).and_then(Value::as_str) else {
             continue;
         };
-        if crate::paths::lexically_normalize(cwd, Path::new(path)) == read.path {
+        let path = Path::new(path);
+        if call.worktree_segment != later.worktree_segment
+            && (!read.path.is_absolute() || !path.is_absolute())
+        {
+            continue;
+        }
+        if crate::paths::lexically_normalize(cwd, path) != read_path {
+            continue;
+        }
+        if builtin != Some(Builtin::ReadFile) {
             return Some(format!("stale, changed by a later {}", later.name));
+        }
+        if let (Some(later_range), Some(read_range)) = (calls.read_range(id), read.range.as_ref())
+            && later_range.start <= read_range.start
+            && later_range.end >= read_range.end
+        {
+            return Some("superseded by a later read_file of the same lines".into());
         }
     }
     None

@@ -165,7 +165,9 @@ inside itself) can still be stubbed once an edit makes it stale — only the
 path matters there — but its stub omits the line range, and it neither
 supersedes nor is superseded by another read. Ranges are computed once while
 the view is indexed, so comparing every pair of reads never rescans their
-text. `grep`/`glob` and `bash`/`powershell`/`bash_output`
+text. 请求瘦身按历史中 `enter_worktree` 和 `exit_worktree` 的调用顺序划界，包括 `call_tool` 包装的调用。
+同轮工具也可能跨界，失败或中断的调用同样划界。跨界且任一路径为相对路径时保留原读取，两个绝对路径仍可比较。
+`grep`/`glob` and `bash`/`powershell`/`bash_output`
 over 3000 chars at age ≥ 2; anything not built in (MCP, web) and `call_tool`
 over 1500 chars at age ≥ 3; a failed call of any of these at age ≥ 4. Age is
 the number of assistant messages after the result, so parallel calls share it.

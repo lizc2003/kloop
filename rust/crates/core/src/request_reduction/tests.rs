@@ -59,6 +59,8 @@ fn at(minutes: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(1_000_000 + minutes * 60)
 }
 
+const TEST_CWD: &str = if cfg!(windows) { "C:/w" } else { "/w" };
+
 /// One request at `minutes`, returning what it would send.
 fn send(
     view: &[Message],
@@ -72,7 +74,7 @@ fn send(
         &mut sent,
         state,
         &RequestReduction {
-            cwd: Path::new("/w"),
+            cwd: Path::new(TEST_CWD),
             now: at(minutes),
             identity,
         },
@@ -228,6 +230,96 @@ fn a_read_is_judged_by_the_lines_later_reads_showed() {
     assert_eq!(text_of(&sent, "kept"), kept);
     assert_eq!(text_of(&sent, "partial"), partial);
     assert_eq!(text_of(&sent, "full"), full);
+}
+
+#[test]
+fn worktree_calls_preserve_relative_reads_across_the_boundary() {
+    let original = numbered(1, 20, 200);
+    let cwd = Path::new(TEST_CWD);
+    for (name, input, is_error) in [
+        ("enter_worktree", json!({"name": "feature"}), false),
+        ("exit_worktree", json!({"action": "remove"}), true),
+        (
+            "call_tool",
+            json!({"tool_name": "enter_worktree", "params": {"name": "feature"}}),
+            false,
+        ),
+    ] {
+        let view = vec![
+            call("a", "read_file", json!({"path": "a.rs"})),
+            result("a", original.clone(), false),
+            call("b", "read_file", json!({"path": cwd.join("b.rs")})),
+            result("b", original.clone(), false),
+            call("switch", name, input),
+            result("switch", "worktree result", is_error),
+            call("reread", "read_file", json!({"path": cwd.join("a.rs")})),
+            result("reread", numbered(1, 20, 210), false),
+            call("write", "write_file", json!({"path": "b.rs"})),
+            result("write", "written", false),
+        ];
+
+        let sent = send(
+            &view,
+            &mut ReductionState::default(),
+            &mut MemSink::default(),
+            &anthropic(),
+            0,
+        );
+
+        assert_eq!(sent, view, "{name}");
+    }
+}
+
+#[test]
+fn a_worktree_call_splits_the_round_but_allows_absolute_path_comparisons() {
+    let original = numbered(1, 20, 200);
+    let absolute = Path::new(TEST_CWD).join("b.rs");
+    let mut round = call("before", "read_file", json!({"path": "a.rs"}));
+    round.content.extend(
+        [
+            call("switch", "exit_worktree", json!({"action": "keep"})),
+            call("after", "read_file", json!({"path": "a.rs"})),
+            call("edit", "edit_file", json!({"path": "a.rs"})),
+            call("absolute-edit", "edit_file", json!({"path": absolute})),
+        ]
+        .into_iter()
+        .flat_map(|message| message.content),
+    );
+    let mut results = result("before", original.clone(), false);
+    results.content.extend(
+        [
+            result("switch", "exited", false),
+            result("after", original.clone(), false),
+            result("edit", "edited", false),
+            result("absolute-edit", "edited", false),
+        ]
+        .into_iter()
+        .flat_map(|message| message.content),
+    );
+    let view = vec![
+        call("absolute", "read_file", json!({"path": absolute})),
+        result("absolute", original.clone(), false),
+        round,
+        results,
+    ];
+    let mut sink = MemSink::default();
+
+    let sent = send(
+        &view,
+        &mut ReductionState::default(),
+        &mut sink,
+        &anthropic(),
+        0,
+    );
+
+    assert_eq!(text_of(&sent, "before"), original);
+    assert_eq!(
+        sink.recorded
+            .iter()
+            .map(|stub| stub.tool_use_id.as_str())
+            .collect::<Vec<_>>(),
+        ["absolute", "after"]
+    );
 }
 
 /// The bug this guards: the call's arguments alone can say "whole file" when

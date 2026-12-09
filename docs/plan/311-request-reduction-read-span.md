@@ -66,7 +66,13 @@ lines"的桩，而实际上只重读了 50 行。
 - **无行号不能阻断编辑过期判定。** 初版让 `ReadSpan::of` 在 `displayed_range` 为 `None` 时返回
   `None`，导致 notebook（cell 渲染）和未读完整的超长行在后续编辑后也不再成桩。改为行段可选：
   编辑过期只比路径，覆盖判定才要求两边都有行段；桩里没有行段时省略该段文案。
-- **worktree 切换后的路径归属不修。** 相对路径按请求时的 cwd 归一化，历史不记录每次调用执行时的
-  cwd。切进内容不同的 worktree 后，旧读取的内容确实不再描述当前树里的同名文件，把它当 stale/
-  superseded 成桩符合"当前视图"的契约；要彻底按执行时路径判定，得把 cwd 记进每次调用（历史格式
-  改动），代价与收益不成比例。保留为已知边界。
+
+## worktree 边界（2026-12-09）
+
+用户同意做小改。请求瘦身按历史里 `enter_worktree` 和 `exit_worktree` 的调用顺序分段，包括
+`call_tool` 包装的调用。同一批工具调用也能跨段。跨段比较时，只要一边是相对路径就保留读取原文。
+两个绝对路径仍可比较。同段的相对路径仍按请求时的 cwd 归一化。失败或中断的调用也划界，因为退出可能
+已切回原工作区，请求瘦身则可能只看到错误结果。会话格式沿用现有的工具调用记录，已冻结的桩照常重放。
+
+修复前复现了跨界误裁。修复后 `cargo test --locked -p kloop-core --lib request_reduction`（30 项）、
+`cargo test --locked -p kloop-core --lib history::`（40 项）和 `cargo fmt -p kloop-core --check` 通过。
