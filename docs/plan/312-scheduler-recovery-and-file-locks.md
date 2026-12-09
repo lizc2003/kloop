@@ -57,3 +57,16 @@
   `mcp_auth::`（22 项）、`cargo fmt --all`；`cargo xwin check -p kloop --bin kloop
   --target x86_64-pc-windows-msvc` 通过。`make check-windows` 仍被 `kloop-mcp` 既有 clippy 错误
   与 `core/tools/bash.rs` 测试里既有的 `run_foreground` 参数不匹配挡住，不是本次改动。
+
+## 复审修订（2026-12-09）
+
+- **Windows `ensure_dir_path` 返回了父目录。** 通用包装把要确保的目标目录传进来，Windows 实现却
+  打开祖父目录、确保并返回父目录，于是项目权限与 OAuth 存储被写到 `~` 下。改为打开
+  `path.parent()`、按 `path.file_name()` 创建并返回目标目录；现有目录往返测试重新打开
+  `PrivateDir::open(root, ...)` 时能发现位置错误。本机只做了交叉编译，未在 Windows 实机运行。
+- **fallback 补回末级目录复查。** `Dir` 只是路径，读写和打开锁文件前重新 `inspect_private_dir`，
+  保持末级目录被换成符号链接时拒绝访问；本机用临时桩 crate 对 fallback 文件做了类型检查。
+- **调度器回归测试改为能区分两个 deadline。** 先推进到会话任务截止前 10 秒，让失败轮算出下一个
+  deadline，再推进这 10 秒；只靠 15 秒轮询的实现不会在第二次推进时醒来。测试改用已有的
+  `ManualClock`，删除多余的替身时钟，并改正教训 470。把 fallback horizon 临时改成忽略会话任务
+  后，该用例确实在第二次推进超时失败，随后已还原。

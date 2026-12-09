@@ -27,15 +27,12 @@ pub(super) fn ensure_dir_path(path: &Path, label: &str) -> Result<Dir> {
     let parent = path
         .parent()
         .with_context(|| format!("directory for {label} has no parent"))?;
-    let anchor_path = parent
-        .parent()
-        .with_context(|| format!("directory for {label} has no parent"))?;
-    let parent_name = parent
+    let name = path
         .file_name()
         .with_context(|| format!("directory for {label} has no name"))?;
-    let anchor = open_dir_path(anchor_path, label)?
+    let parent = open_dir_path(parent, label)?
         .with_context(|| format!("cannot open parent directory for {label}"))?;
-    ensure_dir_at(&anchor, parent_name, label)
+    ensure_dir_at(&parent, name, label)
 }
 
 pub(super) fn open_dir_at(parent: &Dir, name: &OsStr, label: &str) -> Result<Option<Dir>> {

@@ -99,6 +99,14 @@ fn ensure_private_dir(path: &Path, label: &str) -> Result<()> {
     sync_private_directory(parent, label)
 }
 
+fn require_private_dir(path: &Path, label: &str) -> Result<()> {
+    if inspect_private_dir(path, label)? {
+        Ok(())
+    } else {
+        bail!("cannot open directory for {label}")
+    }
+}
+
 fn open_existing_path(path: &Path, label: &str) -> Result<Option<std::fs::File>> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -116,6 +124,9 @@ fn open_existing_path(path: &Path, label: &str) -> Result<Option<std::fs::File>>
 }
 
 pub(super) fn read_string_at(dir: &Dir, name: &OsStr, label: &str) -> Result<Option<String>> {
+    if !inspect_private_dir(dir, label)? {
+        return Ok(None);
+    }
     let Some(file) = open_existing_path(&dir.join(name), label)? else {
         return Ok(None);
     };
@@ -123,6 +134,7 @@ pub(super) fn read_string_at(dir: &Dir, name: &OsStr, label: &str) -> Result<Opt
 }
 
 pub(super) fn write_atomic_at(dir: &Dir, name: &OsStr, label: &str, bytes: &[u8]) -> Result<()> {
+    require_private_dir(dir, label)?;
     validate_component(name, label)?;
     let path = dir.join(name);
     // The existing entry is only validated; the replacement is the temp file's
@@ -159,6 +171,7 @@ pub(super) fn write_atomic_at(dir: &Dir, name: &OsStr, label: &str, bytes: &[u8]
 }
 
 pub(super) fn open_lock_file_at(dir: &Dir, name: &OsStr, label: &str) -> Result<std::fs::File> {
+    require_private_dir(dir, label)?;
     validate_component(name, label)?;
     let path = dir.join(name);
     match std::fs::symlink_metadata(&path) {

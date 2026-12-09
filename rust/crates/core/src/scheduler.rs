@@ -1494,52 +1494,6 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// A clock whose sleepers wake only when it is advanced. Unlike
-    /// `ManualClock`, advancing it does not ring `Scheduler::changes`, so it
-    /// models wall time passing while the worker is parked rather than an
-    /// explicit create/delete. A worker that fails to arm a sleep stays parked
-    /// and the test times out.
-    struct TimerClock {
-        now_ms: AtomicI64,
-        timer: tokio::sync::watch::Sender<u64>,
-    }
-
-    impl TimerClock {
-        fn new(now_ms: i64) -> Arc<Self> {
-            let (timer, _) = tokio::sync::watch::channel(0);
-            Arc::new(Self {
-                now_ms: AtomicI64::new(now_ms),
-                timer,
-            })
-        }
-
-        fn advance_to(&self, deadline_ms: i64) {
-            self.now_ms.store(deadline_ms, Ordering::Release);
-            let next = (*self.timer.borrow()).wrapping_add(1);
-            self.timer.send_replace(next);
-        }
-    }
-
-    impl Clock for TimerClock {
-        fn now_ms(&self) -> i64 {
-            self.now_ms.load(Ordering::Acquire)
-        }
-
-        fn sleep_until(&self, deadline_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-            Box::pin(async move {
-                let mut timer = self.timer.subscribe();
-                loop {
-                    if self.now_ms() >= deadline_ms {
-                        return;
-                    }
-                    if timer.changed().await.is_err() {
-                        return;
-                    }
-                }
-            })
-        }
-    }
-
     #[tokio::test]
     async fn a_store_read_failure_keeps_session_jobs_firing_and_retries_until_recovery() {
         let root = std::env::temp_dir().join(format!(
@@ -1548,7 +1502,7 @@ mod tests {
             TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let path = root.join("scheduled_tasks.json");
-        let clock = TimerClock::new(utc_ms(2026, 8, 3, 12, 0));
+        let clock = ManualClock::new(utc_ms(2026, 8, 3, 12, 0));
         let inbox = Arc::new(Inbox::default());
         let scheduler = Scheduler::with_clock(
             Arc::clone(&inbox),
@@ -1578,10 +1532,28 @@ mod tests {
                 .count()
         };
 
-        clock.advance_to(first.next_fire_at_ms);
+        clock.set(first.next_fire_at_ms - 10_000);
         tokio::time::timeout(Duration::from_secs(2), activity.changed())
             .await
-            .expect("the worker parked instead of waking for the first session job")
+            .expect("the worker parked after the store read failed")
+            .unwrap();
+        settle().await;
+        let items = inbox.drain();
+        assert!(
+            !items.iter().any(|item| matches!(
+                item,
+                InboxItem::ScheduledPrompt { prompt, .. } if prompt == "first session"
+            )),
+            "the session job is not due yet: {items:?}"
+        );
+        assert_eq!(failures(&items), 1, "{items:?}");
+
+        // Ten seconds before the job, and less than the fifteen-second store
+        // poll: only a worker that armed the session deadline itself wakes now.
+        clock.set(first.next_fire_at_ms);
+        tokio::time::timeout(Duration::from_secs(2), activity.changed())
+            .await
+            .expect("the worker slept to the store poll instead of the session deadline")
             .unwrap();
         settle().await;
         let items = inbox.drain();
@@ -1592,9 +1564,9 @@ mod tests {
             )),
             "{items:?}"
         );
-        assert_eq!(failures(&items), 1, "{items:?}");
+        assert_eq!(failures(&items), 0, "{items:?}");
 
-        clock.advance_to(second.next_fire_at_ms);
+        clock.set(second.next_fire_at_ms);
         tokio::time::timeout(Duration::from_secs(2), activity.changed())
             .await
             .expect("the worker parked after the store read failed")
@@ -1611,7 +1583,7 @@ mod tests {
         assert_eq!(failures(&items), 0, "{items:?}");
 
         fs::write(&path, &valid).unwrap();
-        clock.advance_to(durable.next_fire_at_ms);
+        clock.set(durable.next_fire_at_ms);
         tokio::time::timeout(Duration::from_secs(2), activity.changed())
             .await
             .expect("the worker never retried the recovered store")
