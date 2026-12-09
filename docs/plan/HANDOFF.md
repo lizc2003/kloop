@@ -26,11 +26,13 @@
 
 **Plan 313 ✅：Windows 裸命令按 PATHEXT 解析（2026-12-09）**。`resolve_program` 不再先查 child cwd，裸名只在 PATH 的
 每个目录里按子进程的 `PATHEXT` 依次尝试，只保留 spawner 真能执行的四项（`.com`/`.exe`/`.bat`/`.cmd`），缺省用
-这四项。无扩展名文件不再命中，带分隔符的相对路径仍相对 child cwd。Windows stdio MCP 只保留生效 PATH
-里的绝对目录，裸名解析和子进程环境共用这份值。配置 env 里大小写不同的同名键按子进程环境块的后写规则取值。
-`.cmd`/`.bat` 走 `cmd.exe` 加转义已由 std 实现与 `process_tree/batch.rs` 覆盖；batch 子进程额外设置
-`NoDefaultCurrentDirectoryInExePath`，关闭 cmd 对 cwd 的隐式搜索。附带两项（Unix pgid 复用、Windows `wait()`
-阻塞线程）暂缓。验证见 plan 313。Windows 实机与 Node `npx.cmd` 启动待验证。
+这四项。无扩展名文件不再命中，带分隔符的相对路径仍相对 child cwd。stdio MCP 在 Windows 与 Unix 上都把生效 PATH
+过滤成绝对目录，裸名解析和子进程环境共用这份值；Windows 把根相对项按 child cwd 绝对化后保留，Unix 过滤为空时
+移除 `PATH`（`PATH=""` 等于 cwd），Unix 裸名自己解析成绝对路径、找不到就报错。配置 env 里大小写不同的同名键
+在 Windows 按子进程环境块的后写规则取值，Unix 只认精确的 `PATH`。`.cmd`/`.bat` 走 `cmd.exe` 加转义已由 std 实现与
+`process_tree/batch.rs` 覆盖；batch 子进程额外设置 `NoDefaultCurrentDirectoryInExePath`，关闭 cmd 对 cwd 的隐式
+搜索。附带两项（Unix pgid 复用、Windows `wait()` 阻塞线程）暂缓。验证见 plan 313。Windows 实机与 Node
+`npx.cmd` 启动待验证，Unix 端到端也未起真实 MCP 子进程。
 
 **Plan 312 ✅：调度器读盘失败后继续运转；文件锁收成标准库一份（2026-12-09）**。store 读失败时
 worker 不再退到 `Horizon::default()` 停摆：内存里的会话任务照旧定时，durable 部分按 `STORE_POLL_MS`

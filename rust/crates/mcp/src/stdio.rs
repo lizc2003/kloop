@@ -6,9 +6,9 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-#[cfg(any(windows, test))]
+#[cfg(any(unix, windows, test))]
 use std::ffi::OsStr;
-#[cfg(any(windows, test))]
+#[cfg(any(unix, windows, test))]
 use std::ffi::OsString;
 use std::future::Future;
 use std::io;
@@ -169,10 +169,32 @@ fn configured_env<'a>(env: &'a BTreeMap<String, String>, name: &str) -> Option<&
         .map(|(_, value)| OsStr::new(value))
 }
 
-#[cfg(any(windows, test))]
-fn absolute_search_path(path: &OsStr) -> Result<OsString> {
-    std::env::join_paths(std::env::split_paths(path).filter(|dir| dir.is_absolute()))
-        .context("cannot construct Windows MCP PATH")
+/// On Unix the environment is case-sensitive, so only an exact `PATH` key
+/// changes what the child's `execvp` searches.
+#[cfg(unix)]
+fn configured_path(env: &BTreeMap<String, String>) -> Option<&OsStr> {
+    env.get("PATH").map(OsStr::new)
+}
+
+/// Keep only entries that name an absolute directory. A Windows root-relative
+/// entry (`\tools`) is made absolute against the child cwd; empty and other
+/// relative entries are dropped before they can resolve against the project.
+#[cfg(any(unix, windows))]
+fn absolute_search_path(path: &OsStr, cwd: &std::path::Path) -> Result<OsString> {
+    std::env::join_paths(std::env::split_paths(path).filter_map(|dir| {
+        let dir = if dir.is_absolute() {
+            dir
+        } else if dir.has_root() {
+            // A root-relative entry such as `\tools` names the current drive's
+            // root, not the cwd. Make it explicit so the child resolves the
+            // same directory the command was resolved from.
+            cwd.join(dir)
+        } else {
+            return None;
+        };
+        dir.is_absolute().then_some(dir)
+    }))
+    .context("cannot construct the MCP server PATH")
 }
 
 impl StdioTransport {
@@ -197,7 +219,7 @@ impl StdioTransport {
                 .map(OsStr::to_os_string)
                 .or_else(|| std::env::var_os("PATH"))
                 .unwrap_or_default();
-            let path = absolute_search_path(&path)?;
+            let path = absolute_search_path(&path, &spec.cwd)?;
             spec.executable = kloop_process_spawn::resolve_program(
                 program,
                 &spec.cwd,
@@ -207,6 +229,28 @@ impl StdioTransport {
             // 脚本内部也会按 PATH 查找裸命令，因此子进程要用同一份值。
             // 最后写入以覆盖配置中的所有 PATH 拼写，包括过滤结果为空时。
             spec.env("PATH", path);
+        }
+        #[cfg(unix)]
+        {
+            let path = configured_path(env)
+                .map(OsStr::to_os_string)
+                .or_else(|| std::env::var_os("PATH"))
+                .unwrap_or_default();
+            let path = absolute_search_path(&path, &spec.cwd)?;
+            spec.executable =
+                kloop_process_spawn::resolve_program(program, &spec.cwd, Some(&path), None);
+            if !spec.executable.is_absolute() {
+                bail!(
+                    "cannot resolve MCP server '{program}' to an executable in an absolute PATH entry"
+                );
+            }
+            // `PATH=""` means the current directory to `execvp`; an empty
+            // result is removed instead of written.
+            if path.is_empty() {
+                spec.env_remove("PATH");
+            } else {
+                spec.env("PATH", path);
+            }
         }
         spec.stdin = ProcessStdio::Pipe;
         spec.stdout = ProcessStdio::Pipe;
@@ -681,6 +725,8 @@ async fn read_loop(
 mod wire_tests {
     use super::absolute_search_path;
     use super::configured_env;
+    #[cfg(unix)]
+    use super::configured_path;
     use super::read_bounded_line;
     use tokio::io::AsyncWriteExt;
     use tokio::io::BufReader;
@@ -697,8 +743,18 @@ mod wire_tests {
         assert_eq!(configured_env(&env, "PATH"), None);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn absolute_search_path_keeps_only_absolute_entries_in_order() {
+    fn configured_path_is_case_sensitive_on_unix() {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("Path".to_owned(), "/wrong".to_owned());
+        assert_eq!(configured_path(&env), None);
+        env.insert("PATH".to_owned(), "/right".to_owned());
+        assert_eq!(configured_path(&env), Some(std::ffi::OsStr::new("/right")));
+    }
+
+    #[test]
+    fn absolute_search_path_keeps_absolute_and_rooted_entries_in_order() {
         use std::path::PathBuf;
 
         let root = std::env::temp_dir();
@@ -710,14 +766,24 @@ mod wire_tests {
         dirs.extend([second.clone(), PathBuf::new()]);
         let input = std::env::join_paths(dirs).unwrap();
 
-        let filtered = absolute_search_path(&input).unwrap();
+        let filtered = absolute_search_path(&input, &root).unwrap();
 
+        let mut expected = vec![first];
+        // A root-relative entry is not cwd-relative; it is kept and made
+        // explicit against the child cwd.
+        #[cfg(windows)]
+        expected.push(root.join(r"\tools"));
+        expected.push(second);
         assert_eq!(
             std::env::split_paths(&filtered).collect::<Vec<_>>(),
-            [first, second]
+            expected
         );
         let relative_only = std::env::join_paths([".", "tools"]).unwrap();
-        assert!(absolute_search_path(&relative_only).unwrap().is_empty());
+        assert!(
+            absolute_search_path(&relative_only, &root)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[cfg(windows)]

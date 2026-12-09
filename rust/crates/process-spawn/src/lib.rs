@@ -61,17 +61,17 @@ pub fn spawn(command: &mut tokio::process::Command) -> io::Result<tokio::process
     command.spawn()
 }
 
-/// Resolve a configured command for [`ProcessSpec`]: a bare name keeps its
-/// `PATH` meaning on Unix, but the Windows spawner hands `CreateProcessW` an
-/// explicit application path, and that form neither searches `PATH` nor
-/// completes a relative path beyond the current directory. Resolving here keeps
-/// `command = ["npx", …]` (which is `npx.cmd` in a Node install) and
+/// Resolve a configured command for [`ProcessSpec`] against the `PATH` the child
+/// will get. On Unix a bare name is looked up in absolute `PATH` entries only;
+/// on Windows a bare name is looked up in `PATH` without `CreateProcessW`'s
+/// implicit searches and completed through the child's `PATHEXT`. Resolving here
+/// keeps `command = ["npx", …]` (which is `npx.cmd` in a Node install) and
 /// `command = [".\\tools\\server.exe", …]` working.
 ///
 /// `cwd` is the directory the child will run in. `path_env` is the `PATH` the
 /// child will actually get (a configured environment may replace the inherited
 /// one, e.g. a virtualenv); `None` means "inherit". `path_ext_env` is the same
-/// for `PATHEXT`, which decides the extension order for a bare name.
+/// for `PATHEXT`, which decides the extension order for a bare name on Windows.
 pub fn resolve_program(
     program: &str,
     cwd: &std::path::Path,
@@ -80,8 +80,15 @@ pub fn resolve_program(
 ) -> std::path::PathBuf {
     #[cfg(not(windows))]
     {
-        let _ = (cwd, path_env, path_ext_env);
-        std::path::PathBuf::from(program)
+        let _ = path_ext_env;
+        let search = match path_env {
+            Some(value) => Some(value.to_os_string()),
+            None => std::env::var_os("PATH"),
+        };
+        let dirs = search
+            .map(|dirs| std::env::split_paths(&dirs).collect())
+            .unwrap_or_default();
+        resolve_unix(program, cwd, dirs)
     }
     #[cfg(windows)]
     {
@@ -100,6 +107,43 @@ pub fn resolve_program(
         };
         resolve_relative(program, cwd, dirs, extensions.as_deref())
     }
+}
+
+/// The Unix rule: a bare name comes only from an absolute `PATH` entry, so an
+/// empty or relative entry cannot resolve against the (untrusted) child cwd.
+/// An entry found but not executable is skipped, like `execvp` does.
+#[cfg(unix)]
+fn resolve_unix(
+    program: &str,
+    cwd: &std::path::Path,
+    dirs: Vec<std::path::PathBuf>,
+) -> std::path::PathBuf {
+    let path = std::path::Path::new(program);
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    if program.contains('/') {
+        return cwd.join(path);
+    }
+    for dir in dirs {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(program);
+        if is_executable_file(&candidate) {
+            return candidate;
+        }
+    }
+    // Leave an unresolved name for the spawn error.
+    path.to_path_buf()
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
 /// The Windows resolution rule, kept free of platform APIs so it can be tested
@@ -436,5 +480,63 @@ mod resolve_tests {
             PathBuf::from("missing-server")
         );
         std::fs::remove_dir_all(&cwd).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_bare_names_come_from_absolute_path_entries() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let cwd = temp_dir("unix-resolve");
+        let bin = temp_dir("unix-resolve-bin");
+        let executable = bin.join("server");
+        std::fs::write(&executable, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Relative and empty entries are skipped; the absolute one resolves.
+        let path = std::env::join_paths([PathBuf::new(), PathBuf::from("."), bin.clone()]).unwrap();
+        assert_eq!(
+            resolve_program("server", &cwd, Some(path.as_os_str()), None),
+            executable
+        );
+        // With no absolute entry the bare name stays unresolved.
+        let relative = std::env::join_paths([PathBuf::from("bin")]).unwrap();
+        assert_eq!(
+            resolve_program("server", &cwd, Some(relative.as_os_str()), None),
+            PathBuf::from("server")
+        );
+        // A relative path with a separator stays relative to the child cwd.
+        assert_eq!(
+            resolve_program("./tools/server", &cwd, Some(path.as_os_str()), None),
+            cwd.join("./tools/server")
+        );
+        std::fs::remove_dir_all(&cwd).unwrap();
+        std::fs::remove_dir_all(&bin).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_skips_non_executable_candidates_like_execvp() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let cwd = temp_dir("unix-exec");
+        let first = temp_dir("unix-exec-first");
+        let second = temp_dir("unix-exec-second");
+        std::fs::write(first.join("server"), b"").unwrap();
+        std::fs::write(second.join("server"), b"").unwrap();
+        std::fs::set_permissions(
+            second.join("server"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        assert_eq!(
+            resolve_program("server", &cwd, Some(path.as_os_str()), None),
+            second.join("server")
+        );
+        std::fs::remove_dir_all(&cwd).unwrap();
+        std::fs::remove_dir_all(&first).unwrap();
+        std::fs::remove_dir_all(&second).unwrap();
     }
 }

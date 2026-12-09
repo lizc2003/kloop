@@ -797,11 +797,12 @@ crates/provider/    kloop-provider — the adapter seam; owns reqwest
 
 crates/process-spawn/ process-wide child-creation gate + owned process trees
   src/lib.rs        spawn/output helpers that take the Windows creation gate;
-                    `resolve_program` (Windows: a bare name comes only from the
-                    child's PATH, trying the child's PATHEXT filtered to
-                    `.com`/`.exe`/`.bat`/`.cmd`; empty entries and entries that
-                    cannot be made absolute are skipped, relative entries
-                    resolve against the child's cwd, and a path with a
+                    `resolve_program` (a bare name comes only from the child's
+                    PATH. Unix: absolute entries only, first executable wins.
+                    Windows: PATHEXT filtered to `.com`/`.exe`/`.bat`/`.cmd`;
+                    empty entries and entries that cannot be made absolute are
+                    skipped, rooted entries are made explicit against the child
+                    cwd, relative entries resolve against it, and a path with a
                     separator stays relative to it) and the pure resolution rule
   src/process_tree/
     mod.rs          ProcessSpec/Child/Killer façade, piped stdin/stdout/stderr,
@@ -910,9 +911,12 @@ crates/mcp/         kloop-mcp — MCP wire client, stdio + streamable HTTP + OAu
                     task, responses routed to pending requests by id, request
                     deadline shared by the write and the reply; the child is
                     spawned as a whole process tree so shutdown has no orphans,
-                    and on Windows the configured or inherited PATH is filtered
-                    to absolute entries in order. Bare command resolution and the
-                    child process use that same PATH, including an empty result
+                    and the configured or inherited PATH is filtered to absolute
+                    entries in order for both bare command resolution and the
+                    child process. Windows makes rooted entries explicit against
+                    the child cwd; Unix removes the variable when nothing
+                    absolute remains, since `PATH=""` would mean the current
+                    directory
   src/http.rs       streamable HTTP transport: one POST per request,
                     Mcp-Session-Id sessions, re-handshake on 404, replay only
                     when the server cannot have run the operation

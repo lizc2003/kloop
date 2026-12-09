@@ -99,3 +99,22 @@ Windows stdio MCP 启动时从配置或父进程取生效的 `PATH`，保留绝�
 验证：macOS 上 `cargo test --locked -p kloop-mcp --lib stdio::wire_tests` 通过 12 项，
 `cargo fmt -p kloop-mcp --check` 和 `cargo xwin check --locked -p kloop-mcp --target
 x86_64-pc-windows-msvc --all-targets` 通过。Windows batch 回归已交叉编译，实机待运行。
+
+## 复审修订四（2026-12-09）：根相对项与 Unix 同类问题
+
+- **Windows 只保留 `is_absolute` 会误删根相对项。** `\tools` 是当前盘符根，不是 cwd；改为
+  `has_root()` 的项按 child cwd 绝对化后保留，`D:tools`、`.`、空项仍丢弃。这样既不放宽项目目录
+  搜索，也不让合法的 `\tools` 配置从能启动变成启动失败。
+- **Unix 有同一类问题。** `execvp` 的空 `PATH` 项和相对项都按 child cwd 解析，MCP 的 cwd 又是项目
+  目录。现在 Unix 走同一份 `absolute_search_path` 过滤，`resolve_program` 在 Unix 上只从绝对
+  `PATH` 项里找第一个可执行文件（跳过不可执行的候选，和 `execvp` 一致），返回绝对路径；解析不到
+  绝对路径时直接返回带上下文的错误，不再把裸名交给 spawner。
+- **Unix 过滤结果为空时不能写 `PATH=""`**：那在 `execvp` 里等于当前目录。改为 `env_remove("PATH")`，
+  子进程退回系统默认的绝对搜索路径。配置 env 的 `PATH` 在 Unix 上按大小写精确匹配
+  （`configured_path`）；Windows 保持大小写不敏感、后写覆盖的规则。
+- 验证：process-spawn 24 项（resolve 11 项，含 `unix_bare_names_come_from_absolute_path_entries`
+  与 `unix_skips_non_executable_candidates_like_execvp`）、mcp `stdio::wire_tests` 13 项（含更新后的
+  `absolute_search_path_keeps_absolute_and_rooted_entries_in_order` 与
+  `configured_path_is_case_sensitive_on_unix`）、`cargo fmt --check`、process-spawn clippy
+  `-D warnings`、`cargo xwin check --all-targets` 通过。Unix 端到端没有起真实 MCP 子进程，Windows 实机
+  仍未运行。
