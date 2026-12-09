@@ -118,3 +118,18 @@ x86_64-pc-windows-msvc --all-targets` 通过。Windows batch 回归已交叉编�
   `configured_path_is_case_sensitive_on_unix`）、`cargo fmt --check`、process-spawn clippy
   `-D warnings`、`cargo xwin check --all-targets` 通过。Unix 端到端没有起真实 MCP 子进程，Windows 实机
   仍未运行。
+
+## 复审修订五（2026-12-09）：Unix 兜底 PATH 与可执行性判定
+
+- **过滤为空时不能移除 `PATH`。** macOS 自带 Bash 在 `PATH` 未设置时会补一个可能包含 `.` 的默认值，
+  以绝对路径启动的包装脚本仍会从项目目录找裸命令。Unix 现在统一给子进程写一份绝对兜底
+  `FALLBACK_PATH = "/usr/bin:/bin"`；父进程没有 `PATH` 时也走这份值，裸名启动不再直接失败。
+  非空时仍使用过滤后的实际目录。
+- **可执行性判定改用 `access(X_OK)`。** 只看 `mode & 0o111` 会选中当前用户无权执行的候选（例如别人
+  拥有的 0700 文件），而 `execvp` 遇到 `EACCES` 会继续查后面的目录；现在用 `access` 按当前用户的实际权限判断，
+  仍然先要求是普通文件。
+- 回归：`unix_empty_search_path_falls_back_to_absolute_directories` 覆盖空结果与保留绝对目录；
+  `unix_skips_non_executable_candidates_like_execvp` 继续覆盖跳过无执行位候选。验证：
+  `cargo test -p kloop-process-spawn` 24 项、`cargo test -p kloop-mcp --lib` 90 项、
+  `cargo fmt --check`、process-spawn clippy `-D warnings`、`cargo xwin check --all-targets` 通过。
+  Unix 端到端未起真实 MCP 子进程，Windows 实机仍未运行。

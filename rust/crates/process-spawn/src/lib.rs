@@ -140,10 +140,11 @@ fn resolve_unix(
 
 #[cfg(unix)]
 fn is_executable_file(path: &std::path::Path) -> bool {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    std::fs::metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    // `execvp` moves on after `EACCES`, so a candidate the current user may not
+    // execute must not shadow a later entry. Mode bits alone would accept a
+    // file owned by someone else; `access` applies the current user's permission.
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+        && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
 }
 
 /// The Windows resolution rule, kept free of platform APIs so it can be tested

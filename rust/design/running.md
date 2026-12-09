@@ -798,7 +798,8 @@ crates/provider/    kloop-provider — the adapter seam; owns reqwest
 crates/process-spawn/ process-wide child-creation gate + owned process trees
   src/lib.rs        spawn/output helpers that take the Windows creation gate;
                     `resolve_program` (a bare name comes only from the child's
-                    PATH. Unix: absolute entries only, first executable wins.
+                    PATH. Unix: absolute entries only, first executable wins with
+                    `access(X_OK)` deciding whether the current user may run it.
                     Windows: PATHEXT filtered to `.com`/`.exe`/`.bat`/`.cmd`;
                     empty entries and entries that cannot be made absolute are
                     skipped, rooted entries are made explicit against the child
@@ -914,9 +915,9 @@ crates/mcp/         kloop-mcp — MCP wire client, stdio + streamable HTTP + OAu
                     and the configured or inherited PATH is filtered to absolute
                     entries in order for both bare command resolution and the
                     child process. Windows makes rooted entries explicit against
-                    the child cwd; Unix removes the variable when nothing
-                    absolute remains, since `PATH=""` would mean the current
-                    directory
+                    the child cwd; Unix falls back to `/usr/bin:/bin` when
+                    nothing absolute remains, since an unset or empty PATH can
+                    make Bash and execvp search the current directory
   src/http.rs       streamable HTTP transport: one POST per request,
                     Mcp-Session-Id sessions, re-handshake on 404, replay only
                     when the server cannot have run the operation

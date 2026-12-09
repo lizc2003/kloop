@@ -176,6 +176,27 @@ fn configured_path(env: &BTreeMap<String, String>) -> Option<&OsStr> {
     env.get("PATH").map(OsStr::new)
 }
 
+/// Absolute fallback when the effective `PATH` has no absolute entry. Neither
+/// `execvp` nor a Bash started with an unset `PATH` treats that as an empty
+/// list: both fall back to a default that can include the current directory,
+/// so the child always gets an explicit, absolute list instead.
+#[cfg(unix)]
+const FALLBACK_PATH: &str = "/usr/bin:/bin";
+
+#[cfg(unix)]
+fn unix_search_path(configured: Option<&OsStr>, cwd: &std::path::Path) -> Result<OsString> {
+    let path = configured
+        .map(OsStr::to_os_string)
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let path = absolute_search_path(&path, cwd)?;
+    Ok(if path.is_empty() {
+        OsString::from(FALLBACK_PATH)
+    } else {
+        path
+    })
+}
+
 /// Keep only entries that name an absolute directory. A Windows root-relative
 /// entry (`\tools`) is made absolute against the child cwd; empty and other
 /// relative entries are dropped before they can resolve against the project.
@@ -232,11 +253,7 @@ impl StdioTransport {
         }
         #[cfg(unix)]
         {
-            let path = configured_path(env)
-                .map(OsStr::to_os_string)
-                .or_else(|| std::env::var_os("PATH"))
-                .unwrap_or_default();
-            let path = absolute_search_path(&path, &spec.cwd)?;
+            let path = unix_search_path(configured_path(env), &spec.cwd)?;
             spec.executable =
                 kloop_process_spawn::resolve_program(program, &spec.cwd, Some(&path), None);
             if !spec.executable.is_absolute() {
@@ -244,13 +261,7 @@ impl StdioTransport {
                     "cannot resolve MCP server '{program}' to an executable in an absolute PATH entry"
                 );
             }
-            // `PATH=""` means the current directory to `execvp`; an empty
-            // result is removed instead of written.
-            if path.is_empty() {
-                spec.env_remove("PATH");
-            } else {
-                spec.env("PATH", path);
-            }
+            spec.env("PATH", path);
         }
         spec.stdin = ProcessStdio::Pipe;
         spec.stdout = ProcessStdio::Pipe;
@@ -751,6 +762,25 @@ mod wire_tests {
         assert_eq!(configured_path(&env), None);
         env.insert("PATH".to_owned(), "/right".to_owned());
         assert_eq!(configured_path(&env), Some(std::ffi::OsStr::new("/right")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_empty_search_path_falls_back_to_absolute_directories() {
+        use super::FALLBACK_PATH;
+        use super::unix_search_path;
+
+        let cwd = std::env::temp_dir();
+        let relative = std::env::join_paths([".", "tools"]).unwrap();
+        assert_eq!(
+            unix_search_path(Some(relative.as_os_str()), &cwd).unwrap(),
+            std::ffi::OsString::from(FALLBACK_PATH)
+        );
+        let absolute = std::env::join_paths([std::env::temp_dir()]).unwrap();
+        assert_eq!(
+            unix_search_path(Some(absolute.as_os_str()), &cwd).unwrap(),
+            absolute
+        );
     }
 
     #[test]
