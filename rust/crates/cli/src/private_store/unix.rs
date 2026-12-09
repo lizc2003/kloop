@@ -1,7 +1,9 @@
 //! Descriptor-relative private storage for unix.
 //!
 //! Every component and leaf is opened with `NOFOLLOW` below a directory
-//! descriptor, so a symlink swapped in mid-walk cannot move the target.
+//! descriptor, so a symlink swapped in mid-walk cannot move the target. This
+//! file exports the `*_at` primitives and the path-based root open; the walk
+//! and the public wrappers live in the parent module.
 
 use std::ffi::OsStr;
 use std::io::Write as _;
@@ -11,30 +13,89 @@ use anyhow::Context as _;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use rustix::fd::AsFd;
+use rustix::path::Arg;
 
 use super::read_opened_private_file;
 use super::validate_component;
 use super::validate_private_file;
 
-pub(super) fn read_private_string(path: &Path, label: &str) -> Result<Option<String>> {
-    let parent = path
-        .parent()
-        .with_context(|| format!("{label} has no parent directory"))?;
-    let Some(dir) = open_private_dir(parent, label)? else {
-        return Ok(None);
-    };
-    read_private_string_at(&dir, private_file_name(path, label)?, label)
+pub(super) type Dir = std::fs::File;
+
+pub(super) fn open_dir_path(path: &Path, label: &str) -> Result<Option<Dir>> {
+    open_dir_in(rustix::fs::CWD, path, label, private_dir_lookup_flags())
 }
 
-pub(super) fn write_private_atomic(path: &Path, label: &str, bytes: &[u8]) -> Result<()> {
-    if let Some(existing) = read_private_string(path, label)? {
-        drop(existing);
-    }
+pub(super) fn ensure_dir_path(path: &Path, label: &str) -> Result<Dir> {
     let parent = path
         .parent()
-        .with_context(|| format!("{label} has no parent directory"))?;
-    let dir = ensure_private_dir_open(parent, label)?;
-    write_private_atomic_at(&dir, private_file_name(path, label)?, label, bytes)
+        .with_context(|| format!("directory for {label} has no parent"))?;
+    let name = path
+        .file_name()
+        .with_context(|| format!("directory for {label} has no name"))?;
+    let anchor = open_stable_parent_dir(parent, label)?;
+    ensure_dir_at(&anchor, name, label)
+}
+
+pub(super) fn open_dir_at(parent: &Dir, name: &OsStr, label: &str) -> Result<Option<Dir>> {
+    open_dir_in(parent, name, label, private_dir_lookup_flags())
+}
+
+pub(super) fn ensure_dir_at(parent: &Dir, name: &OsStr, label: &str) -> Result<Dir> {
+    use rustix::fs::AtFlags;
+    use rustix::fs::Mode;
+
+    validate_component(name, label)?;
+    if let Some(dir) = open_dir_in(parent, name, label, private_dir_sync_flags())? {
+        parent
+            .sync_all()
+            .with_context(|| format!("cannot sync parent directory for {label}"))?;
+        return Ok(dir);
+    }
+    let created = match rustix::fs::mkdirat(parent, name, Mode::RUSR | Mode::WUSR | Mode::XUSR) {
+        Ok(()) => true,
+        Err(rustix::io::Errno::EXIST) => false,
+        Err(_) => bail!("cannot create directory for {label}"),
+    };
+    if created {
+        rustix::fs::chmodat(
+            parent,
+            name,
+            Mode::RUSR | Mode::WUSR | Mode::XUSR,
+            AtFlags::empty(),
+        )
+        .with_context(|| format!("cannot restrict directory for {label}"))?;
+        parent
+            .sync_all()
+            .with_context(|| format!("cannot sync parent directory for {label}"))?;
+    }
+    open_dir_in(parent, name, label, private_dir_sync_flags())?
+        .with_context(|| format!("cannot open directory for {label}"))
+}
+
+fn open_dir_in(
+    parent: impl AsFd,
+    name: impl Arg,
+    label: &str,
+    access: rustix::fs::OFlags,
+) -> Result<Option<Dir>> {
+    use rustix::fs::Mode;
+    use rustix::fs::OFlags;
+
+    let fd = match rustix::fs::openat(
+        parent,
+        name,
+        access | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+            bail!("directory for {label} must be a regular directory, not a symlink");
+        }
+        Err(_) => bail!("cannot open directory for {label}"),
+    };
+    validate_private_dir(std::fs::File::from(fd), label).map(Some)
 }
 
 pub(super) fn validate_private_permissions(
@@ -67,94 +128,17 @@ pub(super) fn inspect_private_file(
     let lookup =
         private_dir_lookup_flags() | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
     let mut path = root.to_path_buf();
-    let directory_problem =
-        |stat: &rustix::fs::Stat, path: &Path| match FileType::from_raw_mode(stat.st_mode as _) {
-            FileType::Symlink => Some(Finding::Link {
-                path: path.to_path_buf(),
-                directory: true,
-            }),
-            FileType::Directory => None,
-            _ => Some(Finding::NotDirectory(path.to_path_buf())),
-        };
-    let opened = |result: rustix::io::Result<rustix::fd::OwnedFd>, path: &Path, directory: bool| {
-        match result {
-            Ok(fd) => Ok(Some(fd)),
-            Err(rustix::io::Errno::NOENT) => Ok(None),
-            Err(rustix::io::Errno::LOOP) => Err(Finding::Link {
-                path: path.to_path_buf(),
-                directory,
-            }),
-            Err(rustix::io::Errno::NOTDIR) if directory => {
-                Err(Finding::NotDirectory(path.to_path_buf()))
-            }
-            Err(_) => Err(Finding::Inaccessible(path.to_path_buf())),
-        }
+    let mut current = match inspect_dir_entry(rustix::fs::CWD, root, &path, lookup, &mut inspection)
+    {
+        Some(fd) => fd,
+        None => return inspection,
     };
-
-    let stat = match rustix::fs::lstat(root) {
-        Ok(stat) => stat,
-        Err(rustix::io::Errno::NOENT) => return inspection,
-        Err(_) => {
-            inspection.findings.push(Finding::Inaccessible(path));
-            return inspection;
-        }
-    };
-    if let Some(finding) = directory_problem(&stat, &path) {
-        inspection.findings.push(finding);
-        return inspection;
-    }
-    let mut current = match opened(rustix::fs::open(root, lookup, Mode::empty()), &path, true) {
-        Ok(Some(fd)) => fd,
-        Ok(None) => return inspection,
-        Err(finding) => {
-            inspection.findings.push(finding);
-            return inspection;
-        }
-    };
-    if !inspect_opened_mode(
-        &current,
-        &stat,
-        &path,
-        /*directory*/ true,
-        &mut inspection,
-    ) {
-        return inspection;
-    }
     for component in components {
         path.push(component);
-        let stat = match rustix::fs::statat(&current, *component, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => stat,
-            Err(rustix::io::Errno::NOENT) => return inspection,
-            Err(_) => {
-                inspection.findings.push(Finding::Inaccessible(path));
-                return inspection;
-            }
+        current = match inspect_dir_entry(&current, *component, &path, lookup, &mut inspection) {
+            Some(fd) => fd,
+            None => return inspection,
         };
-        if let Some(finding) = directory_problem(&stat, &path) {
-            inspection.findings.push(finding);
-            return inspection;
-        }
-        current = match opened(
-            rustix::fs::openat(&current, *component, lookup, Mode::empty()),
-            &path,
-            true,
-        ) {
-            Ok(Some(fd)) => fd,
-            Ok(None) => return inspection,
-            Err(finding) => {
-                inspection.findings.push(finding);
-                return inspection;
-            }
-        };
-        if !inspect_opened_mode(
-            &current,
-            &stat,
-            &path,
-            /*directory*/ true,
-            &mut inspection,
-        ) {
-            return inspection;
-        }
     }
     path.push(name);
     let stat = match rustix::fs::statat(&current, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -179,20 +163,23 @@ pub(super) fn inspect_private_file(
             return inspection;
         }
     }
-    let fd = match opened(
-        rustix::fs::openat(
-            &current,
-            name,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-            Mode::empty(),
-        ),
-        &path,
-        false,
+    let fd = match rustix::fs::openat(
+        &current,
+        name,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
     ) {
-        Ok(Some(fd)) => fd,
-        Ok(None) => return inspection,
-        Err(finding) => {
-            inspection.findings.push(finding);
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return inspection,
+        Err(rustix::io::Errno::LOOP) => {
+            inspection.findings.push(Finding::Link {
+                path,
+                directory: false,
+            });
+            return inspection;
+        }
+        Err(_) => {
+            inspection.findings.push(Finding::Inaccessible(path));
             return inspection;
         }
     };
@@ -205,6 +192,75 @@ pub(super) fn inspect_private_file(
         inspection.contents = Some(raw);
     }
     inspection
+}
+
+/// stat, then open below the same parent; `None` means the walk stops, with the
+/// reason (if any) already recorded.
+fn inspect_dir_entry(
+    parent: impl AsFd,
+    name: impl Arg + Copy,
+    path: &Path,
+    lookup: rustix::fs::OFlags,
+    inspection: &mut super::Inspection,
+) -> Option<rustix::fd::OwnedFd> {
+    use super::Finding;
+    use rustix::fs::AtFlags;
+    use rustix::fs::FileType;
+    use rustix::fs::Mode;
+
+    let stat = match rustix::fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOENT) => return None,
+        Err(_) => {
+            inspection
+                .findings
+                .push(Finding::Inaccessible(path.to_path_buf()));
+            return None;
+        }
+    };
+    match FileType::from_raw_mode(stat.st_mode as _) {
+        FileType::Symlink => {
+            inspection.findings.push(Finding::Link {
+                path: path.to_path_buf(),
+                directory: true,
+            });
+            return None;
+        }
+        FileType::Directory => {}
+        _ => {
+            inspection
+                .findings
+                .push(Finding::NotDirectory(path.to_path_buf()));
+            return None;
+        }
+    }
+    let fd = match rustix::fs::openat(&parent, name, lookup, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return None,
+        Err(rustix::io::Errno::LOOP) => {
+            inspection.findings.push(Finding::Link {
+                path: path.to_path_buf(),
+                directory: true,
+            });
+            return None;
+        }
+        Err(rustix::io::Errno::NOTDIR) => {
+            inspection
+                .findings
+                .push(Finding::NotDirectory(path.to_path_buf()));
+            return None;
+        }
+        Err(_) => {
+            inspection
+                .findings
+                .push(Finding::Inaccessible(path.to_path_buf()));
+            return None;
+        }
+    };
+    if !inspect_opened_mode(&fd, &stat, path, /*directory*/ true, inspection) {
+        return None;
+    }
+    Some(fd)
 }
 
 /// 只有已经打开、且与目录项检查读到的是同一个对象时，才记录权限位。
@@ -272,11 +328,6 @@ fn inspecting_a_replaced_entry_withholds_the_mode_fix() {
     assert_eq!(inspection.findings, vec![super::Finding::Changed(path)]);
 }
 
-fn private_file_name<'a>(path: &'a Path, label: &str) -> Result<&'a OsStr> {
-    path.file_name()
-        .with_context(|| format!("{label} has no file name"))
-}
-
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn private_dir_lookup_flags() -> rustix::fs::OFlags {
     rustix::fs::OFlags::PATH
@@ -314,80 +365,13 @@ fn validate_private_dir(dir: std::fs::File, label: &str) -> Result<std::fs::File
     Ok(dir)
 }
 
-fn open_private_dir_with_flags(
-    path: &Path,
-    label: &str,
-    access: rustix::fs::OFlags,
-) -> Result<Option<std::fs::File>> {
-    use rustix::fs::Mode;
-    use rustix::fs::OFlags;
-
-    let fd = match rustix::fs::open(
-        path,
-        access | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
-            bail!("directory for {label} must be a regular directory, not a symlink");
-        }
-        Err(_) => bail!("cannot open directory for {label}"),
-    };
-    validate_private_dir(std::fs::File::from(fd), label).map(Some)
-}
-
-fn open_private_dir(path: &Path, label: &str) -> Result<Option<std::fs::File>> {
-    open_private_dir_with_flags(path, label, private_dir_lookup_flags())
-}
-
-fn open_private_dir_at_with_flags(
-    parent: &std::fs::File,
-    name: &OsStr,
-    label: &str,
-    access: rustix::fs::OFlags,
-) -> Result<Option<std::fs::File>> {
-    use rustix::fs::Mode;
-    use rustix::fs::OFlags;
-
-    let fd = match rustix::fs::openat(
-        parent,
-        name,
-        access | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
-            bail!("directory for {label} must be a regular directory, not a symlink");
-        }
-        Err(_) => bail!("cannot open directory for {label}"),
-    };
-    validate_private_dir(std::fs::File::from(fd), label).map(Some)
-}
-
-fn open_private_dir_at(
-    parent: &std::fs::File,
-    name: &OsStr,
-    label: &str,
-) -> Result<Option<std::fs::File>> {
-    open_private_dir_at_with_flags(parent, name, label, private_dir_lookup_flags())
-}
-
-fn open_private_dir_at_sync(
-    parent: &std::fs::File,
-    name: &OsStr,
-    label: &str,
-) -> Result<Option<std::fs::File>> {
-    open_private_dir_at_with_flags(parent, name, label, private_dir_sync_flags())
-}
-
 fn open_stable_parent_dir(path: &Path, label: &str) -> Result<std::fs::File> {
     use rustix::fs::Mode;
     use rustix::fs::OFlags;
     use std::os::unix::fs::PermissionsExt as _;
 
-    let fd = rustix::fs::open(
+    let fd = rustix::fs::openat(
+        rustix::fs::CWD,
         path,
         private_dir_sync_flags() | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
         Mode::empty(),
@@ -406,56 +390,14 @@ fn open_stable_parent_dir(path: &Path, label: &str) -> Result<std::fs::File> {
     Ok(dir)
 }
 
-fn ensure_private_dir_open(path: &Path, label: &str) -> Result<std::fs::File> {
-    let parent = path
-        .parent()
-        .with_context(|| format!("directory for {label} has no parent"))?;
-    let name = private_file_name(path, label)?;
-    let anchor = open_stable_parent_dir(parent, label)?;
-    ensure_private_dir_at(&anchor, name, label)
-}
-
-fn ensure_private_dir_at(
-    parent: &std::fs::File,
-    name: &OsStr,
-    label: &str,
-) -> Result<std::fs::File> {
-    use rustix::fs::AtFlags;
-    use rustix::fs::Mode;
-
-    validate_component(name, label)?;
-    if let Some(dir) = open_private_dir_at_sync(parent, name, label)? {
-        parent
-            .sync_all()
-            .with_context(|| format!("cannot sync parent directory for {label}"))?;
-        return Ok(dir);
-    }
-    let created = match rustix::fs::mkdirat(parent, name, Mode::RUSR | Mode::WUSR | Mode::XUSR) {
-        Ok(()) => true,
-        Err(rustix::io::Errno::EXIST) => false,
-        Err(_) => bail!("cannot create directory for {label}"),
+pub(super) fn read_string_at(dir: &Dir, name: &OsStr, label: &str) -> Result<Option<String>> {
+    let Some(file) = open_existing_file_at(dir, name, label)? else {
+        return Ok(None);
     };
-    if created {
-        rustix::fs::chmodat(
-            parent,
-            name,
-            Mode::RUSR | Mode::WUSR | Mode::XUSR,
-            AtFlags::empty(),
-        )
-        .with_context(|| format!("cannot restrict directory for {label}"))?;
-        parent
-            .sync_all()
-            .with_context(|| format!("cannot sync parent directory for {label}"))?;
-    }
-    open_private_dir_at_sync(parent, name, label)?
-        .with_context(|| format!("cannot open directory for {label}"))
+    read_opened_private_file(file, label).map(Some)
 }
 
-pub(super) fn read_private_string_at(
-    dir: &std::fs::File,
-    name: &OsStr,
-    label: &str,
-) -> Result<Option<String>> {
+fn open_existing_file_at(dir: &Dir, name: &OsStr, label: &str) -> Result<Option<std::fs::File>> {
     use rustix::fs::Mode;
     use rustix::fs::OFlags;
 
@@ -471,22 +413,18 @@ pub(super) fn read_private_string_at(
         Err(rustix::io::Errno::LOOP) => bail!("{label} must be a regular file, not a symlink"),
         Err(error) => bail!("cannot open {label}: {error}"),
     };
-    read_opened_private_file(std::fs::File::from(fd), label).map(Some)
+    Ok(Some(std::fs::File::from(fd)))
 }
 
-pub(super) fn write_private_atomic_at(
-    dir: &std::fs::File,
-    name: &OsStr,
-    label: &str,
-    bytes: &[u8],
-) -> Result<()> {
+pub(super) fn write_atomic_at(dir: &Dir, name: &OsStr, label: &str, bytes: &[u8]) -> Result<()> {
     use rustix::fs::AtFlags;
     use rustix::fs::Mode;
     use rustix::fs::OFlags;
 
-    validate_component(name, label)?;
-    if let Some(existing) = read_private_string_at(dir, name, label)? {
-        drop(existing);
+    // The existing entry is only validated; the replacement is the temp file's
+    // rename, so its contents are never read on this path.
+    if let Some(existing) = open_existing_file_at(dir, name, label)? {
+        validate_private_file(&existing, label)?;
     }
     let stem = name.to_string_lossy();
     for suffix in 0..100_u8 {
@@ -523,7 +461,7 @@ pub(super) fn write_private_atomic_at(
     bail!("cannot create temporary {label}")
 }
 
-fn open_private_lock_at(dir: &std::fs::File, name: &OsStr, label: &str) -> Result<std::fs::File> {
+pub(super) fn open_lock_file_at(dir: &Dir, name: &OsStr, label: &str) -> Result<std::fs::File> {
     use rustix::fs::Mode;
     use rustix::fs::OFlags;
 
@@ -561,52 +499,4 @@ fn open_private_lock_at(dir: &std::fs::File, name: &OsStr, label: &str) -> Resul
         .with_context(|| format!("cannot restrict {label}"))?;
     validate_private_file(&file, label)?;
     Ok(file)
-}
-
-pub(super) struct Dir {
-    file: std::fs::File,
-}
-
-impl Dir {
-    pub(super) fn open(root: &Path, components: &[&OsStr], label: &str) -> Result<Option<Self>> {
-        let Some(mut current) = open_private_dir(root, label)? else {
-            return Ok(None);
-        };
-        for component in components {
-            validate_component(component, label)?;
-            let Some(next) = open_private_dir_at(&current, component, label)? else {
-                return Ok(None);
-            };
-            current = next;
-        }
-        Ok(Some(Self { file: current }))
-    }
-
-    pub(super) fn ensure(root: &Path, components: &[&OsStr], label: &str) -> Result<Self> {
-        let mut current = ensure_private_dir_open(root, label)?;
-        for component in components {
-            current = ensure_private_dir_at(&current, component, label)?;
-        }
-        Ok(Self { file: current })
-    }
-
-    pub(super) fn read_string(&self, name: &OsStr, label: &str) -> Result<Option<String>> {
-        read_private_string_at(&self.file, name, label)
-    }
-
-    pub(super) fn write_atomic(&self, name: &OsStr, label: &str, bytes: &[u8]) -> Result<()> {
-        write_private_atomic_at(&self.file, name, label, bytes)
-    }
-
-    pub(super) fn open_lock_file(&self, name: &OsStr, label: &str) -> Result<std::fs::File> {
-        open_private_lock_at(&self.file, name, label)
-    }
-}
-
-pub(super) fn lock_file(file: &std::fs::File) -> Result<()> {
-    rustix::fs::flock(file, rustix::fs::FlockOperation::LockExclusive).context("lock private store")
-}
-
-pub(super) fn unlock_file(file: &std::fs::File) -> Result<()> {
-    rustix::fs::flock(file, rustix::fs::FlockOperation::Unlock).context("unlock private store")
 }

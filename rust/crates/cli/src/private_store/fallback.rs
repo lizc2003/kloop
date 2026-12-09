@@ -1,7 +1,9 @@
 //! Path-based private storage for platforms that are neither unix nor windows.
 //!
 //! Without descriptor-relative opens the walk can only re-inspect each path for
-//! symlinks; locking has no portable primitive left and is refused outright.
+//! symlinks. This file exports the `*_at` primitives; the walk and the public
+//! wrappers live in the parent module. Locking is `File::lock`, which these
+//! platforms report as unsupported when a lock is actually taken.
 
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
@@ -18,38 +20,40 @@ use super::read_opened_private_file;
 use super::validate_component;
 use super::validate_private_file;
 
-pub(super) fn read_private_string(path: &Path, label: &str) -> Result<Option<String>> {
-    let parent = path
-        .parent()
-        .with_context(|| format!("{label} has no parent directory"))?;
-    if !inspect_private_dir(parent, label)? {
+pub(super) type Dir = PathBuf;
+
+pub(super) fn open_dir_path(path: &Path, label: &str) -> Result<Option<Dir>> {
+    if !inspect_private_dir(path, label)? {
         return Ok(None);
     }
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            bail!("{label} must be a regular file, not a symlink");
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => bail!("cannot inspect {label}"),
-    }
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => bail!("cannot open {label}: {error}"),
-    };
-    read_opened_private_file(file, label).map(Some)
+    Ok(Some(path.to_path_buf()))
 }
 
-pub(super) fn write_private_atomic(path: &Path, label: &str, bytes: &[u8]) -> Result<()> {
-    if let Some(existing) = read_private_string(path, label)? {
-        drop(existing);
-    }
+pub(super) fn ensure_dir_path(path: &Path, label: &str) -> Result<Dir> {
     let parent = path
         .parent()
-        .with_context(|| format!("{label} has no parent directory"))?;
-    ensure_private_dir(parent, label)?;
-    write_private_atomic_path(parent, path.file_name().unwrap_or_default(), label, bytes)
+        .with_context(|| format!("directory for {label} has no parent"))?;
+    if !inspect_private_dir(parent, label)? {
+        bail!("cannot open parent directory for {label}");
+    }
+    ensure_private_dir(path, label)?;
+    Ok(path.to_path_buf())
+}
+
+pub(super) fn open_dir_at(parent: &Dir, name: &OsStr, label: &str) -> Result<Option<Dir>> {
+    validate_component(name, label)?;
+    let path = parent.join(name);
+    if !inspect_private_dir(&path, label)? {
+        return Ok(None);
+    }
+    Ok(Some(path))
+}
+
+pub(super) fn ensure_dir_at(parent: &Dir, name: &OsStr, label: &str) -> Result<Dir> {
+    validate_component(name, label)?;
+    let path = parent.join(name);
+    ensure_private_dir(&path, label)?;
+    Ok(path)
 }
 
 /// Neither mode bits nor ACLs are reachable portably, so this platform makes no
@@ -95,20 +99,40 @@ fn ensure_private_dir(path: &Path, label: &str) -> Result<()> {
     sync_private_directory(parent, label)
 }
 
-pub(super) fn write_private_atomic_path(
-    parent: &Path,
-    name: &OsStr,
-    label: &str,
-    bytes: &[u8],
-) -> Result<()> {
+fn open_existing_path(path: &Path, label: &str) -> Result<Option<std::fs::File>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("{label} must be a regular file, not a symlink");
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => bail!("cannot inspect {label}"),
+    }
+    match std::fs::File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => bail!("cannot open {label}: {error}"),
+    }
+}
+
+pub(super) fn read_string_at(dir: &Dir, name: &OsStr, label: &str) -> Result<Option<String>> {
+    let Some(file) = open_existing_path(&dir.join(name), label)? else {
+        return Ok(None);
+    };
+    read_opened_private_file(file, label).map(Some)
+}
+
+pub(super) fn write_atomic_at(dir: &Dir, name: &OsStr, label: &str, bytes: &[u8]) -> Result<()> {
     validate_component(name, label)?;
-    let path = parent.join(name);
-    if let Some(existing) = read_private_string(&path, label)? {
-        drop(existing);
+    let path = dir.join(name);
+    // The existing entry is only validated; the replacement is the temp file's
+    // rename, so its contents are never read on this path.
+    if let Some(existing) = open_existing_path(&path, label)? {
+        validate_private_file(&existing, label)?;
     }
     let stem = name.to_string_lossy();
     for suffix in 0..100_u8 {
-        let temp = parent.join(format!(".{stem}.tmp-{}-{suffix}", std::process::id()));
+        let temp = dir.join(format!(".{stem}.tmp-{}-{suffix}", std::process::id()));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         match options.open(&temp) {
@@ -119,7 +143,7 @@ pub(super) fn write_private_atomic_path(
                     file.sync_all()
                         .with_context(|| format!("cannot sync temporary {label}"))?;
                     replace_private_path(&temp, &path, label)?;
-                    sync_private_directory(parent, label)?;
+                    sync_private_directory(dir, label)?;
                     Ok(())
                 })();
                 if result.is_err() {
@@ -134,78 +158,24 @@ pub(super) fn write_private_atomic_path(
     bail!("cannot create temporary {label}")
 }
 
-pub(super) struct Dir {
-    path: PathBuf,
-}
-
-impl Dir {
-    pub(super) fn open(root: &Path, components: &[&OsStr], label: &str) -> Result<Option<Self>> {
-        if !inspect_private_dir(root, label)? {
-            return Ok(None);
+pub(super) fn open_lock_file_at(dir: &Dir, name: &OsStr, label: &str) -> Result<std::fs::File> {
+    validate_component(name, label)?;
+    let path = dir.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("{label} must be a regular file, not a symlink");
         }
-        let mut current = root.to_path_buf();
-        for component in components {
-            validate_component(component, label)?;
-            current.push(component);
-            if !inspect_private_dir(&current, label)? {
-                return Ok(None);
-            }
-        }
-        Ok(Some(Self { path: current }))
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => bail!("cannot inspect {label}"),
     }
-
-    pub(super) fn ensure(root: &Path, components: &[&OsStr], label: &str) -> Result<Self> {
-        let parent = root
-            .parent()
-            .with_context(|| format!("directory for {label} has no parent"))?;
-        if !inspect_private_dir(parent, label)? {
-            bail!("cannot open parent directory for {label}");
-        }
-        ensure_private_dir(root, label)?;
-        let mut current = root.to_path_buf();
-        for component in components {
-            validate_component(component, label)?;
-            current.push(component);
-            ensure_private_dir(&current, label)?;
-        }
-        Ok(Self { path: current })
-    }
-
-    pub(super) fn read_string(&self, name: &OsStr, label: &str) -> Result<Option<String>> {
-        read_private_string(&self.path.join(name), label)
-    }
-
-    pub(super) fn write_atomic(&self, name: &OsStr, label: &str, bytes: &[u8]) -> Result<()> {
-        write_private_atomic_path(&self.path, name, label, bytes)
-    }
-
-    pub(super) fn open_lock_file(&self, name: &OsStr, label: &str) -> Result<std::fs::File> {
-        validate_component(name, label)?;
-        let path = self.path.join(name);
-        match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                bail!("{label} must be a regular file, not a symlink");
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => bail!("cannot inspect {label}"),
-        }
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true);
-        let file = options
-            .open(path)
-            .map_err(|_| anyhow!("cannot open {label}"))?;
-        validate_private_file(&file, label)?;
-        Ok(file)
-    }
-}
-
-pub(super) fn lock_file(_file: &std::fs::File) -> Result<()> {
-    bail!("private store locking is unsupported on this platform")
-}
-
-pub(super) fn unlock_file(_file: &std::fs::File) -> Result<()> {
-    Ok(())
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    let file = options
+        .open(path)
+        .map_err(|_| anyhow!("cannot open {label}"))?;
+    validate_private_file(&file, label)?;
+    Ok(file)
 }
 
 pub(super) fn inspect_private_file(

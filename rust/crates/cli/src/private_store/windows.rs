@@ -2,6 +2,8 @@
 //!
 //! Components are opened through `NtCreateFile` with `OBJ_DONT_REPARSE`, so a
 //! junction or symlink planted along the walk is refused rather than followed.
+//! This file exports the `*_at` primitives and the path-based root open; the
+//! walk and the public wrappers live in the parent module.
 
 use std::ffi::OsStr;
 use std::io::Write as _;
@@ -15,30 +17,61 @@ use super::read_opened_private_file;
 use super::validate_component;
 use super::validate_private_file;
 
-pub(super) fn read_private_string(path: &Path, label: &str) -> Result<Option<String>> {
-    let parent = path
-        .parent()
-        .with_context(|| format!("{label} has no parent directory"))?;
-    let Some(dir) = open_directory_path(parent, label)? else {
-        return Ok(None);
-    };
-    read_private_string_at(&dir, private_file_name(path, label)?, label)
+pub(super) type Dir = std::fs::File;
+
+pub(super) fn open_dir_path(path: &Path, label: &str) -> Result<Option<Dir>> {
+    open_directory_path(path, label)
 }
 
-pub(super) fn write_private_atomic(path: &Path, label: &str, bytes: &[u8]) -> Result<()> {
+pub(super) fn ensure_dir_path(path: &Path, label: &str) -> Result<Dir> {
     let parent = path
         .parent()
-        .with_context(|| format!("{label} has no parent directory"))?;
+        .with_context(|| format!("directory for {label} has no parent"))?;
     let anchor_path = parent
         .parent()
         .with_context(|| format!("directory for {label} has no parent"))?;
     let parent_name = parent
         .file_name()
         .with_context(|| format!("directory for {label} has no name"))?;
-    let anchor = open_directory_path(anchor_path, label)?
+    let anchor = open_dir_path(anchor_path, label)?
         .with_context(|| format!("cannot open parent directory for {label}"))?;
-    let dir = ensure_private_dir_at(&anchor, parent_name, label)?;
-    write_private_atomic_at(&dir, private_file_name(path, label)?, label, bytes)
+    ensure_dir_at(&anchor, parent_name, label)
+}
+
+pub(super) fn open_dir_at(parent: &Dir, name: &OsStr, label: &str) -> Result<Option<Dir>> {
+    use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
+    use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+    use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
+
+    let opened = open_relative(
+        parent,
+        name,
+        label,
+        true,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        FILE_OPEN,
+    )?;
+    Ok(opened.file)
+}
+
+pub(super) fn ensure_dir_at(parent: &Dir, name: &OsStr, label: &str) -> Result<Dir> {
+    use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_IF;
+    use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+    use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
+
+    let opened = open_relative(
+        parent,
+        name,
+        label,
+        true,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        FILE_OPEN_IF,
+    )?;
+    let file = opened
+        .file
+        .with_context(|| format!("cannot open directory for {label}"))?;
+    sync_directory_file(parent, label)?;
+    Ok(file)
 }
 
 /// Windows carries no mode bits: a file inherits the ACL of the directory it
@@ -49,11 +82,6 @@ pub(super) fn validate_private_permissions(
     _label: &str,
 ) -> Result<()> {
     Ok(())
-}
-
-fn private_file_name<'a>(path: &'a Path, label: &str) -> Result<&'a OsStr> {
-    path.file_name()
-        .with_context(|| format!("{label} has no file name"))
 }
 
 fn wide_path(path: &Path) -> Vec<u16> {
@@ -255,55 +283,7 @@ fn sync_directory_file(dir: &std::fs::File, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn open_private_dir_at(
-    parent: &std::fs::File,
-    name: &OsStr,
-    label: &str,
-) -> Result<Option<std::fs::File>> {
-    use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
-    use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
-    use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
-
-    let opened = open_relative(
-        parent,
-        name,
-        label,
-        true,
-        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
-        FILE_OPEN,
-    )?;
-    Ok(opened.file)
-}
-
-fn ensure_private_dir_at(
-    parent: &std::fs::File,
-    name: &OsStr,
-    label: &str,
-) -> Result<std::fs::File> {
-    use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_IF;
-    use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
-    use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
-
-    let opened = open_relative(
-        parent,
-        name,
-        label,
-        true,
-        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
-        FILE_OPEN_IF,
-    )?;
-    let file = opened
-        .file
-        .with_context(|| format!("cannot open directory for {label}"))?;
-    sync_directory_file(parent, label)?;
-    Ok(file)
-}
-
-pub(super) fn read_private_string_at(
-    dir: &std::fs::File,
-    name: &OsStr,
-    label: &str,
-) -> Result<Option<String>> {
+pub(super) fn read_string_at(dir: &Dir, name: &OsStr, label: &str) -> Result<Option<String>> {
     use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
     use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
 
@@ -380,17 +360,18 @@ fn delete_private_file(file: &std::fs::File) {
     };
 }
 
-pub(super) fn write_private_atomic_at(
-    dir: &std::fs::File,
-    name: &OsStr,
-    label: &str,
-    bytes: &[u8],
-) -> Result<()> {
+pub(super) fn write_atomic_at(dir: &Dir, name: &OsStr, label: &str, bytes: &[u8]) -> Result<()> {
     use windows_sys::Wdk::Storage::FileSystem::FILE_CREATE;
+    use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
     use windows_sys::Win32::Storage::FileSystem::DELETE;
+    use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
     use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
 
-    if let Some(existing) = read_private_string_at(dir, name, label)? {
+    // Validate an existing entry the same way a read would, without reading it:
+    // the replacement is the temp file's rename.
+    if let Some(existing) =
+        open_relative(dir, name, label, false, FILE_GENERIC_READ, FILE_OPEN)?.file
+    {
         drop(existing);
     }
     let stem = name.to_string_lossy();
@@ -426,7 +407,7 @@ pub(super) fn write_private_atomic_at(
     bail!("cannot create temporary {label}")
 }
 
-fn open_private_lock_at(dir: &std::fs::File, name: &OsStr, label: &str) -> Result<std::fs::File> {
+pub(super) fn open_lock_file_at(dir: &Dir, name: &OsStr, label: &str) -> Result<std::fs::File> {
     use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_IF;
     use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
     use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
@@ -444,103 +425,6 @@ fn open_private_lock_at(dir: &std::fs::File, name: &OsStr, label: &str) -> Resul
         .with_context(|| format!("cannot open {label}"))?;
     validate_private_file(&file, label)?;
     Ok(file)
-}
-
-pub(super) struct Dir {
-    file: std::fs::File,
-}
-
-impl Dir {
-    pub(super) fn open(root: &Path, components: &[&OsStr], label: &str) -> Result<Option<Self>> {
-        let mut path = root.to_path_buf();
-        let Some(mut current) = open_directory_path(root, label)
-            .with_context(|| format!("cannot use private directory {}", path.display()))?
-        else {
-            return Ok(None);
-        };
-        for component in components {
-            path.push(component);
-            let Some(next) = open_private_dir_at(&current, component, label)
-                .with_context(|| format!("cannot use private directory {}", path.display()))?
-            else {
-                return Ok(None);
-            };
-            current = next;
-        }
-        Ok(Some(Self { file: current }))
-    }
-
-    pub(super) fn ensure(root: &Path, components: &[&OsStr], label: &str) -> Result<Self> {
-        let parent = root
-            .parent()
-            .with_context(|| format!("directory for {label} has no parent"))?;
-        let name = root
-            .file_name()
-            .with_context(|| format!("directory for {label} has no name"))?;
-        let parent = open_directory_path(parent, label)?
-            .with_context(|| format!("cannot open parent directory for {label}"))?;
-        let mut current = ensure_private_dir_at(&parent, name, label)?;
-        for component in components {
-            current = ensure_private_dir_at(&current, component, label)?;
-        }
-        Ok(Self { file: current })
-    }
-
-    pub(super) fn read_string(&self, name: &OsStr, label: &str) -> Result<Option<String>> {
-        read_private_string_at(&self.file, name, label)
-    }
-
-    pub(super) fn write_atomic(&self, name: &OsStr, label: &str, bytes: &[u8]) -> Result<()> {
-        write_private_atomic_at(&self.file, name, label, bytes)
-    }
-
-    pub(super) fn open_lock_file(&self, name: &OsStr, label: &str) -> Result<std::fs::File> {
-        open_private_lock_at(&self.file, name, label)
-    }
-}
-
-pub(super) fn lock_file(file: &std::fs::File) -> Result<()> {
-    use std::os::windows::io::AsRawHandle as _;
-    use windows_sys::Win32::Storage::FileSystem::LOCKFILE_EXCLUSIVE_LOCK;
-    use windows_sys::Win32::Storage::FileSystem::LockFileEx;
-    use windows_sys::Win32::System::IO::OVERLAPPED;
-
-    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-    let result = unsafe {
-        LockFileEx(
-            file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
-            LOCKFILE_EXCLUSIVE_LOCK,
-            0,
-            u32::MAX,
-            u32::MAX,
-            &mut overlapped,
-        )
-    };
-    if result == 0 {
-        return Err(std::io::Error::last_os_error()).context("lock private store");
-    }
-    Ok(())
-}
-
-pub(super) fn unlock_file(file: &std::fs::File) -> Result<()> {
-    use std::os::windows::io::AsRawHandle as _;
-    use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
-    use windows_sys::Win32::System::IO::OVERLAPPED;
-
-    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-    let result = unsafe {
-        UnlockFileEx(
-            file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
-            0,
-            u32::MAX,
-            u32::MAX,
-            &mut overlapped,
-        )
-    };
-    if result == 0 {
-        return Err(std::io::Error::last_os_error()).context("unlock private store");
-    }
-    Ok(())
 }
 
 pub(super) fn inspect_private_file(

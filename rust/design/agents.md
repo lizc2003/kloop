@@ -66,7 +66,8 @@ directory-domain key, and paths are hashed by their raw OS bytes rather than a l
 存储锁事务内，内存任务在注册表互斥锁内完成。不查找或迁移旧目录。
 A durable job is bound to its creating session/thread owner. Other owners cannot list,
 delete, or claim it; competing runtimes of the same owner claim under the store lock and
-deliver only once. A late durable one-shot remains pending in a headless run or a
+deliver only once. The lock is `std::fs::File::lock` on the opened lock file, released
+when that handle closes. A late durable one-shot remains pending in a headless run or a
 server session without question capability until that owner resumes through a
 questions-capable interactive frontend.
 
@@ -85,11 +86,15 @@ fires daily rather than only on Mondays, while `*/2` on dom keeps the AND side.
 
 The worker polls the durable store only while this session actually holds a
 durable job; a session with none sleeps on in-process change notifications and
-never touches the disk. When it does poll, the interval is fifteen seconds, which
-bounds only how soon a job written by a second runtime of the same session is
-noticed — single delivery is the store lock's job, not the interval's — and stays
-well under the one minute past which a claim would count as missed and need the
-user's confirmation.
+never touches the disk. A store read that fails does not park the worker:
+session jobs still arm the timer from the in-memory registry, the durable half
+stays fail-closed (nothing is claimed while the store cannot be read), and the
+store is retried on the poll interval, so durable jobs resume by themselves once
+it is readable again instead of waiting for the next create or delete. When it
+does poll, the interval is fifteen seconds, which bounds only how soon a job
+written by a second runtime of the same session is noticed — single delivery is
+the store lock's job, not the interval's — and stays well under the one minute
+past which a claim would count as missed and need the user's confirmation.
 
 The wall clock decides when a job is due, but a sleep runs on the monotonic
 timer, which does not advance while the machine is suspended: one

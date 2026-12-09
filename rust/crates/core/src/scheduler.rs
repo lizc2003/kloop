@@ -206,11 +206,28 @@ impl CheckOutcome {
 }
 
 /// What one worker tick needs to know about the two registries: when to wake, and
-/// whether any durable job makes the store worth polling at all.
+/// whether the store is worth polling — either a durable job exists, or the last
+/// read failed and the store has to be retried.
 #[derive(Default)]
 struct Horizon {
     deadline: Option<i64>,
-    durable_jobs: bool,
+    poll_store: bool,
+}
+
+fn horizon_of(
+    jobs: &[ScheduledJob],
+    now: i64,
+    confirmation_available: bool,
+    poll_store: bool,
+) -> Horizon {
+    Horizon {
+        deadline: jobs
+            .iter()
+            .filter(|job| confirmation_available || !requires_missed_confirmation(job, now))
+            .map(|job| job.next_fire_at_ms)
+            .min(),
+        poll_store,
+    }
 }
 
 struct SchedulerState {
@@ -643,20 +660,16 @@ impl Scheduler {
                     Some(command) => self.start_check(job, missed, command),
                 }
             }
-            let horizon = match self.horizon(now) {
-                Ok(horizon) => horizon,
-                Err(error) => {
-                    let next = format!("scheduler store failed closed: {error:#}");
-                    match &mut failure {
-                        Some(summary) => {
-                            summary.push_str("; ");
-                            summary.push_str(&next);
-                        }
-                        None => failure = Some(next),
+            let (horizon, horizon_failure) = self.horizon(now);
+            if let Some(next) = horizon_failure {
+                match &mut failure {
+                    Some(summary) => {
+                        summary.push_str("; ");
+                        summary.push_str(&next);
                     }
-                    Horizon::default()
+                    None => failure = Some(next),
                 }
-            };
+            }
             if failure != last_failure {
                 if let Some(summary) = &failure {
                     self.inbox.push(InboxItem::SchedulerFailure {
@@ -667,8 +680,9 @@ impl Scheduler {
             }
             // A session with no durable job has nothing another runtime could be
             // writing on its behalf, so it sleeps on `notify_change` alone and
-            // never touches the disk.
-            let deadline = if horizon.durable_jobs {
+            // never touches the disk. An unreadable store is polled so the
+            // durable half resumes by itself once the store can be read again.
+            let deadline = if horizon.poll_store {
                 let store_poll = now.saturating_add(STORE_POLL_MS);
                 Some(
                     horizon
@@ -748,17 +762,27 @@ impl Scheduler {
         state.checks_running.insert(id, task.abort_handle());
     }
 
-    fn horizon(&self, now: i64) -> Result<Horizon> {
+    fn horizon(&self, now: i64) -> (Horizon, Option<String>) {
         let confirmation_available = self.state.lock().unwrap().missed_confirmation_available;
-        let jobs = self.list()?;
-        Ok(Horizon {
-            deadline: jobs
-                .iter()
-                .filter(|job| confirmation_available || !requires_missed_confirmation(job, now))
-                .map(|job| job.next_fire_at_ms)
-                .min(),
-            durable_jobs: jobs.iter().any(|job| job.durable),
-        })
+        match self.list() {
+            Ok(jobs) => {
+                let poll_store = jobs.iter().any(|job| job.durable);
+                (
+                    horizon_of(&jobs, now, confirmation_available, poll_store),
+                    None,
+                )
+            }
+            Err(error) => {
+                // The store is unreadable, but session jobs live in memory: keep
+                // them on their own deadlines and retry the store on the poll
+                // interval instead of parking until the next create or delete.
+                let session_jobs = self.state.lock().unwrap().session_jobs.clone();
+                (
+                    horizon_of(&session_jobs, now, confirmation_available, true),
+                    Some(format!("scheduler store failed closed: {error:#}")),
+                )
+            }
+        }
     }
 
     fn claim_due(&self, now: i64) -> Result<(Vec<ScheduledJob>, Option<String>)> {
@@ -1467,6 +1491,143 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].prompt, "durable");
         resumed.shutdown().await;
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A clock whose sleepers wake only when it is advanced. Unlike
+    /// `ManualClock`, advancing it does not ring `Scheduler::changes`, so it
+    /// models wall time passing while the worker is parked rather than an
+    /// explicit create/delete. A worker that fails to arm a sleep stays parked
+    /// and the test times out.
+    struct TimerClock {
+        now_ms: AtomicI64,
+        timer: tokio::sync::watch::Sender<u64>,
+    }
+
+    impl TimerClock {
+        fn new(now_ms: i64) -> Arc<Self> {
+            let (timer, _) = tokio::sync::watch::channel(0);
+            Arc::new(Self {
+                now_ms: AtomicI64::new(now_ms),
+                timer,
+            })
+        }
+
+        fn advance_to(&self, deadline_ms: i64) {
+            self.now_ms.store(deadline_ms, Ordering::Release);
+            let next = (*self.timer.borrow()).wrapping_add(1);
+            self.timer.send_replace(next);
+        }
+    }
+
+    impl Clock for TimerClock {
+        fn now_ms(&self) -> i64 {
+            self.now_ms.load(Ordering::Acquire)
+        }
+
+        fn sleep_until(&self, deadline_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async move {
+                let mut timer = self.timer.subscribe();
+                loop {
+                    if self.now_ms() >= deadline_ms {
+                        return;
+                    }
+                    if timer.changed().await.is_err() {
+                        return;
+                    }
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_read_failure_keeps_session_jobs_firing_and_retries_until_recovery() {
+        let root = std::env::temp_dir().join(format!(
+            "kloop-scheduler-recovery-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = root.join("scheduled_tasks.json");
+        let clock = TimerClock::new(utc_ms(2026, 8, 3, 12, 0));
+        let inbox = Arc::new(Inbox::default());
+        let scheduler = Scheduler::with_clock(
+            Arc::clone(&inbox),
+            Some(DurableStore::new(path.clone(), "project-a".into())),
+            clock.clone(),
+            SchedulerTimeZone::Named(Tz::UTC),
+        );
+        scheduler.bind_owner("owner-a").unwrap();
+        let first = scheduler
+            .create("1 12 * * *", "first session", false, false, None)
+            .unwrap();
+        let second = scheduler
+            .create("2 12 * * *", "second session", false, false, None)
+            .unwrap();
+        let durable = scheduler
+            .create("3 12 * * *", "durable", false, true, None)
+            .unwrap();
+        settle().await;
+
+        let valid = fs::read(&path).unwrap();
+        fs::write(&path, b"{bad json").unwrap();
+        let mut activity = inbox.subscribe_activity();
+        let failures = |items: &[InboxItem]| {
+            items
+                .iter()
+                .filter(|item| matches!(item, InboxItem::SchedulerFailure { .. }))
+                .count()
+        };
+
+        clock.advance_to(first.next_fire_at_ms);
+        tokio::time::timeout(Duration::from_secs(2), activity.changed())
+            .await
+            .expect("the worker parked instead of waking for the first session job")
+            .unwrap();
+        settle().await;
+        let items = inbox.drain();
+        assert!(
+            items.iter().any(|item| matches!(
+                item,
+                InboxItem::ScheduledPrompt { prompt, .. } if prompt == "first session"
+            )),
+            "{items:?}"
+        );
+        assert_eq!(failures(&items), 1, "{items:?}");
+
+        clock.advance_to(second.next_fire_at_ms);
+        tokio::time::timeout(Duration::from_secs(2), activity.changed())
+            .await
+            .expect("the worker parked after the store read failed")
+            .unwrap();
+        settle().await;
+        let items = inbox.drain();
+        assert!(
+            items.iter().any(|item| matches!(
+                item,
+                InboxItem::ScheduledPrompt { prompt, .. } if prompt == "second session"
+            )),
+            "{items:?}"
+        );
+        assert_eq!(failures(&items), 0, "{items:?}");
+
+        fs::write(&path, &valid).unwrap();
+        clock.advance_to(durable.next_fire_at_ms);
+        tokio::time::timeout(Duration::from_secs(2), activity.changed())
+            .await
+            .expect("the worker never retried the recovered store")
+            .unwrap();
+        settle().await;
+        let items = inbox.drain();
+        assert!(
+            items.iter().any(|item| matches!(
+                item,
+                InboxItem::ScheduledPrompt { prompt, .. } if prompt == "durable"
+            )),
+            "{items:?}"
+        );
+        assert_eq!(failures(&items), 0, "{items:?}");
+
+        scheduler.shutdown().await;
         fs::remove_dir_all(root).unwrap();
     }
 

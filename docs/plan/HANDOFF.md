@@ -24,6 +24,16 @@
 
 ## 最近完成
 
+**Plan 312 ✅：调度器读盘失败后继续运转；文件锁收成标准库一份（2026-12-09）**。store 读失败时
+worker 不再退到 `Horizon::default()` 停摆：内存里的会话任务照旧定时，durable 部分按 `STORE_POLL_MS`
+重试，恢复后自动 claim，失败提示仍只报一次。`scheduler/store.rs` 与 CLI 三份平台锁都改用
+`File::lock`，锁随文件关闭释放。CLI 平台层只留 `Dir` 类型与 `*_at` 原语，遍历、路径包装和锁 guard
+集中到 `private_store.rs`；unix 路径打开统一走 `openat(CWD, ...)`，根目录与组件循环共用一段检查，
+原子写只做一次 fstat 校验。验证：core scheduler 28 项（含失败恢复新用例）、cli private_store 5 项、
+project_store 15 项、mcp_auth 22 项、`cargo fmt --all`，Windows 目标用 `cargo xwin check -p kloop
+--bin kloop` 编译通过；`make check-windows` 仍被 kloop-mcp 既有 clippy 错误和 core bash 测试既有
+参数不匹配挡住。
+
 **Plan 311 ✅：请求瘦身按实际读到的行判断"已被取代"（2026-12-08）**。`read_file` 的覆盖判断不再从调用参数
 推断范围，改用输出里的行号：`displayed_range` 从 `compact/restore` 提到 `tools/fs.rs` 共用，
 `request_reduction::ReadSpan` 变成 `{ path, range: Option<Range<usize>> }`，行段在索引时给每条读取算一次，
@@ -126,7 +136,7 @@ sub-agent 只读；索引按 mtime 倒序、超预算整条丢最旧，`list` �
 |---|---|---|---|
 | **310** ✅ `/provider` 收成一份 | server 走的 driver 版漏了"目标模型声明的 effort"校验；解析与文案两份 | 小 | 已复核；`turn/start` 已定返回 `turn: null` |
 | **311** ✅ 请求瘦身的 ReadSpan | 参数解析与 `read_file` 不一致，局部重读被判成"已被取代"；大 limit 溢出 | 小中 | 已复核 |
-| **312** 调度器停摆 + 文件锁 | store 读失败一次后 worker 不再醒来；四份文件锁收成 std `File::lock`；CLI 私有存储整理 | 中 | 停摆为读代码推断；锁重复已核对 |
+| **312** ✅ 调度器停摆 + 文件锁 | store 读失败一次后 worker 不再醒来；四份文件锁收成 std `File::lock`；CLI 私有存储整理 | 中 | 停摆为读代码推断；锁重复已核对 |
 | **313** Windows 命令名解析 | 不找 `.cmd`/`.bat`（`npx` 起不来）；先查 cwd 再查 PATH | 小 | 已复核；Windows 实机待测 |
 | **314** web HTML 转文本 | 任何 `<` 都当标签吞正文；截断误报非法字节；标签扫描两份 | 小 | 第 1 条已复核 |
 | **315** 不受信文件读取防护 | 剪贴板文件无界读取；拖入路径转义；项目 SKILL.md/命令文件 FIFO 与超大文件 | 小中 | 1、3 已复核；拖入路径待实测 |

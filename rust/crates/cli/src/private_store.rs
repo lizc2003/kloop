@@ -5,9 +5,10 @@
 //! the owner. What that costs differs per platform — descriptor-relative
 //! `openat` on unix, `NtCreateFile` with `OBJ_DONT_REPARSE` on windows, bare
 //! paths where neither exists — so each platform file implements one and the
-//! same contract: `read_private_string`, `write_private_atomic`,
-//! `validate_private_permissions`, `Dir`, `lock_file` and `unlock_file`.
-//! Nothing below this file's four exported symbols is platform-aware.
+//! same `*_at` primitives: open or create a directory below a handle, read,
+//! atomically replace, validate permissions, and open a lock file. The walk,
+//! the path wrappers and the lock guard are written once here; nothing below
+//! this file's exported symbols is platform-aware.
 
 use std::ffi::OsStr;
 use std::io::Read as _;
@@ -28,12 +29,27 @@ mod platform;
 #[path = "private_store/fallback.rs"]
 mod platform;
 
+fn private_file_name<'a>(path: &'a Path, label: &str) -> Result<&'a OsStr> {
+    path.file_name()
+        .with_context(|| format!("{label} has no file name"))
+}
+
 pub(crate) fn read_private_string(path: &Path, label: &str) -> Result<Option<String>> {
-    platform::read_private_string(path, label)
+    let parent = path
+        .parent()
+        .with_context(|| format!("{label} has no parent directory"))?;
+    let Some(dir) = platform::open_dir_path(parent, label)? else {
+        return Ok(None);
+    };
+    platform::read_string_at(&dir, private_file_name(path, label)?, label)
 }
 
 pub(crate) fn write_private_atomic(path: &Path, label: &str, bytes: &[u8]) -> Result<()> {
-    platform::write_private_atomic(path, label, bytes)
+    let parent = path
+        .parent()
+        .with_context(|| format!("{label} has no parent directory"))?;
+    let dir = platform::ensure_dir_path(parent, label)?;
+    platform::write_atomic_at(&dir, private_file_name(path, label)?, label, bytes)
 }
 
 /// 加载失败后看现场的一条结论，对应一个能动手改的地方。只有 unix 实现会产出。
@@ -105,40 +121,57 @@ pub(crate) struct PrivateDir(platform::Dir);
 
 impl PrivateDir {
     pub(crate) fn open(root: &Path, components: &[&OsStr], label: &str) -> Result<Option<Self>> {
-        Ok(platform::Dir::open(root, components, label)?.map(Self))
+        let mut path = root.to_path_buf();
+        let Some(mut dir) = platform::open_dir_path(root, label)
+            .with_context(|| format!("cannot use private directory {}", path.display()))?
+        else {
+            return Ok(None);
+        };
+        for component in components {
+            validate_component(component, label)?;
+            path.push(component);
+            let Some(next) = platform::open_dir_at(&dir, component, label)
+                .with_context(|| format!("cannot use private directory {}", path.display()))?
+            else {
+                return Ok(None);
+            };
+            dir = next;
+        }
+        Ok(Some(Self(dir)))
     }
 
     pub(crate) fn ensure(root: &Path, components: &[&OsStr], label: &str) -> Result<Self> {
-        platform::Dir::ensure(root, components, label).map(Self)
+        let mut dir = platform::ensure_dir_path(root, label)?;
+        for component in components {
+            validate_component(component, label)?;
+            dir = platform::ensure_dir_at(&dir, component, label)?;
+        }
+        Ok(Self(dir))
     }
 
     pub(crate) fn read_string(&self, name: &OsStr, label: &str) -> Result<Option<String>> {
-        self.0.read_string(name, label)
+        platform::read_string_at(&self.0, name, label)
     }
 
     pub(crate) fn write_atomic(&self, name: &OsStr, label: &str, bytes: &[u8]) -> Result<()> {
-        self.0.write_atomic(name, label, bytes)
+        platform::write_atomic_at(&self.0, name, label, bytes)
     }
 
     pub(crate) fn open_lock(&self, name: &OsStr, label: &str) -> Result<ExclusiveFileLock> {
-        ExclusiveFileLock::acquire(self.0.open_lock_file(name, label)?, label)
+        ExclusiveFileLock::acquire(platform::open_lock_file_at(&self.0, name, label)?, label)
     }
 }
 
 pub(crate) struct ExclusiveFileLock {
-    file: std::fs::File,
+    // Closing the file releases the lock; holding it is the whole guard.
+    _file: std::fs::File,
 }
 
 impl ExclusiveFileLock {
     fn acquire(file: std::fs::File, label: &str) -> Result<Self> {
-        platform::lock_file(&file).with_context(|| format!("cannot lock {label}"))?;
-        Ok(Self { file })
-    }
-}
-
-impl Drop for ExclusiveFileLock {
-    fn drop(&mut self) {
-        let _ = platform::unlock_file(&self.file);
+        file.lock()
+            .with_context(|| format!("cannot lock {label}"))?;
+        Ok(Self { _file: file })
     }
 }
 
