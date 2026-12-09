@@ -1076,16 +1076,105 @@ fn split_user_input(input: Message) -> (String, Vec<ImageSource>) {
 }
 
 /// The image file a bracketed paste names, when it names one. Terminals paste a
-/// dropped file as its (often quoted) path. The check is cheap — no I/O — so the
-/// loop can decide before scheduling the read.
+/// dropped file as its (often quoted) path, sometimes shell-escaped or as a
+/// `file://` URL. The check is cheap — no I/O — so the loop can decide before
+/// scheduling the read.
 fn image_paste_path(s: &str) -> Option<std::path::PathBuf> {
-    let path = s.trim().trim_matches(['\'', '"']).trim();
-    if path.is_empty() || path.contains('\n') {
-        return None;
-    }
-    let p = std::path::Path::new(path);
+    let path = pasted_path_text(s)?;
+    let p = std::path::Path::new(&path);
     let ext = p.extension()?.to_str()?.to_ascii_lowercase();
     matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp").then(|| p.to_path_buf())
+}
+
+/// Normalize the spellings terminals use for a dropped file: plain or quoted
+/// paths, a shell-escaped path (`Screen\ Shot.png`), and `file://` URLs with
+/// percent-encoded bytes. Still no I/O; the guarded read rejects a bad path.
+fn pasted_path_text(s: &str) -> Option<String> {
+    let text = s.trim().trim_matches(['\'', '"']).trim();
+    if text.is_empty() || text.contains('\n') {
+        return None;
+    }
+    let path = match text.strip_prefix("file://") {
+        Some(url) => file_url_path(url)?,
+        None => unescape_shell_path(text),
+    };
+    (!path.is_empty() && !path.contains(['\n', '\r', '\0'])).then_some(path)
+}
+
+/// `file://` carries an optional authority before the absolute path. Only a
+/// local file is useful here; a non-empty other authority names a remote host
+/// and is refused, like any other remote image URL.
+fn file_url_path(url: &str) -> Option<String> {
+    let index = url.find('/')?;
+    let (authority, path) = url.split_at(index);
+    if !matches!(authority, "" | "localhost") {
+        return None;
+    }
+    let path = percent_decode(path)?;
+    if !path.starts_with('/') {
+        return None;
+    }
+    #[cfg(windows)]
+    let path = path
+        .strip_prefix('/')
+        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+        .unwrap_or(&path)
+        .to_string();
+    Some(path)
+}
+
+/// Decode `%XX` runs, leaving a stray or malformed `%` literal: a file name may
+/// legitimately contain one, and rejecting it would lose a real path.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = hex_value(bytes[index + 1]);
+            let low = hex_value(bytes[index + 2]);
+            if let (Some(high), Some(low)) = (high, low) {
+                out.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn unescape_shell_path(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some(escaped) => out.push(escaped),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// A Windows path's backslashes are separators, not shell escapes.
+#[cfg(windows)]
+fn unescape_shell_path(text: &str) -> String {
+    text.to_string()
 }
 
 /// Read and validate an image file for a pasted path (blocking; the loop runs
@@ -1313,6 +1402,49 @@ fn read_bounded(
     Ok(bytes)
 }
 
+/// Why a guarded blocking read produced nothing. Each caller maps these onto
+/// the reason its own surface shows the user.
+enum PasteReadGuardError {
+    /// Every slot was still held by a read that had not returned; this work
+    /// was never started or queued.
+    Busy,
+    /// The wait ended before the blocking call returned. The call itself
+    /// cannot be cancelled and keeps its slot until it ends.
+    TimedOut,
+    /// `spawn_blocking` lost the task, e.g. to a panic.
+    Panicked(String),
+}
+
+/// Run one blocking read under a deadline and a paste-read slot. Clipboard and
+/// pasted-path reads share this guard so a dead mount cannot consume the
+/// blocking pool through either entry point.
+async fn paste_read_guarded<T, F>(
+    work: F,
+    timeout: Duration,
+    slots: &'static PasteReadSlots,
+) -> Result<T, PasteReadGuardError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let Some(slot) = slots.try_enter() else {
+        return Err(PasteReadGuardError::Busy);
+    };
+    match tokio::time::timeout(
+        timeout,
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            work()
+        }),
+    )
+    .await
+    {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(error)) => Err(PasteReadGuardError::Panicked(error.to_string())),
+        Err(_) => Err(PasteReadGuardError::TimedOut),
+    }
+}
+
 /// Run the blocking read under a deadline and one of the paste-read slots.
 /// The timeout abandons the wait, not the blocking call: its thread keeps
 /// running, holds its slot, and its late result is dropped with the join
@@ -1326,21 +1458,34 @@ async fn paste_read_with_timeout<F>(
 where
     F: FnOnce() -> Result<ImageSource, ImagePasteError> + Send + 'static,
 {
-    let Some(slot) = slots.try_enter() else {
-        return Err(ImagePasteError::Busy { path });
-    };
-    match tokio::time::timeout(
-        timeout,
-        tokio::task::spawn_blocking(move || {
-            let _slot = slot;
-            work()
-        }),
-    )
-    .await
-    {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) => Err(ImagePasteError::NotAnImage),
-        Err(_) => Err(ImagePasteError::TimedOut { path }),
+    match paste_read_guarded(work, timeout, slots).await {
+        Ok(result) => result,
+        Err(PasteReadGuardError::Busy) => Err(ImagePasteError::Busy { path }),
+        Err(PasteReadGuardError::TimedOut) => Err(ImagePasteError::TimedOut { path }),
+        Err(PasteReadGuardError::Panicked(_)) => Err(ImagePasteError::NotAnImage),
+    }
+}
+
+/// Ctrl+V's entry to the same guard. Clipboard failures already carry their
+/// user-facing reason; only the guard's own refusals are worded here.
+async fn clipboard_read_with_timeout<F>(
+    work: F,
+    timeout: Duration,
+    slots: &'static PasteReadSlots,
+) -> Result<ImageSource, String>
+where
+    F: FnOnce() -> Result<ImageSource, String> + Send + 'static,
+{
+    match paste_read_guarded(work, timeout, slots).await {
+        Ok(result) => result,
+        Err(PasteReadGuardError::Busy) => {
+            Err("too many image reads are still loading — clipboard not read".to_string())
+        }
+        Err(PasteReadGuardError::TimedOut) => Err(format!(
+            "clipboard read timed out after {}s",
+            timeout.as_secs()
+        )),
+        Err(PasteReadGuardError::Panicked(error)) => Err(format!("clipboard read failed: {error}")),
     }
 }
 
@@ -1605,11 +1750,14 @@ impl UiState {
         self.pending_pastes += 1;
         let tasks = self.tasks.clone();
         tokio::spawn(async move {
-            // The wrapper keeps a panicking read from stranding the count, and
-            // with it the Enter waiting on it.
-            let image = tokio::task::spawn_blocking(clipboard::clipboard_image)
-                .await
-                .unwrap_or_else(|error| Err(format!("clipboard read failed: {error}")));
+            // The guard keeps a panicking or never-returning read from
+            // stranding the count, and with it the Enter waiting on it.
+            let image = clipboard_read_with_timeout(
+                clipboard::clipboard_image,
+                PASTE_READ_TIMEOUT,
+                &PASTE_READ_SLOTS,
+            )
+            .await;
             let _ = tasks.send(UiTask::Clipboard {
                 token,
                 generation,
@@ -2425,9 +2573,32 @@ mod tests {
             ("/tmp/shot.png", Some("/tmp/shot.png")),
             ("  '/tmp/shot.PNG'  ", Some("/tmp/shot.PNG")),
             ("/tmp/shot.gif", Some("/tmp/shot.gif")),
+            ("file:///tmp/shot%20one.png", Some("/tmp/shot one.png")),
+            ("file://localhost/tmp/shot.png", Some("/tmp/shot.png")),
+            ("file://example.com/share/shot.png", None),
+            ("file:///tmp/100%.png", Some("/tmp/100%.png")),
             ("/tmp/notes.txt", None),
             ("/tmp/shot.png\nsecond line", None),
             ("", None),
+        ] {
+            assert_eq!(
+                image_paste_path(paste),
+                expected.map(std::path::PathBuf::from),
+                "{paste:?}"
+            );
+        }
+    }
+
+    /// A dropped file commonly arrives shell-escaped: the space in macOS's
+    /// default screenshot name (`Screen Shot.png`) becomes `\ `. Only a Unix
+    /// terminal does this; on Windows the backslash is a path separator.
+    #[cfg(not(windows))]
+    #[test]
+    fn shell_escaped_paste_paths_are_unescaped() {
+        for (paste, expected) in [
+            ("/tmp/Screen\\ Shot.png", Some("/tmp/Screen Shot.png")),
+            ("'/tmp/Screen\\ Shot.png'", Some("/tmp/Screen Shot.png")),
+            ("/tmp/a\\\\b.png", Some("/tmp/a\\b.png")),
         ] {
             assert_eq!(
                 image_paste_path(paste),
@@ -2669,6 +2840,47 @@ mod tests {
             other => panic!("expected Busy, got {other:?}"),
         }
         drop(held);
+    }
+
+    /// Ctrl+V uses the same gate: a clipboard read that never returns reports
+    /// the timeout instead of holding the UI, and its slot is released only
+    /// when the blocking call itself ends.
+    #[tokio::test]
+    async fn a_timed_out_clipboard_read_reports_the_timeout() {
+        static SLOTS: PasteReadSlots = PasteReadSlots::new(1);
+        const TEST_WAIT: Duration = Duration::from_secs(5);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let read = tokio::spawn(clipboard_read_with_timeout(
+            move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                let _ = done_tx.send(());
+                Err("late".to_string())
+            },
+            Duration::from_millis(10),
+            &SLOTS,
+        ));
+        tokio::time::timeout(TEST_WAIT, started_rx)
+            .await
+            .expect("the blocking clipboard read started")
+            .expect("the blocking clipboard read signalled");
+
+        let result = tokio::time::timeout(TEST_WAIT, read)
+            .await
+            .expect("the clipboard read did not time out")
+            .expect("the clipboard task did not panic");
+        assert!(
+            matches!(&result, Err(reason) if reason.contains("timed out")),
+            "{result:?}"
+        );
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(TEST_WAIT, done_rx)
+            .await
+            .expect("the late clipboard read finished")
+            .expect("the blocking clipboard read signalled completion");
     }
 
     /// A regular image file still takes the normal path, and a regular file

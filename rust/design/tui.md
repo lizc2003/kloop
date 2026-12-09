@@ -442,6 +442,12 @@ accept — materializes its payload before editing.
 browser copy, or Finder-copied file); a pasted or dragged single-line
 **image-file path** attaches too, while ordinary bracketed paste remains text.
 Both reuse the `--image` ingestion in `crates/tui/src/clipboard.rs` via `arboard`.
+A dropped path may arrive quoted, shell-escaped (`Screen\ Shot.png`), or as a
+`file://` URL; the cheap pre-read check normalizes those spellings (including
+percent-decoding the URL) without touching the disk. A Finder-copied file list is
+tried entry by entry through the same guarded read as a pasted path, so a
+directory, FIFO, device, or oversized entry is skipped rather than hiding a later
+image.
 A pasted path is opened with `O_NONBLOCK` before `fstat` on Unix (Windows checks
 metadata first) and must be a regular file within the same 5 MiB cap; otherwise
 the path stays a text paste and a note says why — a FIFO must never park the
@@ -451,9 +457,9 @@ are read (the read itself is bounded as well). The blocking read runs under a
 or `read` indefinitely. The deadline releases the loop and a held Enter, but it
 cannot cancel the thread: a timed-out read finishes on its own and its result is
 dropped. At most four pasted-image probes may occupy blocking threads at once;
-when all four are held by reads that have not returned, a new path is not started
-or queued — it falls back to text with a note, so a dead mount cannot consume the
-pool shared by file search and clipboard work.
+when all four are held by reads that have not returned, a new path or clipboard
+read is not started or queued — it falls back with a note, so a dead mount cannot
+consume the pool shared by file search and clipboard work.
 
 **图片也是原子(plan 242,照 codex)**:粘贴时在光标处插入 `[Image #N]`,与文字
 随意混排;光标进不去、按词移动一步跨过、相邻 Backspace/Delete 整块删掉，与粘贴

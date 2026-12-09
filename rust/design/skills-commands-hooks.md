@@ -289,7 +289,12 @@ ecosystem skill's directory into either and it works as-is — the SKILL.md form
 is what matters, so kloop scans only its own `.kloop/`, not cc's `.claude/`. The
 project layer wins on a name collision, so it overrides a global skill; a
 malformed skill (no `description`, bad frontmatter) is skipped with a startup
-warning, never an error.
+warning, never an error. Every discovered file is opened the way
+`system_prompt_file` is: `O_NONBLOCK` on Unix before `fstat` says regular file,
+then a 256 KiB bounded read. A FIFO, a link to a device, an oversized file, or
+non-UTF-8 content warns and is skipped; a skill directory without a `SKILL.md`
+stays silently absent. This matters for `--headless` / `--serve`, which read
+project files before any interactive trust question.
 
 **Builtin skills** ship inside the binary, so a repository that has never heard
 of kloop still gets them: `code-review` (plan 119), an inline skill carrying the
@@ -519,7 +524,8 @@ difference is **who may invoke it**: a command is a user shortcut, so it is
 a `SKILL.md` skill is model-selectable. On a name collision a skill wins (the
 directory form is fuller), so a command only fills a name no skill claimed. A
 malformed command is skipped with a startup warning, never an error; `--mock`
-skips discovery entirely.
+skips discovery entirely. Command files go through the same guarded read as
+`SKILL.md`: a non-regular or over-256-KiB `*.md` warns and is skipped.
 
 **Injections** (`` !`cmd` `` and `@file`) run at `/name` expansion time — before
 the turn — so the model sees fresh output, not the raw markers

@@ -250,6 +250,79 @@ fn load_system_prompt(root: &toml::Table, config_path: &Path) -> Result<String> 
     Ok(prompt)
 }
 
+/// Skills and user commands are discovered from project and home directories
+/// that may hold anything, and `--headless` / `--serve` read them before any
+/// interactive trust question. A few hundred KiB is far more than a prompt-pack
+/// needs; the cap keeps a link to `/dev/zero` or a runaway file from consuming
+/// memory at startup.
+const MAX_DISCOVERY_FILE_BYTES: usize = 256 * 1024;
+
+#[derive(Debug)]
+enum DiscoveryReadError {
+    Missing,
+    NotRegular,
+    TooLarge { bytes: u64 },
+    Read(std::io::Error),
+    NotUtf8,
+}
+
+impl std::fmt::Display for DiscoveryReadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => write!(formatter, "file is missing"),
+            Self::NotRegular => write!(formatter, "not a regular file"),
+            Self::TooLarge { bytes } => write!(
+                formatter,
+                "{bytes} bytes, over the {MAX_DISCOVERY_FILE_BYTES} byte limit"
+            ),
+            Self::Read(error) => write!(formatter, "cannot read: {error}"),
+            Self::NotUtf8 => write!(formatter, "not UTF-8 text"),
+        }
+    }
+}
+
+/// Open the way `system_prompt_file` does: `O_NONBLOCK` first on Unix so a FIFO
+/// cannot park startup before its type is known, then `fstat` that same
+/// descriptor. The bounded read also stops a file that grows past the cap after
+/// the metadata check.
+fn read_discovery_file(path: &Path) -> Result<String, DiscoveryReadError> {
+    use std::io::Read as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(DiscoveryReadError::Missing);
+        }
+        Err(error) => return Err(DiscoveryReadError::Read(error)),
+    };
+    let metadata = file.metadata().map_err(DiscoveryReadError::Read)?;
+    if !metadata.is_file() {
+        return Err(DiscoveryReadError::NotRegular);
+    }
+    if metadata.len() > MAX_DISCOVERY_FILE_BYTES as u64 {
+        return Err(DiscoveryReadError::TooLarge {
+            bytes: metadata.len(),
+        });
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize + 1);
+    file.take(MAX_DISCOVERY_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(DiscoveryReadError::Read)?;
+    if bytes.len() > MAX_DISCOVERY_FILE_BYTES {
+        return Err(DiscoveryReadError::TooLarge {
+            bytes: bytes.len() as u64,
+        });
+    }
+    String::from_utf8(bytes).map_err(|_| DiscoveryReadError::NotUtf8)
+}
+
 fn load_shell_overrides(root: &toml::Table) -> Result<(ShellOverrides, bool)> {
     let Some(section) = root.get("shells") else {
         return Ok((ShellOverrides::default(), true));
@@ -735,15 +808,18 @@ fn commands_from_roots(roots: &[PathBuf]) -> (Vec<Skill>, Vec<String>) {
     let mut warnings = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let files = entries_from_roots(roots, |path| {
-        (path.is_file()
-            && path
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("md")))
-        .then(|| path.to_path_buf())
+        path.extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+            .then(|| path.to_path_buf())
     });
     for file in files {
-        let Ok(content) = std::fs::read_to_string(&file) else {
-            continue;
+        let content = match read_discovery_file(&file) {
+            Ok(content) => content,
+            Err(DiscoveryReadError::Missing) => continue,
+            Err(error) => {
+                warnings.push(format!("skipped command at {}: {error}", file.display()));
+                continue;
+            }
         };
         let name = file
             .file_stem()
@@ -772,8 +848,14 @@ fn skills_from_roots(roots: &[PathBuf]) -> (Vec<Skill>, Vec<String>) {
     let mut seen = std::collections::HashSet::new();
     let files = entries_from_roots(roots, |path| path.is_dir().then(|| path.join("SKILL.md")));
     for skill_md in files {
-        let Ok(content) = std::fs::read_to_string(&skill_md) else {
-            continue;
+        let content = match read_discovery_file(&skill_md) {
+            Ok(content) => content,
+            // A directory without a SKILL.md is not a skill, not a warning.
+            Err(DiscoveryReadError::Missing) => continue,
+            Err(error) => {
+                warnings.push(format!("skipped skill at {}: {error}", skill_md.display()));
+                continue;
+            }
         };
         let dir = skill_md.parent().unwrap_or(Path::new(""));
         let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
@@ -1981,6 +2063,89 @@ http_headers = { Authorization = "SENTINEL-MCP" }
             "only the malformed command warns: {warnings:?}"
         );
         assert!(warnings[0].contains("broken.md"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Discovery reads project and home files that may be FIFOs, links into
+    /// devices, or runaway large files; `--headless` / `--serve` reach them
+    /// before any interactive trust question. Each bad entry warns and is
+    /// skipped, and the valid entries around it still load.
+    #[cfg(unix)]
+    #[test]
+    fn discovery_skips_fifos_oversized_files_and_directory_links() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("kloop-discover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let skills = base.join("skills");
+        let commands = base.join("commands");
+        let mkfifo = |path: &Path| {
+            let status = std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .expect("mkfifo is part of POSIX");
+            assert!(status.success(), "mkfifo failed for {}", path.display());
+        };
+        let big_file = |path: &Path| {
+            std::fs::File::create(path)
+                .unwrap()
+                .set_len(MAX_DISCOVERY_FILE_BYTES as u64 + 1)
+                .unwrap();
+        };
+
+        let skill_dir = skills.join("ok");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\ndescription: ok skill\n---\nbody",
+        )
+        .unwrap();
+        let fifo_skill = skills.join("fifo");
+        std::fs::create_dir_all(&fifo_skill).unwrap();
+        mkfifo(&fifo_skill.join("SKILL.md"));
+        let big_skill = skills.join("big");
+        std::fs::create_dir_all(&big_skill).unwrap();
+        big_file(&big_skill.join("SKILL.md"));
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let linked_skill = skills.join("linked");
+        std::fs::create_dir_all(&linked_skill).unwrap();
+        symlink(&target, linked_skill.join("SKILL.md")).unwrap();
+
+        let (loaded, warnings) = skills_from_roots(std::slice::from_ref(&skills));
+        assert_eq!(loaded.len(), 1, "{loaded:?}");
+        assert_eq!(loaded[0].name, "ok");
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        for (path, reason) in [
+            ("fifo/SKILL.md", "not a regular file"),
+            ("big/SKILL.md", "over the"),
+            ("linked/SKILL.md", "not a regular file"),
+        ] {
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.contains(path) && warning.contains(reason)),
+                "missing warning for {path}: {warnings:?}"
+            );
+        }
+
+        std::fs::create_dir_all(&commands).unwrap();
+        std::fs::write(commands.join("ok.md"), "# Deploy\n\nbody").unwrap();
+        mkfifo(&commands.join("fifo.md"));
+        big_file(&commands.join("big.md"));
+        std::fs::create_dir_all(commands.join("dir.md")).unwrap();
+
+        let (loaded, warnings) = commands_from_roots(std::slice::from_ref(&commands));
+        assert_eq!(loaded.len(), 1, "{loaded:?}");
+        assert_eq!(loaded[0].name, "ok");
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        for path in ["fifo.md", "big.md", "dir.md"] {
+            assert!(
+                warnings.iter().any(|warning| warning.contains(path)),
+                "missing warning for {path}: {warnings:?}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }
