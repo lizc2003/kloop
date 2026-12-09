@@ -253,14 +253,10 @@ impl StdioTransport {
         }
         #[cfg(unix)]
         {
+            // Leave the bare name to the spawner's `execvp`: it searches this
+            // PATH and, unlike a pre-resolved absolute path, continues past
+            // EACCES or a missing interpreter on the next entry.
             let path = unix_search_path(configured_path(env), &spec.cwd)?;
-            spec.executable =
-                kloop_process_spawn::resolve_program(program, &spec.cwd, Some(&path), None);
-            if !spec.executable.is_absolute() {
-                bail!(
-                    "cannot resolve MCP server '{program}' to an executable in an absolute PATH entry"
-                );
-            }
             spec.env("PATH", path);
         }
         spec.stdin = ProcessStdio::Pipe;

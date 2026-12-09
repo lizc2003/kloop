@@ -133,3 +133,18 @@ x86_64-pc-windows-msvc --all-targets` 通过。Windows batch 回归已交叉编�
   `cargo test -p kloop-process-spawn` 24 项、`cargo test -p kloop-mcp --lib` 90 项、
   `cargo fmt --check`、process-spawn clippy `-D warnings`、`cargo xwin check --all-targets` 通过。
   Unix 端到端未起真实 MCP 子进程，Windows 实机仍未运行。
+
+## 复审修订六（2026-12-09）：Unix 不再预解析裸名
+
+本节取代复审修订四/五里的 Unix 预解析与 `access(X_OK)` 判定。
+
+- **预解析会丢掉 `execvp` 的继续搜索。** `access(X_OK)` 只能确认权限：脚本的 `#!` 解释器被删掉时权限检查
+  仍通过，kloop 选定该绝对路径后 execve 返回 `ENOENT`，启动立即失败；原来的 `execvp` 会继续查后面的
+  `PATH` 目录。
+- **做法：Unix 只保留过滤后的 `PATH`，裸名直接交给 spawner。** 去掉了 `resolve_program` 的 Unix 解析分支、
+  `resolve_unix` / `is_executable_file` 及其两个用例。Unix 分支只写 `PATH`（过滤值为空或父进程没有
+  `PATH` 时写绝对兜底 `/usr/bin:/bin`），由 `execvp` 按实际执行结果决定是否继续。Rust std 在 `PATH` 被
+  修改后走 fork+exec，并先把子进程环境设为 `environ` 再调用 `execvp`，所以搜索用的就是我们写入的这份值。
+- 验证：process-spawn 22 项、mcp `--lib` 90 项（含兜底 PATH 用例）、`cargo fmt --check`、process-spawn
+  clippy `-D warnings`、`cargo xwin check --all-targets` 通过。Unix 端到端未起真实 MCP 子进程，Windows
+  实机仍未运行。
