@@ -283,9 +283,11 @@ struct Calls<'a> {
     ordered: Vec<&'a str>,
     /// `tool_use_id` → is_error, for results present in the view.
     outcomes: HashMap<&'a str, bool>,
-    /// `tool_use_id` → the text of a successful result. A later read is judged
-    /// by the lines it showed, which only the result carries.
-    texts: HashMap<&'a str, &'a str>,
+    /// `tool_use_id` → the line range a successful `read_file` actually showed.
+    /// Computed once here, not when comparing each pair of reads: every read
+    /// looks at all later ones, so parsing on demand rescans each result once
+    /// per earlier read. `None` when the output carries no numbering.
+    read_ranges: HashMap<&'a str, Option<Range<usize>>>,
     /// Assistant messages after each message.
     ages: Vec<usize>,
 }
@@ -295,7 +297,7 @@ impl<'a> Calls<'a> {
         let mut by_id = HashMap::new();
         let mut ordered = Vec::new();
         let mut outcomes = HashMap::new();
-        let mut texts = HashMap::new();
+        let mut read_ranges = HashMap::new();
         for (message_index, message) in view.iter().enumerate() {
             for block in &message.content {
                 match block {
@@ -317,8 +319,12 @@ impl<'a> Calls<'a> {
                         content,
                     } => {
                         outcomes.insert(tool_use_id.as_str(), *is_error);
-                        if let (false, ToolResultContent::Text(text)) = (is_error, content) {
-                            texts.insert(tool_use_id.as_str(), text.as_str());
+                        if let (false, ToolResultContent::Text(text)) = (is_error, content)
+                            && by_id
+                                .get(tool_use_id.as_str())
+                                .is_some_and(|call| call.name == Builtin::ReadFile.name())
+                        {
+                            read_ranges.insert(tool_use_id.as_str(), displayed_range(text));
                         }
                     }
                     ContentBlock::Text { .. }
@@ -340,13 +346,17 @@ impl<'a> Calls<'a> {
             by_id,
             ordered,
             outcomes,
-            texts,
+            read_ranges,
             ages,
         }
     }
 
     fn succeeded(&self, id: &str) -> bool {
         self.outcomes.get(id) == Some(&false)
+    }
+
+    fn read_range(&self, id: &str) -> Option<Range<usize>> {
+        self.read_ranges.get(id).cloned().flatten()
     }
 
     fn later(&self, call: &Call<'_>) -> impl Iterator<Item = (&str, &Call<'a>)> {
@@ -408,7 +418,8 @@ fn freeze_proposals(
                 continue;
             };
             let age = calls.ages[message_index];
-            let Some(proposal) = propose(call, text, *is_error, age, calls, cwd) else {
+            let Some(proposal) = propose(tool_use_id, call, text, *is_error, age, calls, cwd)
+            else {
                 continue;
             };
             // A stub points at the original; without it on disk the stub would
@@ -491,7 +502,7 @@ fn kind(name: &str) -> Kind {
 enum Proposal<'a> {
     Read {
         path: &'a str,
-        range: String,
+        range: Option<String>,
         chars: usize,
         why: String,
     },
@@ -514,6 +525,7 @@ enum Proposal<'a> {
 }
 
 fn propose<'a>(
+    id: &str,
     call: &Call<'a>,
     text: &'a str,
     is_error: bool,
@@ -532,7 +544,7 @@ fn propose<'a>(
             if is_error || chars <= LOCAL_MIN_CHARS {
                 return None;
             }
-            let read = ReadSpan::of(call.input, text, cwd)?;
+            let read = ReadSpan::of(call.input, calls.read_range(id), cwd)?;
             let why = read_invalidated_by(call, &read, calls, cwd)?;
             Some(Proposal::Read {
                 path: call.input.get("path")?.as_str()?,
@@ -587,11 +599,17 @@ impl Proposal<'_> {
                 range,
                 chars,
                 why,
-            } => format!(
-                "[read_file {path} ({range}, {chars} chars) removed from this request: {why}. \
-                 The original result is saved to {saved}; {QUERY_ADVICE}. For the file as it is \
-                 now, read_file it again.]"
-            ),
+            } => {
+                let size = match range {
+                    Some(range) => format!("{range}, {chars} chars"),
+                    None => format!("{chars} chars"),
+                };
+                format!(
+                    "[read_file {path} ({size}) removed from this request: {why}. \
+                     The original result is saved to {saved}; {QUERY_ADVICE}. For the file as it is \
+                     now, read_file it again.]"
+                )
+            }
             Self::Search {
                 tool,
                 lines,
@@ -625,36 +643,38 @@ impl Proposal<'_> {
 
 /// The lines a `read_file` result actually showed, and the file, as history
 /// recorded the call — never the disk: the judgement must come out the same on
-/// resume. `None` when the result carries no line numbering: the range is read
-/// off the output rather than the call's arguments because `read_file` accepts
-/// string and float numbers and treats `limit: 0` as the whole file, so the
-/// arguments cannot stand in for what was shown.
+/// resume. The range is read off the output rather than the call's arguments
+/// because `read_file` accepts string and float numbers and treats `limit: 0`
+/// as the whole file, so the arguments cannot stand in for what was shown.
+/// `range` is `None` when the output carries no line numbering (a notebook's
+/// cells, a line cut inside itself): an edit still makes such a read stale —
+/// it is the path that matters there — but it can neither supersede nor be
+/// superseded by another read, because their line ranges are not comparable.
 struct ReadSpan {
     path: PathBuf,
-    range: Range<usize>,
+    range: Option<Range<usize>>,
 }
 
 impl ReadSpan {
-    fn of(input: &Value, text: &str, cwd: &Path) -> Option<Self> {
+    fn of(input: &Value, range: Option<Range<usize>>, cwd: &Path) -> Option<Self> {
         let path = input.get("path")?.as_str()?;
         Some(Self {
             path: crate::paths::lexically_normalize(cwd, Path::new(path)),
-            range: displayed_range(text)?,
+            range,
         })
     }
 
     fn covers(&self, other: &Self) -> bool {
-        self.path == other.path
-            && self.range.start <= other.range.start
-            && self.range.end >= other.range.end
+        let (Some(mine), Some(theirs)) = (self.range.as_ref(), other.range.as_ref()) else {
+            return false;
+        };
+        self.path == other.path && mine.start <= theirs.start && mine.end >= theirs.end
     }
 
-    fn describe(&self) -> String {
-        format!(
-            "lines {}-{}",
-            self.range.start.saturating_add(1),
-            self.range.end
-        )
+    fn describe(&self) -> Option<String> {
+        self.range
+            .as_ref()
+            .map(|range| format!("lines {}-{}", range.start.saturating_add(1), range.end))
     }
 }
 
@@ -676,13 +696,9 @@ fn read_invalidated_by(
             Some(Builtin::EditFile | Builtin::WriteFile) => "path",
             Some(Builtin::NotebookEdit) => "notebook_path",
             Some(Builtin::ReadFile) => {
-                // A result without numbering cannot be compared; leave the
-                // earlier read alone rather than guess from the arguments.
-                let Some(later_text) = calls.texts.get(id).copied() else {
-                    continue;
-                };
-                if ReadSpan::of(later.input, later_text, cwd).is_some_and(|span| span.covers(read))
-                {
+                // Reads without line numbering cannot be compared by range.
+                let later = ReadSpan::of(later.input, calls.read_range(id), cwd);
+                if later.is_some_and(|span| span.covers(read)) {
                     return Some("superseded by a later read_file of the same lines".into());
                 }
                 continue;

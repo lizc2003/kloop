@@ -355,7 +355,7 @@ fn a_later_read_without_line_numbers_leaves_the_earlier_one_alone() {
 }
 
 #[test]
-fn a_read_whose_own_output_cannot_be_located_is_never_stubbed() {
+fn a_read_without_line_numbers_is_stubbed_by_an_edit_without_a_range() {
     let truncated = format!(
         "1\t{}\n\n[read output truncated within line 1 of 10; its tail is not shown. Use grep or a \
          narrower reader to inspect it]",
@@ -375,7 +375,51 @@ fn a_read_whose_own_output_cannot_be_located_is_never_stubbed() {
         0,
     );
 
-    assert_eq!(text_of(&sent, "r1"), truncated);
+    assert_eq!(
+        text_of(&sent, "r1"),
+        format!(
+            "[read_file /w/a.rs ({} chars) removed from this request: stale, changed by a later \
+             edit_file. The original result is saved to /offload/off-0001.txt; {ADVICE}. For the \
+             file as it is now, read_file it again.]",
+            truncated.chars().count()
+        )
+    );
+}
+
+#[test]
+fn a_notebook_read_is_stubbed_by_a_later_cell_edit() {
+    let notebook = format!(
+        "<cell id=\"0\">{}</cell id=\"0\">",
+        "print('analysis')\n".repeat(200)
+    );
+    assert!(notebook.chars().count() > 3000);
+    let mut view = vec![call("r1", "read_file", json!({"path": "/w/n.ipynb"}))];
+    view.push(result("r1", notebook.clone(), false));
+    view.push(call(
+        "e1",
+        "notebook_edit",
+        json!({"notebook_path": "/w/n.ipynb"}),
+    ));
+    view.push(result("e1", "edited", false));
+    view.extend(std::iter::repeat_with(reply).take(2));
+
+    let sent = send(
+        &view,
+        &mut ReductionState::default(),
+        &mut MemSink::default(),
+        &anthropic(),
+        0,
+    );
+
+    assert_eq!(
+        text_of(&sent, "r1"),
+        format!(
+            "[read_file /w/n.ipynb ({} chars) removed from this request: stale, changed by a later \
+             notebook_edit. The original result is saved to /offload/off-0001.txt; {ADVICE}. For \
+             the file as it is now, read_file it again.]",
+            notebook.chars().count()
+        )
+    );
 }
 
 #[test]

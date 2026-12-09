@@ -26,10 +26,11 @@
 
 **Plan 311 ✅：请求瘦身按实际读到的行判断"已被取代"（2026-12-08）**。`read_file` 的覆盖判断不再从调用参数
 推断范围，改用输出里的行号：`displayed_range` 从 `compact/restore` 提到 `tools/fs.rs` 共用，
-`request_reduction::ReadSpan` 变成 `{ path, range: Range<usize> }`，`Calls` 记下成功文本结果供后续读取
-比对，范围运算用 `Range` 不再裸加 `limit`。字符串/浮点参数、`limit: 0`、字符预算截断都不会再被误判，
-无行号的结果（图片、空文件、offset 越界、未读完整的超长行）既不产生桩也不判定覆盖，极大 `limit`
-不再溢出。验证：core `request_reduction` 定向 27 项、`compact::restore` 16 项、`history::` 40 项、
+`request_reduction::ReadSpan` 变成 `{ path, range: Option<Range<usize>> }`，行段在索引时给每条读取算一次，
+范围运算用 `Range` 不再裸加 `limit`。字符串/浮点参数、`limit: 0`、字符预算截断都不会再被误判，极大 `limit`
+不再溢出。没有行号的结果（notebook 的 cell、未读完整的超长行等）不能参与读取之间的覆盖比较，但后续编辑
+仍足以让它成桩，桩里省略行段。worktree 切换后相对路径仍按请求时的 cwd 归属（历史不记录执行时 cwd），
+保留为已知边界。验证：core `request_reduction` 定向 28 项、`compact::restore` 16 项、`history::` 40 项、
 `cargo clippy -p kloop-core --lib --all-features`（仅既有告警）、`cargo fmt --all`；未跑全量测试。
 
 **Plan 310 ✅：`/provider` 收成一份实现（2026-12-08）**。`SessionDriver::provider_command` 直接调
