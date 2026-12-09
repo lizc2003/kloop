@@ -154,6 +154,19 @@ impl Drop for StdioTransport {
     }
 }
 
+/// The value the child will actually receive for `name`. The child environment
+/// is merged as a case-insensitive map in `env`'s ascending key order, so when
+/// two spellings are configured the last one wins.
+fn configured_env<'a>(
+    env: &'a BTreeMap<String, String>,
+    name: &str,
+) -> Option<&'a std::ffi::OsStr> {
+    env.iter()
+        .rev()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| std::ffi::OsStr::new(value))
+}
+
 impl StdioTransport {
     pub(crate) fn spawn(command: &[String], env: &BTreeMap<String, String>) -> Result<Self> {
         let (program, args) = command
@@ -166,15 +179,12 @@ impl StdioTransport {
         // A configured PATH replaces the inherited one for the child, so it is
         // also what a bare command must be resolved against; the same goes for
         // PATHEXT.
-        let path_env = env
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
-            .map(|(_, value)| std::ffi::OsStr::new(value));
-        let path_ext_env = env
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("PATHEXT"))
-            .map(|(_, value)| std::ffi::OsStr::new(value));
-        let resolved = kloop_process_spawn::resolve_program(program, &cwd, path_env, path_ext_env);
+        let resolved = kloop_process_spawn::resolve_program(
+            program,
+            &cwd,
+            configured_env(env, "PATH"),
+            configured_env(env, "PATHEXT"),
+        );
         let mut spec = ProcessSpec::new(resolved, cwd);
         for arg in args {
             spec.arg(arg);
@@ -653,9 +663,22 @@ async fn read_loop(
 
 #[cfg(test)]
 mod wire_tests {
+    use super::configured_env;
     use super::read_bounded_line;
     use tokio::io::AsyncWriteExt;
     use tokio::io::BufReader;
+
+    #[test]
+    fn configured_env_matches_the_value_the_child_keeps() {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("PATHEXT".to_owned(), ".CMD".to_owned());
+        env.insert("Pathext".to_owned(), ".EXE".to_owned());
+        assert_eq!(
+            configured_env(&env, "pathext"),
+            Some(std::ffi::OsStr::new(".EXE"))
+        );
+        assert_eq!(configured_env(&env, "PATH"), None);
+    }
 
     #[tokio::test]
     async fn bounded_line_rejects_oversized_frames_before_json_parsing() {

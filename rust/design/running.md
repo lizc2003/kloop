@@ -799,9 +799,10 @@ crates/process-spawn/ process-wide child-creation gate + owned process trees
   src/lib.rs        spawn/output helpers that take the Windows creation gate;
                     `resolve_program` (Windows: a bare name comes only from the
                     child's PATH, trying the child's PATHEXT filtered to
-                    `.com`/`.exe`/`.bat`/`.cmd`; relative PATH entries resolve
-                    against the child's cwd, and a path with a separator stays
-                    relative to it) and the pure resolution rule
+                    `.com`/`.exe`/`.bat`/`.cmd`; empty entries and entries that
+                    cannot be made absolute are skipped, relative entries
+                    resolve against the child's cwd, and a path with a
+                    separator stays relative to it) and the pure resolution rule
   src/process_tree/
     mod.rs          ProcessSpec/Child/Killer façade, piped stdin/stdout/stderr,
                     lifecycle tests

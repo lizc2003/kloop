@@ -127,13 +127,24 @@ fn resolve_relative(
     // have a user-level MCP command run it.
     let extensions = program_extensions(path, path_ext);
     for dir in dirs {
+        // Windows reads an empty `PATH` entry as the current directory, which
+        // is the one place this resolver must not search. Empty entries are
+        // easy to produce with a doubled or trailing separator.
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
         // A relative `PATH` entry is relative to the child's cwd, and the
-        // spawner refuses to create a process from a relative executable.
+        // spawner refuses to create a process from a relative executable. A
+        // drive-relative entry such as `D:bin` stays relative when joined, so
+        // it cannot be used; skip it instead of shadowing later entries.
         let dir = if dir.is_absolute() {
             dir
         } else {
             cwd.join(dir)
         };
+        if !dir.is_absolute() {
+            continue;
+        }
         if let Some(found) = find_program_in(&dir, program, extensions.as_deref()) {
             return found;
         }
@@ -384,6 +395,24 @@ mod resolve_tests {
             bin.join("server.cmd")
         );
         std::fs::remove_dir_all(&cwd).unwrap();
+    }
+
+    #[test]
+    fn an_empty_path_entry_does_not_reopen_the_cwd() {
+        let cwd = temp_dir("empty-path");
+        let bin = temp_dir("empty-path-bin");
+        std::fs::write(cwd.join("server.exe"), b"").unwrap();
+        std::fs::write(bin.join("server.exe"), b"").unwrap();
+        assert_eq!(
+            resolve_relative("server", &cwd, vec![PathBuf::new(), bin.clone()], None),
+            bin.join("server.exe")
+        );
+        assert_eq!(
+            resolve_relative("server", &cwd, vec![PathBuf::new()], None),
+            PathBuf::from("server")
+        );
+        std::fs::remove_dir_all(&cwd).unwrap();
+        std::fs::remove_dir_all(&bin).unwrap();
     }
 
     #[test]

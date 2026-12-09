@@ -69,3 +69,19 @@
 `batch_children_disable_the_cwd_command_search`，本机只做 `cargo xwin check --all-targets` 编译，未运行。
 `cargo clippy -p kloop-process-spawn --all-targets -- -D warnings`、`cargo check -p kloop-mcp` 通过；
 `kloop-mcp` 的 `-D warnings` 仍被 `lib.rs` 既有的 `if_same_then_else` 挡住。
+
+## 复审修订二（2026-12-09）
+
+- **空 `PATH` 项等于 cwd。** Rust 的 Windows `split_paths` 会保留空项（包括末尾分隔符产生的空项），
+  旧循环把空项与 child cwd 拼接后就在项目目录里查找裸命令；现在显式跳过空项。Windows 的语义确实是
+  空项搜索 cwd，但这正是本解析器要避免的搜索，按安全目标偏离。
+- **大小写不同的重复 env 键。** 配置 env 是大小写敏感的 `BTreeMap`，子进程环境块却是大小写不敏感的
+  后写覆盖；`PATHEXT` 与 `Pathext` 同时存在时，解析器和子进程会拿到不同的值。新增
+  `configured_env`，按子进程环境块的规则取升序迭代中的最后一个匹配键，`PATH` 也走同一规则。
+- **盘符相对项仍可能挡住后续候选。** `cwd.join("D:bin")` 在 Windows 上仍是 `D:bin`，命中后 spawner
+  会以相对路径拒绝。现在拼接后再检查一次绝对性，仍相对（盘符相对）的项直接跳过，继续查后面的项。
+
+验证：解析单测 9 项（新增 `an_empty_path_entry_does_not_reopen_the_cwd`）、MCP
+`configured_env_matches_the_value_the_child_keeps` 通过；`cargo fmt --check`、process-spawn
+clippy `-D warnings`、`cargo xwin check --all-targets` 通过。盘符相对项没有能在本机运行的分支测试，
+只有交叉编译；Windows 实机仍未跑。
