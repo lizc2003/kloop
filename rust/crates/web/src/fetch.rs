@@ -20,6 +20,7 @@ use reqwest::dns::Name;
 use reqwest::dns::Resolve;
 use reqwest::dns::Resolving;
 
+use crate::html;
 use crate::limits;
 
 const MAX_REDIRECTS: usize = 5;
@@ -265,7 +266,7 @@ async fn read_body(mut resp: reqwest::Response, content_type: &str, url: &Url) -
     let is_html = content_type.contains("text/html")
         || content_type.contains("application/xhtml")
         || (content_type.is_empty() && looks_like_html(&bytes));
-    let decoded = decode_body(&bytes, content_type, is_html);
+    let decoded = decode_body(&bytes, content_type, is_html, download_truncated);
     // Sampled before `decoded.text` can be moved by the non-HTML branch below.
     let html_bytes = if is_html { decoded.text.len() } else { 0 };
     let html_has_script = is_html && decoded.text.contains("<script");
@@ -318,7 +319,12 @@ struct Decoded {
 /// label falls back to UTF-8 lossily and says so — the old unconditional
 /// `from_utf8_lossy` turned a GBK or Shift_JIS page into U+FFFD noise that still
 /// looked like a successful fetch.
-fn decode_body(bytes: &[u8], content_type: &str, is_html: bool) -> Decoded {
+fn decode_body(
+    bytes: &[u8],
+    content_type: &str,
+    is_html: bool,
+    download_truncated: bool,
+) -> Decoded {
     let declared = charset_from_content_type(content_type).or_else(|| {
         if is_html {
             html_meta_charset(bytes)
@@ -341,6 +347,14 @@ fn decode_body(bytes: &[u8], content_type: &str, is_html: bool) -> Decoded {
             )),
         };
     };
+    // The download cut at a byte bound can split one character. Decoding that
+    // tail reports the cut as invalid bytes, which contradicts the truncation
+    // marker, so cut back to the last complete character first.
+    let bytes = if download_truncated {
+        without_truncated_tail(bytes, encoding)
+    } else {
+        bytes
+    };
     let (text, actual, had_errors) = encoding.decode(bytes);
     Decoded {
         text: text.into_owned(),
@@ -352,6 +366,32 @@ fn decode_body(bytes: &[u8], content_type: &str, is_html: bool) -> Decoded {
             )
         }),
     }
+}
+
+/// The longest prefix that decodes cleanly, dropping at most one character's
+/// worth of trailing bytes. A body with genuine invalid bytes earlier decodes
+/// cleanly at no length, so it is returned untouched and keeps its note — only
+/// the truncation cut itself is hidden.
+fn without_truncated_tail<'a>(bytes: &'a [u8], encoding: &'static Encoding) -> &'a [u8] {
+    // The widest character in any encoding `encoding_rs` decodes is a UTF-16
+    // surrogate pair, four bytes.
+    const MAX_CHAR_BYTES: usize = 4;
+    if decodes_cleanly(bytes, encoding) {
+        return bytes;
+    }
+    for dropped in 1..=MAX_CHAR_BYTES.min(bytes.len()) {
+        let candidate = &bytes[..bytes.len() - dropped];
+        if decodes_cleanly(candidate, encoding) {
+            return candidate;
+        }
+    }
+    bytes
+}
+
+fn decodes_cleanly(bytes: &[u8], encoding: &'static Encoding) -> bool {
+    encoding
+        .decode_without_bom_handling_and_without_replacement(bytes)
+        .is_some()
 }
 
 fn charset_from_content_type(content_type: &str) -> Option<&str> {
@@ -380,18 +420,14 @@ fn html_meta_charset(bytes: &[u8]) -> Option<&str> {
             continue;
         }
         if head[from..].starts_with(b"<!--") {
-            let end = find_bytes(&head[from + b"<!--".len()..], b"-->")?;
-            from = from + b"<!--".len() + end + b"-->".len();
+            from = html::skip_comment(head, from);
             continue;
         }
-        let starts_tag = head
-            .get(from + 1)
-            .is_some_and(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'!' | b'?' | b'/'));
-        if !starts_tag {
+        if !html::is_tag_start(head, from) {
             from += 1;
             continue;
         }
-        let end = tag_end(head, from)?;
+        let end = html::tag_end(head, from)?;
         let tag = &head[from..end];
         // `<metadata>` is not `<meta>`.
         if tag.len() >= b"<meta".len()
@@ -408,32 +444,10 @@ fn html_meta_charset(bytes: &[u8]) -> Option<&str> {
     None
 }
 
-/// The index of the `>` that closes the tag starting at `start`, ignoring any
-/// `>` inside a quoted attribute value.
-fn tag_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut quote = None;
-    for (offset, byte) in bytes[start..].iter().enumerate() {
-        match quote {
-            Some(open) if *byte == open => quote = None,
-            Some(_) => {}
-            None if matches!(*byte, b'"' | b'\'') => quote = Some(*byte),
-            None if *byte == b'>' => return Some(start + offset),
-            None => {}
-        }
-    }
-    None
-}
-
 fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window.eq_ignore_ascii_case(needle))
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
 }
 
 /// Both spellings in the wild: `<meta charset=…>` and the `http-equiv`
@@ -1647,5 +1661,64 @@ mod tests {
             "everything downloaded is kept",
         );
         assert_eq!(out[cut..], marker, "the marker is the whole tail");
+    }
+
+    /// The cut can land inside a character. That must report the truncation and
+    /// nothing else: decoding the split tail would add an "invalid bytes" note
+    /// that contradicts the marker.
+    #[test]
+    fn a_truncated_multibyte_tail_is_not_reported_as_invalid_bytes() {
+        let mut bytes = "ab中".as_bytes().to_vec();
+        bytes.pop(); // cut mid-character, as the byte bound can
+        let decoded = super::decode_body(&bytes, "text/plain; charset=utf-8", false, true);
+        assert_eq!(decoded.text, "ab");
+        assert!(decoded.note.is_none(), "{:?}", decoded.note);
+
+        // Without the truncation flag the same bytes keep their note.
+        let decoded = super::decode_body(&bytes, "text/plain; charset=utf-8", false, false);
+        assert!(decoded.note.is_some(), "{:?}", decoded.note);
+    }
+
+    /// Truncation only excuses the tail. A body with invalid bytes earlier is
+    /// still reported.
+    #[test]
+    fn truncation_does_not_hide_invalid_bytes_before_the_tail() {
+        let mut bytes = vec![0xff];
+        bytes.extend_from_slice("ab中".as_bytes());
+        bytes.pop();
+        let decoded = super::decode_body(&bytes, "text/plain; charset=utf-8", false, true);
+        assert!(decoded.note.is_some(), "{:?}", decoded.note);
+    }
+
+    /// End to end over the bound with the cut inside a character: the text stops
+    /// at the last complete character and only the truncation marker is added.
+    /// Ignored by default like the ASCII cut above; run with `--ignored`.
+    #[ignore = "transfers the full 20 MiB bound; run with --ignored"]
+    #[tokio::test]
+    async fn a_cut_inside_a_character_reports_only_truncation() {
+        let mut body = vec![b'x'; limits::MAX_DOWNLOAD_BYTES - 1];
+        body.extend_from_slice("中".repeat(1024).as_bytes());
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/split"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(body, "text/plain; charset=utf-8"),
+            )
+            .mount(&server)
+            .await;
+
+        let out = fetch_private(&format!("{}/split", server.uri()))
+            .await
+            .unwrap();
+        assert!(
+            !out.contains("bytes that are not valid"),
+            "the cut was reported as invalid bytes"
+        );
+        assert!(out.ends_with(&super::truncation_marker()));
+        assert_eq!(
+            out.trim_end_matches(&super::truncation_marker()).len(),
+            limits::MAX_DOWNLOAD_BYTES - 1,
+            "the split character is dropped; everything complete is kept",
+        );
     }
 }

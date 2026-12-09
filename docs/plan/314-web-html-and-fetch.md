@@ -1,6 +1,6 @@
-# Plan 314 — web：HTML 转文本与截断注记
+# Plan 314 — web：HTML 转文本与截断注记 ✅
 
-> 2026-12-08 立；待实现。来源：2026-12-08 代码扫描（HANDOFF 〇⁷）。第 1 条已读代码复核；第 2 条待复核。
+> 2026-12-08 立；2026-12-09 完成。来源：2026-12-08 代码扫描（HANDOFF 〇⁷）。第 1 条已读代码复核；第 2 条实现时复核成立。
 
 ## 问题
 
@@ -25,3 +25,23 @@
 - `html_to_text` 单测：正文里的 `<`、`a < b > c`、属性值含 `>`、注释、`<!DOCTYPE>`。
 - `fetch` 单测：UTF-8 页面在多字节字符中间截断，只有截断注记。
 - 现有 web 测试通过。
+
+## 完成记录（2026-12-09）
+
+1. `html_to_text` 改成按字节下标推进：`<` 后跟字母、`/`、`!`、`?` 才算标签起点，其余 `<`
+   原样输出；标签尾用引号感知的 `tag_end`，属性值里的 `>` 不再提前结束标签。标签不闭合仍
+   结束扫描（正文后面没有可保留的内容）。
+2. 第 2 条经代码复核成立，只影响声明了可识别编码的页面：`decode_body` 增加
+   `download_truncated`，截断时先用 `decode_without_bom_handling_and_without_replacement`
+   找出最长能干净解码的前缀（最多回退 4 字节，UTF-16 代理对宽度），再走原来的 `decode`。
+   正文里更早的真实非法字节在任何长度下都不干净，所以原样保留并照常提示。
+   未声明编码的分支本来就不加"非法字节"注记，未改。
+3. `tag_end`、`is_tag_start`、`skip_comment` 收进 `html.rs` 一份基于 `&[u8]` 的实现，
+   `html_to_text`/`strip_comments` 用 `as_bytes()` 调，`fetch.rs` 的 `html_meta_charset`
+   改用同一组函数；`fetch.rs` 里的 `tag_end` 与仅剩注释跳过使用的 `find_bytes` 删除。
+4. `search.rs` 的截断标记改为 `format!` 引用 `limits::MAX_TEXT_CHARS`。
+
+验证：`cargo test -p kloop-web --lib` 52 项通过、2 项 ignored；`--ignored` 单独跑 2 项
+（原有 20 MiB ASCII 截断 + 新增切点落在 `中` 中间的 20 MiB 用例）通过；
+`cargo clippy -p kloop-web --all-targets -- -D warnings`、`cargo fmt -p kloop-web --check`
+通过。未跑 workspace 全量、parity、真实网络。

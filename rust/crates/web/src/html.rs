@@ -6,17 +6,23 @@ pub(crate) fn html_to_text(html: &str) -> String {
     let stripped = strip_container(html, "script");
     let stripped = strip_container(&stripped, "style");
     let stripped = strip_comments(&stripped);
+    let bytes = stripped.as_bytes();
 
     let mut out = String::with_capacity(stripped.len() / 2);
-    let mut chars = stripped.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
+    let mut from = 0;
+    while from < stripped.len() {
+        let rest = &stripped[from..];
+        let Some(c) = rest.chars().next() else {
+            break;
+        };
         match c {
-            '<' => {
-                let rest = &stripped[i + 1..];
-                let Some(end) = rest.find('>') else {
+            // A `<` not followed by a tag-name start is text: `a < b` must keep
+            // its tail instead of swallowing everything up to the next `>`.
+            '<' if is_tag_start(bytes, from) => {
+                let Some(end) = tag_end(bytes, from) else {
                     break; // unterminated tag: drop the trailing fragment
                 };
-                let tag = rest[..end]
+                let tag = stripped[from + 1..end]
                     .trim_start_matches('/')
                     .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
                     .next()
@@ -25,30 +31,25 @@ pub(crate) fn html_to_text(html: &str) -> String {
                 if is_block_tag(&tag) {
                     out.push('\n');
                 }
-                if tag == "li" && !rest.starts_with('/') {
+                if tag == "li" && !stripped[from + 1..].starts_with('/') {
                     out.push_str("- ");
                 }
-                // Skip to '>' (chars is char-indexed; advance past the tag).
-                for (_, c) in chars.by_ref() {
-                    if c == '>' {
-                        break;
-                    }
-                }
+                from = end + 1;
             }
-            '&' => {
-                let rest = &stripped[i..];
-                match decode_entity(rest) {
-                    Some((decoded, len)) => {
-                        out.push_str(&decoded);
-                        // Skip the entity body ('&' already consumed).
-                        for _ in 0..len - 1 {
-                            chars.next();
-                        }
-                    }
-                    None => out.push('&'),
+            '&' => match decode_entity(rest) {
+                Some((decoded, len)) => {
+                    out.push_str(&decoded);
+                    from += len;
                 }
+                None => {
+                    out.push('&');
+                    from += 1;
+                }
+            },
+            _ => {
+                out.push(c);
+                from += c.len_utf8();
             }
-            _ => out.push(c),
         }
     }
     collapse_whitespace(&out)
@@ -89,6 +90,7 @@ fn strip_container(html: &str, tag: &str) -> String {
 /// value (or inside a tag) is data; treating it as a comment start would drop
 /// the rest of the page.
 fn strip_comments(html: &str) -> String {
+    let bytes = html.as_bytes();
     let mut out = String::with_capacity(html.len());
     let mut copied = 0;
     let mut from = 0;
@@ -96,25 +98,19 @@ fn strip_comments(html: &str) -> String {
         let start = from + offset;
         if html[start..].starts_with("<!--") {
             out.push_str(&html[copied..start]);
-            let end = html[start + b"<!--".len()..]
-                .find("-->")
-                .map_or(html.len(), |rel| start + b"<!--".len() + rel + b"-->".len());
+            let end = skip_comment(bytes, start);
             copied = end;
             from = end;
             continue;
         }
-        let starts_tag = html[start + 1..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '!' | '?' | '/'));
-        if !starts_tag {
+        if !is_tag_start(bytes, start) {
             from = start + 1;
             continue;
         }
         // Scanning for the tag end is linear in the tag, so it must only run on
         // an actual tag start. An unterminated tag swallows the rest of the
         // document: there is no text after it, hence no comment start either.
-        match tag_end(html, start) {
+        match tag_end(bytes, start) {
             Some(end) => from = end + 1,
             None => break,
         }
@@ -123,20 +119,44 @@ fn strip_comments(html: &str) -> String {
     out
 }
 
+/// Whether the `<` at `start` opens a tag rather than being prose. Anything
+/// else after it (`a < b`) is text.
+pub(crate) fn is_tag_start(bytes: &[u8], start: usize) -> bool {
+    bytes
+        .get(start + 1)
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || matches!(*byte, b'/' | b'!' | b'?'))
+}
+
 /// The byte index of the `>` closing the tag that starts at `start`, ignoring a
 /// `>` inside a quoted attribute value.
-fn tag_end(html: &str, start: usize) -> Option<usize> {
+pub(crate) fn tag_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut quote = None;
-    for (offset, c) in html[start..].char_indices() {
+    for (offset, byte) in bytes[start..].iter().enumerate() {
         match quote {
-            Some(open) if c == open => quote = None,
+            Some(open) if *byte == open => quote = None,
             Some(_) => {}
-            None if c == '"' || c == '\'' => quote = Some(c),
-            None if c == '>' => return Some(start + offset),
+            None if matches!(*byte, b'"' | b'\'') => quote = Some(*byte),
+            None if *byte == b'>' => return Some(start + offset),
             None => {}
         }
     }
     None
+}
+
+/// The byte index just past the comment that starts at `start` (which begins
+/// with `<!--`). An unterminated comment runs to the end of `bytes`.
+pub(crate) fn skip_comment(bytes: &[u8], start: usize) -> usize {
+    let after_open = start + b"<!--".len();
+    match find_bytes(&bytes[after_open..], b"-->") {
+        Some(rel) => after_open + rel + b"-->".len(),
+        None => bytes.len(),
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 fn is_block_tag(tag: &str) -> bool {
@@ -245,6 +265,29 @@ mod tests {
         assert!(!text.contains("color: red"));
         assert!(!text.contains("hidden note"));
         assert!(!text.contains('<'));
+    }
+
+    /// A `<` that does not start a tag is prose. Treating it as one swallowed
+    /// everything up to the next `>`, which is how `a < b and c > d` lost its
+    /// middle on text pages.
+    #[test]
+    fn stray_angle_brackets_stay_in_the_text() {
+        assert_eq!(html_to_text("a < b and c > d"), "a < b and c > d");
+        assert_eq!(html_to_text("<p>1 < 2 and 3 > 2</p>"), "1 < 2 and 3 > 2");
+        assert_eq!(html_to_text("x <"), "x <");
+    }
+
+    /// A `>` inside a quoted attribute value does not close the tag.
+    #[test]
+    fn a_gt_inside_an_attribute_value_does_not_end_the_tag() {
+        assert_eq!(html_to_text(r#"<a title="x>y" href="/z">kept</a>"#), "kept");
+        assert_eq!(html_to_text("<p data-q='a>b'>only</p>"), "only");
+    }
+
+    #[test]
+    fn doctype_and_processing_instructions_are_dropped() {
+        assert_eq!(html_to_text("<!DOCTYPE html><p>body</p>"), "body");
+        assert_eq!(html_to_text("<?xml version=\"1.0\"?><p>body</p>"), "body");
     }
 
     /// A `<!--` inside a quoted attribute value is data; treating it as a

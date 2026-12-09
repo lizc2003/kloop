@@ -24,6 +24,16 @@
 
 ## 最近完成
 
+**Plan 314 ✅：web HTML 转文本与截断注记（2026-12-09）**。`html_to_text` 只在 `<` 后跟
+字母、`/`、`!`、`?` 时才当标签起点，其余 `<` 原样保留（`a < b and c > d` 不再丢中段）；
+标签尾改用引号感知的定位，属性值里的 `>` 不会提前结束标签。注释跳过、标签起点判断与
+标签尾定位收成 `html.rs` 一份基于字节的实现，`fetch.rs` 的 meta 预扫描共用。下载在上限处
+截断、切点落在多字节字符中间时，先回退到最后一个完整字符再解码，只保留截断注记；正文里
+更早的真实非法字节仍照常提示。`search.rs` 的截断标记改由 `MAX_TEXT_CHARS` 派生。
+验证：`cargo test -p kloop-web --lib` 52 项 + 2 项 `--ignored`（含新增的 20 MiB 中间截断
+用例）、`cargo clippy -p kloop-web --all-targets -- -D warnings`、`cargo fmt`；未跑全量、
+parity、真实网络。
+
 **Plan 313 ✅：Windows 裸命令按 PATHEXT 解析（2026-12-09）**。`resolve_program` 不再先查 child cwd，裸名只在 PATH 的
 每个目录里按子进程的 `PATHEXT` 依次尝试，只保留 spawner 真能执行的四项（`.com`/`.exe`/`.bat`/`.cmd`），缺省用
 这四项。无扩展名文件不再命中，带分隔符的相对路径仍相对 child cwd。stdio MCP 在 Windows 与 Unix 上都把生效 PATH
@@ -149,7 +159,7 @@ sub-agent 只读；索引按 mtime 倒序、超预算整条丢最旧，`list` �
 | **311** ✅ 请求瘦身的 ReadSpan | 参数解析与 `read_file` 不一致，局部重读被判成"已被取代"；大 limit 溢出 | 小中 | 已复核 |
 | **312** ✅ 调度器停摆 + 文件锁 | store 读失败一次后 worker 不再醒来；四份文件锁收成 std `File::lock`；CLI 私有存储整理 | 中 | 停摆为读代码推断；锁重复已核对 |
 | **313** ✅ Windows 命令名解析 | 不找 `.cmd`/`.bat`（`npx` 起不来）；先查 cwd 再查 PATH | 小 | 已复核；已实现，Windows 实机待测 |
-| **314** web HTML 转文本 | 任何 `<` 都当标签吞正文；截断误报非法字节；标签扫描两份 | 小 | 第 1 条已复核 |
+| **314** ✅ web HTML 转文本 | 任何 `<` 都当标签吞正文；截断误报非法字节；标签扫描两份 | 小 | 第 1 条已复核；4 条都已实现 |
 | **315** 不受信文件读取防护 | 剪贴板文件无界读取；拖入路径转义；项目 SKILL.md/命令文件 FIFO 与超大文件 | 小中 | 1、3 已复核；拖入路径待实测 |
 | **316** server 协议与读循环 | 未匹配响应回了带 id 的错误；resume/fork 阻塞读循环；投影线性扫描；拷贝与重复 | 中 | 第 1 条已复核，其余待复核 |
 | **317** MCP | OAuth 回调被杂散连接打断；错误体无界未脱敏；HTTP 丢通知；双 Authorization；SSE 分帧器共享 | 中大 | 待复核 |

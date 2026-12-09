@@ -126,7 +126,10 @@ pub fn format_hits(hits: &[SearchHit]) -> String {
         .join("\n");
     let (mut bounded, truncated) = limits::truncate_chars(rendered, limits::MAX_TEXT_CHARS);
     if truncated {
-        bounded.push_str("\n\n[search results truncated at 50000 characters]");
+        bounded.push_str(&format!(
+            "\n\n[search results truncated at {} characters]",
+            limits::MAX_TEXT_CHARS
+        ));
     }
     bounded
 }
@@ -722,10 +725,13 @@ mod tests {
             date: None,
         }]);
         assert!(
-            output.ends_with("[search results truncated at 50000 characters]"),
+            output.ends_with(&format!(
+                "[search results truncated at {} characters]",
+                limits::MAX_TEXT_CHARS
+            )),
             "{output:?}"
         );
-        assert!(output.chars().count() < 50_100);
+        assert!(output.chars().count() < limits::MAX_TEXT_CHARS + 100);
     }
 
     #[tokio::test]
