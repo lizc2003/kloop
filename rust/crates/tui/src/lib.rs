@@ -1139,14 +1139,18 @@ fn file_url_path(url: &str) -> Option<String> {
 
 /// A Windows path that starts with a separator is a UNC share, i.e. a network
 /// path, even when it came from a `file://localhost/...` URL. Only a
-/// drive-absolute path is local. Decoding happens first, so `%2F`/`%5C` cannot
-/// smuggle a share past this check.
+/// drive-absolute path is local; `C:shot.png` is drive-relative and would
+/// resolve against that drive's current directory. Decoding happens first, so
+/// `%2F`/`%5C` cannot smuggle a share past this check.
 #[cfg(windows)]
 fn windows_local_file_url_path(path: &str) -> Option<String> {
     let rest = path.strip_prefix('/')?;
     let bytes = rest.as_bytes();
-    (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic())
-        .then(|| rest.to_string())
+    (bytes.len() >= 2
+        && bytes[1] == b':'
+        && bytes[0].is_ascii_alphabetic()
+        && std::path::Path::new(rest).is_absolute())
+    .then(|| rest.to_string())
 }
 
 /// Decode `%XX` runs, leaving a stray or malformed `%` literal: a file name may
@@ -2663,6 +2667,8 @@ mod tests {
             ("file://localhost/C:/tmp/shot.png", Some("C:/tmp/shot.png")),
             ("file://LOCALHOST/C:/tmp/shot.png", Some("C:/tmp/shot.png")),
             ("file:///C%3A/tmp/shot.png", Some("C:/tmp/shot.png")),
+            ("file:///C:shot.png", None),
+            ("file://localhost/C:shot.png", None),
             ("file:////server/share/shot.png", None),
             ("file://localhost//server/share/shot.png", None),
             ("file:///%5C%5Cserver%5Cshare%5Cshot.png", None),

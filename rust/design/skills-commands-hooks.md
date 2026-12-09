@@ -289,10 +289,12 @@ ecosystem skill's directory into either and it works as-is — the SKILL.md form
 is what matters, so kloop scans only its own `.kloop/`, not cc's `.claude/`. The
 project layer wins on a name collision, so it overrides a global skill; a
 malformed skill (no `description`, bad frontmatter) is skipped with a startup
-warning, never an error. Discovery stats each file before opening it, so a link
-to a device or FIFO is rejected without an open; a regular file is then opened
-with `O_NONBLOCK | O_NOCTTY` on Unix and `fstat`ed again, closing the check/open
-race. Reads are bounded to 256 KiB. A FIFO, a link to a device, an oversized
+warning, never an error. Discovery stats each file before opening it, so an
+existing link to a device or FIFO is normally rejected without an open. A
+regular file is then opened with `O_NONBLOCK | O_NOCTTY` on Unix and `fstat`ed
+again; a target swapped in between the stat and the open can still be opened,
+but it is not read, and `O_NOCTTY` keeps it from acquiring the controlling
+terminal. Reads are bounded to 256 KiB. A FIFO, a link to a device, an oversized
 file, or non-UTF-8 content warns and is skipped; a skill directory without a
 `SKILL.md` stays silently absent. This matters for `--headless` / `--serve`,
 which read project files before any interactive trust question.

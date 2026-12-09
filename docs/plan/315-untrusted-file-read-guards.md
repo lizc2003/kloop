@@ -72,9 +72,12 @@ core/mcp 既有告警挡住）；`cargo fmt --all`。未跑全量、parity、真
 - **特殊文件 open**：原 `read_discovery_file` 先打开再 `fstat`，指向 `/dev/null` 等设备的
   `.md` 链接会先进入 `open`，设备可能在 open 时产生副作用。现在先在 metadata 上判普通文件与
   大小，再以 `O_NONBLOCK | O_NOCTTY` 打开并对句柄复核，兼顾 FIFO 不挂起与不取得控制终端；
-  命令发现测试增加 `/dev/null` 链接用例。
+  命令发现测试增加 `/dev/null` 链接用例。metadata 与 open 是两次路径解析，目标在中间变化时
+  仍可能被打开；句柄复核只保证不读取，O_NOCTTY 只限制取得控制终端，不声称完全杜绝 open。
 
 验证：`cargo test --locked -p kloop-tui --lib`（413 项）、
 `cargo test --locked -p kloop --bin kloop startup::tests`（27 项）；两个 crate 的
 `cargo clippy --no-deps --tests -- -D warnings`；`cargo fmt --all`。Windows 分支只有
-`#[cfg(windows)]` 单测，未在 Windows 实机运行。
+`#[cfg(windows)]` 单测，未在 Windows 实机运行；完整的 Windows 目标检查被 aws-lc-sys 缺少
+`windows.h` 挡住，盘符校验用单文件 `rustc --emit=metadata --target x86_64-pc-windows-msvc`
+过了类型检查。

@@ -282,9 +282,9 @@ impl std::fmt::Display for DiscoveryReadError {
 }
 
 /// A discovered file must be a regular file within the cap. Checked from
-/// metadata before opening (so a link to a device or FIFO is never opened) and
-/// again on the opened descriptor (so a path swapped after the first check
-/// cannot slip through).
+/// metadata before opening, and again on the opened descriptor. The two path
+/// resolutions are not atomic: a target swapped in between can still be opened,
+/// but the post-open check keeps it from being read.
 fn check_discovery_file(metadata: &std::fs::Metadata) -> Result<(), DiscoveryReadError> {
     if !metadata.is_file() {
         return Err(DiscoveryReadError::NotRegular);
@@ -297,10 +297,13 @@ fn check_discovery_file(metadata: &std::fs::Metadata) -> Result<(), DiscoveryRea
     Ok(())
 }
 
-/// Open a discovered file without trusting it: `O_NONBLOCK` so a FIFO cannot
-/// park startup, `O_NOCTTY` so a device cannot take the session's controlling
-/// terminal, then `fstat` the same descriptor. The bounded read also stops a
-/// file that grows past the cap after the metadata check.
+/// Open a discovered file without trusting it. The metadata check normally
+/// rejects a device or FIFO before any open. A target swapped in between the
+/// two path resolutions can still be opened, so Unix adds `O_NONBLOCK` (a FIFO
+/// must not park startup) and `O_NOCTTY` (a device must not take the session's
+/// controlling terminal), then `fstat`s the same descriptor before reading. The
+/// bounded read also stops a file that grows past the cap after the metadata
+/// check.
 fn read_discovery_file(path: &Path) -> Result<String, DiscoveryReadError> {
     use std::io::Read as _;
 
