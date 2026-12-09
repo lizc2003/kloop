@@ -2,39 +2,49 @@
 //! into newlines, strip tags, decode common entities. Good enough for docs
 //! pages; deliberately not a spec-grade parser (no extra dependencies).
 
-pub(crate) fn html_to_text(html: &str) -> String {
-    let stripped = strip_container(html, "script");
-    let stripped = strip_container(&stripped, "style");
-    let stripped = strip_comments(&stripped);
-    let bytes = stripped.as_bytes();
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Syntax {
+    Html,
+    Xhtml,
+}
 
-    let mut out = String::with_capacity(stripped.len() / 2);
+pub(crate) fn html_to_text(html: &str, syntax: Syntax) -> String {
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len() / 2);
     let mut from = 0;
-    while from < stripped.len() {
-        let rest = &stripped[from..];
+    while from < html.len() {
+        let rest = &html[from..];
         let Some(c) = rest.chars().next() else {
             break;
         };
         match c {
+            '<' if rest.starts_with("<!--") => from = skip_comment(bytes, from),
             // A `<` not followed by a tag-name start is text: `a < b` must keep
             // its tail instead of swallowing everything up to the next `>`.
             '<' if is_tag_start(bytes, from) => {
-                let Some(end) = tag_end(bytes, from) else {
+                let Some(end) = tag_end(bytes, from, syntax) else {
                     break; // unterminated tag: drop the trailing fragment
                 };
-                let tag = stripped[from + 1..end]
+                let markup = &html[from + 1..end];
+                let tag = markup
                     .trim_start_matches('/')
-                    .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
+                    .split(|c: char| c.is_whitespace() || c == '/')
                     .next()
                     .unwrap_or_default()
                     .to_ascii_lowercase();
+                from = end + 1;
+                if matches!(tag.as_str(), "script" | "style") && !markup.starts_with('/') {
+                    if syntax == Syntax::Html || !markup.ends_with('/') {
+                        from = skip_raw_element(bytes, from, tag.as_bytes(), syntax);
+                    }
+                    continue;
+                }
                 if is_block_tag(&tag) {
                     out.push('\n');
                 }
-                if tag == "li" && !stripped[from + 1..].starts_with('/') {
+                if tag == "li" && !markup.starts_with('/') {
                     out.push_str("- ");
                 }
-                from = end + 1;
             }
             '&' => match decode_entity(rest) {
                 Some((decoded, len)) => {
@@ -57,66 +67,25 @@ pub(crate) fn html_to_text(html: &str) -> String {
 
 /// Also used on search snippets, which carry highlight markup.
 pub(crate) fn strip_inline_tags(text: &str) -> String {
-    html_to_text(text).replace('\n', " ")
+    html_to_text(text, Syntax::Html).replace('\n', " ")
 }
 
-/// Remove `<tag ...> ... </tag>` blocks (case-insensitive), content and all.
-fn strip_container(html: &str, tag: &str) -> String {
-    let lower = html.to_ascii_lowercase();
-    let open = format!("<{tag}");
-    let close = format!("</{tag}");
-    let mut out = String::with_capacity(html.len());
-    let mut pos = 0;
-    while let Some(start) = lower[pos..].find(&open) {
-        let start = pos + start;
-        out.push_str(&html[pos..start]);
-        let after = match lower[start..].find(&close) {
-            Some(rel) => {
-                let close_at = start + rel;
-                match lower[close_at..].find('>') {
-                    Some(gt) => close_at + gt + 1,
-                    None => lower.len(),
-                }
-            }
-            None => lower.len(),
-        };
-        pos = after;
-    }
-    out.push_str(&html[pos..]);
-    out
-}
-
-/// Only a `<!--` in text starts a comment. A `<!--` inside a quoted attribute
-/// value (or inside a tag) is data; treating it as a comment start would drop
-/// the rest of the page.
-fn strip_comments(html: &str) -> String {
-    let bytes = html.as_bytes();
-    let mut out = String::with_capacity(html.len());
-    let mut copied = 0;
-    let mut from = 0;
-    while let Some(offset) = html[from..].find('<') {
+/// 从 script/style 的起始标签后找结束标签。内容里的注释和起始标签无需解析。
+fn skip_raw_element(bytes: &[u8], mut from: usize, name: &[u8], syntax: Syntax) -> usize {
+    while let Some(offset) = find_bytes(&bytes[from..], b"</") {
         let start = from + offset;
-        if html[start..].starts_with("<!--") {
-            out.push_str(&html[copied..start]);
-            let end = skip_comment(bytes, start);
-            copied = end;
-            from = end;
-            continue;
+        let tail = &bytes[start + 2..];
+        if let Some(candidate) = tail.get(..name.len())
+            && candidate.eq_ignore_ascii_case(name)
+            && tail
+                .get(name.len())
+                .is_some_and(|byte| byte.is_ascii_whitespace() || matches!(*byte, b'/' | b'>'))
+        {
+            return tag_end(bytes, start, syntax).map_or(bytes.len(), |end| end + 1);
         }
-        if !is_tag_start(bytes, start) {
-            from = start + 1;
-            continue;
-        }
-        // Scanning for the tag end is linear in the tag, so it must only run on
-        // an actual tag start. An unterminated tag swallows the rest of the
-        // document: there is no text after it, hence no comment start either.
-        match tag_end(bytes, start) {
-            Some(end) => from = end + 1,
-            None => break,
-        }
+        from = start + 2;
     }
-    out.push_str(&html[copied..]);
-    out
+    bytes.len()
 }
 
 /// Whether the `<` at `start` opens a tag rather than being prose. Anything
@@ -127,24 +96,35 @@ pub(crate) fn is_tag_start(bytes: &[u8], start: usize) -> bool {
         .is_some_and(|byte| byte.is_ascii_alphabetic() || matches!(*byte, b'/' | b'!' | b'?'))
 }
 
-/// The byte index of the `>` closing the tag that starts at `start`, ignoring a
-/// `>` inside a quoted attribute value. Only a quote right after `=` opens a
-/// value: an apostrophe anywhere else is data (`<a href=/o'x>`), and treating it
-/// as a quote would run the scan to the end of the document.
-pub(crate) fn tag_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut quote = None;
-    let mut previous = 0u8;
-    for (offset, byte) in bytes[start..].iter().enumerate() {
-        match quote {
-            Some(open) if *byte == open => quote = None,
-            Some(_) => {}
-            None if matches!(*byte, b'"' | b'\'') && previous == b'=' => quote = Some(*byte),
-            None if *byte == b'>' => return Some(start + offset),
-            None => {}
-        }
-        if !byte.is_ascii_whitespace() {
-            previous = *byte;
-        }
+/// 返回标签或 XHTML 处理指令末尾 `>` 的字节下标。
+pub(crate) fn tag_end(bytes: &[u8], start: usize, syntax: Syntax) -> Option<usize> {
+    let tag = &bytes[start..];
+    if syntax == Syntax::Xhtml
+        && let Some(data) = tag.strip_prefix(b"<?")
+    {
+        return find_bytes(data, b"?>").map(|end| start + 2 + end + 1);
+    }
+
+    enum AttributeValue {
+        Outside,
+        BeforeValue,
+        Unquoted,
+        Quoted(u8),
+    }
+    use AttributeValue::*;
+
+    let mut state = Outside;
+    for (offset, &byte) in tag.iter().enumerate() {
+        state = match (state, byte) {
+            (Quoted(open), byte) if byte == open => Outside,
+            (quoted @ Quoted(_), _) => quoted,
+            (_, b'>') => return Some(start + offset),
+            (Outside, b'=') => BeforeValue,
+            (BeforeValue, b'"' | b'\'') => Quoted(byte),
+            (BeforeValue, byte) if !byte.is_ascii_whitespace() => Unquoted,
+            (Unquoted, byte) if byte.is_ascii_whitespace() => Outside,
+            (state, _) => state,
+        };
     }
     None
 }
@@ -254,14 +234,14 @@ mod tests {
     fn strips_tags_scripts_styles_and_comments() {
         let html = r#"<html><head><title>Doc</title>
             <style>body { color: red }</style>
-            <script type="text/javascript">alert("hi")</script>
+            <script type="text/javascript">alert("<!--")</SCRIPT>
             </head><body>
-            <!-- hidden note -->
+            <!-- hidden note <script> -->
             <h1>Title</h1>
             <p>First <b>bold</b> paragraph.</p>
             <ul><li>one</li><li>two</li></ul>
             </body></html>"#;
-        let text = html_to_text(html);
+        let text = html_to_text(html, Syntax::Html);
         assert!(text.contains("Doc"));
         assert!(text.contains("Title"));
         assert!(text.contains("First bold paragraph."));
@@ -278,31 +258,52 @@ mod tests {
     /// middle on text pages.
     #[test]
     fn stray_angle_brackets_stay_in_the_text() {
-        assert_eq!(html_to_text("a < b and c > d"), "a < b and c > d");
-        assert_eq!(html_to_text("<p>1 < 2 and 3 > 2</p>"), "1 < 2 and 3 > 2");
-        assert_eq!(html_to_text("x <"), "x <");
+        assert_eq!(
+            html_to_text("a < b and c > d", Syntax::Html),
+            "a < b and c > d"
+        );
+        assert_eq!(
+            html_to_text("<p>1 < 2 and 3 > 2</p>", Syntax::Html),
+            "1 < 2 and 3 > 2"
+        );
+        assert_eq!(html_to_text("x <", Syntax::Html), "x <");
     }
 
     /// A `>` inside a quoted attribute value does not close the tag.
     #[test]
     fn a_gt_inside_an_attribute_value_does_not_end_the_tag() {
-        assert_eq!(html_to_text(r#"<a title="x>y" href="/z">kept</a>"#), "kept");
-        assert_eq!(html_to_text("<p data-q='a>b'>only</p>"), "only");
+        assert_eq!(
+            html_to_text(r#"<a href=/z title = "x>y">kept</a>"#, Syntax::Html),
+            "kept"
+        );
+        assert_eq!(
+            html_to_text("<p data-q='a>b'>only</p>", Syntax::Html),
+            "only"
+        );
     }
 
-    /// Only a quote that opens an attribute value can hide the `>`. An
-    /// apostrophe in an unquoted value or in a processing instruction is data;
-    /// treating it as a quote swallowed the rest of the page.
     #[test]
-    fn an_apostrophe_outside_a_quoted_value_does_not_hide_the_tag_end() {
-        assert_eq!(html_to_text("<a href=/authors/O'Reilly>kept</a>"), "kept");
-        assert_eq!(html_to_text("<?note Bob's?>kept"), "kept");
+    fn an_apostrophe_in_an_unquoted_value_does_not_hide_the_tag_end() {
+        for markup in [
+            "<a href=/authors/O'Reilly>kept</a>",
+            "<a href=/search?q='term>kept</a>",
+        ] {
+            assert_eq!(html_to_text(markup, Syntax::Html), "kept");
+        }
     }
 
     #[test]
     fn doctype_and_processing_instructions_are_dropped() {
-        assert_eq!(html_to_text("<!DOCTYPE html><p>body</p>"), "body");
-        assert_eq!(html_to_text("<?xml version=\"1.0\"?><p>body</p>"), "body");
+        assert_eq!(
+            html_to_text("<!DOCTYPE html><p>body</p>", Syntax::Html),
+            "body"
+        );
+        assert_eq!(
+            html_to_text("<?xml version=\"1.0\"?><p>body</p>", Syntax::Html),
+            "body"
+        );
+        assert_eq!(html_to_text("<?note Bob's?>kept", Syntax::Html), "kept");
+        assert_eq!(html_to_text("<?note>kept", Syntax::Html), "kept");
     }
 
     /// A `<!--` inside a quoted attribute value is data; treating it as a
@@ -310,13 +311,14 @@ mod tests {
     #[test]
     fn a_comment_marker_inside_an_attribute_is_not_a_comment() {
         assert_eq!(
-            html_to_text("<div data-marker=\"<!--\"><p>kept</p></div>"),
+            html_to_text("<div data-marker=\"<!--\"><p>kept</p></div>", Syntax::Html),
             "kept"
         );
         assert_eq!(
-            html_to_text("<p>a</p><!-- real comment --><p>b</p>"),
+            html_to_text("<p>a</p><!-- real comment --><p>b</p>", Syntax::Html),
             "a\n\nb"
         );
+        assert_eq!(html_to_text("<<!-- comment -->a", Syntax::Html), "<a");
     }
 
     /// A body full of stray `<` must be scanned once, not once per `<`: the
@@ -324,15 +326,18 @@ mod tests {
     /// cannot be interrupted by the HTTP timeout.
     #[test]
     fn stray_angle_brackets_do_not_rescan_the_tail() {
-        for input in ["<".repeat(1_000_000), "<a".repeat(500_000)] {
-            let expected = input.clone();
+        let stray = "<".repeat(1_000_000);
+        for (input, expected) in [
+            (stray.clone(), stray),
+            ("<a".repeat(500_000), String::new()),
+        ] {
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let _ = tx.send(strip_comments(&input));
+                let _ = tx.send(html_to_text(&input, Syntax::Html));
             });
             let out = rx
                 .recv_timeout(std::time::Duration::from_secs(5))
-                .expect("strip_comments rescanned the tail for every `<`");
+                .expect("html_to_text rescanned the tail for every `<`");
             assert_eq!(out, expected);
         }
     }
@@ -340,27 +345,42 @@ mod tests {
     #[test]
     fn decodes_entities() {
         assert_eq!(
-            html_to_text("a &amp; b &lt;c&gt; &quot;d&quot; &#39;e&#39; &#x41;&nbsp;f"),
+            html_to_text(
+                "a &amp; b &lt;c&gt; &quot;d&quot; &#39;e&#39; &#x41;&nbsp;f",
+                Syntax::Html
+            ),
             "a & b <c> \"d\" 'e' A f"
         );
         // Unknown / malformed entities pass through literally.
-        assert_eq!(html_to_text("R&D &unknown; &#zzz;"), "R&D &unknown; &#zzz;");
+        assert_eq!(
+            html_to_text("R&D &unknown; &#zzz;", Syntax::Html),
+            "R&D &unknown; &#zzz;"
+        );
     }
 
     #[test]
     fn bare_amp_before_multibyte_char_does_not_panic() {
         // A bare '&' followed by ~10 ASCII then a multibyte char once put the
         // 12-byte cutoff mid-character and panicked on untrusted web content.
-        assert_eq!(html_to_text("&aaaaaaaaaa中文"), "&aaaaaaaaaa中文");
+        assert_eq!(
+            html_to_text("&aaaaaaaaaa中文", Syntax::Html),
+            "&aaaaaaaaaa中文"
+        );
         // The multibyte char landing exactly on the byte-12 boundary.
-        assert_eq!(html_to_text("x &bbbbbbbbbb好 y"), "x &bbbbbbbbbb好 y");
+        assert_eq!(
+            html_to_text("x &bbbbbbbbbb好 y", Syntax::Html),
+            "x &bbbbbbbbbb好 y"
+        );
         // A real entity right before multibyte text still decodes.
-        assert_eq!(html_to_text("&amp;中文"), "&中文");
+        assert_eq!(html_to_text("&amp;中文", Syntax::Html), "&中文");
     }
 
     #[test]
     fn block_tags_become_newlines_and_blanks_collapse() {
-        let text = html_to_text("<p>a</p><div><div><div>b</div></div></div><h2>c</h2>");
+        let text = html_to_text(
+            "<p>a</p><div><div><div>b</div></div></div><h2>c</h2>",
+            Syntax::Html,
+        );
         assert_eq!(text, "a\n\nb\n\nc");
     }
 
@@ -374,8 +394,11 @@ mod tests {
 
     #[test]
     fn survives_malformed_html() {
-        assert_eq!(html_to_text("plain no tags"), "plain no tags");
-        assert_eq!(html_to_text("broken <tag never closes"), "broken");
-        assert_eq!(html_to_text("<script>never closed"), "");
+        assert_eq!(html_to_text("plain no tags", Syntax::Html), "plain no tags");
+        assert_eq!(
+            html_to_text("broken <tag never closes", Syntax::Html),
+            "broken"
+        );
+        assert_eq!(html_to_text("<script>never closed", Syntax::Html), "");
     }
 }

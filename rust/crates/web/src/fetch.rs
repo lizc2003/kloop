@@ -264,15 +264,22 @@ async fn read_body(mut resp: reqwest::Response, content_type: &str, url: &Url) -
             break;
         }
     }
-    let is_html = content_type.contains("text/html")
-        || content_type.contains("application/xhtml")
-        || (content_type.is_empty() && looks_like_html(&bytes));
-    let decoded = decode_body(&bytes, content_type, is_html, download_truncated);
+    let syntax = if content_type.contains("application/xhtml") {
+        Some(html::Syntax::Xhtml)
+    } else if content_type.contains("text/html")
+        || (content_type.is_empty() && looks_like_html(&bytes))
+    {
+        Some(html::Syntax::Html)
+    } else {
+        None
+    };
+    let decoded = decode_body(&bytes, content_type, syntax, download_truncated);
+    let is_html = syntax.is_some();
     // Sampled before `decoded.text` can be moved by the non-HTML branch below.
     let html_bytes = if is_html { decoded.text.len() } else { 0 };
     let html_has_script = is_html && decoded.text.contains("<script");
-    let mut text = if is_html {
-        crate::html::html_to_text(&decoded.text)
+    let mut text = if let Some(syntax) = syntax {
+        html::html_to_text(&decoded.text, syntax)
     } else {
         decoded.text
     };
@@ -323,16 +330,11 @@ struct Decoded {
 fn decode_body(
     bytes: &[u8],
     content_type: &str,
-    is_html: bool,
+    syntax: Option<html::Syntax>,
     download_truncated: bool,
 ) -> Decoded {
-    let declared = charset_from_content_type(content_type).or_else(|| {
-        if is_html {
-            html_meta_charset(bytes)
-        } else {
-            None
-        }
-    });
+    let declared = charset_from_content_type(content_type)
+        .or_else(|| syntax.and_then(|syntax| html_meta_charset(bytes, syntax)));
     let Some(label) = declared else {
         return Decoded {
             text: String::from_utf8_lossy(bytes).into_owned(),
@@ -374,26 +376,20 @@ fn decode_body(
 /// still counted, so only the cut itself is excused.
 fn decode_cut_body(bytes: &[u8], encoding: &'static Encoding) -> (String, &'static Encoding, bool) {
     let mut decoder = encoding.new_decoder();
-    let Some(capacity) = decoder.max_utf8_buffer_length(bytes.len()) else {
-        // Only a `usize` overflow; no such body can exist. Keep the old path.
-        let (text, actual, had_errors) = encoding.decode(bytes);
-        return (text.into_owned(), actual, had_errors);
-    };
-    let mut text = String::with_capacity(capacity);
-    let mut from = 0;
+    // decode_to_string 会逐页写入 String 的全部剩余容量。固定缓冲区把这部分开销限制在一块内。
+    let mut buffer = [0; 8 * 1024];
+    let mut text = String::with_capacity(bytes.len());
+    let mut remaining = bytes;
     let mut had_errors = false;
     loop {
-        let (result, read, errors) = decoder.decode_to_string(&bytes[from..], &mut text, false);
+        let (result, read, written, errors) = decoder.decode_to_utf8(remaining, &mut buffer, false);
+        text.push_str(std::str::from_utf8(&buffer[..written]).expect("decoder emits valid UTF-8"));
         had_errors |= errors;
-        from += read;
-        if matches!(result, CoderResult::InputEmpty) {
-            break;
+        match result {
+            CoderResult::InputEmpty => return (text, decoder.encoding(), had_errors),
+            CoderResult::OutputFull => remaining = &remaining[read..],
         }
-        // Output is only reported full, and the capacity above is the decoder's
-        // own worst case; reserve the rest so the next call makes progress.
-        text.reserve(bytes.len() - from);
     }
-    (text, decoder.encoding(), had_errors)
 }
 
 fn charset_from_content_type(content_type: &str) -> Option<&str> {
@@ -413,7 +409,7 @@ fn charset_from_content_type(content_type: &str) -> Option<&str> {
 /// and would otherwise override the real declaration that follows it. Only a
 /// `<!--` in text starts a comment — one inside a quoted attribute value is not
 /// a comment start, and treating it as one would drop the declaration after it.
-fn html_meta_charset(bytes: &[u8]) -> Option<&str> {
+fn html_meta_charset(bytes: &[u8], syntax: html::Syntax) -> Option<&str> {
     let head = &bytes[..bytes.len().min(1024)];
     let mut from = 0;
     while from < head.len() {
@@ -429,7 +425,7 @@ fn html_meta_charset(bytes: &[u8]) -> Option<&str> {
             from += 1;
             continue;
         }
-        let end = html::tag_end(head, from)?;
+        let end = html::tag_end(head, from, syntax)?;
         let tag = &head[from..end];
         // `<metadata>` is not `<meta>`.
         if tag.len() >= b"<meta".len()
@@ -1152,6 +1148,8 @@ mod tests {
 
     #[test]
     fn charset_parameters_and_meta_declarations_are_parsed() {
+        use super::html::Syntax::Html;
+
         assert_eq!(
             charset_from_content_type("text/html; charset=gbk"),
             Some("gbk")
@@ -1163,38 +1161,69 @@ mod tests {
         assert_eq!(charset_from_content_type("text/html"), None);
 
         assert_eq!(
-            html_meta_charset(b"<html><head><meta charset=\"gbk\">"),
+            html_meta_charset(b"<html><head><meta charset=\"gbk\">", Html),
             Some("gbk")
         );
         assert_eq!(
             html_meta_charset(
-                b"<meta http-equiv=\"Content-Type\" content=\"text/html; charset=shift_jis\">"
+                b"<meta http-equiv=\"Content-Type\" content=\"text/html; charset=shift_jis\">",
+                Html,
             ),
             Some("shift_jis")
         );
         assert_eq!(
-            html_meta_charset(b"<meta name=\"x\"><metadata charset=gbk>"),
+            html_meta_charset(b"<meta name=\"x\"><metadata charset=gbk>", Html),
             None
         );
         // A commented-out declaration is not authoritative, and must not
         // override the real one after it.
         assert_eq!(
-            html_meta_charset(b"<!-- <meta charset=windows-1252> --><meta charset=utf-8>"),
+            html_meta_charset(
+                b"<!-- <meta charset=windows-1252> --><meta charset=utf-8>",
+                Html
+            ),
             Some("utf-8")
         );
         assert_eq!(
-            html_meta_charset(b"<head><!-- note --><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\">"),
+            html_meta_charset(
+                b"<head><!-- note --><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\">",
+                Html,
+            ),
             Some("utf-8")
         );
         // `<!--` inside a quoted attribute is not a comment start.
         assert_eq!(
-            html_meta_charset(b"<html data-marker=\"<!--\"><meta charset=gbk>"),
+            html_meta_charset(b"<html data-marker=\"<!--\"><meta charset=gbk>", Html),
+            Some("gbk")
+        );
+        assert_eq!(
+            html_meta_charset(b"<head data-url=/search?q='term><meta charset=gbk>", Html),
             Some("gbk")
         );
         // Only the prescan window counts, as in browsers.
         let mut late = vec![b' '; 1024];
         late.extend_from_slice(b"<meta charset=gbk>");
-        assert_eq!(html_meta_charset(&late), None);
+        assert_eq!(html_meta_charset(&late, Html), None);
+    }
+
+    #[tokio::test]
+    async fn xhtml_processing_instruction_data_is_skipped_in_prescan_and_text() {
+        let server = MockServer::start().await;
+        let page = r#"<?note "a > <meta charset=windows-1252><script><!--"?>
+            <html xmlns="http://www.w3.org/1999/xhtml"><head><meta charset="utf-8" /></head>
+            <body><?note x='?><script /><p>中文正文</p></body></html>"#;
+        Mock::given(method("GET"))
+            .and(path("/xhtml"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(page.as_bytes(), "application/xhtml+xml"),
+            )
+            .mount(&server)
+            .await;
+
+        let out = fetch_private(&format!("{}/xhtml", server.uri()))
+            .await
+            .unwrap();
+        assert_eq!(out, "中文正文");
     }
 
     #[tokio::test]
@@ -1648,7 +1677,9 @@ mod tests {
         let body = vec![b'x'; limits::MAX_DOWNLOAD_BYTES + 1024];
         Mock::given(method("GET"))
             .and(path("/oversized"))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/plain"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(body, "text/plain; charset=utf-8"),
+            )
             .mount(&server)
             .await;
 
@@ -1672,12 +1703,12 @@ mod tests {
     fn a_truncated_multibyte_tail_is_not_reported_as_invalid_bytes() {
         let mut bytes = "ab中".as_bytes().to_vec();
         bytes.pop(); // cut mid-character, as the byte bound can
-        let decoded = super::decode_body(&bytes, "text/plain; charset=utf-8", false, true);
+        let decoded = super::decode_body(&bytes, "text/plain; charset=utf-8", None, true);
         assert_eq!(decoded.text, "ab");
         assert!(decoded.note.is_none(), "{:?}", decoded.note);
 
         // Without the truncation flag the same bytes keep their note.
-        let decoded = super::decode_body(&bytes, "text/plain; charset=utf-8", false, false);
+        let decoded = super::decode_body(&bytes, "text/plain; charset=utf-8", None, false);
         assert!(decoded.note.is_some(), "{:?}", decoded.note);
     }
 
@@ -1685,11 +1716,12 @@ mod tests {
     /// body keeps its note and only the split character is dropped.
     #[test]
     fn truncation_does_not_hide_invalid_bytes_before_the_tail() {
+        let prefix = "a".repeat(32 * 1024);
         let mut bytes = vec![0xff];
-        bytes.extend_from_slice("ab中".as_bytes());
-        bytes.pop();
-        let decoded = super::decode_body(&bytes, "text/plain; charset=utf-8", false, true);
-        assert_eq!(decoded.text, "\u{fffd}ab", "the split character is dropped");
+        bytes.extend_from_slice(prefix.as_bytes());
+        bytes.extend_from_slice(&"中".as_bytes()[..2]);
+        let decoded = super::decode_body(&bytes, "text/plain; charset=utf-8", None, true);
+        assert_eq!(decoded.text, format!("\u{fffd}{prefix}"));
         assert!(decoded.note.is_some(), "{:?}", decoded.note);
     }
 
@@ -1700,7 +1732,7 @@ mod tests {
     fn a_malformed_byte_before_a_complete_character_is_kept() {
         let mut bytes = b"ab".to_vec();
         bytes.extend_from_slice(&[0xff, b'c']);
-        let decoded = super::decode_body(&bytes, "text/plain; charset=utf-8", false, true);
+        let decoded = super::decode_body(&bytes, "text/plain; charset=utf-8", None, true);
         assert_eq!(decoded.text, "ab\u{fffd}c");
         assert!(decoded.note.is_some(), "{:?}", decoded.note);
     }
@@ -1713,7 +1745,7 @@ mod tests {
         let mut bytes = vec![0xef, 0xbb, 0xbf];
         bytes.extend_from_slice(b"ab");
         bytes.extend_from_slice(&"中".as_bytes()[..2]);
-        let decoded = super::decode_body(&bytes, "text/plain; charset=windows-1252", false, true);
+        let decoded = super::decode_body(&bytes, "text/plain; charset=windows-1252", None, true);
         assert_eq!(decoded.text, "ab");
         assert!(decoded.note.is_none(), "{:?}", decoded.note);
     }
