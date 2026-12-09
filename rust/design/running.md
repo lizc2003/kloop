@@ -797,8 +797,10 @@ crates/provider/    kloop-provider — the adapter seam; owns reqwest
 
 crates/process-spawn/ process-wide child-creation gate + owned process trees
   src/lib.rs        spawn/output helpers that take the Windows creation gate;
-                    `resolve_program` (Windows: child cwd then the child's PATH,
-                    `.exe` like `Command`) and the pure resolution rule
+                    `resolve_program` (Windows: a bare name comes only from the
+                    child's PATH, trying `.com`/`.exe`/`.bat`/`.cmd` in the
+                    default PATHEXT order; a path with a separator stays
+                    relative to the child's cwd) and the pure resolution rule
   src/process_tree/
     mod.rs          ProcessSpec/Child/Killer façade, piped stdin/stdout/stderr,
                     lifecycle tests

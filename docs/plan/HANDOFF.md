@@ -24,6 +24,13 @@
 
 ## 最近完成
 
+**Plan 313 ✅：Windows 裸命令按 PATHEXT 解析（2026-12-09）**。`resolve_program` 不再先查 child cwd，裸名只在 PATH 的
+每个目录里按 `.com`/`.exe`/`.bat`/`.cmd` 依次尝试；扩展名清单固定为 spawner 真能执行的四项，`.vbs`/`.js` 之类不试。
+无扩展名文件不再命中，带分隔符的相对路径仍相对 child cwd。`.cmd`/`.bat` 走 `cmd.exe` 加转义已由 std 实现与
+`process_tree/batch.rs` 覆盖，无需改动。附带两项（Unix pgid 复用、Windows `wait()` 阻塞线程）暂缓。验证：
+process-spawn 解析 6 项、`cargo fmt --check`、clippy `-D warnings`、`cargo xwin check --all-targets`；Windows 实机
+与 Node `npx.cmd` 启动未跑。
+
 **Plan 312 ✅：调度器读盘失败后继续运转；文件锁收成标准库一份（2026-12-09）**。store 读失败时
 worker 不再退到 `Horizon::default()` 停摆：内存里的会话任务照旧定时，durable 部分按 `STORE_POLL_MS`
 重试，恢复后自动 claim，失败提示仍只报一次。`scheduler/store.rs` 与 CLI 三份平台锁都改用
@@ -137,7 +144,7 @@ sub-agent 只读；索引按 mtime 倒序、超预算整条丢最旧，`list` �
 | **310** ✅ `/provider` 收成一份 | server 走的 driver 版漏了"目标模型声明的 effort"校验；解析与文案两份 | 小 | 已复核；`turn/start` 已定返回 `turn: null` |
 | **311** ✅ 请求瘦身的 ReadSpan | 参数解析与 `read_file` 不一致，局部重读被判成"已被取代"；大 limit 溢出 | 小中 | 已复核 |
 | **312** ✅ 调度器停摆 + 文件锁 | store 读失败一次后 worker 不再醒来；四份文件锁收成 std `File::lock`；CLI 私有存储整理 | 中 | 停摆为读代码推断；锁重复已核对 |
-| **313** Windows 命令名解析 | 不找 `.cmd`/`.bat`（`npx` 起不来）；先查 cwd 再查 PATH | 小 | 已复核；Windows 实机待测 |
+| **313** ✅ Windows 命令名解析 | 不找 `.cmd`/`.bat`（`npx` 起不来）；先查 cwd 再查 PATH | 小 | 已复核；已实现，Windows 实机待测 |
 | **314** web HTML 转文本 | 任何 `<` 都当标签吞正文；截断误报非法字节；标签扫描两份 | 小 | 第 1 条已复核 |
 | **315** 不受信文件读取防护 | 剪贴板文件无界读取；拖入路径转义；项目 SKILL.md/命令文件 FIFO 与超大文件 | 小中 | 1、3 已复核；拖入路径待实测 |
 | **316** server 协议与读循环 | 未匹配响应回了带 id 的错误；resume/fork 阻塞读循环；投影线性扫描；拷贝与重复 | 中 | 第 1 条已复核，其余待复核 |

@@ -1,6 +1,6 @@
-# Plan 313 — Windows 命令名解析：PATHEXT 与搜索顺序
+# Plan 313 — Windows 命令名解析：PATHEXT 与搜索顺序 ✅
 
-> 2026-12-08 立；待实现。来源：2026-12-08 代码扫描（HANDOFF 〇⁷）。解析逻辑已读代码复核；Node 安装目录的内容是常识判断，未在 Windows 实机看过。
+> 2026-12-08 立；2026-12-09 已实现。来源：2026-12-08 代码扫描（HANDOFF 〇⁷）。解析逻辑已读代码复核；Node 安装目录的内容是常识判断，未在 Windows 实机看过。
 
 ## 问题
 
@@ -32,3 +32,18 @@
   - cwd 里放同名 exe 不被选中；
   - 带分隔符的相对路径仍相对 cwd。
 - `cargo xwin check` 编译 Windows 分支。实机验证挂账，写进提交信息。
+
+## 完成记录（2026-12-09）
+
+- `resolve_relative` 删除 cwd 搜索，裸名按 `PROGRAM_EXTENSIONS = ["com", "exe", "bat", "cmd"]` 在 PATH 每个目录内
+  依次尝试，未命中就原样返回让 `CreateProcessW` 报错；带分隔符仍相对 cwd，显式扩展名仍只查原名。扩展名清单固定为
+  这四个，因为 spawner 只执行得了它们（`.exe`/`.com` 直接，`.bat`/`.cmd` 经 `cmd.exe`）；PATHEXT 里的 `.vbs`/`.js`
+  等交给 `CreateProcessW` 会得到 `ERROR_BAD_EXE_FORMAT`，所以没有照读环境变量。
+- 第 3 条确认无需改动：std 的 Windows 实现在 `resolve_exe` 之后检测 `.bat`/`.cmd` 并改用 `cmd.exe` 加
+  `make_bat_command_line`；kloop 自己的 `process_tree/windows.rs` 不经过 std spawn，早已在
+  `application_and_command_line` 里对 batch 脚本走 `cmd.exe` 和 `batch.rs` 的转义。
+- 附带两项按低把握、与本任务无关且本机无法验证，暂缓：Unix pgid 复用窗口与 Windows `wait()` 常驻阻塞线程。
+- 验证：新增/改写 4 项解析单测后 `cargo test -p kloop-process-spawn --lib resolve` 6 项通过；
+  `cargo fmt -p kloop-process-spawn --check`、`cargo clippy -p kloop-process-spawn --all-targets -- -D warnings`、
+  `cargo xwin check -p kloop-process-spawn --target x86_64-pc-windows-msvc --all-targets` 通过。Node 的 `npx.cmd`
+  与 MCP stdio 的实机启动仍未在 Windows 上跑过。
