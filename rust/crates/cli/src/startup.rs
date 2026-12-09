@@ -281,19 +281,44 @@ impl std::fmt::Display for DiscoveryReadError {
     }
 }
 
-/// Open the way `system_prompt_file` does: `O_NONBLOCK` first on Unix so a FIFO
-/// cannot park startup before its type is known, then `fstat` that same
-/// descriptor. The bounded read also stops a file that grows past the cap after
-/// the metadata check.
+/// A discovered file must be a regular file within the cap. Checked from
+/// metadata before opening (so a link to a device or FIFO is never opened) and
+/// again on the opened descriptor (so a path swapped after the first check
+/// cannot slip through).
+fn check_discovery_file(metadata: &std::fs::Metadata) -> Result<(), DiscoveryReadError> {
+    if !metadata.is_file() {
+        return Err(DiscoveryReadError::NotRegular);
+    }
+    if metadata.len() > MAX_DISCOVERY_FILE_BYTES as u64 {
+        return Err(DiscoveryReadError::TooLarge {
+            bytes: metadata.len(),
+        });
+    }
+    Ok(())
+}
+
+/// Open a discovered file without trusting it: `O_NONBLOCK` so a FIFO cannot
+/// park startup, `O_NOCTTY` so a device cannot take the session's controlling
+/// terminal, then `fstat` the same descriptor. The bounded read also stops a
+/// file that grows past the cap after the metadata check.
 fn read_discovery_file(path: &Path) -> Result<String, DiscoveryReadError> {
     use std::io::Read as _;
+
+    let before = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(DiscoveryReadError::Missing);
+        }
+        Err(error) => return Err(DiscoveryReadError::Read(error)),
+    };
+    check_discovery_file(&before)?;
 
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NONBLOCK);
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
     }
     let file = match options.open(path) {
         Ok(file) => file,
@@ -303,14 +328,7 @@ fn read_discovery_file(path: &Path) -> Result<String, DiscoveryReadError> {
         Err(error) => return Err(DiscoveryReadError::Read(error)),
     };
     let metadata = file.metadata().map_err(DiscoveryReadError::Read)?;
-    if !metadata.is_file() {
-        return Err(DiscoveryReadError::NotRegular);
-    }
-    if metadata.len() > MAX_DISCOVERY_FILE_BYTES as u64 {
-        return Err(DiscoveryReadError::TooLarge {
-            bytes: metadata.len(),
-        });
-    }
+    check_discovery_file(&metadata)?;
     let mut bytes = Vec::with_capacity(metadata.len() as usize + 1);
     file.take(MAX_DISCOVERY_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
@@ -2112,15 +2130,19 @@ http_headers = { Authorization = "SENTINEL-MCP" }
         let linked_skill = skills.join("linked");
         std::fs::create_dir_all(&linked_skill).unwrap();
         symlink(&target, linked_skill.join("SKILL.md")).unwrap();
+        let device_skill = skills.join("device");
+        std::fs::create_dir_all(&device_skill).unwrap();
+        symlink("/dev/null", device_skill.join("SKILL.md")).unwrap();
 
         let (loaded, warnings) = skills_from_roots(std::slice::from_ref(&skills));
         assert_eq!(loaded.len(), 1, "{loaded:?}");
         assert_eq!(loaded[0].name, "ok");
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
         for (path, reason) in [
             ("fifo/SKILL.md", "not a regular file"),
             ("big/SKILL.md", "over the"),
             ("linked/SKILL.md", "not a regular file"),
+            ("device/SKILL.md", "not a regular file"),
         ] {
             assert!(
                 warnings
@@ -2135,12 +2157,13 @@ http_headers = { Authorization = "SENTINEL-MCP" }
         mkfifo(&commands.join("fifo.md"));
         big_file(&commands.join("big.md"));
         std::fs::create_dir_all(commands.join("dir.md")).unwrap();
+        symlink("/dev/null", commands.join("device.md")).unwrap();
 
         let (loaded, warnings) = commands_from_roots(std::slice::from_ref(&commands));
         assert_eq!(loaded.len(), 1, "{loaded:?}");
         assert_eq!(loaded[0].name, "ok");
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
-        for path in ["fifo.md", "big.md", "dir.md"] {
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        for path in ["fifo.md", "big.md", "dir.md", "device.md"] {
             assert!(
                 warnings.iter().any(|warning| warning.contains(path)),
                 "missing warning for {path}: {warnings:?}"

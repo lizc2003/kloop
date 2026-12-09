@@ -442,12 +442,15 @@ accept — materializes its payload before editing.
 browser copy, or Finder-copied file); a pasted or dragged single-line
 **image-file path** attaches too, while ordinary bracketed paste remains text.
 Both reuse the `--image` ingestion in `crates/tui/src/clipboard.rs` via `arboard`.
-A dropped path may arrive quoted, shell-escaped (`Screen\ Shot.png`), or as a
-`file://` URL; the cheap pre-read check normalizes those spellings (including
-percent-decoding the URL) without touching the disk. A Finder-copied file list is
-tried entry by entry through the same guarded read as a pasted path, so a
-directory, FIFO, device, or oversized entry is skipped rather than hiding a later
-image.
+A dropped path may arrive quoted, unquoted but shell-escaped
+(`Screen\ Shot.png`), or as a `file://` URL; the cheap pre-read check normalizes
+those spellings (percent-decoding the URL) without touching the disk. Backslashes
+inside quotes are literal, so only an unquoted path is unescaped. A `file://`
+URL must have no authority or `localhost` (case-insensitive); on Windows it must
+also name a drive-absolute path, because a leading separator is a UNC share and
+would reach the network. A Finder-copied file list is tried entry by entry through the same
+guarded read as a pasted path, so a directory, FIFO, device, or oversized entry
+is skipped rather than hiding a later image.
 A pasted path is opened with `O_NONBLOCK` before `fstat` on Unix (Windows checks
 metadata first) and must be a regular file within the same 5 MiB cap; otherwise
 the path stays a text paste and a note says why — a FIFO must never park the

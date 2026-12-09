@@ -1087,18 +1087,35 @@ fn image_paste_path(s: &str) -> Option<std::path::PathBuf> {
 }
 
 /// Normalize the spellings terminals use for a dropped file: plain or quoted
-/// paths, a shell-escaped path (`Screen\ Shot.png`), and `file://` URLs with
-/// percent-encoded bytes. Still no I/O; the guarded read rejects a bad path.
+/// paths, an unquoted shell-escaped path (`Screen\ Shot.png`), and `file://`
+/// URLs with percent-encoded bytes. A backslash inside quotes is literal, so
+/// only an unquoted path is unescaped. Still no I/O; the guarded read rejects a
+/// bad path.
 fn pasted_path_text(s: &str) -> Option<String> {
-    let text = s.trim().trim_matches(['\'', '"']).trim();
+    let (text, quoted) = unquote(s.trim());
+    let text = text.trim();
     if text.is_empty() || text.contains('\n') {
         return None;
     }
     let path = match text.strip_prefix("file://") {
         Some(url) => file_url_path(url)?,
+        None if quoted => text.to_string(),
         None => unescape_shell_path(text),
     };
     (!path.is_empty() && !path.contains(['\n', '\r', '\0'])).then_some(path)
+}
+
+/// Strip one matching outer quote pair and report whether it was there.
+fn unquote(text: &str) -> (&str, bool) {
+    if text.len() >= 2 {
+        let bytes = text.as_bytes();
+        let first = bytes[0];
+        let last = bytes[text.len() - 1];
+        if (first == b'\'' && last == b'\'') || (first == b'"' && last == b'"') {
+            return (&text[1..text.len() - 1], true);
+        }
+    }
+    (text, false)
 }
 
 /// `file://` carries an optional authority before the absolute path. Only a
@@ -1107,7 +1124,7 @@ fn pasted_path_text(s: &str) -> Option<String> {
 fn file_url_path(url: &str) -> Option<String> {
     let index = url.find('/')?;
     let (authority, path) = url.split_at(index);
-    if !matches!(authority, "" | "localhost") {
+    if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
         return None;
     }
     let path = percent_decode(path)?;
@@ -1115,12 +1132,21 @@ fn file_url_path(url: &str) -> Option<String> {
         return None;
     }
     #[cfg(windows)]
-    let path = path
-        .strip_prefix('/')
-        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
-        .unwrap_or(&path)
-        .to_string();
+    return windows_local_file_url_path(&path);
+    #[cfg(not(windows))]
     Some(path)
+}
+
+/// A Windows path that starts with a separator is a UNC share, i.e. a network
+/// path, even when it came from a `file://localhost/...` URL. Only a
+/// drive-absolute path is local. Decoding happens first, so `%2F`/`%5C` cannot
+/// smuggle a share past this check.
+#[cfg(windows)]
+fn windows_local_file_url_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix('/')?;
+    let bytes = rest.as_bytes();
+    (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic())
+        .then(|| rest.to_string())
 }
 
 /// Decode `%XX` runs, leaving a stray or malformed `%` literal: a file name may
@@ -2573,10 +2599,6 @@ mod tests {
             ("/tmp/shot.png", Some("/tmp/shot.png")),
             ("  '/tmp/shot.PNG'  ", Some("/tmp/shot.PNG")),
             ("/tmp/shot.gif", Some("/tmp/shot.gif")),
-            ("file:///tmp/shot%20one.png", Some("/tmp/shot one.png")),
-            ("file://localhost/tmp/shot.png", Some("/tmp/shot.png")),
-            ("file://example.com/share/shot.png", None),
-            ("file:///tmp/100%.png", Some("/tmp/100%.png")),
             ("/tmp/notes.txt", None),
             ("/tmp/shot.png\nsecond line", None),
             ("", None),
@@ -2589,16 +2611,61 @@ mod tests {
         }
     }
 
+    /// Unix `file://` URLs name an absolute path; the host is empty or
+    /// `localhost`, and percent-encoded bytes are decoded. Other hosts are
+    /// remote and refused.
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_file_urls_are_percent_decoded() {
+        for (paste, expected) in [
+            ("file:///tmp/shot%20one.png", Some("/tmp/shot one.png")),
+            ("file://localhost/tmp/shot.png", Some("/tmp/shot.png")),
+            ("file://LOCALHOST/tmp/shot.png", Some("/tmp/shot.png")),
+            ("file://example.com/share/shot.png", None),
+            ("file:///tmp/100%.png", Some("/tmp/100%.png")),
+        ] {
+            assert_eq!(
+                image_paste_path(paste),
+                expected.map(std::path::PathBuf::from),
+                "{paste:?}"
+            );
+        }
+    }
+
     /// A dropped file commonly arrives shell-escaped: the space in macOS's
     /// default screenshot name (`Screen Shot.png`) becomes `\ `. Only a Unix
-    /// terminal does this; on Windows the backslash is a path separator.
+    /// terminal does this; on Windows the backslash is a path separator. A
+    /// quoted path is not shell-escaped, so its backslash is literal.
     #[cfg(not(windows))]
     #[test]
     fn shell_escaped_paste_paths_are_unescaped() {
         for (paste, expected) in [
             ("/tmp/Screen\\ Shot.png", Some("/tmp/Screen Shot.png")),
-            ("'/tmp/Screen\\ Shot.png'", Some("/tmp/Screen Shot.png")),
             ("/tmp/a\\\\b.png", Some("/tmp/a\\b.png")),
+            ("'/tmp/Screen\\ Shot.png'", Some("/tmp/Screen\\ Shot.png")),
+            ("\"/tmp/a\\b.png\"", Some("/tmp/a\\b.png")),
+        ] {
+            assert_eq!(
+                image_paste_path(paste),
+                expected.map(std::path::PathBuf::from),
+                "{paste:?}"
+            );
+        }
+    }
+
+    /// A Windows `file://` URL is local only when it names a drive path; a
+    /// path starting with a separator is a UNC share and would hit the network.
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_urls_must_name_a_local_drive_path() {
+        for (paste, expected) in [
+            ("file:///C:/tmp/shot.png", Some("C:/tmp/shot.png")),
+            ("file://localhost/C:/tmp/shot.png", Some("C:/tmp/shot.png")),
+            ("file://LOCALHOST/C:/tmp/shot.png", Some("C:/tmp/shot.png")),
+            ("file:///C%3A/tmp/shot.png", Some("C:/tmp/shot.png")),
+            ("file:////server/share/shot.png", None),
+            ("file://localhost//server/share/shot.png", None),
+            ("file:///%5C%5Cserver%5Cshare%5Cshot.png", None),
         ] {
             assert_eq!(
                 image_paste_path(paste),

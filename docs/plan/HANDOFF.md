@@ -27,10 +27,11 @@
 **Plan 315 ✅：不受信文件读取的防护补齐（2026-12-09）**。Ctrl+V 的剪贴板文件列表不再 `fs::read`
 整个文件：每个路径走拖放粘贴同一套 NONBLOCK、普通文件、5 MiB 有界读取，坏条目跳过；整个
 剪贴板读取与路径粘贴共用 4 个读取名额和 10 秒 deadline，超时或名额耗尽只留 note，不占住 Enter。
-技能与用户命令文件改用 `read_discovery_file`：与 `system_prompt_file` 一样先 `O_NONBLOCK` 打开、
-`fstat` 确认普通文件，再有界读取并校验 UTF-8，上限 256 KiB；FIFO、设备/目录链接、超限或非
-UTF-8 进现有 warnings，缺失的 `SKILL.md` 仍静默跳过。拖入路径在扩展名判断前归一化引号、
-Unix 的 `\<char>` 反转义与 `file://` 百分号解码，非本机 authority 拒绝。真实终端拖拽未实测。
+技能与用户命令文件改用 `read_discovery_file`：先在 metadata 上筛普通文件与 256 KiB 上限，再以
+`O_NONBLOCK | O_NOCTTY` 打开并对句柄复核，最后有界读取并校验 UTF-8；FIFO、设备/目录链接、超限或
+非 UTF-8 进现有 warnings，缺失的 `SKILL.md` 仍静默跳过。拖入路径在扩展名判断前归一化引号、
+未加引号的 Unix `\<char>` 反转义与 `file://` 百分号解码；引号内反斜杠按字面保留，Windows
+`file://` 只接受盘符绝对路径，UNC 形状拒绝。真实终端拖拽未实测。
 
 **Plan 314 ✅：web HTML 转文本与截断注记（2026-12-09）**。`html_to_text` 只在 `<` 后跟
 字母、`/`、`!`、`?` 时才当标签起点，其余 `<` 原样保留（`a < b and c > d` 不再丢中段）；
