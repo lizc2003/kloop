@@ -13,6 +13,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
+use encoding_rs::CoderResult;
 use encoding_rs::Encoding;
 use reqwest::Url;
 use reqwest::dns::Addrs;
@@ -347,17 +348,14 @@ fn decode_body(
             )),
         };
     };
-    // The download cut at a byte bound can split one character. Decoding that
-    // tail reports the cut as invalid bytes, which contradicts the truncation
-    // marker, so cut back to the last complete character first.
-    let bytes = if download_truncated {
-        without_truncated_tail(bytes, encoding)
+    let (text, actual, had_errors) = if download_truncated {
+        decode_cut_body(bytes, encoding)
     } else {
-        bytes
+        let (text, actual, had_errors) = encoding.decode(bytes);
+        (text.into_owned(), actual, had_errors)
     };
-    let (text, actual, had_errors) = encoding.decode(bytes);
     Decoded {
-        text: text.into_owned(),
+        text,
         note: had_errors.then(|| {
             format!(
                 "[body contains bytes that are not valid '{}': decoded with replacement \
@@ -368,30 +366,34 @@ fn decode_body(
     }
 }
 
-/// The longest prefix that decodes cleanly, dropping at most one character's
-/// worth of trailing bytes. A body with genuine invalid bytes earlier decodes
-/// cleanly at no length, so it is returned untouched and keeps its note — only
-/// the truncation cut itself is hidden.
-fn without_truncated_tail<'a>(bytes: &'a [u8], encoding: &'static Encoding) -> &'a [u8] {
-    // The widest character in any encoding `encoding_rs` decodes is a UTF-16
-    // surrogate pair, four bytes.
-    const MAX_CHAR_BYTES: usize = 4;
-    if decodes_cleanly(bytes, encoding) {
-        return bytes;
-    }
-    for dropped in 1..=MAX_CHAR_BYTES.min(bytes.len()) {
-        let candidate = &bytes[..bytes.len() - dropped];
-        if decodes_cleanly(candidate, encoding) {
-            return candidate;
+/// Decode a body cut at the download bound. It uses the same decoder, and
+/// therefore the same BOM-sniffed encoding, as [`Encoding::decode`], but never
+/// declares the stream finished: an incomplete trailing character stays
+/// buffered and is dropped instead of becoming a replacement character that the
+/// note would report as invalid bytes. Malformed bytes earlier in the body are
+/// still counted, so only the cut itself is excused.
+fn decode_cut_body(bytes: &[u8], encoding: &'static Encoding) -> (String, &'static Encoding, bool) {
+    let mut decoder = encoding.new_decoder();
+    let Some(capacity) = decoder.max_utf8_buffer_length(bytes.len()) else {
+        // Only a `usize` overflow; no such body can exist. Keep the old path.
+        let (text, actual, had_errors) = encoding.decode(bytes);
+        return (text.into_owned(), actual, had_errors);
+    };
+    let mut text = String::with_capacity(capacity);
+    let mut from = 0;
+    let mut had_errors = false;
+    loop {
+        let (result, read, errors) = decoder.decode_to_string(&bytes[from..], &mut text, false);
+        had_errors |= errors;
+        from += read;
+        if matches!(result, CoderResult::InputEmpty) {
+            break;
         }
+        // Output is only reported full, and the capacity above is the decoder's
+        // own worst case; reserve the rest so the next call makes progress.
+        text.reserve(bytes.len() - from);
     }
-    bytes
-}
-
-fn decodes_cleanly(bytes: &[u8], encoding: &'static Encoding) -> bool {
-    encoding
-        .decode_without_bom_handling_and_without_replacement(bytes)
-        .is_some()
+    (text, decoder.encoding(), had_errors)
 }
 
 fn charset_from_content_type(content_type: &str) -> Option<&str> {
@@ -1679,15 +1681,41 @@ mod tests {
         assert!(decoded.note.is_some(), "{:?}", decoded.note);
     }
 
-    /// Truncation only excuses the tail. A body with invalid bytes earlier is
-    /// still reported.
+    /// Truncation only excuses the incomplete tail, not bytes before it: the
+    /// body keeps its note and only the split character is dropped.
     #[test]
     fn truncation_does_not_hide_invalid_bytes_before_the_tail() {
         let mut bytes = vec![0xff];
         bytes.extend_from_slice("ab中".as_bytes());
         bytes.pop();
         let decoded = super::decode_body(&bytes, "text/plain; charset=utf-8", false, true);
+        assert_eq!(decoded.text, "\u{fffd}ab", "the split character is dropped");
         assert!(decoded.note.is_some(), "{:?}", decoded.note);
+    }
+
+    /// A malformed byte followed by a complete character is not a split tail:
+    /// both bytes must survive, so dropping "the last few bytes" would hide a
+    /// real error and delete good text.
+    #[test]
+    fn a_malformed_byte_before_a_complete_character_is_kept() {
+        let mut bytes = b"ab".to_vec();
+        bytes.extend_from_slice(&[0xff, b'c']);
+        let decoded = super::decode_body(&bytes, "text/plain; charset=utf-8", false, true);
+        assert_eq!(decoded.text, "ab\u{fffd}c");
+        assert!(decoded.note.is_some(), "{:?}", decoded.note);
+    }
+
+    /// The decoder sniffs the BOM before honouring the declared charset, so a
+    /// cut checks the encoding that will really decode the body: a UTF-8 BOM
+    /// beats `windows-1252`, and the split tail is still just the cut.
+    #[test]
+    fn the_bom_decides_which_encoding_the_cut_is_checked_against() {
+        let mut bytes = vec![0xef, 0xbb, 0xbf];
+        bytes.extend_from_slice(b"ab");
+        bytes.extend_from_slice(&"中".as_bytes()[..2]);
+        let decoded = super::decode_body(&bytes, "text/plain; charset=windows-1252", false, true);
+        assert_eq!(decoded.text, "ab");
+        assert!(decoded.note.is_none(), "{:?}", decoded.note);
     }
 
     /// End to end over the bound with the cut inside a character: the text stops

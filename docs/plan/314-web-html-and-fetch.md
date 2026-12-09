@@ -29,19 +29,21 @@
 ## 完成记录（2026-12-09）
 
 1. `html_to_text` 改成按字节下标推进：`<` 后跟字母、`/`、`!`、`?` 才算标签起点，其余 `<`
-   原样输出；标签尾用引号感知的 `tag_end`，属性值里的 `>` 不再提前结束标签。标签不闭合仍
-   结束扫描（正文后面没有可保留的内容）。
+   原样输出；标签尾用引号感知的 `tag_end`，属性值里的 `>` 不再提前结束标签。只有紧跟 `=`
+   的引号才开启属性值：无引号的值和 `<?…?>` 里的撇号是正文，否则扫描会一路跑到文末。
+   标签不闭合仍结束扫描（正文后面没有可保留的内容）。
 2. 第 2 条经代码复核成立，只影响声明了可识别编码的页面：`decode_body` 增加
-   `download_truncated`，截断时先用 `decode_without_bom_handling_and_without_replacement`
-   找出最长能干净解码的前缀（最多回退 4 字节，UTF-16 代理对宽度），再走原来的 `decode`。
-   正文里更早的真实非法字节在任何长度下都不干净，所以原样保留并照常提示。
-   未声明编码的分支本来就不加"非法字节"注记，未改。
+   `download_truncated`，截断时改用不宣告输入结束的解码器（`new_decoder` +
+   `decode_to_string(..., last=false)`，容量取 `max_utf8_buffer_length`）：尾部不完整的
+   字符留在解码器里被丢掉，不算错误，更早的畸形字节照旧计入并提示。
+   解码器自己的 BOM 嗅探与 `Encoding::decode` 一致，所以声明 `windows-1252` 而正文带
+   UTF-8 BOM 时，检查与最终解码用同一个编码。未声明编码的分支本来就不加"非法字节"注记，未改。
 3. `tag_end`、`is_tag_start`、`skip_comment` 收进 `html.rs` 一份基于 `&[u8]` 的实现，
    `html_to_text`/`strip_comments` 用 `as_bytes()` 调，`fetch.rs` 的 `html_meta_charset`
    改用同一组函数；`fetch.rs` 里的 `tag_end` 与仅剩注释跳过使用的 `find_bytes` 删除。
 4. `search.rs` 的截断标记改为 `format!` 引用 `limits::MAX_TEXT_CHARS`。
 
-验证：`cargo test -p kloop-web --lib` 52 项通过、2 项 ignored；`--ignored` 单独跑 2 项
+验证：`cargo test -p kloop-web --lib` 55 项通过、2 项 ignored；`--ignored` 单独跑 2 项
 （原有 20 MiB ASCII 截断 + 新增切点落在 `中` 中间的 20 MiB 用例）通过；
 `cargo clippy -p kloop-web --all-targets -- -D warnings`、`cargo fmt -p kloop-web --check`
 通过。未跑 workspace 全量、parity、真实网络。

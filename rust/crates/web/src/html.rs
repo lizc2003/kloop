@@ -128,16 +128,22 @@ pub(crate) fn is_tag_start(bytes: &[u8], start: usize) -> bool {
 }
 
 /// The byte index of the `>` closing the tag that starts at `start`, ignoring a
-/// `>` inside a quoted attribute value.
+/// `>` inside a quoted attribute value. Only a quote right after `=` opens a
+/// value: an apostrophe anywhere else is data (`<a href=/o'x>`), and treating it
+/// as a quote would run the scan to the end of the document.
 pub(crate) fn tag_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut quote = None;
+    let mut previous = 0u8;
     for (offset, byte) in bytes[start..].iter().enumerate() {
         match quote {
             Some(open) if *byte == open => quote = None,
             Some(_) => {}
-            None if matches!(*byte, b'"' | b'\'') => quote = Some(*byte),
+            None if matches!(*byte, b'"' | b'\'') && previous == b'=' => quote = Some(*byte),
             None if *byte == b'>' => return Some(start + offset),
             None => {}
+        }
+        if !byte.is_ascii_whitespace() {
+            previous = *byte;
         }
     }
     None
@@ -282,6 +288,15 @@ mod tests {
     fn a_gt_inside_an_attribute_value_does_not_end_the_tag() {
         assert_eq!(html_to_text(r#"<a title="x>y" href="/z">kept</a>"#), "kept");
         assert_eq!(html_to_text("<p data-q='a>b'>only</p>"), "only");
+    }
+
+    /// Only a quote that opens an attribute value can hide the `>`. An
+    /// apostrophe in an unquoted value or in a processing instruction is data;
+    /// treating it as a quote swallowed the rest of the page.
+    #[test]
+    fn an_apostrophe_outside_a_quoted_value_does_not_hide_the_tag_end() {
+        assert_eq!(html_to_text("<a href=/authors/O'Reilly>kept</a>"), "kept");
+        assert_eq!(html_to_text("<?note Bob's?>kept"), "kept");
     }
 
     #[test]
