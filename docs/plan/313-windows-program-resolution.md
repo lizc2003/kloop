@@ -36,9 +36,10 @@
 ## 完成记录（2026-12-09）
 
 - `resolve_relative` 删除 cwd 搜索，裸名按 `PROGRAM_EXTENSIONS = ["com", "exe", "bat", "cmd"]` 在 PATH 每个目录内
-  依次尝试，未命中就原样返回让 `CreateProcessW` 报错；带分隔符仍相对 cwd，显式扩展名仍只查原名。扩展名清单固定为
+  依次尝试，未命中就原样返回让 `CreateProcessW` 报错；带分隔符仍相对 cwd，显式扩展名仍只查原名。扩展名清单只收
   这四个，因为 spawner 只执行得了它们（`.exe`/`.com` 直接，`.bat`/`.cmd` 经 `cmd.exe`）；PATHEXT 里的 `.vbs`/`.js`
-  等交给 `CreateProcessW` 会得到 `ERROR_BAD_EXE_FORMAT`，所以没有照读环境变量。
+  等交给 `CreateProcessW` 会得到 `ERROR_BAD_EXE_FORMAT`。初版没有读取环境变量里的 PATHEXT，复审后改为读取但保留
+  这一过滤，见下。
 - 第 3 条确认无需改动：std 的 Windows 实现在 `resolve_exe` 之后检测 `.bat`/`.cmd` 并改用 `cmd.exe` 加
   `make_bat_command_line`；kloop 自己的 `process_tree/windows.rs` 不经过 std spawn，早已在
   `application_and_command_line` 里对 batch 脚本走 `cmd.exe` 和 `batch.rs` 的转义。
@@ -47,3 +48,24 @@
   `cargo fmt -p kloop-process-spawn --check`、`cargo clippy -p kloop-process-spawn --all-targets -- -D warnings`、
   `cargo xwin check -p kloop-process-spawn --target x86_64-pc-windows-msvc --all-targets` 通过。Node 的 `npx.cmd`
   与 MCP stdio 的实机启动仍未在 Windows 上跑过。
+
+## 复审修订（2026-12-09）
+
+三条都是真的，按复审意见修：
+
+- **`.cmd` 经 cmd.exe 启动后仍会回落到项目目录搜索。** MCP 子进程的 cwd 是项目目录，cmd.exe 默认在 PATH
+  之前搜 cwd，所以即使 kloop 从可信 PATH 找到 `npx.cmd`，脚本里的裸名 `node` 仍可能命中仓库里的
+  `node.exe`。batch 子进程的环境块现在强制加 `NoDefaultCurrentDirectoryInExePath=1`，且在 `env_remove`
+  之后写入，配置里删掉或改成别的值都关不掉。
+- **扩展名顺序改为读子进程的 `PATHEXT`。** `resolve_program` 多收一个 `path_ext_env`，MCP 从配置 env 里的
+  `PATHEXT` 取值，缺省继承；解析时只保留 spawner 执行得了的四种并按子进程顺序去重。`PATHEXT` 只列
+  `.EXE` 时，同目录的 `.cmd` 不再抢在后面的 `.exe` 前；列出的扩展名全都不受支持时裸名直接不解析，不回落到
+  默认清单。
+- **相对 `PATH` 项解析出的相对路径会让 spawner 拒绝。** `resolve_relative` 现在先用 child cwd 把相对
+  `PATH` 项绝对化再查找，既保持 Windows 的语义，也让后续候选不会因为前一项返回相对路径而全部走不到。
+
+验证：解析单测 8 项（新增 `the_child_pathext_decides_order_and_membership`、
+`a_relative_path_entry_is_resolved_against_the_child_cwd`）通过；Windows 侧新增
+`batch_children_disable_the_cwd_command_search`，本机只做 `cargo xwin check --all-targets` 编译，未运行。
+`cargo clippy -p kloop-process-spawn --all-targets -- -D warnings`、`cargo check -p kloop-mcp` 通过；
+`kloop-mcp` 的 `-D warnings` 仍被 `lib.rs` 既有的 `if_same_then_else` 挡住。

@@ -3292,3 +3292,11 @@ offset 越界、未读完整的超长行）不能比较行段，但"后续编辑
 按轮询睡到更晚的 15 秒，第二次推进不会唤醒它。`ManualClock` 的推进只通知 `sleep_until` 的订阅者，
 不触发 `notify_change`，所以已有的替身时钟就能区分“时间流逝”和“调度器收到变更”，不必再造一个。
 判据：**用替身时钟测 deadline 时，推进步长必须让正确和错误的 deadline 落在不同的一侧。**
+
+471. **Windows 上「解析到可信的 .cmd」不等于执行边界已定：cmd.exe 还会为脚本里的裸命令再搜一次。** Plan 313
+里 kloop 从可信 PATH 找到 `npx.cmd` 后，脚本内的裸名 `node` 仍按 cmd 的规则先搜 child cwd；MCP 的 cwd 是
+项目目录，于是仓库里的 `node.exe` 能顶替解释器。做法是给 batch 子进程的环境块强制
+`NoDefaultCurrentDirectoryInExePath=1`，且在 `env_remove` 之后写入。解析器本身也要按 cmd 的规则而不是
+`CreateProcessW` 的：扩展名顺序取子进程的 `PATHEXT`（只保留自己能执行的四种），相对 `PATH` 项按 child cwd
+绝对化，否则 spawner 会拒绝返回的相对路径。判据：**当启动动作会转交解释器时，安全边界要覆盖解释器自己的
+第二次解析。**

@@ -798,9 +798,10 @@ crates/provider/    kloop-provider — the adapter seam; owns reqwest
 crates/process-spawn/ process-wide child-creation gate + owned process trees
   src/lib.rs        spawn/output helpers that take the Windows creation gate;
                     `resolve_program` (Windows: a bare name comes only from the
-                    child's PATH, trying `.com`/`.exe`/`.bat`/`.cmd` in the
-                    default PATHEXT order; a path with a separator stays
-                    relative to the child's cwd) and the pure resolution rule
+                    child's PATH, trying the child's PATHEXT filtered to
+                    `.com`/`.exe`/`.bat`/`.cmd`; relative PATH entries resolve
+                    against the child's cwd, and a path with a separator stays
+                    relative to it) and the pure resolution rule
   src/process_tree/
     mod.rs          ProcessSpec/Child/Killer façade, piped stdin/stdout/stderr,
                     lifecycle tests
@@ -811,6 +812,8 @@ crates/process-spawn/ process-wide child-creation gate + owned process trees
     windows.rs      suspended CreateProcessW, stdio handle list (including the
                     stdin pipe), Job Object RAII, descendant debugging; batch
                     scripts launch through cmd.exe with `batch.rs`'s command line
+                    and `NoDefaultCurrentDirectoryInExePath`, so the script's own
+                    bare commands do not pick up an executable from the cwd
 
 crates/core/        kloop-core — the agent, network-free
   src/config.rs     Config (construction is the caller's concern)

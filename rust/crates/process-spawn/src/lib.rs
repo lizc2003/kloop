@@ -70,15 +70,17 @@ pub fn spawn(command: &mut tokio::process::Command) -> io::Result<tokio::process
 ///
 /// `cwd` is the directory the child will run in. `path_env` is the `PATH` the
 /// child will actually get (a configured environment may replace the inherited
-/// one, e.g. a virtualenv); `None` means "inherit".
+/// one, e.g. a virtualenv); `None` means "inherit". `path_ext_env` is the same
+/// for `PATHEXT`, which decides the extension order for a bare name.
 pub fn resolve_program(
     program: &str,
     cwd: &std::path::Path,
     path_env: Option<&std::ffi::OsStr>,
+    path_ext_env: Option<&std::ffi::OsStr>,
 ) -> std::path::PathBuf {
     #[cfg(not(windows))]
     {
-        let _ = (cwd, path_env);
+        let _ = (cwd, path_env, path_ext_env);
         std::path::PathBuf::from(program)
     }
     #[cfg(windows)]
@@ -90,17 +92,25 @@ pub fn resolve_program(
         let dirs = search
             .map(|dirs| std::env::split_paths(&dirs).collect())
             .unwrap_or_default();
-        resolve_relative(program, cwd, dirs)
+        // `PATHEXT` is what the child's `cmd.exe` would honor; a configured
+        // environment may replace the inherited one.
+        let extensions = match path_ext_env {
+            Some(value) => Some(value.to_os_string()),
+            None => std::env::var_os("PATHEXT"),
+        };
+        resolve_relative(program, cwd, dirs, extensions.as_deref())
     }
 }
 
 /// The Windows resolution rule, kept free of platform APIs so it can be tested
-/// on any host. `dirs` are the `PATH` entries in search order.
+/// on any host. `dirs` are the `PATH` entries in search order; `path_ext` is
+/// the child's `PATHEXT`, or `None` to use the platform default.
 #[cfg(any(windows, test))]
 fn resolve_relative(
     program: &str,
     cwd: &std::path::Path,
     dirs: Vec<std::path::PathBuf>,
+    path_ext: Option<&std::ffi::OsStr>,
 ) -> std::path::PathBuf {
     let path = std::path::Path::new(program);
     if path.is_absolute() {
@@ -115,9 +125,16 @@ fn resolve_relative(
     // A bare name is looked up in `PATH` only. Searching the child's working
     // directory first would let a repository drop a same-named executable and
     // have a user-level MCP command run it.
-    let extensions = program_extensions(path);
+    let extensions = program_extensions(path, path_ext);
     for dir in dirs {
-        if let Some(found) = find_program_in(&dir, program, extensions) {
+        // A relative `PATH` entry is relative to the child's cwd, and the
+        // spawner refuses to create a process from a relative executable.
+        let dir = if dir.is_absolute() {
+            dir
+        } else {
+            cwd.join(dir)
+        };
+        if let Some(found) = find_program_in(&dir, program, extensions.as_deref()) {
             return found;
         }
     }
@@ -125,41 +142,60 @@ fn resolve_relative(
     path.to_path_buf()
 }
 
-/// Extensions tried for a bare name, in the order the default `PATHEXT` uses.
-/// Only these four are runnable by the spawner: `.exe`/`.com` directly, and
-/// `.bat`/`.cmd` through `cmd.exe` (see `process_tree::batch`).
+/// Extensions the spawner can execute, in the default `PATHEXT` order:
+/// `.exe`/`.com` directly, and `.bat`/`.cmd` through `cmd.exe` (see
+/// `process_tree::batch`).
 #[cfg(any(windows, test))]
-const PROGRAM_EXTENSIONS: [&str; 4] = ["com", "exe", "bat", "cmd"];
+const DEFAULT_EXTENSIONS: [&str; 4] = ["com", "exe", "bat", "cmd"];
 
+/// `None` means the program already names its extension and is used as written.
+/// `Some` is the extension list for a bare name, in order; the child's
+/// `PATHEXT` is filtered to [`DEFAULT_EXTENSIONS`] because anything else would
+/// not start. An empty list means the child's `PATHEXT` allows no runnable
+/// form.
 #[cfg(any(windows, test))]
-fn program_extensions(program: &std::path::Path) -> &'static [&'static str] {
+fn program_extensions(
+    program: &std::path::Path,
+    path_ext: Option<&std::ffi::OsStr>,
+) -> Option<Vec<&'static str>> {
     if program.extension().is_some() {
-        // An explicit extension is used as written; never double it.
-        &[]
-    } else {
-        &PROGRAM_EXTENSIONS
+        return None;
     }
+    let Some(path_ext) = path_ext else {
+        return Some(DEFAULT_EXTENSIONS.to_vec());
+    };
+    let mut extensions = Vec::new();
+    for entry in path_ext.to_string_lossy().split(';') {
+        let entry = entry.trim().trim_start_matches('.');
+        let supported = DEFAULT_EXTENSIONS
+            .iter()
+            .copied()
+            .find(|extension| entry.eq_ignore_ascii_case(extension));
+        if let Some(extension) = supported
+            && !extensions.contains(&extension)
+        {
+            extensions.push(extension);
+        }
+    }
+    Some(extensions)
 }
 
 #[cfg(any(windows, test))]
 fn find_program_in(
     dir: &std::path::Path,
     program: &str,
-    extensions: &[&str],
+    extensions: Option<&[&str]>,
 ) -> Option<std::path::PathBuf> {
-    if extensions.is_empty() {
+    let Some(extensions) = extensions else {
         let direct = dir.join(program);
         return direct.is_file().then_some(direct);
-    }
+    };
     // An extensionless file is not executable, so it never wins over a
-    // candidate with one of `PROGRAM_EXTENSIONS`.
-    for extension in extensions {
+    // candidate with one of `DEFAULT_EXTENSIONS`.
+    extensions.iter().find_map(|extension| {
         let candidate = dir.join(format!("{program}.{extension}"));
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+        candidate.is_file().then_some(candidate)
+    })
 }
 
 pub async fn output(command: &mut tokio::process::Command) -> io::Result<std::process::Output> {
@@ -227,6 +263,7 @@ mod tests {
 #[cfg(test)]
 mod resolve_tests {
     use super::*;
+    use std::ffi::OsStr;
     use std::path::Path;
     use std::path::PathBuf;
 
@@ -241,11 +278,11 @@ mod resolve_tests {
     fn a_relative_path_is_completed_against_the_child_cwd() {
         let cwd = Path::new("/work/dir");
         assert_eq!(
-            resolve_relative("./tools/server.exe", cwd, Vec::new()),
+            resolve_relative("./tools/server.exe", cwd, Vec::new(), None),
             cwd.join("./tools/server.exe")
         );
         assert_eq!(
-            resolve_relative("tools\\server.exe", cwd, Vec::new()),
+            resolve_relative("tools\\server.exe", cwd, Vec::new(), None),
             cwd.join("tools\\server.exe")
         );
     }
@@ -257,12 +294,12 @@ mod resolve_tests {
         std::fs::write(cwd.join("server.exe"), b"").unwrap();
         std::fs::write(other.join("server.exe"), b"").unwrap();
         assert_eq!(
-            resolve_relative("server.exe", &cwd, vec![other.clone()]),
+            resolve_relative("server.exe", &cwd, vec![other.clone()], None),
             other.join("server.exe")
         );
         // With nothing on `PATH` the repo-local executable stays unused.
         assert_eq!(
-            resolve_relative("server.exe", &cwd, Vec::new()),
+            resolve_relative("server.exe", &cwd, Vec::new(), None),
             PathBuf::from("server.exe")
         );
         std::fs::remove_dir_all(&cwd).unwrap();
@@ -275,12 +312,12 @@ mod resolve_tests {
         let bin = temp_dir("path-search-bin");
         std::fs::write(bin.join("server.exe"), b"").unwrap();
         assert_eq!(
-            resolve_relative("server", &cwd, vec![bin.clone()]),
+            resolve_relative("server", &cwd, vec![bin.clone()], None),
             bin.join("server.exe")
         );
         // An extension is never doubled.
         assert_eq!(
-            resolve_relative("server.exe", &cwd, vec![bin.clone()]),
+            resolve_relative("server.exe", &cwd, vec![bin.clone()], None),
             bin.join("server.exe")
         );
         std::fs::remove_dir_all(&cwd).unwrap();
@@ -288,22 +325,65 @@ mod resolve_tests {
     }
 
     #[test]
-    fn a_bare_name_prefers_the_pathext_order_over_an_extensionless_file() {
+    fn a_bare_name_prefers_the_default_extension_order_over_an_extensionless_file() {
         let cwd = temp_dir("pathext");
         let bin = temp_dir("pathext-bin");
         std::fs::write(bin.join("npx"), b"").unwrap();
         std::fs::write(bin.join("npx.cmd"), b"").unwrap();
         assert_eq!(
-            resolve_relative("npx", &cwd, vec![bin.clone()]),
+            resolve_relative("npx", &cwd, vec![bin.clone()], None),
             bin.join("npx.cmd")
         );
         std::fs::write(bin.join("npx.exe"), b"").unwrap();
         assert_eq!(
-            resolve_relative("npx", &cwd, vec![bin.clone()]),
+            resolve_relative("npx", &cwd, vec![bin.clone()], None),
             bin.join("npx.exe")
         );
         std::fs::remove_dir_all(&cwd).unwrap();
         std::fs::remove_dir_all(&bin).unwrap();
+    }
+
+    #[test]
+    fn the_child_pathext_decides_order_and_membership() {
+        let cwd = temp_dir("child-pathext");
+        let bin = temp_dir("child-pathext-bin");
+        std::fs::write(bin.join("npx.exe"), b"").unwrap();
+        std::fs::write(bin.join("npx.cmd"), b"").unwrap();
+        assert_eq!(
+            resolve_relative(
+                "npx",
+                &cwd,
+                vec![bin.clone()],
+                Some(OsStr::new(".CMD;.EXE"))
+            ),
+            bin.join("npx.cmd")
+        );
+        assert_eq!(
+            resolve_relative("npx", &cwd, vec![bin.clone()], Some(OsStr::new(".EXE"))),
+            bin.join("npx.exe")
+        );
+        // A `PATHEXT` that excludes the only available form does not fall
+        // back to extensions the child would not run.
+        std::fs::remove_file(bin.join("npx.exe")).unwrap();
+        assert_eq!(
+            resolve_relative("npx", &cwd, vec![bin.clone()], Some(OsStr::new(".EXE"))),
+            PathBuf::from("npx")
+        );
+        std::fs::remove_dir_all(&cwd).unwrap();
+        std::fs::remove_dir_all(&bin).unwrap();
+    }
+
+    #[test]
+    fn a_relative_path_entry_is_resolved_against_the_child_cwd() {
+        let cwd = temp_dir("relative-path");
+        let bin = cwd.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("server.cmd"), b"").unwrap();
+        assert_eq!(
+            resolve_relative("server", &cwd, vec![PathBuf::from("bin")], None),
+            bin.join("server.cmd")
+        );
+        std::fs::remove_dir_all(&cwd).unwrap();
     }
 
     #[test]
@@ -312,7 +392,7 @@ mod resolve_tests {
         let bin = temp_dir("extensionless-bin");
         std::fs::write(bin.join("server"), b"").unwrap();
         assert_eq!(
-            resolve_relative("server", &cwd, vec![bin.clone()]),
+            resolve_relative("server", &cwd, vec![bin.clone()], None),
             PathBuf::from("server")
         );
         std::fs::remove_dir_all(&cwd).unwrap();
@@ -323,7 +403,7 @@ mod resolve_tests {
     fn an_unresolvable_name_is_left_for_the_spawn_error() {
         let cwd = temp_dir("unresolved");
         assert_eq!(
-            resolve_relative("missing-server", &cwd, Vec::new()),
+            resolve_relative("missing-server", &cwd, Vec::new(), None),
             PathBuf::from("missing-server")
         );
         std::fs::remove_dir_all(&cwd).unwrap();

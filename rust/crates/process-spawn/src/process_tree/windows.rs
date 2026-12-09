@@ -551,7 +551,7 @@ fn create_suspended_root(
     let (application, mut command_line) = application_and_command_line(&executable, &args)?;
     let executable_wide = wide_nul(application.as_os_str(), "executable")?;
     let cwd_wide = wide_nul(cwd.as_os_str(), "working directory")?;
-    let environment = environment_block(env_add, env_remove)?;
+    let environment = environment_block(env_add, env_remove, batch::is_batch_script(&executable))?;
 
     let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
@@ -1209,6 +1209,7 @@ impl PartialEq for EnvKey {
 fn environment_block(
     env_add: Vec<(OsString, OsString)>,
     env_remove: Vec<OsString>,
+    batch_script: bool,
 ) -> io::Result<Vec<u16>> {
     let mut environment: BTreeMap<EnvKey, OsString> = BTreeMap::new();
     for (name, value) in std::env::vars_os() {
@@ -1219,6 +1220,17 @@ fn environment_block(
     }
     for name in env_remove {
         environment.remove(&EnvKey::from(name));
+    }
+    if batch_script {
+        // A batch script launched by cmd.exe would otherwise resolve the bare
+        // commands it runs against the child's cwd before PATH. MCP's child
+        // cwd is the opened project, so an untrusted repository could shadow
+        // the interpreter that a trusted `npx.cmd` invokes. This is applied
+        // last so a configured env entry cannot turn the lookup back on.
+        environment.insert(
+            EnvKey::from(OsString::from("NoDefaultCurrentDirectoryInExePath")),
+            OsString::from("1"),
+        );
     }
     let mut block = Vec::new();
     for (name, value) in environment {
@@ -1544,5 +1556,61 @@ mod tests {
         let surrogate = EnvKey::from(OsString::from_wide(&[0xd800]));
         let replacement = EnvKey::from(OsString::from_wide(&[0xfffd]));
         assert_ne!(surrogate, replacement);
+    }
+
+    #[test]
+    fn batch_children_disable_the_cwd_command_search() {
+        use std::os::windows::ffi::OsStringExt as _;
+
+        const NAME: &str = "NoDefaultCurrentDirectoryInExePath";
+
+        fn entries(block: Vec<u16>) -> Vec<(String, String)> {
+            let mut entries = Vec::new();
+            let mut current = Vec::new();
+            for unit in block {
+                if unit != 0 {
+                    current.push(unit);
+                    continue;
+                }
+                if current.is_empty() {
+                    break;
+                }
+                let entry = OsString::from_wide(&current).to_string_lossy().into_owned();
+                let (name, value) = entry.split_once('=').unwrap();
+                entries.push((name.to_owned(), value.to_owned()));
+                current.clear();
+            }
+            entries
+        }
+
+        let plain = entries(
+            environment_block(
+                Vec::new(),
+                vec![OsString::from(NAME)],
+                /*batch_script*/ false,
+            )
+            .unwrap(),
+        );
+        assert!(
+            plain
+                .iter()
+                .all(|(name, _)| !name.eq_ignore_ascii_case(NAME))
+        );
+
+        let batch = entries(
+            environment_block(
+                vec![(OsString::from(NAME), OsString::from("0"))],
+                vec![OsString::from(NAME)],
+                /*batch_script*/ true,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            batch
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(NAME))
+                .map(|(_, value)| value.as_str()),
+            Some("1")
+        );
     }
 }

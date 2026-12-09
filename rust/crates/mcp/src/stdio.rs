@@ -164,12 +164,17 @@ impl StdioTransport {
         // the grandchild server with it, not leave it as an orphan.
         let cwd = std::env::current_dir().context("mcp server working directory")?;
         // A configured PATH replaces the inherited one for the child, so it is
-        // also what a bare command must be resolved against.
+        // also what a bare command must be resolved against; the same goes for
+        // PATHEXT.
         let path_env = env
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
             .map(|(_, value)| std::ffi::OsStr::new(value));
-        let resolved = kloop_process_spawn::resolve_program(program, &cwd, path_env);
+        let path_ext_env = env
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("PATHEXT"))
+            .map(|(_, value)| std::ffi::OsStr::new(value));
+        let resolved = kloop_process_spawn::resolve_program(program, &cwd, path_env, path_ext_env);
         let mut spec = ProcessSpec::new(resolved, cwd);
         for arg in args {
             spec.arg(arg);
