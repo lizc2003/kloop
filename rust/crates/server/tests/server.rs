@@ -4077,12 +4077,28 @@ async fn protocol_errors_do_not_kill_the_server() {
     let err = client.recv().await;
     assert_eq!(err["error"]["code"], -32602);
 
-    // An approval response nobody asked for.
+    // An approval response nobody asked for is dropped, not answered: an error
+    // under that id would collide with a client request that picked the same
+    // number. The matching client request must still get its own result.
+    let colliding = 9999;
     client
-        .send(json!({"jsonrpc": "2.0", "id": 9999, "result": {"decision": "accept"}}))
+        .send(json!({"jsonrpc": "2.0", "id": colliding, "result": {"decision": "accept"}}))
         .await;
-    let err = client.recv().await;
-    assert_eq!(err["error"]["code"], -32000);
+    client
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": colliding,
+            "method": "thread/list",
+            "params": {},
+        }))
+        .await;
+    let messages = client.recv_until(|m| m["id"] == colliding).await;
+    assert_eq!(
+        messages.len(),
+        1,
+        "the stale response must be answered with nothing: {messages:?}"
+    );
+    assert!(messages[0].get("result").is_some(), "{messages:?}");
 
     // After all that abuse, normal work still runs.
     let thread_id = {
@@ -4427,6 +4443,75 @@ async fn thread_start_does_not_block_turn_interrupt() {
     let _ = std::fs::remove_dir_all(&dirs.root);
 }
 
+/// A resume's whole-file preparation (locate, inspect, recover) runs on the
+/// blocking pool too (plan 316). The transcript is large enough that reading
+/// and validating it takes hundreds of milliseconds in a debug build; an
+/// interrupt sent right behind the resume is answered while that read is still
+/// running, not after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thread_resume_does_not_block_turn_interrupt() {
+    let dirs = test_dirs("resume-blocking");
+    let dormant = "20260101-000001";
+    {
+        let mut rollout = Rollout::new_with_runtime(
+            dirs.sessions.join(format!("{dormant}.jsonl")),
+            SessionRuntime {
+                cwd: dirs.root.to_string_lossy().to_string(),
+            },
+        )
+        .unwrap();
+        let text = "x".repeat(2048);
+        for _ in 0..20_000 {
+            rollout
+                .append_message(&Message::user_text(text.clone()))
+                .unwrap();
+        }
+    }
+
+    let target = dirs.root.join("resume-blocking.txt");
+    let script = vec![vec![tool_use(
+        "t1",
+        "write_file",
+        json!({"path": target.to_str().unwrap(), "content": "x"}),
+    )]];
+    let mut client = start_server(factory(script, dirs.offload.clone(), true), &dirs);
+    let thread_id = client.init_and_start().await;
+    client
+        .request(
+            "turn/start",
+            json!({"thread_id": thread_id, "input": "write it"}),
+        )
+        .await;
+    client
+        .recv_until(|m| m["method"] == "approval/request")
+        .await;
+
+    let started = tokio::time::Instant::now();
+    let resume_id = client
+        .request("thread/resume", json!({"thread_id": dormant}))
+        .await;
+    let interrupt_id = client
+        .request("turn/interrupt", json!({"thread_id": thread_id}))
+        .await;
+    let messages = client.recv_until(|m| m["id"] == interrupt_id).await;
+    let waited = started.elapsed();
+    assert!(
+        waited < Duration::from_millis(250),
+        "turn/interrupt waited {waited:?} for the transcript read: {messages:?}"
+    );
+
+    // The resume itself still finishes and answers with the live thread.
+    let messages = client.recv_until(|m| m["id"] == resume_id).await;
+    assert_eq!(
+        messages.last().unwrap()["result"]["message_count"],
+        20_000,
+        "{messages:?}"
+    );
+
+    client.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dirs.root);
+}
+
 /// Closing input while a config build is still in flight must still end the
 /// server: the finished handle has no read loop left to register it, so the
 /// exit path has to drop it (and with it the worker and its output sender)
@@ -4733,13 +4818,28 @@ async fn a_panicking_fork_build_is_answered_and_removed_before_shutdown() {
     let fork_request = client
         .request("thread/fork", json!({"thread_id": src}))
         .await;
+    // The fork's copy now runs on the blocking pool, so the file appears while
+    // the request is still pending. Wait for it instead of assuming the read
+    // loop already finished the copy when the next request is answered.
+    let fork_file = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(file) = session_jsonl(&dirs.sessions)
+                .into_iter()
+                .find(|file| file != &source)
+            {
+                break file;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the fork never created its session file"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
     let list = client.request("thread/list", json!({})).await;
     let response = client.recv_with_timeout(Duration::from_secs(5)).await;
     assert_eq!(response["id"], list);
-    let fork_file = session_jsonl(&dirs.sessions)
-        .into_iter()
-        .find(|file| file != &source)
-        .expect("fork exists while its factory is blocked");
     let fork = fork_file.strip_suffix(".jsonl").unwrap();
     unwind.send(()).unwrap();
 

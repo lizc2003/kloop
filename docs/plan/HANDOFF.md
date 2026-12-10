@@ -24,6 +24,15 @@
 
 ## 最近完成
 
+**Plan 316 ✅：server 协议边角与读循环负载（2026-12-10）**。无人等待的交互响应改为静默丢弃，不再回
+带同号 id 的错误（会撞上客户端自己的请求）；resume/fork 的 locate、inspect、copy、recover 移到阻塞池，
+读循环只校验并占住 pending 项，准备结果回来后接管 fork 的清理 guard 再启动配置构建，fork 的新 id 出现前
+用 `fork:<seq>` 作 pending key；事件投影的 turn 查找改从尾部开始。快照 tail 保持完整、不折叠（16 MiB /
+4096 条只是重放预算），DESIGN 已写明。`into_bytes` 改为借用的序列化信封，`thread/read` 不再深拷贝整份
+transcript；错误构造收进 `send_error`/`error_line`。验证：server lib 29 项、集成 61 项通过（另 2 项需真实
+凭据忽略）、crate 内 clippy 与 fmt；新增 41 MB resume 期间 interrupt 的时延用例，旧 fork panic 用例改为
+轮询异步文件。未跑 workspace 全量、parity、真实 API。
+
 **Plan 315 ✅：不受信文件读取的防护补齐（2026-12-09）**。Ctrl+V 的剪贴板文件列表不再 `fs::read`
 整个文件：每个路径走拖放粘贴同一套 NONBLOCK、普通文件、5 MiB 有界读取，坏条目跳过；整个
 剪贴板读取与路径粘贴共用 4 个读取名额和 10 秒 deadline，超时或名额耗尽只留 note，不占住 Enter。
@@ -169,7 +178,7 @@ sub-agent 只读；索引按 mtime 倒序、超预算整条丢最旧，`list` �
 | **313** ✅ Windows 命令名解析 | 不找 `.cmd`/`.bat`（`npx` 起不来）；先查 cwd 再查 PATH | 小 | 已复核；已实现，Windows 实机待测 |
 | **314** ✅ web HTML 转文本 | 任何 `<` 都当标签吞正文；截断误报非法字节；标签扫描两份 | 小 | 第 1 条已复核；4 条都已实现 |
 | **315** ✅ 不受信文件读取防护 | 剪贴板文件无界读取；拖入路径转义；项目 SKILL.md/命令文件 FIFO 与超大文件 | 小中 | 1、3 已复核；已实现，真实终端拖拽待实测 |
-| **316** server 协议与读循环 | 未匹配响应回了带 id 的错误；resume/fork 阻塞读循环；投影线性扫描；拷贝与重复 | 中 | 第 1 条已复核，其余待复核 |
+| **316** ✅ server 协议与读循环 | 未匹配响应回了带 id 的错误；resume/fork 阻塞读循环；投影线性扫描；拷贝与重复 | 中 | 第 1 条已复核，其余待复核 |
 | **317** MCP | OAuth 回调被杂散连接打断；错误体无界未脱敏；HTTP 丢通知；双 Authorization；SSE 分帧器共享 | 中大 | 待复核 |
 | **318** codemode | `performance.now()` 漏拦；根级调用被全局计数器误拒；meta 转义 | 小 | 待复核 |
 | **319** provider | Chat 轨未知字段报错不点名（放宽与否待定）；截断 helper；`thinking_signature` 旧语义 | 小 | 待复核 |

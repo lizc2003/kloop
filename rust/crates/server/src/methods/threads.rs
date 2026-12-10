@@ -1,6 +1,7 @@
 //! 线程持久化、恢复、fork、公开快照与工作者启动。
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -27,9 +28,11 @@ use kloop_protocol::ActiveProviderRoute;
 use kloop_protocol::clip_chars;
 use tokio_util::sync::CancellationToken;
 
+use crate::BuildEvent;
 use crate::ConfigFactory;
 use crate::PendingInteractions;
 use crate::PendingThread;
+use crate::PreparedThread;
 use crate::RequestId;
 use crate::Server;
 use crate::ThreadBuild;
@@ -51,7 +54,6 @@ use crate::params::runtime_from_options;
 use crate::params::str_param;
 use crate::thread_ui::ThreadUi;
 use crate::wire;
-use crate::wire::Outgoing;
 use crate::worker::thread_worker;
 
 /// `Ok(None)` means the thread's config build moved to the blocking pool; the
@@ -59,17 +61,6 @@ use crate::worker::thread_worker;
 pub(crate) type DeferredResult = std::result::Result<Option<Value>, (i64, String)>;
 
 impl Server {
-    /// Locate a thread's transcript and the partition holding it. A thread
-    /// pins its own cwd at `thread/start`, so it can live outside the process
-    /// cwd's project while `thread/resume` carries only an id: check this
-    /// process's partition first, then the rest.
-    pub(super) fn locate_thread(
-        &self,
-        thread_id: &str,
-    ) -> Result<(PathBuf, SessionDirs), (i64, String)> {
-        locate_thread_in(thread_id, &self.default_dirs, &self.paths.store)
-    }
-
     pub(crate) fn thread_start(&mut self, request_id: RequestId, params: &Value) -> DeferredResult {
         let options = parse_thread_start_options(params, &self.default_cwd)?;
         let dirs = self.paths.store.ensure(&options.cwd).map_err(|e| {
@@ -103,22 +94,37 @@ impl Server {
             terminals: Vec::new(),
             provider_routes: history.provider_routes().to_vec(),
         };
-        // `spawn_thread` owns `history`; every failure drops it before
+        // `spawn_thread_build` owns `history`; every failure drops it before
         // returning, so the writer removes its own empty file. No second
         // unlink here (see the claim comment above).
-        self.spawn_thread(
-            request_id,
-            thread_id,
-            history,
-            options,
-            RecoverySource::Fresh,
-            seed,
-            ThreadReply::Started,
-            None,
+        self.pending_threads.insert(
+            thread_id.clone(),
+            PendingThread {
+                request_id,
+                label: thread_id.clone(),
+                fork_guard: None,
+            },
+        );
+        self.spawn_thread_build(
+            thread_id.clone(),
+            PreparedThread {
+                thread_id,
+                history,
+                options,
+                recovery_source: RecoverySource::Fresh,
+                seed,
+                reply: ThreadReply::Started,
+                fork_guard: None,
+            },
         );
         Ok(None)
     }
 
+    /// Locating, inspecting, and recovering a transcript reads the whole file,
+    /// so it runs on the blocking pool (plan 316) and reports back as a
+    /// [`BuildEvent::Prepared`]. The read loop still owns the checks: the id is
+    /// claimed here so a pipelined second resume is refused while the first is
+    /// preparing.
     pub(crate) fn thread_resume(
         &mut self,
         request_id: RequestId,
@@ -131,28 +137,22 @@ impl Server {
                 format!("thread '{thread_id}' is already active"),
             ));
         }
-        let (path, dirs) = self.locate_thread(thread_id)?;
-        let inspected = rollout::inspect_session_for_writing(&path)
-            .map_err(|e| (wire::SERVER_ERROR, format!("cannot read session: {e}")))?;
-        let options = resume_options(inspected.snapshot(), params, &self.default_cwd)?;
-        let resumed = inspected
-            .recover_for_writing()
-            .map_err(|e| (wire::SERVER_ERROR, format!("cannot resume: {e}")))?;
-        let count = resumed.snapshot.messages.len();
-        let seed = resumed.snapshot.clone();
-        let history = History::resume(dirs.offload.clone(), resumed);
-        self.spawn_thread(
-            request_id,
-            thread_id.to_string(),
-            history,
-            options,
-            RecoverySource::Resumed,
-            seed,
-            ThreadReply::Live {
-                message_count: count,
+        let thread_id = thread_id.to_string();
+        self.pending_threads.insert(
+            thread_id.clone(),
+            PendingThread {
+                request_id,
+                label: thread_id.clone(),
+                fork_guard: None,
             },
-            None,
         );
+        let default_dirs = self.default_dirs.clone();
+        let store = self.paths.store.clone();
+        let default_cwd = self.default_cwd.clone();
+        let params = params.clone();
+        spawn_preparation(self.builds.clone(), thread_id.clone(), move || {
+            prepare_resume(&thread_id, &params, &default_dirs, &store, &default_cwd)
+        });
         Ok(None)
     }
 
@@ -161,6 +161,10 @@ impl Server {
     /// `cut` is optional — omit it to fork at the end. A dormant source is
     /// read directly from disk; an active source is rejected so its in-flight
     /// turn cannot be copied before the terminal record makes the prefix complete.
+    ///
+    /// The copy and recovery run on the blocking pool. The fork's new id is
+    /// only known once the copy lands, so its pending entry uses a build-only
+    /// key until then.
     pub(crate) fn thread_fork(&mut self, request_id: RequestId, params: &Value) -> DeferredResult {
         let src_id = str_param(params, "thread_id")?;
         if self
@@ -180,40 +184,24 @@ impl Server {
                 "'cut' must be a non-negative integer".to_string(),
             ))?),
         };
-        // A fork stays in its source's project: same repository, new branch.
-        let (src, dirs) = self.locate_thread(src_id)?;
-        rollout::inspect_session(&src)
-            .map_err(|e| (wire::SERVER_ERROR, format!("cannot read source: {e}")))?;
-        let new_path = rollout::fork_session(&src, cut, &dirs.sessions)
-            .map_err(|e| (wire::SERVER_ERROR, format!("cannot fork: {e}")))?;
-        let new_id = rollout::session_id_of(&new_path);
-        // The read loop keeps the guard until registration, including while a
-        // factory is stuck. The fork is `preexisting` to its writer.
-        let fork_guard = kloop_core::cleanup::RemoveFileOnDrop::new(new_path.clone());
-        let resumed = match rollout::inspect_session_for_writing(&new_path)
-            .and_then(|read| read.recover_for_writing())
-        {
-            Ok(resumed) => resumed,
-            Err(error) => {
-                return Err((wire::SERVER_ERROR, format!("cannot resume fork: {error}")));
-            }
-        };
-        let options = resume_options(&resumed.snapshot, params, &self.default_cwd)?;
-        let count = resumed.snapshot.messages.len();
-        let seed = resumed.snapshot.clone();
-        let history = History::resume(dirs.offload.clone(), resumed);
-        self.spawn_thread(
-            request_id,
-            new_id,
-            history,
-            options,
-            RecoverySource::Resumed,
-            seed,
-            ThreadReply::Live {
-                message_count: count,
+        self.pending_seq += 1;
+        let pending_key = format!("fork:{}", self.pending_seq);
+        self.pending_threads.insert(
+            pending_key.clone(),
+            PendingThread {
+                request_id,
+                label: src_id.to_string(),
+                fork_guard: None,
             },
-            Some(fork_guard),
         );
+        let src_id = src_id.to_string();
+        let params = params.clone();
+        let default_dirs = self.default_dirs.clone();
+        let store = self.paths.store.clone();
+        let default_cwd = self.default_cwd.clone();
+        spawn_preparation(self.builds.clone(), pending_key, move || {
+            prepare_fork(&src_id, cut, &params, &default_dirs, &store, &default_cwd)
+        });
         Ok(None)
     }
 
@@ -223,14 +211,7 @@ impl Server {
     pub(crate) fn start_thread_list(&mut self, id: RequestId, params: &Value) {
         let (limit, offset) = match parse_thread_list_params(params) {
             Ok(parsed) => parsed,
-            Err((code, message)) => {
-                return self.send(Outgoing::Error {
-                    id: Some(id),
-                    code,
-                    message,
-                    data: None,
-                });
-            }
+            Err((code, message)) => return self.send_error(id, (code, message)),
         };
         let sessions = self.default_dirs.sessions.clone();
         let catalog = self.provider_catalog.clone();
@@ -247,14 +228,7 @@ impl Server {
     pub(crate) fn start_thread_read(&mut self, id: RequestId, params: &Value) {
         let thread_id = match str_param(params, "thread_id") {
             Ok(thread_id) => thread_id.to_string(),
-            Err((code, message)) => {
-                return self.send(Outgoing::Error {
-                    id: Some(id),
-                    code,
-                    message,
-                    data: None,
-                });
-            }
+            Err((code, message)) => return self.send_error(id, (code, message)),
         };
         let default_dirs = self.default_dirs.clone();
         let store = self.paths.store.clone();
@@ -292,19 +266,17 @@ impl Server {
     /// Move one thread's config build to the blocking pool (plan 265), then
     /// return to the read loop immediately. The finished handle comes back
     /// through `builds`; `Server::finish_thread_build` registers it and answers
-    /// the request.
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_thread(
-        &mut self,
-        request_id: RequestId,
-        thread_id: String,
-        history: History,
-        options: ThreadStartOptions,
-        recovery_source: RecoverySource,
-        seed: SessionSnapshot,
-        reply: ThreadReply,
-        fork_guard: Option<kloop_core::cleanup::RemoveFileOnDrop>,
-    ) {
+    /// the request. The caller has already claimed `pending_key`.
+    pub(crate) fn spawn_thread_build(&mut self, pending_key: String, prepared: PreparedThread) {
+        let PreparedThread {
+            thread_id,
+            history,
+            options,
+            recovery_source,
+            seed,
+            reply,
+            fork_guard: _,
+        } = prepared;
         let build = PendingThreadBuild {
             thread_id: thread_id.clone(),
             options: options.clone(),
@@ -320,17 +292,10 @@ impl Server {
             shutdown: self.shutdown.clone(),
         };
         let builds = self.builds.clone();
-        self.pending_threads.insert(
-            thread_id.clone(),
-            PendingThread {
-                request_id,
-                fork_guard,
-            },
-        );
         let task = tokio::task::spawn_blocking(move || build.build());
         tokio::spawn(async move {
-            // The read loop owns the pending entry and fork guard. It needs a
-            // completion even when the factory unwinds.
+            // The read loop owns the pending entry. It needs a completion even
+            // when the factory unwinds.
             let outcome = match task.await {
                 Ok(outcome) => outcome,
                 Err(error) if error.is_panic() => {
@@ -338,13 +303,115 @@ impl Server {
                 }
                 Err(_) => Err((wire::SERVER_ERROR, "config build was cancelled".into())),
             };
-            let _ = builds.send(ThreadBuild {
+            let _ = builds.send(BuildEvent::Finished(ThreadBuild {
+                pending_key,
                 thread_id,
                 options,
                 reply,
                 outcome,
-            });
+            }));
         });
+    }
+}
+
+/// Run a resume or fork's whole-file preparation off the read loop, and report
+/// the result back to it (plan 316).
+fn spawn_preparation<F>(builds: mpsc::UnboundedSender<BuildEvent>, pending_key: String, work: F)
+where
+    F: FnOnce() -> Result<PreparedThread, (i64, String)> + Send + 'static,
+{
+    let task = tokio::task::spawn_blocking(work);
+    tokio::spawn(async move {
+        let outcome = match task.await {
+            Ok(outcome) => outcome,
+            Err(error) if error.is_panic() => {
+                Err((wire::SERVER_ERROR, "thread preparation panicked".into()))
+            }
+            Err(_) => Err((
+                wire::SERVER_ERROR,
+                "thread preparation was cancelled".into(),
+            )),
+        };
+        let _ = builds.send(BuildEvent::Prepared {
+            pending_key,
+            outcome: Box::new(outcome),
+        });
+    });
+}
+
+fn prepare_resume(
+    thread_id: &str,
+    params: &Value,
+    default_dirs: &SessionDirs,
+    store: &kloop_core::session_store::SessionStore,
+    default_cwd: &Path,
+) -> Result<PreparedThread, (i64, String)> {
+    let (path, dirs) = locate_thread_in(thread_id, default_dirs, store)?;
+    let inspected = rollout::inspect_session_for_writing(&path)
+        .map_err(|e| (wire::SERVER_ERROR, format!("cannot read session: {e}")))?;
+    let options = resume_options(inspected.snapshot(), params, default_cwd)?;
+    let resumed = inspected
+        .recover_for_writing()
+        .map_err(|e| (wire::SERVER_ERROR, format!("cannot resume: {e}")))?;
+    Ok(prepared_thread(
+        thread_id.to_string(),
+        dirs,
+        options,
+        resumed,
+        None,
+    ))
+}
+
+fn prepare_fork(
+    src_id: &str,
+    cut: Option<u64>,
+    params: &Value,
+    default_dirs: &SessionDirs,
+    store: &kloop_core::session_store::SessionStore,
+    default_cwd: &Path,
+) -> Result<PreparedThread, (i64, String)> {
+    // A fork stays in its source's project: same repository, new branch.
+    let (src, dirs) = locate_thread_in(src_id, default_dirs, store)?;
+    rollout::inspect_session(&src)
+        .map_err(|e| (wire::SERVER_ERROR, format!("cannot read source: {e}")))?;
+    let new_path = rollout::fork_session(&src, cut, &dirs.sessions)
+        .map_err(|e| (wire::SERVER_ERROR, format!("cannot fork: {e}")))?;
+    let new_id = rollout::session_id_of(&new_path);
+    // The read loop keeps the guard until registration, including while a
+    // factory is stuck. The fork is `preexisting` to its writer.
+    let fork_guard = kloop_core::cleanup::RemoveFileOnDrop::new(new_path.clone());
+    let resumed = rollout::inspect_session_for_writing(&new_path)
+        .and_then(|read| read.recover_for_writing())
+        .map_err(|error| (wire::SERVER_ERROR, format!("cannot resume fork: {error}")))?;
+    let options = resume_options(&resumed.snapshot, params, default_cwd)?;
+    Ok(prepared_thread(
+        new_id,
+        dirs,
+        options,
+        resumed,
+        Some(fork_guard),
+    ))
+}
+
+fn prepared_thread(
+    thread_id: String,
+    dirs: SessionDirs,
+    options: ThreadStartOptions,
+    resumed: kloop_core::rollout::ResumedSession,
+    fork_guard: Option<kloop_core::cleanup::RemoveFileOnDrop>,
+) -> PreparedThread {
+    let seed = resumed.snapshot.clone();
+    let reply = ThreadReply::Live {
+        message_count: seed.messages.len(),
+    };
+    PreparedThread {
+        thread_id,
+        history: History::resume(dirs.offload.clone(), resumed),
+        options,
+        recovery_source: RecoverySource::Resumed,
+        seed,
+        reply,
+        fork_guard,
     }
 }
 

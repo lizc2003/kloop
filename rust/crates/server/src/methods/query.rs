@@ -30,7 +30,6 @@ use crate::params::resolve_cwd;
 use crate::params::route_switch_error_kind;
 use crate::params::str_param;
 use crate::wire;
-use crate::wire::Outgoing;
 
 impl Server {
     pub(crate) fn provider_catalog_read(&self, params: &Value) -> MethodResult {
@@ -115,12 +114,7 @@ impl Server {
         if let Err((code, message)) =
             ensure_known_params(params, "config/read", &["thread_id", "cwd"])
         {
-            return self.send(Outgoing::Error {
-                id: Some(id),
-                code,
-                message,
-                data: None,
-            });
+            return self.send_error(id, (code, message));
         }
         let scope = self.read_scope_snapshot();
         let params = params.clone();
@@ -148,12 +142,7 @@ impl Server {
                     )),
                 });
         if let Err((code, message)) = prepared {
-            return self.send(Outgoing::Error {
-                id: Some(id),
-                code,
-                message,
-                data: None,
-            });
+            return self.send_error(id, (code, message));
         }
         let scope = self.read_scope_snapshot();
         let params = params.clone();

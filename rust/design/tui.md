@@ -624,18 +624,23 @@ deadlock a turn or its cancellation. Read-only methods that may touch whole
 transcripts (`thread/list`, `thread/read`, `config/read`, `skills/list`) run on
 the blocking pool, so a large page or a dormant-session replay cannot hold up
 approvals or `turn/interrupt`; JSON-RPC responses may therefore arrive out of
-order, and clients match them by id. Thread creation (`thread/start`,
-`thread/resume`, `thread/fork`) uses the same pool for its per-thread Config
-build: the read loop starts the build, keeps reading, and registers the thread
-and answers the request when the finished handle comes back — so a slow context
-gather, sandbox, or skills scan on one thread cannot delay another thread's
-interrupt. When input ends, a shutdown token cancels running turns, stops idle
+order, and clients match them by id. Thread creation uses the same pool for
+everything that touches a transcript or builds a Config. `thread/start` claims
+its session id on the read loop and then builds off it. `thread/resume` and
+`thread/fork` claim their pending request on the read loop, then locate,
+inspect, copy, and recover the transcript **and** build the Config on the pool;
+the read loop only merges the returned preparation into its pending entry
+(taking a fork's removal guard) and starts the build. A slow parse, transcript
+copy, context gather, sandbox, or skills scan on one thread therefore cannot
+delay another thread's interrupt. When input ends, a shutdown token cancels
+running turns, stops idle
 deliveries and releases pending interactions. Workers answer queued provider
 operations and emit `turn/completed` with `aborted` for accepted turns that have
 yet to start. Accepted builds and reads have a bounded grace for their responses.
 The asynchronous read task owns the output sender and can answer with an error
-while its blocking work is still running. The read loop owns each unregistered
-fork's removal guard and drops it before returning a build error. The async
+while its blocking work is still running. The read loop takes each unregistered
+fork's removal guard from the preparation, holds it until registration, and
+drops it before returning a build error. The async
 task awaiting the build sends a completion to the read loop even if the factory
 panics. When a build times out, the writer gets a bounded flush. The CLI shuts
 the runtime down with a deadline: a blocking task cannot be aborted, and the
@@ -749,7 +754,9 @@ restart a process, redeliver mailbox content, or recreate an approval.
 
 Each active thread retains at most 4,096 public envelopes or 16 MiB of encoded
 event data, whichever limit is reached first. Eviction affects replay only; the
-materialized snapshot remains complete. The generation, ring, and snapshot tail
+materialized snapshot remains complete and therefore grows with the session
+within its generation — the cap is a replay budget, not a snapshot budget. The
+generation, ring, and snapshot tail
 are process memory, not a durable public-event journal. Resume or server restart
 creates a new generation, seeds persisted history from the rollout, resets
 volatile execution state, and resolves an old cursor with a
@@ -779,7 +786,9 @@ request is authoritative: the client must offer only its advertised scopes, and
 core rejects a response outside that set. `accept_always`, unknown, missing and
 malformed replies, and EOF/disconnect, all fail closed the way `cancel` does — a
 broken approval channel is no reason to let the model keep acting; a late reply
-answers nothing. Approval payloads never contain
+answers nothing and is dropped silently — answering it would put an error under
+an id the client may be using for its own request. Approval payloads never
+contain
 the ProjectId, raw identity anchor, state path, policy body, or revision.
 General model questions use
 `question/request {thread_id, turn_id, question_index, question}` only when the

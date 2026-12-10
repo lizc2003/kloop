@@ -18,6 +18,8 @@ use kloop_protocol::Message;
 
 use crate::wire;
 
+/// Bounds the replay ring only. A snapshot stays complete for its generation,
+/// so its materialized tail is not capped by these limits.
 const MAX_RETAINED_EVENTS: usize = 4_096;
 const MAX_RETAINED_BYTES: usize = 16 * 1024 * 1024;
 
@@ -537,7 +539,9 @@ fn normalized_input(input: &Value) -> Vec<Value> {
 }
 
 fn ensure_turn(turns: &mut Vec<SnapshotTurn>, turn_id: u64) -> &mut SnapshotTurn {
-    if let Some(index) = turns.iter().position(|turn| turn.id == turn_id) {
+    // Turns are appended in order, so the live one is at the end; a delta
+    // would otherwise rescan every earlier turn of a long session.
+    if let Some(index) = turns.iter().rposition(|turn| turn.id == turn_id) {
         return &mut turns[index];
     }
     turns.push(SnapshotTurn {
@@ -675,10 +679,12 @@ fn apply_item_delta(turns: &mut [SnapshotTurn], params: &Value) {
     };
     let Some(item) = turns
         .iter_mut()
+        .rev()
         .find(|turn| turn.id == turn_id)
         .and_then(|turn| {
             turn.items
                 .iter_mut()
+                .rev()
                 .find(|item| item.get("id").and_then(Value::as_str) == Some(item_id))
         })
     else {

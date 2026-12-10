@@ -112,12 +112,13 @@ where
         .store
         .ensure(&default_cwd)
         .context("cannot create the session directory")?;
-    let (builds_tx, mut builds_rx) = mpsc::unbounded_channel::<ThreadBuild>();
+    let (builds_tx, mut builds_rx) = mpsc::unbounded_channel::<BuildEvent>();
     let mut server = Server {
         out: out_tx,
         threads: HashMap::new(),
         builds: builds_tx,
         pending_threads: HashMap::new(),
+        pending_seq: 0,
         shutdown: CancellationToken::new(),
         pending: Arc::new(Mutex::new(HashMap::new())),
         reverse_request_seq: Arc::new(AtomicU64::new(1)),
@@ -140,7 +141,7 @@ where
         let frame = tokio::select! {
             frame = frames.next_frame(MAX_INPUT_LINE_BYTES) => frame,
             Some(build) = builds_rx.recv() => {
-                server.finish_thread_build(build);
+                server.handle_build_event(build);
                 continue;
             }
         };
@@ -188,11 +189,19 @@ where
     // was accepted, bounded so a slow build cannot hold the server.
     let pending = server.pending_threads.len();
     let drained = tokio::time::timeout(SHUTDOWN_REQUEST_GRACE, async {
-        for _ in 0..pending {
+        let mut remaining = pending;
+        while remaining > 0 {
             let Some(build) = builds_rx.recv().await else {
                 break;
             };
-            server.finish_thread_build(build);
+            remaining -= 1;
+            match build {
+                // Shutdown starts no new config build. Dropping the prepared
+                // thread drops a fork's guard, and the cleanup below answers
+                // the request that was waiting for it.
+                BuildEvent::Prepared { .. } => {}
+                BuildEvent::Finished(build) => server.finish_thread_build(build),
+            }
         }
     })
     .await
@@ -200,16 +209,18 @@ where
     // Whatever is still building cannot be registered now — its handle would
     // have no read loop and would keep the writer alive — so answer it with an
     // error instead of silence.
-    for (thread_id, pending) in std::mem::take(&mut server.pending_threads) {
+    for pending in std::mem::take(&mut server.pending_threads).into_values() {
         drop(pending.fork_guard);
-        server.send(Outgoing::Error {
-            id: Some(pending.request_id),
-            code: wire::SERVER_ERROR,
-            message: format!(
-                "thread '{thread_id}' did not finish starting before the server stopped reading"
+        server.send_error(
+            pending.request_id,
+            (
+                wire::SERVER_ERROR,
+                format!(
+                    "thread '{}' did not finish starting before the server stopped reading",
+                    pending.label
+                ),
             ),
-            data: None,
-        });
+        );
     }
     // A build that lands after this finds no receiver; its handle is dropped
     // with the worker's turn sender.
@@ -413,6 +424,10 @@ struct ThreadHandle {
 /// read loop registers it and answers the request that asked for it; a build
 /// must not hold up approvals or `turn/interrupt` on other threads.
 struct ThreadBuild {
+    /// Key into `Server::pending_threads`. It is the thread id for start and
+    /// resume; a fork's id is only known after its copy, so that build gets a
+    /// key of its own.
+    pending_key: String,
     thread_id: String,
     /// Kept for the resumed/forked response, which names the thread's runtime.
     options: ThreadStartOptions,
@@ -420,8 +435,38 @@ struct ThreadBuild {
     outcome: std::result::Result<ThreadHandle, (i64, String)>,
 }
 
+/// Everything the read loop needs to start a thread's config build. A resume
+/// or fork produces this on the blocking pool (plan 316), because locating,
+/// inspecting, copying, and recovering a transcript are whole-file reads.
+struct PreparedThread {
+    thread_id: String,
+    history: kloop_core::history::History,
+    options: ThreadStartOptions,
+    recovery_source: events::RecoverySource,
+    seed: kloop_core::rollout::SessionSnapshot,
+    reply: ThreadReply,
+    /// A fork's newly created branch; removed unless the build registers it.
+    fork_guard: Option<kloop_core::cleanup::RemoveFileOnDrop>,
+}
+
+/// What a build task reports back to the read loop. Preparation is its own
+/// step so a fork's guard reaches the read loop before the config build, whose
+/// factory may block for a long time.
+enum BuildEvent {
+    Prepared {
+        pending_key: String,
+        // Boxed: a prepared thread is much larger than a finished build, and
+        // the message travels once per request.
+        outcome: Box<std::result::Result<PreparedThread, (i64, String)>>,
+    },
+    Finished(ThreadBuild),
+}
+
 struct PendingThread {
     request_id: RequestId,
+    /// The name to report if the server stops before this thread exists: the
+    /// thread id, or the source id for a fork.
+    label: String,
     /// The read loop can remove an unregistered fork even if its factory is stuck.
     fork_guard: Option<kloop_core::cleanup::RemoveFileOnDrop>,
 }
@@ -461,11 +506,14 @@ struct Server {
     threads: HashMap<String, ThreadHandle>,
     /// Where a thread whose config is being built on the blocking pool comes
     /// back to the read loop for registration and its response (plan 265).
-    builds: mpsc::UnboundedSender<ThreadBuild>,
+    builds: mpsc::UnboundedSender<BuildEvent>,
     /// Thread ids with a build in flight, with the request each will answer.
     /// `threads` cannot answer "already active" for them yet, so a pipelined
     /// resume would otherwise build twice.
     pending_threads: HashMap<String, PendingThread>,
+    /// Allocates the build-only key a fork's pending entry uses before its
+    /// new thread id exists.
+    pending_seq: u64,
     /// Set when input ends: workers stop taking new turns, and approvals or
     /// questions still waiting for a client that can no longer answer stop.
     shutdown: CancellationToken,
@@ -493,9 +541,65 @@ struct Server {
     client_questions: bool,
 }
 
+/// The wire bytes for a `data`-less error answering the client's request `id`.
+/// Shared with read tasks, which deliver their own bytes instead of going
+/// through [`Server::send`].
+fn error_line(id: RequestId, (code, message): (i64, String)) -> Vec<u8> {
+    Outgoing::Error {
+        id: Some(id),
+        code,
+        message,
+        data: None,
+    }
+    .into_bytes()
+}
+
 impl Server {
     fn send(&self, outgoing: Outgoing) {
         let _ = self.out.send(outgoing.into_bytes());
+    }
+
+    /// Answer the client's request `id` with a `data`-less error. Only a
+    /// client-chosen id can be echoed here: a server-generated one could match
+    /// an unrelated request.
+    fn send_error(&self, id: RequestId, error: (i64, String)) {
+        let _ = self.out.send(error_line(id, error));
+    }
+
+    fn handle_build_event(&mut self, event: BuildEvent) {
+        match event {
+            BuildEvent::Prepared {
+                pending_key,
+                outcome,
+            } => self.finish_preparation(pending_key, outcome),
+            BuildEvent::Finished(build) => self.finish_thread_build(build),
+        }
+    }
+
+    /// A resume or fork's filesystem work landed: keep a fork's guard on the
+    /// pending entry (the read loop removes the branch if the build never
+    /// registers) and start the thread's config build.
+    fn finish_preparation(
+        &mut self,
+        pending_key: String,
+        outcome: Box<std::result::Result<PreparedThread, (i64, String)>>,
+    ) {
+        match *outcome {
+            Ok(mut prepared) => {
+                let Some(pending) = self.pending_threads.get_mut(&pending_key) else {
+                    // Shutdown already answered it; the guard drops with the work.
+                    return;
+                };
+                pending.fork_guard = prepared.fork_guard.take();
+                self.spawn_thread_build(pending_key, prepared);
+            }
+            Err((code, message)) => {
+                let Some(pending) = self.pending_threads.remove(&pending_key) else {
+                    return;
+                };
+                self.send_error(pending.request_id, (code, message));
+            }
+        }
     }
 
     /// Run a read-only method on the blocking pool and deliver its response
@@ -526,16 +630,11 @@ impl Server {
                     ))
                 }
             };
-            let outgoing = match result {
-                Ok(result) => Outgoing::Response { id, result },
-                Err((code, message)) => Outgoing::Error {
-                    id: Some(id),
-                    code,
-                    message,
-                    data: None,
-                },
+            let bytes = match result {
+                Ok(result) => Outgoing::Response { id, result }.into_bytes(),
+                Err(error) => error_line(id, error),
             };
-            let _ = out.send(outgoing.into_bytes());
+            let _ = out.send(bytes);
         });
     }
 
@@ -546,7 +645,8 @@ impl Server {
         let Some(PendingThread {
             request_id,
             fork_guard,
-        }) = self.pending_threads.remove(&build.thread_id)
+            ..
+        }) = self.pending_threads.remove(&build.pending_key)
         else {
             return;
         };
@@ -577,12 +677,7 @@ impl Server {
             }
             Err((code, message)) => {
                 drop(fork_guard);
-                self.send(Outgoing::Error {
-                    id: Some(request_id),
-                    code,
-                    message,
-                    data: None,
-                });
+                self.send_error(request_id, (code, message));
             }
         }
     }
@@ -618,30 +713,25 @@ impl Server {
         // The handshake gates everything else: a client that skips `initialize`
         // (or asks for a version we don't speak) is told so at once.
         if method != "initialize" && !self.initialized {
-            return self.send(Outgoing::Error {
-                id: Some(id),
-                code: wire::SERVER_ERROR,
-                message: "not initialized; send `initialize` first".into(),
-                data: None,
-            });
+            return self.send_error(
+                id,
+                (
+                    wire::SERVER_ERROR,
+                    "not initialized; send `initialize` first".into(),
+                ),
+            );
         }
         if method == "turn/steer" {
-            let outgoing = match self.turn_steer(&params) {
-                Ok(result) => Outgoing::Response { id, result },
-                Err(SteerError::Request((code, message))) => Outgoing::Error {
-                    id: Some(id),
-                    code,
-                    message,
-                    data: None,
-                },
-                Err(SteerError::Refused(refused)) => Outgoing::Error {
+            return match self.turn_steer(&params) {
+                Ok(result) => self.send(Outgoing::Response { id, result }),
+                Err(SteerError::Request((code, message))) => self.send_error(id, (code, message)),
+                Err(SteerError::Refused(refused)) => self.send(Outgoing::Error {
                     id: Some(id),
                     code: wire::SERVER_ERROR,
                     message: refused.to_string(),
                     data: Some(steer_refused_data(refused)),
-                },
+                }),
             };
-            return self.send(outgoing);
         }
         if method == "thread/provider/switch" {
             if let Err(error) = self.queue_thread_provider_switch(id.clone(), &params) {
@@ -686,12 +776,7 @@ impl Server {
                 Ok(Some(result)) => self.send(Outgoing::Response { id, result }),
                 // The build answers later, like the read methods above.
                 Ok(None) => {}
-                Err((code, message)) => self.send(Outgoing::Error {
-                    id: Some(id),
-                    code,
-                    message,
-                    data: None,
-                }),
+                Err((code, message)) => self.send_error(id, (code, message)),
             }
             return;
         }
@@ -702,12 +787,7 @@ impl Server {
             match self.turn_start(id.clone(), &params) {
                 Ok(Some(result)) => self.send(Outgoing::Response { id, result }),
                 Ok(None) => {}
-                Err((code, message)) => self.send(Outgoing::Error {
-                    id: Some(id),
-                    code,
-                    message,
-                    data: None,
-                }),
+                Err((code, message)) => self.send_error(id, (code, message)),
             }
             return;
         }
@@ -721,12 +801,7 @@ impl Server {
         };
         match result {
             Ok(result) => self.send(Outgoing::Response { id, result }),
-            Err((code, message)) => self.send(Outgoing::Error {
-                id: Some(id),
-                code,
-                message,
-                data: None,
-            }),
+            Err((code, message)) => self.send_error(id, (code, message)),
         }
     }
 
@@ -782,13 +857,12 @@ impl Server {
     }
 
     fn handle_interaction_response(&mut self, id: RequestId, result: Value) {
+        // A response nobody is waiting for is a late answer to an interrupted
+        // turn or an approval this process never asked. JSON-RPC answers no
+        // response, and echoing this id in an error could collide with a
+        // client request that chose the same number, so drop it silently.
         let Some(pending) = self.pending.lock().unwrap().remove(&id) else {
-            return self.send(Outgoing::Error {
-                id: Some(id),
-                code: wire::SERVER_ERROR,
-                message: "no pending interaction with this id".into(),
-                data: None,
-            });
+            return;
         };
         match pending {
             PendingInteraction::Approval(reply) => {

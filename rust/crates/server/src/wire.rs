@@ -95,35 +95,78 @@ pub const INVALID_PARAMS: i64 = -32602;
 pub const SERVER_ERROR: i64 = -32000;
 
 impl Outgoing {
-    pub fn to_json(&self) -> Value {
-        match self {
-            Outgoing::Response { id, result } => {
-                json!({"jsonrpc": "2.0", "id": id, "result": result})
-            }
+    /// Encode one wire line for the writer channel. The writer only appends the
+    /// newline, so a message is serialized exactly once no matter how its size
+    /// is also used (the event ring accounts retention in encoded bytes).
+    ///
+    /// Borrowed envelopes instead of a cloned `Value`: `thread/read` answers
+    /// with the whole transcript, and a `json!` round trip copied all of it just
+    /// to hand it to the serializer.
+    pub fn into_bytes(self) -> Vec<u8> {
+        let encoded = match &self {
+            Outgoing::Response { id, result } => serde_json::to_vec(&WireResponse {
+                id,
+                jsonrpc: "2.0",
+                result,
+            }),
             Outgoing::Error {
                 id,
                 code,
                 message,
                 data,
-            } => {
-                let mut error = json!({"code": code, "message": message});
-                if let Some(data) = data {
-                    error["data"] = data.clone();
-                }
-                json!({"jsonrpc": "2.0", "id": id, "error": error})
-            }
+            } => serde_json::to_vec(&WireErrorResponse {
+                error: WireError {
+                    code: *code,
+                    data: data.as_ref(),
+                    message,
+                },
+                id,
+                jsonrpc: "2.0",
+            }),
             Outgoing::ServerRequest { id, method, params } => {
-                json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+                serde_json::to_vec(&WireServerRequest {
+                    id,
+                    jsonrpc: "2.0",
+                    method,
+                    params,
+                })
             }
-        }
+        };
+        encoded.unwrap_or_else(|_| ENCODE_FAILURE.to_vec())
     }
+}
 
-    /// Encode one wire line for the writer channel. The writer only appends the
-    /// newline, so a message is serialized exactly once no matter how its size
-    /// is also used (the event ring accounts retention in encoded bytes).
-    pub fn into_bytes(self) -> Vec<u8> {
-        serde_json::to_vec(&self.to_json()).unwrap_or_else(|_| ENCODE_FAILURE.to_vec())
-    }
+/// The envelopes below keep their fields in the order `serde_json` sorts a
+/// `Value`'s keys, so borrowing the payload serializes to the same bytes the
+/// previous `json!` round trip did.
+#[derive(Serialize)]
+struct WireResponse<'a> {
+    id: &'a RequestId,
+    jsonrpc: &'static str,
+    result: &'a Value,
+}
+
+#[derive(Serialize)]
+struct WireErrorResponse<'a> {
+    error: WireError<'a>,
+    id: &'a Option<RequestId>,
+    jsonrpc: &'static str,
+}
+
+#[derive(Serialize)]
+struct WireError<'a> {
+    code: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<&'a Value>,
+    message: &'a str,
+}
+
+#[derive(Serialize)]
+struct WireServerRequest<'a> {
+    id: &'a RequestId,
+    jsonrpc: &'static str,
+    method: &'a str,
+    params: &'a Value,
 }
 
 /// `Value` serialization only fails on a non-string map key or a non-finite
@@ -420,10 +463,7 @@ mod tests {
             ),
         ];
         for (outgoing, expected) in cases {
-            assert_eq!(
-                serde_json::to_string(&outgoing.to_json()).unwrap(),
-                expected
-            );
+            assert_eq!(String::from_utf8(outgoing.into_bytes()).unwrap(), expected);
         }
         assert_eq!(
             String::from_utf8(encode_notification(
