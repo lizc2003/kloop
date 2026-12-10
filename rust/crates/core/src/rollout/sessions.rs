@@ -12,7 +12,7 @@ use crate::usage::UsageLedger;
 use kloop_protocol::{ContentBlock, Injected, Message, ProviderRouteReceipt, Role};
 
 use super::line::{LineMeta, RolloutLine};
-use super::validate::{intact_lines, parse_session, seq_of};
+use super::validate::{intact_lines, parse_session, seq_of, validate_session_lines};
 use super::{
     PairingRepairStats, Rollout, SESSION_FORMAT_VERSION, SessionLease, SessionRuntime,
     SessionSnapshot, SnapshotTerminal,
@@ -255,7 +255,9 @@ pub fn resume_session(path: &Path) -> io::Result<ResumedSession> {
 /// point BEFORE one forks the raw pre-compaction history — the lines are
 /// still in the file. `None` forks at the end.
 pub fn fork_session(src: &Path, cut: Option<u64>, sessions_dir: &Path) -> io::Result<PathBuf> {
-    let (lines, cut) = fork_prefix(src, cut)?;
+    let raw = std::fs::read(src)?;
+    let (lines, _) = intact_lines(&raw)?;
+    let cut = checked_fork_cut(&lines, cut)?;
     let claim = claim_new_session(sessions_dir)?;
     let written =
         fork_lines(lines, cut, src, claim.path()).and_then(|out| std::fs::write(claim.path(), out));
@@ -267,60 +269,82 @@ pub fn fork_session(src: &Path, cut: Option<u64>, sessions_dir: &Path) -> io::Re
     Ok(claim.path)
 }
 
-/// Fork a session for a writer that will resume the result immediately: the
-/// copy is taken under the source's writer lease and the new file is leased
-/// before anything is written to it. The returned read already holds that
-/// lease, so recovery continues on exactly the bytes that were validated.
+/// A fork whose transcript stays outside the session namespace until its
+/// caller is ready to register the new writer.
+pub struct StagedFork {
+    destination: PathBuf,
+    temporary: tempfile::TempPath,
+}
+
+impl StagedFork {
+    pub fn destination(&self) -> &Path {
+        &self.destination
+    }
+
+    pub fn publish(self) -> io::Result<()> {
+        self.temporary
+            .persist_noclobber(self.destination)
+            .map_err(|error| error.error)
+    }
+}
+
+/// Validate the source before rewriting envelopes, then stage the copy under
+/// the new writer's lease. Its recovery and any build-time appends use the
+/// staged handle even though the rollout names the eventual destination.
 ///
 /// `source_is_live` says the caller's own writer already holds the source's
-/// lease and gates its turns; a dormant source is leased here so a concurrent
-/// resume cannot start writing into the prefix being copied. Without this, a
-/// resume of a fork could acquire the new file between its creation and its
-/// lease and then have that file removed by the fork's cleanup guard.
-pub fn fork_session_for_writing(
+/// lease and gates its turns. Otherwise read from the leased source handle.
+pub fn stage_fork_for_writing(
     src: &Path,
     cut: Option<u64>,
     sessions_dir: &Path,
     source_is_live: bool,
-) -> io::Result<(PathBuf, SessionRead)> {
-    let _source_lease = if source_is_live {
-        None
+) -> io::Result<(StagedFork, SessionRead)> {
+    let raw = if source_is_live {
+        std::fs::read(src)?
     } else {
-        Some(SessionLease::open_existing(src).map_err(|error| {
+        let mut lease = SessionLease::open_existing(src).map_err(|error| {
             io::Error::other(format!(
                 "source session is already active or cannot be locked: {error}"
             ))
-        })?)
-    };
-    let (lines, cut) = fork_prefix(src, cut)?;
-    let claim = claim_new_session(sessions_dir)?;
-    let result = (|| {
-        // Lease first: a concurrent resume must meet a lock, never a partial
-        // file it can read and then see deleted.
-        let mut lease = SessionLease::open_existing(claim.path())?;
-        let out = fork_lines(lines, cut, src, claim.path())?;
-        lease.transcript_mut().write_all(out.as_bytes())?;
-        lease.transcript_mut().seek(io::SeekFrom::Start(0))?;
+        })?;
         let mut raw = Vec::new();
         lease.transcript_mut().read_to_end(&mut raw)?;
-        let mut read = read_session(claim.path(), raw)?;
-        read.lease = Some(lease);
-        Ok((claim.path().to_path_buf(), read))
-    })();
-    if result.is_err() {
-        // The claimed file is this call's own and holds nothing usable.
-        let _ = std::fs::remove_file(claim.path());
-    }
-    result
+        raw
+    };
+    let (lines, _) = intact_lines(&raw)?;
+    validate_session_lines(&lines)?;
+    let cut = checked_fork_cut(&lines, cut)?;
+    drop(raw);
+
+    // Both names live on the same filesystem. A process exit during a copy
+    // can leave a .tmp, which session discovery and resume cannot open.
+    let prefix = format!("{}-fork-", current_timestamp_id());
+    let staged = tempfile::Builder::new()
+        .prefix(&prefix)
+        .suffix(".tmp")
+        .rand_bytes(12)
+        .tempfile_in(sessions_dir)?;
+    let destination = session_path(sessions_dir, &session_id_of(staged.path()));
+    let (file, temporary) = staged.into_parts();
+    let mut lease = SessionLease::for_staged_fork(file, &destination)?;
+    let out = fork_lines(lines, cut, src, &destination)?;
+    lease.transcript_mut().write_all(out.as_bytes())?;
+    let mut read = read_session(&destination, out.into_bytes())?;
+    read.lease = Some(lease);
+    Ok((
+        StagedFork {
+            destination,
+            temporary,
+        },
+        read,
+    ))
 }
 
-/// The cut point and the source's intact lines, shared by both fork entry
-/// points. A cut must end a complete exchange; `None` forks at the end.
-fn fork_prefix(src: &Path, cut: Option<u64>) -> io::Result<(Vec<RolloutLine>, u64)> {
+/// A cut must end a complete exchange; `None` forks at the end.
+fn checked_fork_cut(lines: &[RolloutLine], cut: Option<u64>) -> io::Result<u64> {
     let illegal = |msg: String| io::Error::new(io::ErrorKind::InvalidInput, msg);
-    let raw = std::fs::read(src)?;
-    let (lines, _) = intact_lines(&raw)?;
-    let legal = legal_cut_seqs(&lines);
+    let legal = legal_cut_seqs(lines);
     let Some(&last) = legal.last() else {
         return Err(illegal("session has no lines to fork".into()));
     };
@@ -337,7 +361,7 @@ fn fork_prefix(src: &Path, cut: Option<u64>) -> io::Result<(Vec<RolloutLine>, u6
             near.join(", ")
         )));
     }
-    Ok((lines, cut))
+    Ok(cut)
 }
 
 /// The kept prefix, re-enveloped under the fork's own stem.
@@ -977,11 +1001,15 @@ impl ClaimedSession {
 /// without a word could delete the other's conversation. Now the loser of
 /// the creation moves on to the next suffix.
 pub fn claim_new_session(sessions_dir: &Path) -> io::Result<ClaimedSession> {
+    claim_session_from(sessions_dir, &current_timestamp_id())
+}
+
+fn current_timestamp_id() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    claim_session_from(sessions_dir, &super::timestamp_id(secs))
+    super::timestamp_id(secs)
 }
 
 fn claim_session_from(sessions_dir: &Path, base: &str) -> io::Result<ClaimedSession> {
@@ -1061,13 +1089,18 @@ fn session_id_is_safe(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-pub fn checked_session_path(sessions_dir: &Path, id: &str) -> io::Result<PathBuf> {
+pub fn validate_session_id(id: &str) -> io::Result<()> {
     if !session_id_is_safe(id) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "session id must be ASCII letters, digits, '.', '-' or '_', and cannot start with '.'",
         ));
     }
+    Ok(())
+}
+
+pub fn checked_session_path(sessions_dir: &Path, id: &str) -> io::Result<PathBuf> {
+    validate_session_id(id)?;
     let path = session_path(sessions_dir, id);
     if let Ok(metadata) = std::fs::symlink_metadata(&path)
         && (!metadata.file_type().is_file() || metadata.file_type().is_symlink())
@@ -2501,28 +2534,74 @@ mod tests {
         cleanup(&path);
     }
 
-    /// The fork's new file is leased before it is written, so a resume that
-    /// finds it mid-copy meets a lock instead of a partial transcript.
     #[test]
-    fn fork_for_writing_leases_the_new_file_until_recovery() {
+    fn staged_fork_is_invisible_until_published_and_keeps_its_lease() {
         let path = temp_file("fork-writing-lease");
         let mut rollout = Rollout::new(path.clone());
         rollout
             .append_message(&Message::user_text("hello"))
             .unwrap();
         drop(rollout);
-        let sessions = path.with_extension("forks");
-        let (fork, read) = fork_session_for_writing(&path, None, &sessions, true).unwrap();
-        assert!(
-            inspect_session_for_writing(&fork).is_err(),
-            "the returned read must still own the fork's lease"
-        );
+        let sessions = tempfile::tempdir().unwrap();
+        let (staged, read) = stage_fork_for_writing(&path, None, sessions.path(), false).unwrap();
+        let fork = staged.destination().to_path_buf();
         let resumed = read.recover_for_writing().unwrap();
         assert_eq!(resumed.messages(), &[Message::user_text("hello")]);
+        assert!(sessions_by_recency(sessions.path()).is_empty());
+        assert!(!fork.exists());
+        staged.publish().unwrap();
+        assert_eq!(sessions_by_recency(sessions.path()), vec![fork.clone()]);
+        assert!(inspect_session_for_writing(&fork).is_err());
         drop(resumed);
         assert!(inspect_session_for_writing(&fork).is_ok());
         cleanup(&path);
-        let _ = std::fs::remove_dir_all(sessions);
+    }
+
+    #[test]
+    fn staged_fork_refuses_an_unsupported_source_version() {
+        let path = temp_file("fork-source-version");
+        let mut rollout = Rollout::new(path.clone());
+        rollout
+            .append_message(&Message::user_text("hello"))
+            .unwrap();
+        drop(rollout);
+        let mut lines = raw_lines(&path);
+        lines[0]["format_version"] = serde_json::json!(SESSION_FORMAT_VERSION + 1);
+        let raw = lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
+        std::fs::write(&path, raw).unwrap();
+
+        let sessions = tempfile::tempdir().unwrap();
+        let error = stage_fork_for_writing(&path, None, sessions.path(), false)
+            .err()
+            .expect("the source must be validated before rewriting its version");
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported session format version"),
+            "{error}"
+        );
+        assert!(sessions_by_recency(sessions.path()).is_empty());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn publishing_a_staged_fork_preserves_an_existing_destination() {
+        let path = temp_file("fork-destination-exists");
+        let mut rollout = Rollout::new(path.clone());
+        rollout
+            .append_message(&Message::user_text("hello"))
+            .unwrap();
+        drop(rollout);
+        let sessions = tempfile::tempdir().unwrap();
+        let (staged, _read) = stage_fork_for_writing(&path, None, sessions.path(), false).unwrap();
+        let destination = staged.destination().to_path_buf();
+        std::fs::write(&destination, "existing").unwrap();
+        assert!(staged.publish().is_err());
+        assert_eq!(std::fs::read_to_string(destination).unwrap(), "existing");
+        cleanup(&path);
     }
 
     /// A dormant source has no live writer to gate its turns, so the fork
@@ -2536,10 +2615,10 @@ mod tests {
             .append_message(&Message::user_text("hello"))
             .unwrap();
         drop(rollout);
-        let sessions = path.with_extension("forks");
+        let sessions = tempfile::tempdir().unwrap();
 
         let held = inspect_session_for_writing(&path).unwrap();
-        let error = fork_session_for_writing(&path, None, &sessions, false)
+        let error = stage_fork_for_writing(&path, None, sessions.path(), false)
             .err()
             .expect("a source held by another writer cannot be forked");
         assert!(error.to_string().contains("already active"), "{error}");
@@ -2547,11 +2626,12 @@ mod tests {
 
         // A live source is already leased by its owner; the caller gates it.
         let held = inspect_session_for_writing(&path).unwrap();
-        let (fork, read) = fork_session_for_writing(&path, None, &sessions, true).unwrap();
+        let (staged, read) = stage_fork_for_writing(&path, None, sessions.path(), true).unwrap();
+        let destination = staged.destination().to_path_buf();
         drop(read);
+        drop(staged);
         drop(held);
-        std::fs::remove_file(fork).unwrap();
+        assert!(!destination.exists());
         cleanup(&path);
-        let _ = std::fs::remove_dir_all(sessions);
     }
 }

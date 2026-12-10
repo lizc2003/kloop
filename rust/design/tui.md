@@ -624,32 +624,33 @@ deadlock a turn or its cancellation. Read-only methods that may touch whole
 transcripts (`thread/list`, `thread/read`, `config/read`, `skills/list`) run on
 the blocking pool, so a large page or a dormant-session replay cannot hold up
 approvals or `turn/interrupt`; JSON-RPC responses may therefore arrive out of
-order, and clients match them by id. Thread creation uses the same pool for
-everything that touches a transcript or builds a Config. `thread/start` claims
-its session id on the read loop and then builds off it. `thread/resume` and
-`thread/fork` claim their pending request on the read loop, then locate,
-inspect, copy, and recover the transcript **and** build the Config on the pool;
-the read loop only merges the returned preparation into its pending entry
-(taking a fork's removal guard) and starts the build. A resume id is validated
-before it becomes a pending key, so it cannot collide with a fork's
-build-only key. A fork copies under a stable view: a live source is held busy
-for the copy (and its inbox re-announced afterwards so an idle delivery is not
-stranded), a dormant source is leased, and the new file is leased before it is
-written — a concurrent resume meets a lock instead of a partial transcript. A
-slow parse, transcript
-copy, context gather, sandbox, or skills scan on one thread therefore cannot
-delay another thread's interrupt. When input ends, a shutdown token cancels
-running turns, stops idle
+order, and clients match them by id. `thread/start` claims its session id on
+the read loop and builds its Config on the blocking pool. For `thread/resume`
+and `thread/fork` the pool also locates, validates, copies, and recovers
+transcripts. The read loop validates resume id characters in memory before
+claiming a pending entry. It holds a live fork source busy while the pool
+copies from that thread's own storage partition, then re-announces the inbox
+when releasing the gate. For a dormant source the pool reads through its
+writer lease. It validates the source envelopes before rewriting them.
+
+A fork is copied to a temporary file in the source's session directory.
+Recovery and Config construction use the leased temporary transcript. The
+read loop takes ownership of its temporary name when preparation returns.
+After a successful build it publishes the file without overwriting any
+existing session, registers the handle, and starts the worker. A failed or
+timed-out build drops the temporary name. If the process exits while the
+blocking preparation is still running, any remaining temporary file sits
+outside the session listing and resume paths.
+
+When input ends, a shutdown token cancels running turns, stops idle
 deliveries and releases pending interactions. Workers answer queued provider
 operations and emit `turn/completed` with `aborted` for accepted turns that have
 yet to start. Accepted builds and reads have a bounded grace for their
 responses, and a preparation that lands during the drain still starts its build
 so the request keeps its specific answer.
 The asynchronous read task owns the output sender and can answer with an error
-while its blocking work is still running. The read loop takes each unregistered
-fork's removal guard from the preparation, holds it until registration, and
-drops it before returning a build error. The async
-task awaiting the build sends a completion to the read loop even if the factory
+while its blocking work is still running. The async task awaiting the build
+sends a completion to the read loop even if the factory
 panics. When a build times out, the writer gets a bounded flush. The CLI shuts
 the runtime down with a deadline: a blocking task cannot be aborted, and the
 default runtime drop would wait for it. After a non-model operation (`/provider`,
@@ -691,8 +692,9 @@ turn), `turn/steer {thread_id, input, expected_turn_id?}` →
 `turn/interrupt {thread_id}`. Old rollouts without route timelines are rejected,
 not migrated. A `thread_id` the client supplies must be ASCII letters, digits,
 `.`, `-` or `_` and cannot start with `.` — server-minted ids
-(`YYYYMMDD-HHMMSS[-N]`) always are, and the constraint is what lets a thread id
-be used unescaped as a filename, an HTTP header value, and a log field.
+use `YYYYMMDD-HHMMSS[-N]` for new threads and `YYYYMMDD-HHMMSS-fork-<token>`
+for forks. The character constraint keeps ids usable as filenames, HTTP header
+values, and log fields.
 `input` is a string or an array of content parts
 (`{type:"text",text}` / `{type:"image",source:{…}}`), the same for `turn/start`
 and `turn/steer`; image parts follow the text (for a steer, the framed steering

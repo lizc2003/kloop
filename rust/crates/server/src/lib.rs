@@ -44,11 +44,14 @@ pub use wire::turn_completed_params;
 pub use wire::turn_started_params;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use anyhow::Context as _;
 use anyhow::Result;
@@ -187,32 +190,12 @@ where
     // client may close the pipe right after sending `thread/start`, and a
     // missing response is indistinguishable from a rejected one. Wait for what
     // was accepted, bounded so a slow build cannot hold the server.
-    let pending = server.pending_threads.len();
     let drained = tokio::time::timeout(SHUTDOWN_REQUEST_GRACE, async {
-        let mut remaining = pending;
-        while remaining > 0 {
+        while !server.pending_threads.is_empty() {
             let Some(build) = builds_rx.recv().await else {
                 break;
             };
-            match build {
-                BuildEvent::Prepared {
-                    pending_key,
-                    source_gate,
-                    outcome,
-                } => {
-                    // The preparation was accepted before input ended, so it
-                    // still owes its specific answer. Starting the build keeps
-                    // its pending entry, which the following completion then
-                    // releases; a failed preparation answers here and is done.
-                    if !server.finish_preparation(pending_key, source_gate, outcome) {
-                        remaining -= 1;
-                    }
-                }
-                BuildEvent::Finished(build) => {
-                    remaining -= 1;
-                    server.finish_thread_build(build);
-                }
-            }
+            server.handle_build_event(build);
         }
     })
     .await
@@ -221,7 +204,7 @@ where
     // have no read loop and would keep the writer alive — so answer it with an
     // error instead of silence.
     for pending in std::mem::take(&mut server.pending_threads).into_values() {
-        drop(pending.fork_guard);
+        drop(pending.staged_fork);
         server.send_error(
             pending.request_id,
             (
@@ -407,6 +390,7 @@ struct ThreadWorkerState {
 }
 
 struct ThreadHandle {
+    session_dirs: SessionDirs,
     turn_tx: mpsc::UnboundedSender<ThreadWorkerMsg>,
     running: Arc<AtomicBool>,
     current_cancel: Arc<Mutex<Option<CancellationToken>>>,
@@ -431,6 +415,25 @@ struct ThreadHandle {
     projection: Arc<ThreadProjection>,
 }
 
+struct BuiltThread {
+    handle: ThreadHandle,
+    worker: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+struct ForkSourceGate {
+    running: Arc<AtomicBool>,
+    inbox: Arc<Inbox>,
+}
+
+impl Drop for ForkSourceGate {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        if !self.inbox.is_empty() {
+            self.inbox.notify_activity();
+        }
+    }
+}
+
 /// A thread whose config build finished on the blocking pool (plan 265). The
 /// read loop registers it and answers the request that asked for it; a build
 /// must not hold up approvals or `turn/interrupt` on other threads.
@@ -443,7 +446,7 @@ struct ThreadBuild {
     /// Kept for the resumed/forked response, which names the thread's runtime.
     options: ThreadStartOptions,
     reply: ThreadReply,
-    outcome: std::result::Result<ThreadHandle, (i64, String)>,
+    outcome: std::result::Result<BuiltThread, (i64, String)>,
 }
 
 /// Everything the read loop needs to start a thread's config build. A resume
@@ -451,29 +454,25 @@ struct ThreadBuild {
 /// inspecting, copying, and recovering a transcript are whole-file reads.
 struct PreparedThread {
     thread_id: String,
+    session_dirs: SessionDirs,
     history: kloop_core::history::History,
     options: ThreadStartOptions,
     recovery_source: events::RecoverySource,
     seed: kloop_core::rollout::SessionSnapshot,
     reply: ThreadReply,
-    /// A fork's newly created branch; removed unless the build registers it.
-    fork_guard: Option<kloop_core::cleanup::RemoveFileOnDrop>,
+    staged_fork: Option<kloop_core::rollout::StagedFork>,
 }
 
-/// What a build task reports back to the read loop. Preparation is its own
-/// step so a fork's guard reaches the read loop before the config build, whose
-/// factory may block for a long time.
+/// The read loop owns a fork's temporary name while its factory builds from
+/// the open transcript. Only a successful build can publish the name.
 enum BuildEvent {
     Prepared {
         pending_key: String,
-        /// A live fork source whose single-flight gate this preparation holds.
-        /// Releasing it is the read loop's job, on success or failure alike.
-        source_gate: Option<String>,
-        // Boxed: a prepared thread is much larger than a finished build, and
-        // the message travels once per request.
+        source_gate: Option<ForkSourceGate>,
+        // Keep the channel entries small; these travel once per request.
         outcome: Box<std::result::Result<PreparedThread, (i64, String)>>,
     },
-    Finished(ThreadBuild),
+    Finished(Box<ThreadBuild>),
 }
 
 struct PendingThread {
@@ -481,8 +480,7 @@ struct PendingThread {
     /// The name to report if the server stops before this thread exists: the
     /// thread id, or the source id for a fork.
     label: String,
-    /// The read loop can remove an unregistered fork even if its factory is stuck.
-    fork_guard: Option<kloop_core::cleanup::RemoveFileOnDrop>,
+    staged_fork: Option<kloop_core::rollout::StagedFork>,
 }
 
 /// The success response shape the method would have produced synchronously.
@@ -589,58 +587,32 @@ impl Server {
             } => {
                 self.finish_preparation(pending_key, source_gate, outcome);
             }
-            BuildEvent::Finished(build) => self.finish_thread_build(build),
+            BuildEvent::Finished(build) => self.finish_thread_build(*build),
         }
     }
 
-    /// A resume or fork's filesystem work landed: release a live source's gate,
-    /// keep a fork's guard on the pending entry (the read loop removes the
-    /// branch if the build never registers), and start the config build.
-    ///
-    /// Returns whether a build is now in flight: the shutdown drain uses it to
-    /// keep waiting for that build's own completion.
     fn finish_preparation(
         &mut self,
         pending_key: String,
-        source_gate: Option<String>,
+        source_gate: Option<ForkSourceGate>,
         outcome: Box<std::result::Result<PreparedThread, (i64, String)>>,
-    ) -> bool {
-        self.release_fork_source(source_gate.as_deref());
+    ) {
+        drop(source_gate);
         match *outcome {
             Ok(mut prepared) => {
                 let Some(pending) = self.pending_threads.get_mut(&pending_key) else {
-                    // Shutdown already answered it; the guard drops with the work.
-                    return false;
+                    // Dropping the work removes any staged fork.
+                    return;
                 };
-                pending.fork_guard = prepared.fork_guard.take();
+                pending.staged_fork = prepared.staged_fork.take();
                 self.spawn_thread_build(pending_key, prepared);
-                true
             }
             Err((code, message)) => {
                 let Some(pending) = self.pending_threads.remove(&pending_key) else {
-                    return false;
+                    return;
                 };
                 self.send_error(pending.request_id, (code, message));
-                false
             }
-        }
-    }
-
-    /// A fork's copy is over. The source thread becomes usable again, and an
-    /// inbox item whose idle delivery was swallowed by the gate is announced so
-    /// it is not stranded.
-    fn release_fork_source(&self, source: Option<&str>) {
-        let Some(source) = source else {
-            return;
-        };
-        let Some(handle) = self.threads.get(source) else {
-            return;
-        };
-        handle
-            .running
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        if !handle.inbox.is_empty() {
-            handle.inbox.notify_activity();
         }
     }
 
@@ -686,14 +658,33 @@ impl Server {
     fn finish_thread_build(&mut self, build: ThreadBuild) {
         let Some(PendingThread {
             request_id,
-            fork_guard,
+            staged_fork,
             ..
         }) = self.pending_threads.remove(&build.pending_key)
         else {
             return;
         };
         match build.outcome {
-            Ok(handle) => {
+            Ok(BuiltThread { handle, worker }) => {
+                if self.threads.contains_key(&build.thread_id)
+                    || self.pending_threads.contains_key(&build.thread_id)
+                {
+                    return self.send_error(
+                        request_id,
+                        (
+                            wire::SERVER_ERROR,
+                            format!("thread '{}' is already active", build.thread_id),
+                        ),
+                    );
+                }
+                if let Some(fork) = staged_fork
+                    && let Err(error) = fork.publish()
+                {
+                    return self.send_error(
+                        request_id,
+                        (wire::SERVER_ERROR, format!("cannot publish fork: {error}")),
+                    );
+                }
                 let route = handle.active_route.lock().unwrap().clone();
                 let result = match build.reply {
                     ThreadReply::Started => {
@@ -709,16 +700,14 @@ impl Server {
                     }),
                 };
                 self.threads.insert(build.thread_id, handle);
-                if let Some(mut guard) = fork_guard {
-                    guard.disarm();
-                }
+                tokio::spawn(worker);
                 self.send(Outgoing::Response {
                     id: request_id,
                     result,
                 });
             }
             Err((code, message)) => {
-                drop(fork_guard);
+                drop(staged_fork);
                 self.send_error(request_id, (code, message));
             }
         }

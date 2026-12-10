@@ -42,11 +42,11 @@ pub use line::{
 };
 pub use sessions::{
     ClaimedSession, ForkPoint, ResumedSession, SessionDigest, SessionOrigin, SessionRead,
-    SessionSummary, checked_session_path, claim_new_session, first_user_snippet, fork_origin,
-    fork_points, fork_session, fork_session_for_writing, inspect_session,
-    inspect_session_for_writing, is_subagent_session, load_session, load_session_snapshot,
-    resume_session, session_digest, session_id_of, session_origin, session_path, session_summary,
-    sessions_by_recency,
+    SessionSummary, StagedFork, checked_session_path, claim_new_session, first_user_snippet,
+    fork_origin, fork_points, fork_session, inspect_session, inspect_session_for_writing,
+    is_subagent_session, load_session, load_session_snapshot, resume_session, session_digest,
+    session_id_of, session_origin, session_path, session_summary, sessions_by_recency,
+    stage_fork_for_writing, validate_session_id,
 };
 pub(crate) use sessions::{civil_from_days, timestamp_id};
 
@@ -71,6 +71,20 @@ pub(crate) struct SessionLease {
 }
 
 impl SessionLease {
+    fn for_staged_fork(transcript: File, _destination: &Path) -> io::Result<Self> {
+        #[cfg(not(windows))]
+        {
+            Ok(Self {
+                lock: crate::state_lock::StateLock::try_lock_file(transcript)?,
+            })
+        }
+        #[cfg(windows)]
+        {
+            let lock = crate::state_lock::StateLock::try_acquire(&lease_path(_destination))?;
+            Ok(Self { lock, transcript })
+        }
+    }
+
     /// Lease a session that must already exist.
     pub(crate) fn open_existing(path: &Path) -> io::Result<Self> {
         #[cfg(not(windows))]

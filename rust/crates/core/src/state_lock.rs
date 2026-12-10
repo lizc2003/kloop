@@ -62,16 +62,17 @@ impl StateLock {
     }
 
     pub fn try_acquire(path: &Path) -> io::Result<Self> {
-        let file = Self::open(path, true)?;
-        file.try_lock().map_err(io::Error::other)?;
-        Ok(Self { file })
+        Self::try_lock_file(Self::open(path, true)?)
     }
 
     /// Lock a file that must already exist. Reading a session for recovery uses
     /// this instead of [`StateLock::try_acquire`]: a missing transcript is an
     /// error, not a new empty file.
     pub fn try_acquire_existing(path: &Path) -> io::Result<Self> {
-        let file = Self::open(path, false)?;
+        Self::try_lock_file(Self::open(path, false)?)
+    }
+
+    pub(crate) fn try_lock_file(file: File) -> io::Result<Self> {
         file.try_lock().map_err(io::Error::other)?;
         Ok(Self { file })
     }

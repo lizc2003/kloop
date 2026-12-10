@@ -88,3 +88,19 @@
 1641 项、`cargo test -p kloop-server`（lib 29 + 集成 64，2 项凭据用例忽略）、server crate clippy
 `-D warnings`、两 crate `cargo fmt`；core 的 clippy 仍有既有三处警告（`memory.rs`、`permissions`），
 不是本次改动。未跑 workspace 全量、parity、真实 API。
+
+## 二次复审修订（2026-12-10）
+
+- fork 用临时文件完成复制、恢复和配置构建。读循环收到成功结果后才发布正式 `.jsonl`，
+  发现同名文件就报错，发布后才注册并启动 worker。构建失败时，释放租约和清理临时文件之间
+  没有可 resume 的正式文件。进程在准备阶段超时退出时，遗留的 `.tmp` 不进入会话列表。
+  server fork 的 ID 带 `-fork-<token>`，用临时文件名区分并行分支。
+- 在线 fork 源从 handle 取分区，门控覆盖这一个线程。休眠源用获得租约的文件句柄读取。
+  重写分支信封前校验源记录的版本、父链和 provider 路由。resume 读循环只校验 ID 字符，
+  文件元数据检查留在阻塞池。
+- 测试显式占住阻塞池，验证准备前能中断另一线程和拒绝同源新 turn。另测跨分区同号、
+  源版本校验、构建 panic、关闭超时、发布保留现有路径以及发布后继续持有写租约。
+
+验证：core rollout 定向 77 项，server lib 29 项、集成 65 项（另 2 项需真实凭据），
+server clippy `-D warnings`、两 crate fmt 检查、server Windows MSVC 目标（含测试）交叉编译。
+未跑 Windows 实机、workspace 全量、parity 或真实 API。

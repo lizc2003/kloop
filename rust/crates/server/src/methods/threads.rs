@@ -29,7 +29,9 @@ use kloop_protocol::clip_chars;
 use tokio_util::sync::CancellationToken;
 
 use crate::BuildEvent;
+use crate::BuiltThread;
 use crate::ConfigFactory;
+use crate::ForkSourceGate;
 use crate::PendingInteractions;
 use crate::PendingThread;
 use crate::PreparedThread;
@@ -86,6 +88,12 @@ impl Server {
                     format!("cannot initialize session: {error}"),
                 )
             })?;
+        if self.threads.contains_key(&thread_id) || self.pending_threads.contains_key(&thread_id) {
+            return Err((
+                wire::SERVER_ERROR,
+                format!("thread '{thread_id}' is already active"),
+            ));
+        }
         let mut history = History::new(dirs.offload.clone());
         history.attach_rollout(rollout);
         let seed = SessionSnapshot {
@@ -102,19 +110,20 @@ impl Server {
             PendingThread {
                 request_id,
                 label: thread_id.clone(),
-                fork_guard: None,
+                staged_fork: None,
             },
         );
         self.spawn_thread_build(
             thread_id.clone(),
             PreparedThread {
                 thread_id,
+                session_dirs: dirs,
                 history,
                 options,
                 recovery_source: RecoverySource::Fresh,
                 seed,
                 reply: ThreadReply::Started,
-                fork_guard: None,
+                staged_fork: None,
             },
         );
         Ok(None)
@@ -134,7 +143,7 @@ impl Server {
         // A resume id becomes a pending-map key, and a fork's key is
         // `fork:<seq>`. Refuse an id no session path could name before it can
         // collide with one (or be claimed and then rejected later).
-        rollout::checked_session_path(&self.default_dirs.sessions, thread_id)
+        rollout::validate_session_id(thread_id)
             .map_err(|e| (wire::INVALID_PARAMS, format!("invalid thread id: {e}")))?;
         if self.threads.contains_key(thread_id) || self.pending_threads.contains_key(thread_id) {
             return Err((
@@ -148,7 +157,7 @@ impl Server {
             PendingThread {
                 request_id,
                 label: thread_id.clone(),
-                fork_guard: None,
+                staged_fork: None,
             },
         );
         let default_dirs = self.default_dirs.clone();
@@ -164,7 +173,7 @@ impl Server {
     /// Fork a session at a cut point into a fresh thread, then spawn it live
     /// (like `thread/resume`) so the client can `turn/start` on it immediately.
     /// `cut` is optional — omit it to fork at the end. A dormant source is
-    /// read directly from disk; an active source is rejected so its in-flight
+    /// read directly from disk; a busy source is rejected so its in-flight
     /// turn cannot be copied before the terminal record makes the prefix complete.
     ///
     /// The copy and recovery run on the blocking pool. The fork's new id is
@@ -183,7 +192,7 @@ impl Server {
         // right after this request could append a user message before the
         // prefix is taken, and the fork would carry a turn with no answer.
         // The gate is also what the worker's idle delivery checks.
-        let source_gate = match self.threads.get(src_id) {
+        let (live_dirs, source_gate) = match self.threads.get(src_id) {
             Some(handle) => {
                 if handle
                     .running
@@ -195,9 +204,15 @@ impl Server {
                         format!("cannot fork thread '{src_id}' while a turn is running"),
                     ));
                 }
-                Some(src_id.to_string())
+                (
+                    Some(handle.session_dirs.clone()),
+                    Some(ForkSourceGate {
+                        running: handle.running.clone(),
+                        inbox: handle.inbox.clone(),
+                    }),
+                )
             }
-            None => None,
+            None => (None, None),
         };
         self.pending_seq += 1;
         // Resume ids are validated above and can never contain ':', so this
@@ -208,7 +223,7 @@ impl Server {
             PendingThread {
                 request_id,
                 label: src_id.to_string(),
-                fork_guard: None,
+                staged_fork: None,
             },
         );
         let src_id = src_id.to_string();
@@ -216,7 +231,6 @@ impl Server {
         let default_dirs = self.default_dirs.clone();
         let store = self.paths.store.clone();
         let default_cwd = self.default_cwd.clone();
-        let source_is_live = source_gate.is_some();
         spawn_preparation(self.builds.clone(), pending_key, source_gate, move || {
             prepare_fork(
                 &src_id,
@@ -225,7 +239,7 @@ impl Server {
                 &default_dirs,
                 &store,
                 &default_cwd,
-                source_is_live,
+                live_dirs,
             )
         });
         Ok(None)
@@ -296,15 +310,17 @@ impl Server {
     pub(crate) fn spawn_thread_build(&mut self, pending_key: String, prepared: PreparedThread) {
         let PreparedThread {
             thread_id,
+            session_dirs,
             history,
             options,
             recovery_source,
             seed,
             reply,
-            fork_guard: _,
+            staged_fork: _,
         } = prepared;
         let build = PendingThreadBuild {
             thread_id: thread_id.clone(),
+            session_dirs,
             options: options.clone(),
             recovery_source,
             seed,
@@ -329,13 +345,13 @@ impl Server {
                 }
                 Err(_) => Err((wire::SERVER_ERROR, "config build was cancelled".into())),
             };
-            let _ = builds.send(BuildEvent::Finished(ThreadBuild {
+            let _ = builds.send(BuildEvent::Finished(Box::new(ThreadBuild {
                 pending_key,
                 thread_id,
                 options,
                 reply,
                 outcome,
-            }));
+            })));
         });
     }
 }
@@ -345,7 +361,7 @@ impl Server {
 fn spawn_preparation<F>(
     builds: mpsc::UnboundedSender<BuildEvent>,
     pending_key: String,
-    source_gate: Option<String>,
+    source_gate: Option<ForkSourceGate>,
     work: F,
 ) where
     F: FnOnce() -> Result<PreparedThread, (i64, String)> + Send + 'static,
@@ -400,20 +416,22 @@ fn prepare_fork(
     default_dirs: &SessionDirs,
     store: &kloop_core::session_store::SessionStore,
     default_cwd: &Path,
-    source_is_live: bool,
+    live_dirs: Option<SessionDirs>,
 ) -> Result<PreparedThread, (i64, String)> {
     // A fork stays in its source's project: same repository, new branch.
-    let (src, dirs) = locate_thread_in(src_id, default_dirs, store)?;
-    // The copy races no writer: a live source is gated by the read loop, a
-    // dormant one is leased here, and the new file is leased before it is
-    // written. Recovery then continues under that same lease.
-    let (new_path, new_read) =
-        rollout::fork_session_for_writing(&src, cut, &dirs.sessions, source_is_live)
+    let source_is_live = live_dirs.is_some();
+    let (src, dirs) = match live_dirs {
+        Some(dirs) => (
+            rollout::checked_session_path(&dirs.sessions, src_id)
+                .map_err(|error| (wire::INVALID_PARAMS, format!("invalid thread id: {error}")))?,
+            dirs,
+        ),
+        None => locate_thread_in(src_id, default_dirs, store)?,
+    };
+    let (staged_fork, new_read) =
+        rollout::stage_fork_for_writing(&src, cut, &dirs.sessions, source_is_live)
             .map_err(|e| (wire::SERVER_ERROR, format!("cannot fork: {e}")))?;
-    let new_id = rollout::session_id_of(&new_path);
-    // The read loop keeps the guard until registration, including while a
-    // factory is stuck. The fork is `preexisting` to its writer.
-    let fork_guard = kloop_core::cleanup::RemoveFileOnDrop::new(new_path.clone());
+    let new_id = rollout::session_id_of(staged_fork.destination());
     let resumed = new_read
         .recover_for_writing()
         .map_err(|error| (wire::SERVER_ERROR, format!("cannot resume fork: {error}")))?;
@@ -423,7 +441,7 @@ fn prepare_fork(
         dirs,
         options,
         resumed,
-        Some(fork_guard),
+        Some(staged_fork),
     ))
 }
 
@@ -432,7 +450,7 @@ fn prepared_thread(
     dirs: SessionDirs,
     options: ThreadStartOptions,
     resumed: kloop_core::rollout::ResumedSession,
-    fork_guard: Option<kloop_core::cleanup::RemoveFileOnDrop>,
+    staged_fork: Option<rollout::StagedFork>,
 ) -> PreparedThread {
     let seed = resumed.snapshot.clone();
     let reply = ThreadReply::Live {
@@ -441,11 +459,12 @@ fn prepared_thread(
     PreparedThread {
         thread_id,
         history: History::resume(dirs.offload.clone(), resumed),
+        session_dirs: dirs,
         options,
         recovery_source: RecoverySource::Resumed,
         seed,
         reply,
-        fork_guard,
+        staged_fork,
     }
 }
 
@@ -455,6 +474,7 @@ fn prepared_thread(
 /// what lets another thread's `turn/interrupt` still be answered (plan 265).
 struct PendingThreadBuild {
     thread_id: String,
+    session_dirs: SessionDirs,
     options: ThreadStartOptions,
     recovery_source: RecoverySource,
     seed: SessionSnapshot,
@@ -469,9 +489,10 @@ struct PendingThreadBuild {
 }
 
 impl PendingThreadBuild {
-    fn build(self) -> Result<ThreadHandle, (i64, String)> {
+    fn build(self) -> Result<BuiltThread, (i64, String)> {
         let PendingThreadBuild {
             thread_id,
+            session_dirs,
             options,
             recovery_source,
             mut seed,
@@ -588,10 +609,9 @@ impl PendingThreadBuild {
             active_route: active_route.clone(),
             shutdown,
         };
-        // A blocking-pool thread still carries the runtime context, so the
-        // worker is spawned here and the handle is what travels back.
-        tokio::spawn(thread_worker(driver, ui, turn_rx, worker_state));
-        Ok(ThreadHandle {
+        let worker = Box::pin(thread_worker(driver, ui, turn_rx, worker_state));
+        let handle = ThreadHandle {
+            session_dirs,
             turn_tx,
             running,
             current_cancel,
@@ -602,7 +622,8 @@ impl PendingThreadBuild {
             active_route,
             provider_state,
             projection,
-        })
+        };
+        Ok(BuiltThread { handle, worker })
     }
 }
 

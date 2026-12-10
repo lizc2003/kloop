@@ -382,15 +382,17 @@ fn slow_factory(turns: Vec<Vec<AssistantBlock>>, offload: PathBuf, gated: bool) 
 /// the test has observed the server's response and the files on disk.
 fn gated_after_first_build(
     offload: PathBuf,
+    entered: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
 ) -> ConfigFactory {
     let inner = factory(vec![vec![text("answer")]], offload, false);
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let release = Mutex::new(Some(release));
+    let gate = Mutex::new(Some((entered, release)));
     Arc::new(move |options, catalog, approver, questioner, notify| {
         if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0
-            && let Some(release) = release.lock().unwrap().take()
+            && let Some((entered, release)) = gate.lock().unwrap().take()
         {
+            let _ = entered.send(());
             let _ = release.blocking_recv();
         }
         inner(options, catalog, approver, questioner, notify)
@@ -4443,90 +4445,96 @@ async fn thread_start_does_not_block_turn_interrupt() {
     let _ = std::fs::remove_dir_all(&dirs.root);
 }
 
-/// A resume's whole-file preparation (locate, inspect, recover) runs on the
-/// blocking pool too (plan 316). The transcript is large enough that reading
-/// and validating it takes hundreds of milliseconds in a debug build; an
-/// interrupt sent right behind the resume is answered while that read is still
-/// running, not after it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn thread_resume_does_not_block_turn_interrupt() {
-    let dirs = test_dirs("resume-blocking");
-    let dormant = "20260101-000001";
-    {
-        let mut rollout = Rollout::new_with_runtime(
-            dirs.sessions.join(format!("{dormant}.jsonl")),
-            SessionRuntime {
-                cwd: dirs.root.to_string_lossy().to_string(),
-            },
-        )
-        .unwrap();
-        let text = "x".repeat(2048);
-        for _ in 0..20_000 {
-            rollout
-                .append_message(&Message::user_text(text.clone()))
+// Reserve the sole blocking worker until the test has observed the read loop.
+async fn hold_blocking_pool() -> tokio::sync::oneshot::Sender<()> {
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let (release, gate) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let _ = entered.send(());
+        let _ = gate.blocking_recv();
+    });
+    entered_rx.await.unwrap();
+    release
+}
+
+/// Recovery must not touch the transcript until the blocking worker is free.
+/// The read loop can still answer an interrupt on an unrelated thread.
+#[test]
+fn thread_resume_does_not_block_turn_interrupt() {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            use std::io::Write as _;
+
+            let dirs = test_dirs("resume-blocking");
+            let dormant = "20260101-000001";
+            let path = dirs.sessions.join(format!("{dormant}.jsonl"));
+            {
+                let mut rollout = Rollout::new_with_runtime(
+                    path.clone(),
+                    SessionRuntime {
+                        cwd: dirs.root.to_string_lossy().into_owned(),
+                    },
+                )
                 .unwrap();
-        }
-    }
+                rollout
+                    .append_message(&Message::user_text("history"))
+                    .unwrap();
+            }
+            let intact = std::fs::read_to_string(&path).unwrap();
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(b"{torn")
+                .unwrap();
 
-    let target = dirs.root.join("resume-blocking.txt");
-    let script = vec![vec![tool_use(
-        "t1",
-        "write_file",
-        json!({"path": target.to_str().unwrap(), "content": "x"}),
-    )]];
-    let mut client = start_server(factory(script, dirs.offload.clone(), true), &dirs);
-    let thread_id = client.init_and_start().await;
-    client
-        .request(
-            "turn/start",
-            json!({"thread_id": thread_id, "input": "write it"}),
-        )
-        .await;
-    client
-        .recv_until(|m| m["method"] == "approval/request")
-        .await;
+            let target = dirs.root.join("resume-blocking.txt");
+            let script = vec![vec![tool_use(
+                "t1",
+                "write_file",
+                json!({"path": target.to_str().unwrap(), "content": "x"}),
+            )]];
+            let mut client = start_server(factory(script, dirs.offload.clone(), true), &dirs);
+            let thread_id = client.init_and_start().await;
+            client
+                .request(
+                    "turn/start",
+                    json!({"thread_id": thread_id, "input": "write it"}),
+                )
+                .await;
+            client
+                .recv_until(|m| m["method"] == "approval/request")
+                .await;
 
-    let started = tokio::time::Instant::now();
-    let resume_id = client
-        .request("thread/resume", json!({"thread_id": dormant}))
-        .await;
-    let interrupt_id = client
-        .request("turn/interrupt", json!({"thread_id": thread_id}))
-        .await;
-    // Read until both answers are in hand. Stopping at the interrupt would eat
-    // a resume that answered first, and the next wait would time out.
-    let mut interrupt_at = None;
-    let mut resume_at = None;
-    let mut resume_response = None;
-    let mut seen = Vec::new();
-    while interrupt_at.is_none() || resume_at.is_none() {
-        let message = client.recv().await;
-        let at = started.elapsed();
-        if message["id"] == interrupt_id {
-            interrupt_at = Some(at);
-        } else if message["id"] == resume_id {
-            resume_at = Some(at);
-            resume_response = Some(message.clone());
-        }
-        seen.push(message);
-    }
-    let interrupt_at = interrupt_at.unwrap();
-    assert!(
-        interrupt_at < Duration::from_millis(250),
-        "turn/interrupt waited {interrupt_at:?} for the transcript read: {seen:?}"
-    );
-    assert!(
-        resume_at.unwrap() > interrupt_at,
-        "the resume answered before the interrupt: {seen:?}"
-    );
-    let resume_response = resume_response.unwrap();
-    assert_eq!(
-        resume_response["result"]["message_count"], 20_000,
-        "{resume_response}"
-    );
+            let release = hold_blocking_pool().await;
+            let resume = client
+                .request("thread/resume", json!({"thread_id": dormant}))
+                .await;
+            let interrupt = client
+                .request("turn/interrupt", json!({"thread_id": thread_id}))
+                .await;
+            let messages = client.recv_until(|m| m["id"] == interrupt).await;
+            assert_eq!(messages.last().unwrap()["result"], json!({}));
+            assert!(std::fs::read(&path).unwrap().ends_with(b"{torn"));
 
-    client.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dirs.root);
+            release.send(()).unwrap();
+            let messages = client.recv_until(|m| m["id"] == resume).await;
+            assert_eq!(
+                messages.last().unwrap()["result"]["message_count"],
+                1,
+                "{messages:?}"
+            );
+            let recovered = std::fs::read_to_string(&path).unwrap();
+            assert!(recovered.starts_with(&intact));
+            assert!(!recovered.contains("{torn"));
+
+            client.shutdown().await;
+            let _ = std::fs::remove_dir_all(&dirs.root);
+        });
 }
 
 /// A resume accepted before input closed still owes its specific answer: a
@@ -4618,7 +4626,11 @@ async fn a_stuck_thread_build_is_answered_and_does_not_hold_shutdown() {
 async fn a_fork_that_misses_the_shutdown_grace_leaves_no_branch() {
     let dirs = test_dirs("fork-stuck");
     let (release, gate) = tokio::sync::oneshot::channel();
-    let mut client = start_server(gated_after_first_build(dirs.offload.clone(), gate), &dirs);
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let mut client = start_server(
+        gated_after_first_build(dirs.offload.clone(), entered, gate),
+        &dirs,
+    );
     let src = client.init_and_start().await;
     client
         .request("turn/start", json!({"thread_id": src, "input": "q"}))
@@ -4628,6 +4640,10 @@ async fn a_fork_that_misses_the_shutdown_grace_leaves_no_branch() {
     let fork = client
         .request("thread/fork", json!({"thread_id": src}))
         .await;
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
     client.close_input().await;
     let response = client.recv_with_timeout(Duration::from_secs(5)).await;
     assert_eq!(response["id"], fork);
@@ -4645,6 +4661,13 @@ async fn a_fork_that_misses_the_shutdown_grace_leaves_no_branch() {
         .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
         .collect();
     assert_eq!(files.len(), 1, "only the source session remains: {files:?}");
+    assert!(std::fs::read_dir(&dirs.sessions).unwrap().all(|entry| {
+        entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_none_or(|ext| ext != "tmp")
+    }));
     let _ = release.send(());
     let _ = std::fs::remove_dir_all(&dirs.root);
 }
@@ -4839,82 +4862,124 @@ async fn a_resume_id_that_could_collide_with_a_fork_key_is_refused() {
     let _ = std::fs::remove_dir_all(&dirs.root);
 }
 
-/// A live source is held busy while its prefix is copied (plan 316 review): a
-/// `turn/start` read right behind `thread/fork` must not append a turn the fork
-/// would carry without its answer.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn thread_fork_gates_a_live_source_until_the_copy_lands() {
-    let dirs = test_dirs("fork-source-gate");
-    let dormant = "20260101-000002";
-    {
+/// Check the gate while the copy is still queued, then check it releases.
+#[test]
+fn thread_fork_gates_a_live_source_until_the_copy_lands() {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let dirs = test_dirs("fork-source-gate");
+            let mut client = start_server(
+                factory(vec![vec![text("answer")]], dirs.offload.clone(), false),
+                &dirs,
+            );
+            let src = client.init_and_start().await;
+            client
+                .request("turn/start", json!({"thread_id": src, "input": "q"}))
+                .await;
+            client.recv_until(|m| m["method"] == "turn/completed").await;
+
+            let release = hold_blocking_pool().await;
+            let fork = client
+                .request("thread/fork", json!({"thread_id": src}))
+                .await;
+            let turn = client
+                .request("turn/start", json!({"thread_id": src, "input": "next"}))
+                .await;
+            let messages = client.recv_until(|m| m["id"] == turn).await;
+            let turn_response = messages.last().unwrap();
+            assert!(
+                turn_response["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("already running")),
+                "turn/start was not gated by the fork: {turn_response}"
+            );
+
+            release.send(()).unwrap();
+            let messages = client.recv_until(|m| m["id"] == fork).await;
+            assert_eq!(
+                messages.last().unwrap()["result"]["message_count"],
+                2,
+                "{messages:?}"
+            );
+            let turn = client
+                .request("turn/start", json!({"thread_id": src, "input": "next"}))
+                .await;
+            let messages = client.recv_until(|m| m["id"] == turn).await;
+            assert!(
+                messages.last().unwrap()["result"]["turn"]["id"].is_u64(),
+                "{messages:?}"
+            );
+            client.recv_until(|m| m["method"] == "turn/completed").await;
+
+            client.shutdown().await;
+            let _ = std::fs::remove_dir_all(&dirs.root);
+        });
+}
+
+#[tokio::test]
+async fn a_live_fork_uses_its_source_partition_when_the_default_has_the_same_id() {
+    let dirs = test_dirs("fork-source-partition");
+    let cwd = dirs.root.join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let store = SessionStore::global(dirs.root.join("state"));
+    let source_dirs = store.ensure(&cwd).unwrap();
+    let default_dirs = store.ensure(&std::env::current_dir().unwrap()).unwrap();
+    assert_ne!(source_dirs, default_dirs);
+    let id = "20260101-000004";
+    let write_source = |dir: &std::path::Path, message| {
         let mut rollout = Rollout::new_with_runtime(
-            dirs.sessions.join(format!("{dormant}.jsonl")),
+            dir.join(format!("{id}.jsonl")),
             SessionRuntime {
-                cwd: dirs.root.to_string_lossy().to_string(),
+                cwd: cwd.to_string_lossy().into_owned(),
             },
         )
         .unwrap();
-        let text = "x".repeat(2048);
-        for _ in 0..5_000 {
-            rollout
-                .append_message(&Message::user_text(text.clone()))
-                .unwrap();
-        }
-    }
+        rollout
+            .append_message(&Message::user_text(message))
+            .unwrap();
+    };
+    write_source(&source_dirs.sessions, "live source");
 
-    let mut client = start_server(
-        factory(vec![vec![text("answer")]], dirs.offload.clone(), false),
-        &dirs,
-    );
+    let mut client = start_server_with_config(ServerConfig::new(
+        factory(Vec::new(), source_dirs.offload.clone(), false),
+        ServerPaths { store },
+    ));
     client.initialize().await;
     let resume = client
-        .request("thread/resume", json!({"thread_id": dormant}))
+        .request("thread/resume", json!({"thread_id": id}))
         .await;
-    let resume = client.recv_until(|m| m["id"] == resume).await;
-    assert_eq!(resume.last().unwrap()["result"]["message_count"], 5_000);
+    let messages = client.recv_until(|m| m["id"] == resume).await;
+    assert_eq!(messages.last().unwrap()["result"]["thread"]["id"], id);
+    write_source(&default_dirs.sessions, "different project");
 
     let fork = client
-        .request("thread/fork", json!({"thread_id": dormant}))
+        .request("thread/fork", json!({"thread_id": id}))
         .await;
-    let turn = client
-        .request("turn/start", json!({"thread_id": dormant, "input": "q"}))
-        .await;
-    let mut fork_response = None;
-    let mut turn_response = None;
-    while fork_response.is_none() || turn_response.is_none() {
-        let message = client.recv().await;
-        if message["id"] == fork {
-            fork_response = Some(message);
-        } else if message["id"] == turn {
-            turn_response = Some(message);
-        }
-    }
-    let turn_response = turn_response.unwrap();
-    assert!(
-        turn_response["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("already running")),
-        "turn/start was not gated by the fork: {turn_response}"
+    let messages = client.recv_until(|m| m["id"] == fork).await;
+    let branch = messages.last().unwrap()["result"]["thread"]["id"]
+        .as_str()
+        .unwrap();
+    let path = source_dirs.sessions.join(format!("{branch}.jsonl"));
+    assert_eq!(
+        kloop_core::rollout::load_session(&path).unwrap(),
+        vec![Message::user_text("live source")]
     );
     assert!(
-        fork_response.unwrap().get("result").is_some(),
-        "the gated source did not stop the fork"
+        !default_dirs
+            .sessions
+            .join(format!("{branch}.jsonl"))
+            .exists()
     );
-
-    // Released: the same turn now runs.
-    client
-        .request("turn/start", json!({"thread_id": dormant, "input": "q"}))
-        .await;
-    let log = client.recv_until(|m| m["method"] == "turn/completed").await;
-    assert_eq!(log.last().unwrap()["params"]["turn"]["status"], "completed");
 
     client.shutdown().await;
     let _ = std::fs::remove_dir_all(&dirs.root);
 }
 
-/// A fork owns a session file it just created and the writer treats as
-/// preexisting. If its config build fails, nothing else removes that file, so
-/// the read loop keeps its cleanup guard until registration.
+/// A failed build drops the unpublished fork.
 #[tokio::test]
 async fn a_failed_fork_build_removes_the_new_session_file() {
     let dirs = test_dirs("fork-build-failure");
@@ -4967,11 +5032,13 @@ async fn a_panicking_fork_build_is_answered_and_removed_before_shutdown() {
     let inner = factory(vec![vec![text("answer")]], dirs.offload.clone(), false);
     let calls = AtomicUsize::new(0);
     let (unwind, gate) = tokio::sync::oneshot::channel();
-    let gate = Mutex::new(Some(gate));
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let gate = Mutex::new(Some((entered, gate)));
     let panicking: ConfigFactory =
         Arc::new(move |options, catalog, approver, questioner, notify| {
             if calls.fetch_add(1, Ordering::SeqCst) == 1 {
-                let gate = gate.lock().unwrap().take().unwrap();
+                let (entered, gate) = gate.lock().unwrap().take().unwrap();
+                entered.send(()).unwrap();
                 let _ = gate.blocking_recv();
                 panic!("injected factory panic");
             }
@@ -4988,29 +5055,27 @@ async fn a_panicking_fork_build_is_answered_and_removed_before_shutdown() {
     let fork_request = client
         .request("thread/fork", json!({"thread_id": src}))
         .await;
-    // The fork's copy now runs on the blocking pool, so the file appears while
-    // the request is still pending. Wait for it instead of assuming the read
-    // loop already finished the copy when the next request is answered.
-    let fork_file = {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(file) = session_jsonl(&dirs.sessions)
-                .into_iter()
-                .find(|file| file != &source)
-            {
-                break file;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the fork never created its session file"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
+    entered_rx.await.unwrap();
+    let staged_id = std::fs::read_dir(&dirs.sessions)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "tmp"))
+        .map(|path| kloop_core::rollout::session_id_of(&path))
+        .expect("the pending fork has a temporary transcript");
+    assert_eq!(session_jsonl(&dirs.sessions), vec![source.clone()]);
     let list = client.request("thread/list", json!({})).await;
     let response = client.recv_with_timeout(Duration::from_secs(5)).await;
     assert_eq!(response["id"], list);
-    let fork = fork_file.strip_suffix(".jsonl").unwrap();
+    assert_eq!(response["result"]["threads"].as_array().unwrap().len(), 1);
+    let resume = client
+        .request("thread/resume", json!({"thread_id": staged_id}))
+        .await;
+    let response = client.recv_with_timeout(Duration::from_secs(5)).await;
+    assert_eq!(response["id"], resume);
+    assert_eq!(
+        response["error"]["message"],
+        format!("no session '{staged_id}'")
+    );
     unwind.send(()).unwrap();
 
     let response = client.recv_with_timeout(Duration::from_secs(5)).await;
@@ -5019,12 +5084,7 @@ async fn a_panicking_fork_build_is_answered_and_removed_before_shutdown() {
     assert_eq!(response["error"]["message"], "config build panicked");
     assert_eq!(session_jsonl(&dirs.sessions), vec![source]);
 
-    let resume = client
-        .request("thread/resume", json!({"thread_id": fork}))
-        .await;
-    let response = client.recv_with_timeout(Duration::from_secs(5)).await;
-    assert_eq!(response["id"], resume);
-    assert_eq!(response["error"]["message"], format!("no session '{fork}'"));
+    assert!(!dirs.sessions.join(format!("{staged_id}.tmp")).exists());
 
     client.shutdown().await;
     let _ = std::fs::remove_dir_all(&dirs.root);

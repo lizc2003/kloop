@@ -324,7 +324,9 @@ Session ids are UTC timestamps (`YYYYMMDD-HHMMSS`, no rand/chrono
 dependency; a second session in the same second gets `-2`, then `-3`);
 `--resume` picks the most recently modified session, `--resume
 <id>` a specific one, `--list-sessions` shows this project's sessions and
-`--list-sessions --all` every project's.
+`--list-sessions --all` every project's. The server's `thread/fork` derives its
+id from the temporary file so it can keep the session out of listings until
+the build succeeds. These ids use `YYYYMMDD-HHMMSS-fork-<token>`.
 
 `--resume` with no id opens the full-screen picker (plan 162): one card per
 session — the first user prompt, then how long ago it was last written and how

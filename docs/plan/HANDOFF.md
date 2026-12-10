@@ -36,6 +36,10 @@ transcript；错误构造收进 `send_error`/`error_line`。随后的复审修�
 server crate clippy 与两 crate fmt；新增门控、key 冲突、排空与租约用例。未跑 workspace 全量、parity、
 真实 API。
 
+二次复审改为在临时文件中复制、恢复并构建 fork，成功才发布正式会话并启动 worker。在线源使用
+handle 绑定的分区，休眠源用持租约的句柄读取，重写前校验源记录。resume 读循环只做字符校验。
+并发测试由门闩控制准备时机。验证范围见 plan 316。
+
 **Plan 315 ✅：不受信文件读取的防护补齐（2026-12-09）**。Ctrl+V 的剪贴板文件列表不再 `fs::read`
 整个文件：每个路径走拖放粘贴同一套 NONBLOCK、普通文件、5 MiB 有界读取，坏条目跳过；整个
 剪贴板读取与路径粘贴共用 4 个读取名额和 10 秒 deadline，超时或名额耗尽只留 note，不占住 Enter。
