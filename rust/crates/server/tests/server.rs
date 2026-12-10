@@ -5015,7 +5015,8 @@ async fn a_failed_fork_build_removes_the_new_session_file() {
         "{response}"
     );
     // Session files only: Windows keeps a per-session `.lock` beside each
-    // transcript, and the cleanup guard removes only the `.jsonl` it created.
+    // transcript. A failed fork drops its unpublished `.tmp`; the destination's
+    // `.lock` may remain.
     assert_eq!(
         session_jsonl(&dirs.sessions),
         sessions_before,

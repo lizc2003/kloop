@@ -320,13 +320,14 @@ Windows 的租约落在同名 `.lock` sidecar 上，transcript 保持可读；�
 依附的旁路串行化。子 agent 的 JSONL 同样用排他创建，禁止把新历史追加到已有同名
 日志。
 
-Session ids are UTC timestamps (`YYYYMMDD-HHMMSS`, no rand/chrono
+Session ids are UTC timestamps (`YYYYMMDD-HHMMSS`, no chrono
 dependency; a second session in the same second gets `-2`, then `-3`);
 `--resume` picks the most recently modified session, `--resume
 <id>` a specific one, `--list-sessions` shows this project's sessions and
 `--list-sessions --all` every project's. The server's `thread/fork` derives its
 id from the temporary file so it can keep the session out of listings until
-the build succeeds. These ids use `YYYYMMDD-HHMMSS-fork-<token>`.
+the build succeeds; those ids are `YYYYMMDD-HHMMSS-fork-<token>` with a random
+token.
 
 `--resume` with no id opens the full-screen picker (plan 162): one card per
 session — the first user prompt, then how long ago it was last written and how

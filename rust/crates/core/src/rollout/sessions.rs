@@ -1065,8 +1065,9 @@ pub fn session_path(sessions_dir: &Path, id: &str) -> PathBuf {
 }
 
 /// The character set a session id may use. Every id kloop mints already fits —
-/// CLI and server stems are `YYYYMMDD-HHMMSS[-N]`, sub-agent transcripts append
-/// `-agent-*` — so this rejects nothing kloop produces.
+/// CLI and server stems are `YYYYMMDD-HHMMSS[-N]`, server forks append
+/// `-fork-<token>`, sub-agent transcripts append `-agent-*` — so this rejects
+/// nothing kloop produces.
 ///
 /// The rule it replaced asked only about path traversal (no `/`, no `..`, no
 /// control characters), which left non-ASCII ids accepted. That was never
