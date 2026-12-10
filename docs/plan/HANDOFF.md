@@ -29,9 +29,12 @@
 读循环只校验并占住 pending 项，准备结果回来后接管 fork 的清理 guard 再启动配置构建，fork 的新 id 出现前
 用 `fork:<seq>` 作 pending key；事件投影的 turn 查找改从尾部开始。快照 tail 保持完整、不折叠（16 MiB /
 4096 条只是重放预算），DESIGN 已写明。`into_bytes` 改为借用的序列化信封，`thread/read` 不再深拷贝整份
-transcript；错误构造收进 `send_error`/`error_line`。验证：server lib 29 项、集成 61 项通过（另 2 项需真实
-凭据忽略）、crate 内 clippy 与 fmt；新增 41 MB resume 期间 interrupt 的时延用例，旧 fork panic 用例改为
-轮询异步文件。未跑 workspace 全量、parity、真实 API。
+transcript；错误构造收进 `send_error`/`error_line`。随后的复审修订（同页 plan 文件）修掉了异步化引入的
+竞态：fork 复制期间用 `running` 门占住在线的源线程（释放后重新通知被吞掉的 inbox），休眠源与新建的 fork
+文件都改为先持写租约再读写，resume id 先校验再入 pending，关闭输入后的排空不再丢弃成功的准备，时延测试
+改为同时收两个回包。验证：core lib 1641 项、server lib 29 + 集成 64 项通过（另 2 项需真实凭据忽略）、
+server crate clippy 与两 crate fmt；新增门控、key 冲突、排空与租约用例。未跑 workspace 全量、parity、
+真实 API。
 
 **Plan 315 ✅：不受信文件读取的防护补齐（2026-12-09）**。Ctrl+V 的剪贴板文件列表不再 `fs::read`
 整个文件：每个路径走拖放粘贴同一套 NONBLOCK、普通文件、5 MiB 有界读取，坏条目跳过；整个

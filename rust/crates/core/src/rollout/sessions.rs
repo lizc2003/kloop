@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::io;
 use std::io::Read as _;
 use std::io::Seek as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -254,6 +255,68 @@ pub fn resume_session(path: &Path) -> io::Result<ResumedSession> {
 /// point BEFORE one forks the raw pre-compaction history — the lines are
 /// still in the file. `None` forks at the end.
 pub fn fork_session(src: &Path, cut: Option<u64>, sessions_dir: &Path) -> io::Result<PathBuf> {
+    let (lines, cut) = fork_prefix(src, cut)?;
+    let claim = claim_new_session(sessions_dir)?;
+    let written =
+        fork_lines(lines, cut, src, claim.path()).and_then(|out| std::fs::write(claim.path(), out));
+    if let Err(error) = written {
+        // The claimed file is this call's own and holds nothing usable.
+        let _ = std::fs::remove_file(claim.path());
+        return Err(error);
+    }
+    Ok(claim.path)
+}
+
+/// Fork a session for a writer that will resume the result immediately: the
+/// copy is taken under the source's writer lease and the new file is leased
+/// before anything is written to it. The returned read already holds that
+/// lease, so recovery continues on exactly the bytes that were validated.
+///
+/// `source_is_live` says the caller's own writer already holds the source's
+/// lease and gates its turns; a dormant source is leased here so a concurrent
+/// resume cannot start writing into the prefix being copied. Without this, a
+/// resume of a fork could acquire the new file between its creation and its
+/// lease and then have that file removed by the fork's cleanup guard.
+pub fn fork_session_for_writing(
+    src: &Path,
+    cut: Option<u64>,
+    sessions_dir: &Path,
+    source_is_live: bool,
+) -> io::Result<(PathBuf, SessionRead)> {
+    let _source_lease = if source_is_live {
+        None
+    } else {
+        Some(SessionLease::open_existing(src).map_err(|error| {
+            io::Error::other(format!(
+                "source session is already active or cannot be locked: {error}"
+            ))
+        })?)
+    };
+    let (lines, cut) = fork_prefix(src, cut)?;
+    let claim = claim_new_session(sessions_dir)?;
+    let result = (|| {
+        // Lease first: a concurrent resume must meet a lock, never a partial
+        // file it can read and then see deleted.
+        let mut lease = SessionLease::open_existing(claim.path())?;
+        let out = fork_lines(lines, cut, src, claim.path())?;
+        lease.transcript_mut().write_all(out.as_bytes())?;
+        lease.transcript_mut().seek(io::SeekFrom::Start(0))?;
+        let mut raw = Vec::new();
+        lease.transcript_mut().read_to_end(&mut raw)?;
+        let mut read = read_session(claim.path(), raw)?;
+        read.lease = Some(lease);
+        Ok((claim.path().to_path_buf(), read))
+    })();
+    if result.is_err() {
+        // The claimed file is this call's own and holds nothing usable.
+        let _ = std::fs::remove_file(claim.path());
+    }
+    result
+}
+
+/// The cut point and the source's intact lines, shared by both fork entry
+/// points. A cut must end a complete exchange; `None` forks at the end.
+fn fork_prefix(src: &Path, cut: Option<u64>) -> io::Result<(Vec<RolloutLine>, u64)> {
     let illegal = |msg: String| io::Error::new(io::ErrorKind::InvalidInput, msg);
     let raw = std::fs::read(src)?;
     let (lines, _) = intact_lines(&raw)?;
@@ -274,16 +337,7 @@ pub fn fork_session(src: &Path, cut: Option<u64>, sessions_dir: &Path) -> io::Re
             near.join(", ")
         )));
     }
-
-    let claim = claim_new_session(sessions_dir)?;
-    let written =
-        fork_lines(lines, cut, src, claim.path()).and_then(|out| std::fs::write(claim.path(), out));
-    if let Err(error) = written {
-        // The claimed file is this call's own and holds nothing usable.
-        let _ = std::fs::remove_file(claim.path());
-        return Err(error);
-    }
-    Ok(claim.path)
+    Ok((lines, cut))
 }
 
 /// The kept prefix, re-enveloped under the fork's own stem.
@@ -2445,5 +2499,59 @@ mod tests {
             "the lease is the transcript, not a sidecar"
         );
         cleanup(&path);
+    }
+
+    /// The fork's new file is leased before it is written, so a resume that
+    /// finds it mid-copy meets a lock instead of a partial transcript.
+    #[test]
+    fn fork_for_writing_leases_the_new_file_until_recovery() {
+        let path = temp_file("fork-writing-lease");
+        let mut rollout = Rollout::new(path.clone());
+        rollout
+            .append_message(&Message::user_text("hello"))
+            .unwrap();
+        drop(rollout);
+        let sessions = path.with_extension("forks");
+        let (fork, read) = fork_session_for_writing(&path, None, &sessions, true).unwrap();
+        assert!(
+            inspect_session_for_writing(&fork).is_err(),
+            "the returned read must still own the fork's lease"
+        );
+        let resumed = read.recover_for_writing().unwrap();
+        assert_eq!(resumed.messages(), &[Message::user_text("hello")]);
+        drop(resumed);
+        assert!(inspect_session_for_writing(&fork).is_ok());
+        cleanup(&path);
+        let _ = std::fs::remove_dir_all(sessions);
+    }
+
+    /// A dormant source has no live writer to gate its turns, so the fork
+    /// leases it; a source another writer holds is refused rather than copied
+    /// while it can still grow.
+    #[test]
+    fn a_dormant_fork_source_must_be_leaseable() {
+        let path = temp_file("fork-source-lease");
+        let mut rollout = Rollout::new(path.clone());
+        rollout
+            .append_message(&Message::user_text("hello"))
+            .unwrap();
+        drop(rollout);
+        let sessions = path.with_extension("forks");
+
+        let held = inspect_session_for_writing(&path).unwrap();
+        let error = fork_session_for_writing(&path, None, &sessions, false)
+            .err()
+            .expect("a source held by another writer cannot be forked");
+        assert!(error.to_string().contains("already active"), "{error}");
+        drop(held);
+
+        // A live source is already leased by its owner; the caller gates it.
+        let held = inspect_session_for_writing(&path).unwrap();
+        let (fork, read) = fork_session_for_writing(&path, None, &sessions, true).unwrap();
+        drop(read);
+        drop(held);
+        std::fs::remove_file(fork).unwrap();
+        cleanup(&path);
+        let _ = std::fs::remove_dir_all(sessions);
     }
 }

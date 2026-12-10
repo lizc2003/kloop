@@ -61,3 +61,30 @@
 新增用例覆盖：无人等待的响应与同号客户端请求不串号；resume 41 MB transcript 期间另一线程的
 `turn/interrupt` 在 250 ms 内得到响应（旧实现同步读盘会超过该界）。既有 fork panic/清理用例改为轮询等待
 异步出现的 fork 文件。未跑 workspace 全量、parity、真实 API。
+
+## 复审修订（2026-12-10）
+
+复审发现异步化把“检查”和“副作用”拆开后重新引入了竞态，逐条修正：
+
+1. **fork 可能复制尚未结束的轮次**。读循环现在用 `running` 的 `compare_exchange(false, true)` 占住
+   在线源线程，复制完成后（成功或失败）再释放；worker 的空闲投递本来就检查这个标志，释放后若 inbox
+   非空会重新通知，避免把投递吞掉。休眠源没有在线 handle，改为在 `fork_session_for_writing` 里持源
+   文件写租约复制；并发 resume 要么先拿到租约让 fork 失败，要么被 fork 的租约挡住。
+2. **resume id 与 fork 内部 key 冲突**。`thread_resume` 先用 `checked_session_path` 校验 id 再写入
+   `pending_threads`；合法 id 只含字母、数字、`.`、`-`、`_`，不可能等于 `fork:<seq>`。
+3. **resume 可能打开随后被 fork 删除的分支**。核心新增 `fork_session_for_writing`：先 claim 目标
+   路径、立刻取得目标写租约，再写入并读回；返回的 `SessionRead` 继续持有该租约交给 recovery。并发
+   resume 只能碰到空文件或锁，不会成功注册一个随后被 guard 删除的文件。`fork_session` 保留原签名，
+   与新增函数共用 `fork_prefix`。
+4. **关闭输入后丢弃 Prepared**。排空阶段收到成功准备不再丢弃，而是照常启动配置构建并继续等它的
+   `Finished`（计入同一 2 秒宽限）；准备失败则立即给出具体错误。排空计数按“是否仍欠一个构建”调整。
+5. **时延测试会吞掉先到的 resume 回包**。测试改为一直读到两个 id 都出现，分别记录到达时间；250 ms
+   上限仍是“准备仍在进行”的证据，并新增 resume 晚于 interrupt 的顺序断言。
+
+新增用例：核心 `fork_for_writing_leases_the_new_file_until_recovery`、
+`a_dormant_fork_source_must_be_leaseable`；server `thread_fork_gates_a_live_source_until_the_copy_lands`、
+`a_resume_id_that_could_collide_with_a_fork_key_is_refused`、
+`a_resume_that_lands_during_the_shutdown_drain_still_answers`。验证：`cargo test -p kloop-core --lib`
+1641 项、`cargo test -p kloop-server`（lib 29 + 集成 64，2 项凭据用例忽略）、server crate clippy
+`-D warnings`、两 crate `cargo fmt`；core 的 clippy 仍有既有三处警告（`memory.rs`、`permissions`），
+不是本次改动。未跑 workspace 全量、parity、真实 API。

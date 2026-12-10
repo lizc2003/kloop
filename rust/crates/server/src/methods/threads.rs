@@ -131,6 +131,11 @@ impl Server {
         params: &Value,
     ) -> DeferredResult {
         let thread_id = str_param(params, "thread_id")?;
+        // A resume id becomes a pending-map key, and a fork's key is
+        // `fork:<seq>`. Refuse an id no session path could name before it can
+        // collide with one (or be claimed and then rejected later).
+        rollout::checked_session_path(&self.default_dirs.sessions, thread_id)
+            .map_err(|e| (wire::INVALID_PARAMS, format!("invalid thread id: {e}")))?;
         if self.threads.contains_key(thread_id) || self.pending_threads.contains_key(thread_id) {
             return Err((
                 wire::SERVER_ERROR,
@@ -150,7 +155,7 @@ impl Server {
         let store = self.paths.store.clone();
         let default_cwd = self.default_cwd.clone();
         let params = params.clone();
-        spawn_preparation(self.builds.clone(), thread_id.clone(), move || {
+        spawn_preparation(self.builds.clone(), thread_id.clone(), None, move || {
             prepare_resume(&thread_id, &params, &default_dirs, &store, &default_cwd)
         });
         Ok(None)
@@ -167,16 +172,6 @@ impl Server {
     /// key until then.
     pub(crate) fn thread_fork(&mut self, request_id: RequestId, params: &Value) -> DeferredResult {
         let src_id = str_param(params, "thread_id")?;
-        if self
-            .threads
-            .get(src_id)
-            .is_some_and(|handle| handle.running.load(Ordering::SeqCst))
-        {
-            return Err((
-                wire::SERVER_ERROR,
-                format!("cannot fork thread '{src_id}' while a turn is running"),
-            ));
-        }
         let cut = match params.get("cut") {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_u64().ok_or((
@@ -184,7 +179,29 @@ impl Server {
                 "'cut' must be a non-negative integer".to_string(),
             ))?),
         };
+        // A live source is held busy for the copy: otherwise a turn/start read
+        // right after this request could append a user message before the
+        // prefix is taken, and the fork would carry a turn with no answer.
+        // The gate is also what the worker's idle delivery checks.
+        let source_gate = match self.threads.get(src_id) {
+            Some(handle) => {
+                if handle
+                    .running
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    return Err((
+                        wire::SERVER_ERROR,
+                        format!("cannot fork thread '{src_id}' while a turn is running"),
+                    ));
+                }
+                Some(src_id.to_string())
+            }
+            None => None,
+        };
         self.pending_seq += 1;
+        // Resume ids are validated above and can never contain ':', so this
+        // key cannot collide with a client-supplied thread id.
         let pending_key = format!("fork:{}", self.pending_seq);
         self.pending_threads.insert(
             pending_key.clone(),
@@ -199,8 +216,17 @@ impl Server {
         let default_dirs = self.default_dirs.clone();
         let store = self.paths.store.clone();
         let default_cwd = self.default_cwd.clone();
-        spawn_preparation(self.builds.clone(), pending_key, move || {
-            prepare_fork(&src_id, cut, &params, &default_dirs, &store, &default_cwd)
+        let source_is_live = source_gate.is_some();
+        spawn_preparation(self.builds.clone(), pending_key, source_gate, move || {
+            prepare_fork(
+                &src_id,
+                cut,
+                &params,
+                &default_dirs,
+                &store,
+                &default_cwd,
+                source_is_live,
+            )
         });
         Ok(None)
     }
@@ -316,8 +342,12 @@ impl Server {
 
 /// Run a resume or fork's whole-file preparation off the read loop, and report
 /// the result back to it (plan 316).
-fn spawn_preparation<F>(builds: mpsc::UnboundedSender<BuildEvent>, pending_key: String, work: F)
-where
+fn spawn_preparation<F>(
+    builds: mpsc::UnboundedSender<BuildEvent>,
+    pending_key: String,
+    source_gate: Option<String>,
+    work: F,
+) where
     F: FnOnce() -> Result<PreparedThread, (i64, String)> + Send + 'static,
 {
     let task = tokio::task::spawn_blocking(work);
@@ -334,6 +364,7 @@ where
         };
         let _ = builds.send(BuildEvent::Prepared {
             pending_key,
+            source_gate,
             outcome: Box::new(outcome),
         });
     });
@@ -369,19 +400,22 @@ fn prepare_fork(
     default_dirs: &SessionDirs,
     store: &kloop_core::session_store::SessionStore,
     default_cwd: &Path,
+    source_is_live: bool,
 ) -> Result<PreparedThread, (i64, String)> {
     // A fork stays in its source's project: same repository, new branch.
     let (src, dirs) = locate_thread_in(src_id, default_dirs, store)?;
-    rollout::inspect_session(&src)
-        .map_err(|e| (wire::SERVER_ERROR, format!("cannot read source: {e}")))?;
-    let new_path = rollout::fork_session(&src, cut, &dirs.sessions)
-        .map_err(|e| (wire::SERVER_ERROR, format!("cannot fork: {e}")))?;
+    // The copy races no writer: a live source is gated by the read loop, a
+    // dormant one is leased here, and the new file is leased before it is
+    // written. Recovery then continues under that same lease.
+    let (new_path, new_read) =
+        rollout::fork_session_for_writing(&src, cut, &dirs.sessions, source_is_live)
+            .map_err(|e| (wire::SERVER_ERROR, format!("cannot fork: {e}")))?;
     let new_id = rollout::session_id_of(&new_path);
     // The read loop keeps the guard until registration, including while a
     // factory is stuck. The fork is `preexisting` to its writer.
     let fork_guard = kloop_core::cleanup::RemoveFileOnDrop::new(new_path.clone());
-    let resumed = rollout::inspect_session_for_writing(&new_path)
-        .and_then(|read| read.recover_for_writing())
+    let resumed = new_read
+        .recover_for_writing()
         .map_err(|error| (wire::SERVER_ERROR, format!("cannot resume fork: {error}")))?;
     let options = resume_options(&resumed.snapshot, params, default_cwd)?;
     Ok(prepared_thread(

@@ -194,13 +194,24 @@ where
             let Some(build) = builds_rx.recv().await else {
                 break;
             };
-            remaining -= 1;
             match build {
-                // Shutdown starts no new config build. Dropping the prepared
-                // thread drops a fork's guard, and the cleanup below answers
-                // the request that was waiting for it.
-                BuildEvent::Prepared { .. } => {}
-                BuildEvent::Finished(build) => server.finish_thread_build(build),
+                BuildEvent::Prepared {
+                    pending_key,
+                    source_gate,
+                    outcome,
+                } => {
+                    // The preparation was accepted before input ended, so it
+                    // still owes its specific answer. Starting the build keeps
+                    // its pending entry, which the following completion then
+                    // releases; a failed preparation answers here and is done.
+                    if !server.finish_preparation(pending_key, source_gate, outcome) {
+                        remaining -= 1;
+                    }
+                }
+                BuildEvent::Finished(build) => {
+                    remaining -= 1;
+                    server.finish_thread_build(build);
+                }
             }
         }
     })
@@ -455,6 +466,9 @@ struct PreparedThread {
 enum BuildEvent {
     Prepared {
         pending_key: String,
+        /// A live fork source whose single-flight gate this preparation holds.
+        /// Releasing it is the read loop's job, on success or failure alike.
+        source_gate: Option<String>,
         // Boxed: a prepared thread is much larger than a finished build, and
         // the message travels once per request.
         outcome: Box<std::result::Result<PreparedThread, (i64, String)>>,
@@ -570,35 +584,63 @@ impl Server {
         match event {
             BuildEvent::Prepared {
                 pending_key,
+                source_gate,
                 outcome,
-            } => self.finish_preparation(pending_key, outcome),
+            } => {
+                self.finish_preparation(pending_key, source_gate, outcome);
+            }
             BuildEvent::Finished(build) => self.finish_thread_build(build),
         }
     }
 
-    /// A resume or fork's filesystem work landed: keep a fork's guard on the
-    /// pending entry (the read loop removes the branch if the build never
-    /// registers) and start the thread's config build.
+    /// A resume or fork's filesystem work landed: release a live source's gate,
+    /// keep a fork's guard on the pending entry (the read loop removes the
+    /// branch if the build never registers), and start the config build.
+    ///
+    /// Returns whether a build is now in flight: the shutdown drain uses it to
+    /// keep waiting for that build's own completion.
     fn finish_preparation(
         &mut self,
         pending_key: String,
+        source_gate: Option<String>,
         outcome: Box<std::result::Result<PreparedThread, (i64, String)>>,
-    ) {
+    ) -> bool {
+        self.release_fork_source(source_gate.as_deref());
         match *outcome {
             Ok(mut prepared) => {
                 let Some(pending) = self.pending_threads.get_mut(&pending_key) else {
                     // Shutdown already answered it; the guard drops with the work.
-                    return;
+                    return false;
                 };
                 pending.fork_guard = prepared.fork_guard.take();
                 self.spawn_thread_build(pending_key, prepared);
+                true
             }
             Err((code, message)) => {
                 let Some(pending) = self.pending_threads.remove(&pending_key) else {
-                    return;
+                    return false;
                 };
                 self.send_error(pending.request_id, (code, message));
+                false
             }
+        }
+    }
+
+    /// A fork's copy is over. The source thread becomes usable again, and an
+    /// inbox item whose idle delivery was swallowed by the gate is announced so
+    /// it is not stranded.
+    fn release_fork_source(&self, source: Option<&str>) {
+        let Some(source) = source else {
+            return;
+        };
+        let Some(handle) = self.threads.get(source) else {
+            return;
+        };
+        handle
+            .running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        if !handle.inbox.is_empty() {
+            handle.inbox.notify_activity();
         }
     }
 

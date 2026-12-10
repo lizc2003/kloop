@@ -630,13 +630,21 @@ its session id on the read loop and then builds off it. `thread/resume` and
 `thread/fork` claim their pending request on the read loop, then locate,
 inspect, copy, and recover the transcript **and** build the Config on the pool;
 the read loop only merges the returned preparation into its pending entry
-(taking a fork's removal guard) and starts the build. A slow parse, transcript
+(taking a fork's removal guard) and starts the build. A resume id is validated
+before it becomes a pending key, so it cannot collide with a fork's
+build-only key. A fork copies under a stable view: a live source is held busy
+for the copy (and its inbox re-announced afterwards so an idle delivery is not
+stranded), a dormant source is leased, and the new file is leased before it is
+written — a concurrent resume meets a lock instead of a partial transcript. A
+slow parse, transcript
 copy, context gather, sandbox, or skills scan on one thread therefore cannot
 delay another thread's interrupt. When input ends, a shutdown token cancels
 running turns, stops idle
 deliveries and releases pending interactions. Workers answer queued provider
 operations and emit `turn/completed` with `aborted` for accepted turns that have
-yet to start. Accepted builds and reads have a bounded grace for their responses.
+yet to start. Accepted builds and reads have a bounded grace for their
+responses, and a preparation that lands during the drain still starts its build
+so the request keeps its specific answer.
 The asynchronous read task owns the output sender and can answer with an error
 while its blocking work is still running. The read loop takes each unregistered
 fork's removal guard from the preparation, holds it until registration, and
