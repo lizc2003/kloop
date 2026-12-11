@@ -690,6 +690,32 @@ continued',
 }
 
 #[test]
+fn workflow_meta_decodes_surrogate_pairs_in_both_escape_forms() {
+    let prepared = prepare_workflow(
+        r#"export const meta = {
+            name: "\u{D83D}\u{DE00}\uD83D\
+\uDE00\uD83D\u{DE00}",
+            description: "😀",
+        };"#,
+    )
+    .unwrap();
+    assert_eq!(prepared.meta.name, "😀😀😀");
+}
+
+#[test]
+fn workflow_allows_locally_shadowed_clock_names() {
+    let prepared = prepare_workflow(
+        r#"export const meta = { name: 'shadow', description: 'shadow' };
+           const performance = args.performance;
+           const Date = { now: () => 1 };
+           const Math = { random: () => 2 };
+           return [performance, Date.now(), Math.random()];"#,
+    )
+    .unwrap();
+    assert!(prepared.body.contains("args.performance"));
+}
+
+#[test]
 fn workflow_meta_parser_rejects_undecodable_escapes() {
     for bad in [
         r#"export const meta = { name: "\x2", description: "x" };"#,
@@ -697,6 +723,7 @@ fn workflow_meta_parser_rejects_undecodable_escapes() {
         r#"export const meta = { name: "\uD83D", description: "x" };"#,
         r#"export const meta = { name: "\uDE00", description: "x" };"#,
         r#"export const meta = { name: "\u{110000}", description: "x" };"#,
+        r#"export const meta = { name: "\u{D800}", description: "x" };"#,
         r#"export const meta = { name: "\u{DFFF}", description: "x" };"#,
         r#"export const meta = { name: "\u{}", description: "x" };"#,
         r#"export const meta = { name: "\08", description: "x" };"#,

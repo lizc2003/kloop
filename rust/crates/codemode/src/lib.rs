@@ -318,7 +318,7 @@ fn decode_js_string(raw: &str) -> Result<String> {
                 let code = read_hex(&mut chars, 2, "\\x")?;
                 out.push(char::from_u32(code).expect("\\xHH is a valid code point"));
             }
-            'u' => out.push(read_unicode_escape(&mut chars)?),
+            'u' => push_unicode_escape(&mut chars, &mut out)?,
             // Line continuations contribute nothing.
             '\n' | '\u{2028}' | '\u{2029}' => {}
             '\r' => {
@@ -351,10 +351,38 @@ fn read_hex(
     Ok(value)
 }
 
-/// Decode `\uXXXX` (joining a surrogate pair) or `\u{...}`. A lone surrogate
-/// cannot be represented in a Rust `String`, so it is rejected rather than
-/// silently replaced.
-fn read_unicode_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<char> {
+/// Decode `\uXXXX` / `\u{...}` into UTF-16 units and join a surrogate pair,
+/// which may itself be split by a line continuation. A lone surrogate cannot be
+/// represented in a Rust `String`, so it is rejected rather than silently
+/// replaced.
+fn push_unicode_escape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    out: &mut String,
+) -> Result<()> {
+    let high = read_unicode_escape_value(chars)?;
+    match high {
+        0xD800..=0xDBFF => {
+            expect_unicode_escape_start(chars)?;
+            let low = read_unicode_escape_value(chars)?;
+            if !(0xDC00..=0xDFFF).contains(&low) {
+                return Err(anyhow!(
+                    "workflow: unpaired surrogate escape in meta string"
+                ));
+            }
+            let code = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
+            out.push(char::from_u32(code).expect("a surrogate pair is a valid code point"));
+        }
+        0xDC00..=0xDFFF => {
+            return Err(anyhow!(
+                "workflow: unpaired surrogate escape in meta string"
+            ));
+        }
+        _ => out.push(char::from_u32(high).expect("a BMP code point is valid")),
+    }
+    Ok(())
+}
+
+fn read_unicode_escape_value(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<u32> {
     if chars.peek() == Some(&'{') {
         chars.next();
         let mut digits = String::new();
@@ -377,35 +405,43 @@ fn read_unicode_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> 
         if digits.is_empty() {
             return Err(anyhow!("workflow: empty \\u{{...}} escape in meta string"));
         }
-        let code = u32::from_str_radix(&digits, 16)
+        return u32::from_str_radix(&digits, 16)
             .ok()
-            .and_then(char::from_u32)
-            .ok_or_else(|| anyhow!("workflow: invalid \\u{{...}} escape in meta string"))?;
-        return Ok(code);
+            .filter(|code| *code <= 0x10FFFF)
+            .ok_or_else(|| anyhow!("workflow: invalid \\u{{...}} escape in meta string"));
     }
 
-    let high = read_hex(chars, 4, "\\u")?;
-    match high {
-        0xD800..=0xDBFF => {
-            if chars.next() != Some('\\') || chars.next() != Some('u') {
-                return Err(anyhow!(
-                    "workflow: unpaired surrogate escape in meta string"
-                ));
-            }
-            let low = read_hex(chars, 4, "\\u")?;
-            if !(0xDC00..=0xDFFF).contains(&low) {
-                return Err(anyhow!(
-                    "workflow: unpaired surrogate escape in meta string"
-                ));
-            }
-            let code = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
-            Ok(char::from_u32(code).expect("a surrogate pair is a valid code point"))
+    read_hex(chars, 4, "\\u")
+}
+
+/// Consume `\u` after any line continuations, so a surrogate pair can be split
+/// across source lines without changing its meaning.
+fn expect_unicode_escape_start(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<()> {
+    loop {
+        if chars.next() != Some('\\') {
+            return Err(anyhow!(
+                "workflow: unpaired surrogate escape in meta string"
+            ));
         }
-        0xDC00..=0xDFFF => Err(anyhow!(
-            "workflow: unpaired surrogate escape in meta string"
-        )),
-        _ => Ok(char::from_u32(high).expect("a BMP code point is valid")),
+        match chars.peek() {
+            Some('\n') | Some('\u{2028}') | Some('\u{2029}') => {
+                chars.next();
+            }
+            Some('\r') => {
+                chars.next();
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+            }
+            _ => break,
+        }
     }
+    if chars.next() != Some('u') {
+        return Err(anyhow!(
+            "workflow: unpaired surrogate escape in meta string"
+        ));
+    }
+    Ok(())
 }
 
 fn validate_meta(meta: &WorkflowMeta) -> Result<()> {
@@ -441,6 +477,7 @@ const MAX_SCRIPT_DEPTH: usize = 1024;
 const MAX_META_DEPTH: usize = 64;
 
 fn reject_nondeterminism(root: tree_sitter::Node<'_>, source: &str) -> Result<()> {
+    let locally_bound = local_bindings(root, source)?;
     let mut pending = vec![(root, 0usize)];
     while let Some((node, depth)) = pending.pop() {
         if depth > MAX_SCRIPT_DEPTH {
@@ -448,7 +485,7 @@ fn reject_nondeterminism(root: tree_sitter::Node<'_>, source: &str) -> Result<()
                 "workflow: script nesting exceeds the {MAX_SCRIPT_DEPTH}-level limit"
             ));
         }
-        if is_nondeterministic(node, source)? {
+        if is_nondeterministic(node, source, &locally_bound)? {
             return Err(anyhow!(
                 "workflow: imports, Date, performance, and randomness are unavailable for deterministic resume"
             ));
@@ -462,17 +499,73 @@ fn reject_nondeterminism(root: tree_sitter::Node<'_>, source: &str) -> Result<()
     Ok(())
 }
 
+/// Names bound by a declaration or parameter anywhere in the script. The static
+/// check uses this only to avoid rejecting a local shadow like
+/// `const performance = args.performance`; it is deliberately conservative and
+/// does not try to model block scope. The cleared globals remain the actual
+/// guarantee, so an unshadowed reference is still caught.
+fn local_bindings(
+    root: tree_sitter::Node<'_>,
+    source: &str,
+) -> Result<std::collections::HashSet<String>> {
+    let mut names = std::collections::HashSet::new();
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        let binding = match node.kind() {
+            "variable_declarator" => node.child_by_field_name("name"),
+            "catch_clause" => node.child_by_field_name("parameter"),
+            "function_declaration"
+            | "function_expression"
+            | "generator_function_declaration"
+            | "class_declaration" => node.child_by_field_name("name"),
+            "arrow_function" => node.child_by_field_name("parameter"),
+            "formal_parameters" => Some(node),
+            _ => None,
+        };
+        if let Some(binding) = binding {
+            collect_binding_names(binding, source, &mut names)?;
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.named_children(&mut cursor));
+    }
+    Ok(names)
+}
+
+fn collect_binding_names(
+    node: tree_sitter::Node<'_>,
+    source: &str,
+    names: &mut std::collections::HashSet<String>,
+) -> Result<()> {
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            "identifier" | "shorthand_property_identifier_pattern" => {
+                names.insert(node_text(node, source)?.to_string());
+            }
+            _ => {
+                let mut cursor = node.walk();
+                pending.extend(node.named_children(&mut cursor));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Only the node kinds that can name a forbidden construct are inspected, and
 /// each is compared field by field rather than by collapsing its whole text —
 /// the old full-text comparison rebuilt a `String` for every node in the tree.
-fn is_nondeterministic(node: tree_sitter::Node<'_>, source: &str) -> Result<bool> {
+fn is_nondeterministic(
+    node: tree_sitter::Node<'_>,
+    source: &str,
+    locally_bound: &std::collections::HashSet<String>,
+) -> Result<bool> {
     match node.kind() {
         // Dynamic `import(...)` names the keyword itself, so the node is `import`
         // — not an identifier, which is why matching the callee text missed it.
         "import_statement" | "import" => Ok(true),
         "identifier" => {
             let name = node_text(node, source)?;
-            Ok(name == "Date" || name == "performance")
+            Ok((name == "Date" || name == "performance") && !locally_bound.contains(name))
         }
         "member_expression" => {
             let (Some(object), Some(property)) = (
@@ -483,6 +576,7 @@ fn is_nondeterministic(node: tree_sitter::Node<'_>, source: &str) -> Result<bool
             };
             Ok(object.kind() == "identifier"
                 && property.kind() == "property_identifier"
+                && !locally_bound.contains("Math")
                 && node_text(object, source)? == "Math"
                 && node_text(property, source)? == "random")
         }

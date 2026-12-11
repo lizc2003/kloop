@@ -727,19 +727,28 @@ The meta literal and the body are checked on the parse tree, not by recursion:
 the tree is walked iteratively with a nesting limit (1024 levels for the script,
 64 for the meta literal), because a deeply nested source inside the size limit is
 too deep for the worker's stack. Only the node kinds that can name a forbidden
-construct are inspected: an identifier named `Date` or `performance`, an
-`import`, and `Math.random` (recognised by its object and property fields rather
-than by collapsing each node's whole text). The Workflow prelude also clears
-`Date` and `performance` before the script runs, so an indirect spelling cannot
-reach the clock either. `max_rounds` belongs to a structured `agent()` only (see
-the `schema` paragraph below); a plain Workflow agent carries the same fixed
-200-round cap as `run_agent` and rejects the option instead of silently ignoring
-it.
+construct are inspected: an identifier named `Date` or `performance` when that
+name is not locally bound, an `import`, and `Math.random` (recognised by its
+object and property fields rather than by collapsing each node's whole text,
+and likewise skipped when `Math` is locally bound). A script can therefore read
+`args.performance` into a local `performance`; the Workflow prelude also clears
+the globals `Date` and `performance` before the script runs, so an indirect
+spelling cannot reach the clock either. Meta strings are decoded as JavaScript
+string literals, including `\xHH`, `\uXXXX`, `\u{...}`, line continuations, and
+a surrogate pair split across escape forms; a lone surrogate is rejected because
+Rust strings cannot represent it. `max_rounds` belongs to a structured `agent()`
+only (see the `schema` paragraph below); a plain Workflow agent carries the same
+fixed 200-round cap as `run_agent` and rejects the option instead of silently
+ignoring it.
 
 Each run is stored under `.kloop/workflow-runs/<run-id>/`; a versioned
 manifest governs its managed script, args, journal, terminal result/error, and
-private bounded `provenance.json` attempt history. Every launch/resume receives a
-fresh `workflow-*` while retaining the same durable `wf_*`; the Workflow itself
+private bounded `provenance.json` attempt history. The manifest is version 2:
+a run created before meta strings used JavaScript escape decoding is refused on
+resume instead of replaying a journal whose recorded prompts came from the old
+lossy decode (which could silently re-run a completed agent). Every
+launch/resume receives a fresh `workflow-*` while retaining the same durable
+`wf_*`; the Workflow itself
 is explicitly not a local mailbox peer. A later call with `resume_from_run_id`
 may use an edited managed script: journal v3 reuses only `agent()` results whose
 topology ID and complete structured input still match, including native JSON

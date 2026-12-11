@@ -46,6 +46,17 @@ use kloop_protocol::ToolDef;
 
 const MAX_REINJECT_CHARS: usize = 8_000;
 
+/// Workflow run metadata. Version 2 starts after meta strings were decoded with
+/// JavaScript escape semantics; older journals keyed prompts by the old lossy
+/// decode, so resuming them could re-run an agent whose input no longer matches.
+const WORKFLOW_MANIFEST_VERSION: u8 = 2;
+
+#[derive(Deserialize)]
+struct WorkflowManifest {
+    version: u8,
+    run_id: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WorkflowInput {
@@ -147,6 +158,7 @@ pub(super) async fn workflow_tool_in_workspace(
         let run_dir = store
             .open(&run_id)
             .with_context(|| format!("workflow: cannot resume {raw}"))?;
+        verify_manifest(&run_dir, &run_id)?;
         let source = match (parsed.script, parsed.script_path) {
             (Some(script), None) => script,
             (None, Some(path)) => read_managed_script(&run_dir, &path)?,
@@ -218,6 +230,23 @@ fn read_managed_script(run_dir: &RunDir, supplied: &str) -> Result<String> {
     String::from_utf8(run_dir.read("script.js")?).context("workflow: script is not UTF-8")
 }
 
+fn verify_manifest(run_dir: &RunDir, run_id: &RunId) -> Result<()> {
+    let manifest: WorkflowManifest = serde_json::from_slice(&run_dir.read("manifest.json")?)
+        .context("workflow: stored manifest is invalid")?;
+    if manifest.version != WORKFLOW_MANIFEST_VERSION {
+        bail!(
+            "workflow: run {} was created with manifest version {}; this build requires \
+             version {WORKFLOW_MANIFEST_VERSION} and will not replay its journal. Launch a new run",
+            run_id.as_str(),
+            manifest.version
+        );
+    }
+    if manifest.run_id != run_id.as_str() {
+        bail!("workflow: stored manifest belongs to a different run");
+    }
+    Ok(())
+}
+
 fn persist_inputs(
     run_dir: &RunDir,
     prepared: &PreparedWorkflow,
@@ -229,7 +258,7 @@ fn persist_inputs(
     run_dir.write_atomic(
         "manifest.json",
         &serde_json::to_vec_pretty(&json!({
-            "version": 1,
+            "version": WORKFLOW_MANIFEST_VERSION,
             "run_id": run_dir.id().as_str(),
             "meta": prepared.meta,
         }))?,
@@ -756,7 +785,7 @@ mod tests {
         let run_dir = std::path::Path::new(output_path).parent().unwrap();
         let manifest: Value =
             serde_json::from_slice(&std::fs::read(run_dir.join("manifest.json")).unwrap()).unwrap();
-        assert_eq!(manifest["version"], 1);
+        assert_eq!(manifest["version"], 2);
         assert_eq!(manifest["run_id"], launched_run_id);
         assert_eq!(manifest["meta"]["name"], "minimal");
         assert_eq!(manifest["meta"]["description"], "return marker");
@@ -1153,6 +1182,51 @@ mod tests {
         if let Some(path) = std::path::Path::new(script_path).parent() {
             let _ = std::fs::remove_dir_all(path);
         }
+    }
+
+    #[tokio::test]
+    async fn resume_refuses_a_run_from_the_previous_manifest_format() {
+        let ctx = enabled_ctx("workflow-old-manifest");
+        let launched = workflow_tool(
+            &json!({
+                "script": "export const meta = { name: 'old', description: 'old format' }; return 1;"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let run_id = launch_value(&launched, "Run ID: ").to_string();
+        let script_path = launch_value(&launched, "Script file: ").to_string();
+        wait_idle(&ctx).await;
+        ctx.cfg.inbox.drain();
+        let run_dir = std::path::Path::new(&script_path).parent().unwrap();
+        let manifest_path = run_dir.join("manifest.json");
+        let mut manifest: Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["version"] = json!(1);
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let error = workflow_tool(
+            &json!({
+                "script_path": script_path,
+                "resume_from_run_id": run_id
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("manifest version 1"),
+            "{error:#}"
+        );
+        assert!(error.to_string().contains("Launch a new run"), "{error:#}");
+        assert_eq!(ctx.cfg.background_executions.running_count(), 0);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(&manifest_path).unwrap()).unwrap()["version"],
+            json!(1),
+            "a refused resume must not rewrite the old manifest"
+        );
+        let _ = std::fs::remove_dir_all(run_dir);
     }
 
     #[tokio::test]
