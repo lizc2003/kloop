@@ -1,6 +1,6 @@
 # Plan 317 — MCP：OAuth 回调、错误体、传输一致性与重复
 
-> 2026-12-08 立；待实现。来源：2026-12-08 代码扫描（HANDOFF 〇⁷）。均来自分领域审查报告，**待复核**：开工第一步读代码确认，不成立就在本文件划掉并写明原因。
+> 2026-12-08 立；2026-12-11 完成。来源：2026-12-08 代码扫描（HANDOFF 〇⁷）。六项均已读代码复核成立；第 3 条按“HTTP 保持现状，并在 DESIGN 写明不支持服务器通知”处理。
 > 同文件提醒：plan 291 / 292 改 `mcp/src/oauth.rs`，plan 293 / 294 改 `mcp/src/lib.rs`，plan 299 改两份 SSE 解析器，不要并行。
 
 ## 1. OAuth 回调被一条杂散连接打断（bug，把握中高）
@@ -54,3 +54,20 @@
 - 配置里写 `http_headers.authorization` 时报解析错误。
 - 第 3 条按决定补测试，或补 DESIGN 说明。
 - SSE 两侧现有测试通过，新增孤立 CR 用例两边结果一致。
+
+## 实现与验证（2026-12-11）
+
+- 回调：读错误按“忽略这条连接”处理；accept 的 ConnectionAborted/ConnectionReset/Interrupted 继续等待，
+  其余 accept 错误仍终止。`next_callback_connection` 的单测覆盖“一次瞬时错误后正常返回”。
+- 错误体：新增 `mcp/src/error_body.rs`，读上限 64 KiB、按字符截 4096、替换已知 bearer 与静态头值（含
+  `Bearer ` 前缀里的 token）；HTTP 非 2xx、token exchange、refresh 三处共用。
+- 第 3 条：HTTP 不补通知/拒绝 POST，`design/mcp.md` 写明响应流里的服务器消息也被丢弃。
+- 配置：`http_headers` 中任意大小写的 `Authorization` 在解析时报错，提示改用 `bearer_token` 或 OAuth。
+- 优化：base64 只做一次语法/长度检查、不再完整解码；分页、资源读取与 tools/call 预算改用传输层记录的
+  原始线上字节数，不再整体重序列化。
+- 去重：`kloop-mcp` 导出 `is_invisible_or_bidi` 与 `is_supported_image_mime`；`McpRpcError::from_value`
+  与 `rpc_notification` 供两个传输共用；字节层 SSE 分帧下沉到 `kloop-protocol::sse`，event/data 与
+  JSON-RPC `data` 解释仍各留一份。
+- 验证：`cargo test -p kloop-protocol --lib`、`cargo test -p kloop-provider --lib`、
+  `cargo test -p kloop-mcp`（lib + client）、`cargo test -p kloop --bin kloop mcp::` 与
+  startup 快照用例、`cargo check -p kloop`、`cargo fmt --all`。未跑 `make check`、parity、真实 API。

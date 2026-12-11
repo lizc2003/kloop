@@ -37,6 +37,9 @@ use crate::McpAuthenticationError;
 use crate::McpRpcError;
 use crate::McpSessionReinitialized;
 use crate::Transport;
+use crate::WireMessage;
+use crate::error_body::bounded_detail;
+use crate::error_body::read_error_body;
 use crate::oauth::OAuthSession;
 use crate::oauth::RefreshOutcome;
 use crate::sse::SseParser;
@@ -226,7 +229,7 @@ impl HttpTransport {
         timeout: Duration,
         replay: Replay,
         cancel: Option<&CancelState>,
-    ) -> std::result::Result<Option<Value>, PostError> {
+    ) -> std::result::Result<Option<WireMessage>, PostError> {
         let mut attempt = 0;
         loop {
             let error = match self.post_once(body, expect_id, timeout, cancel).await {
@@ -259,7 +262,7 @@ impl HttpTransport {
         expect_id: Option<u64>,
         timeout: Duration,
         cancel: Option<&CancelState>,
-    ) -> std::result::Result<Option<Value>, Attempt> {
+    ) -> std::result::Result<Option<WireMessage>, Attempt> {
         match tokio::time::timeout(timeout, self.post_inner(body, expect_id, cancel)).await {
             Ok(result) => {
                 // Any outcome other than the deadline below ended this attempt:
@@ -280,7 +283,7 @@ impl HttpTransport {
         body: &Value,
         expect_id: Option<u64>,
         cancel: Option<&CancelState>,
-    ) -> std::result::Result<Option<Value>, Attempt> {
+    ) -> std::result::Result<Option<WireMessage>, Attempt> {
         let mut req = self
             .client
             .post(&self.url)
@@ -369,8 +372,16 @@ impl HttpTransport {
             if code == 401 {
                 return Err(Attempt::Fatal(anyhow::Error::new(McpAuthenticationError)));
             }
-            let bytes = read_body_bounded(resp).await?;
-            let text = String::from_utf8_lossy(&bytes);
+            let mut secrets: Vec<&str> = self
+                .base_headers
+                .values()
+                .filter_map(|value| value.to_str().ok())
+                .collect();
+            if let Some((bearer, _)) = &used_bearer {
+                secrets.push(bearer);
+            }
+            let body = read_error_body(resp).await.map_err(Attempt::Fatal)?;
+            let text = bounded_detail(&body, &secrets);
             let msg = anyhow!("mcp http {status}: {text}");
             // 429/503 are explicit backpressure ("not processed"). Other
             // server errors may have run the operation, so only idempotent
@@ -395,7 +406,7 @@ impl HttpTransport {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let message = if ctype.contains("text/event-stream") {
+        let (message, wire_bytes) = if ctype.contains("text/event-stream") {
             read_sse_message(resp, want).await?
         } else {
             let bytes = read_body_bounded(resp).await?;
@@ -404,28 +415,32 @@ impl HttpTransport {
             }
             let value: Value = serde_json::from_slice(&bytes)
                 .map_err(|e| Attempt::Fatal(anyhow!("mcp http: invalid JSON response: {e}")))?;
-            pick_message(&value, want).ok_or_else(|| {
+            let message = pick_message(&value, want).ok_or_else(|| {
                 Attempt::Fatal(anyhow!("mcp http: no response for request {want}"))
-            })?
+            })?;
+            (message, bytes.len())
         };
-        self.finish(message).map(Some)
+        self.finish(message, wire_bytes).map(Some)
     }
 
     /// Extract the result from a JSON-RPC response, mirroring the stdio path: a
     /// JSON-RPC `error` object surfaces as a terminal error; the negotiated
     /// protocol version (present only on the `initialize` result) is captured.
-    fn finish(&self, message: Value) -> std::result::Result<Value, Attempt> {
+    fn finish(
+        &self,
+        message: Value,
+        wire_bytes: usize,
+    ) -> std::result::Result<WireMessage, Attempt> {
         if let Some(err) = message.get("error") {
-            return Err(Attempt::Fatal(anyhow::Error::new(McpRpcError {
-                code: err["code"].as_i64().unwrap_or(0),
-                message: err["message"].as_str().unwrap_or("unknown").to_string(),
-            })));
+            return Err(Attempt::Fatal(anyhow::Error::new(McpRpcError::from_value(
+                err,
+            ))));
         }
         let result = message.get("result").cloned().unwrap_or(Value::Null);
         if let Some(ver) = result.get("protocolVersion").and_then(|v| v.as_str()) {
             *self.protocol_version.lock().unwrap() = Some(ver.to_string());
         }
-        Ok(result)
+        Ok(WireMessage::new(result, wire_bytes))
     }
 
     /// The request plus the OAuth 401 replay loop. Session expiry is returned
@@ -437,7 +452,7 @@ impl HttpTransport {
         timeout: Duration,
         replay: Replay,
         cancel: Option<&CancelState>,
-    ) -> std::result::Result<Option<Value>, PostError> {
+    ) -> std::result::Result<Option<WireMessage>, PostError> {
         let mut used_bearer = match self
             .post_with_retry(body, Some(id), timeout, replay, cancel)
             .await
@@ -527,7 +542,7 @@ impl HttpTransport {
             .context("mcp re-initialize failed")?
             .context("mcp re-initialize produced no response")?;
         let capabilities = crate::McpServerCapabilities::from_initialize(&result);
-        let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        let notif = crate::rpc_notification("notifications/initialized", None);
         if let Err(error) = self
             .post_with_retry(&notif, None, NOTIFY_TIMEOUT, Replay::Idempotent, None)
             .await
@@ -728,7 +743,7 @@ impl Transport for HttpTransport {
         method: &'a str,
         params: Value,
         timeout: Duration,
-    ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<WireMessage>> + Send + 'a>> {
         Box::pin(async move {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             if method == "initialize" {
@@ -801,10 +816,7 @@ impl Transport for HttpTransport {
         params: Option<Value>,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            let body = match params {
-                Some(params) => json!({"jsonrpc": "2.0", "method": method, "params": params}),
-                None => json!({"jsonrpc": "2.0", "method": method}),
-            };
+            let body = crate::rpc_notification(method, params);
             self.post_with_retry(&body, None, NOTIFY_TIMEOUT, Replay::Idempotent, None)
                 .await
                 .map_err(PostError::into_anyhow)?;
@@ -888,7 +900,7 @@ async fn read_body_bounded(resp: reqwest::Response) -> std::result::Result<Vec<u
 async fn read_sse_message(
     resp: reqwest::Response,
     want: u64,
-) -> std::result::Result<Value, Attempt> {
+) -> std::result::Result<(Value, usize), Attempt> {
     let mut parser = SseParser::default();
     let mut stream = resp.bytes_stream();
     let mut data_bytes = 0usize;
@@ -923,7 +935,7 @@ async fn read_sse_message(
                 continue;
             };
             if let Some(message) = pick_message(&value, want) {
-                return Ok(message);
+                return Ok((message, data.len()));
             }
         }
     }
@@ -934,7 +946,9 @@ async fn read_sse_message(
 
 /// Pick the JSON-RPC message answering `want` from a single message or a batch
 /// array. A response carries `result` or `error`; server-initiated requests
-/// (which have a `method`) are skipped.
+/// (which have a `method`) are skipped. Streamable HTTP has no long-lived
+/// notification stream here, so the catalog stays startup-fixed and the
+/// refusal/short-circuit parity with stdio is deliberately not attempted.
 fn pick_message(value: &Value, want: u64) -> Option<Value> {
     let matches = |m: &Value| -> bool {
         m.get("method").is_none()
@@ -1158,6 +1172,33 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
 
         let client = client(server.uri(), BTreeMap::new());
         assert!(client.list_tools().await.is_ok());
+    }
+
+    /// A non-2xx body is attacker-controlled: it must not leak the bearer or grow
+    /// without bound in the error the model sees.
+    #[tokio::test]
+    async fn error_body_is_bounded_and_redacted() {
+        const SECRET: &str = "sk-super-secret";
+        let server = MockServer::start().await;
+        let body = format!("rejected bearer {SECRET}\n{}", "x".repeat(100_000));
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(body))
+            .mount(&server)
+            .await;
+
+        let client = client(
+            server.uri(),
+            BTreeMap::from([("Authorization".to_string(), format!("Bearer {SECRET}"))]),
+        );
+        let error = client.list_tools().await.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(!message.contains(SECRET), "{message}");
+        assert!(message.contains("[redacted]"), "{message}");
+        assert!(
+            message.chars().count() < 5_000,
+            "{}",
+            message.chars().count()
+        );
     }
 
     /// A 502 may have run the operation already, so a non-idempotent

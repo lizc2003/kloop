@@ -245,11 +245,21 @@ fn parse_server(name: &str, spec: &toml::Table) -> Result<McpServerConfig> {
                      oauth_client_id/oauth_scopes; pick one auth mode"
                 );
             }
+            let http_headers = str_table("http_headers")?;
+            if let Some(header) = http_headers
+                .keys()
+                .find(|header| header.eq_ignore_ascii_case("authorization"))
+            {
+                bail!(
+                    "[mcp.servers.{name}].http_headers.{header} is not supported; \
+                     use bearer_token or oauth_client_id/oauth_scopes instead"
+                );
+            }
             (
                 McpTransport::Http {
                     url,
                     bearer_token,
-                    http_headers: str_table("http_headers")?,
+                    http_headers,
                     oauth_client_id,
                     oauth_scopes,
                 },
@@ -490,6 +500,15 @@ oauth_scopes = ["mcp.read", "mcp.write"]
             (
                 "bearerplusoauth",
                 "[mcp.servers.x]\nurl = \"https://h/mcp\"\nbearer_token = \"T\"\noauth_client_id = \"c\"\n",
+            ),
+            // Authorization is owned by bearer_token/OAuth, case-insensitively.
+            (
+                "headerauthorization",
+                "[mcp.servers.x]\nurl = \"https://h/mcp\"\nhttp_headers = { Authorization = \"Bearer x\" }\n",
+            ),
+            (
+                "headerauthorizationlower",
+                "[mcp.servers.x]\nurl = \"https://h/mcp\"\nhttp_headers = { authorization = \"Bearer x\" }\n",
             ),
         ] {
             let root = config(bad);

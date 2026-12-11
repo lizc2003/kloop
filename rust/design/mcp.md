@@ -251,7 +251,9 @@ readiness revision. Exhausted retries retain the last-known catalog internally
 but mark it degraded and hide it from discovery/call until a later successful
 refresh; recovery therefore requires fresh tool discovery even when a tool name
 is unchanged. Streamable HTTP still has no long-lived server-notification stream,
-so its catalog is explicitly startup-fixed. A recovered HTTP 404 session emits a
+so its catalog is explicitly startup-fixed; server-initiated messages that
+appear inside a request's own JSON/SSE reply are dropped too, without publishing
+a notification or POSTing a `-32601` refusal. A recovered HTTP 404 session emits a
 lifecycle event and revalidates the catalog once rather than treating a new wire
 session as proof that the old catalog is current; OAuth refresh/relogin state is
 likewise reflected in readiness. MCP startup failure never blocks kloop. The

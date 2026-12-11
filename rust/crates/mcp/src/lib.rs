@@ -8,6 +8,7 @@
 //! config, secret resolution, and the `ToolSource` adapter live in the CLI;
 //! core never depends on this crate.
 
+mod error_body;
 mod http;
 pub mod oauth;
 mod render;
@@ -66,6 +67,32 @@ const MAX_CALL_CONTENTS: usize = 256;
 const MAX_CALL_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_READ_CONTENTS: usize = 256;
 const MAX_READ_BYTES: usize = 4 * 1024 * 1024;
+
+/// Characters that render as nothing or reorder surrounding text: C0/C1
+/// controls, zero-width spaces/joiners, bidi embeddings/overrides/isolates,
+/// and the BOM. Shared by every place that scrubs server-authored text so the
+/// three call sites cannot drift apart.
+pub fn is_invisible_or_bidi(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Media types the models accept as image blocks (Anthropic's set). A server
+/// image with any other mime stays text: a bad block would fail the whole
+/// request, so degrade rather than risk it.
+pub fn is_supported_image_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
+}
 
 /// Advisory tool annotations from `tools/list`. Only the hints kloop can act
 /// on or display are kept: a missing value, a non-boolean value, or any other
@@ -144,7 +171,7 @@ fn sanitize_instructions(value: &Value) -> Option<String> {
     for character in raw.chars() {
         if character == '\n' || character == '\t' {
             clean.push(character);
-        } else if !character.is_control() && !is_bidi_control(character) {
+        } else if !is_invisible_or_bidi(character) {
             clean.push(character);
         }
     }
@@ -158,17 +185,6 @@ fn sanitize_instructions(value: &Value) -> Option<String> {
     let budget = MAX_INSTRUCTIONS_BYTES - INSTRUCTIONS_TRUNCATION_MARKER.len();
     let end = clean.floor_char_boundary(budget);
     Some(format!("{}{INSTRUCTIONS_TRUNCATION_MARKER}", &clean[..end]))
-}
-
-fn is_bidi_control(character: char) -> bool {
-    matches!(
-        character,
-        '\u{061C}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -305,6 +321,18 @@ pub struct McpRpcError {
     pub message: String,
 }
 
+impl McpRpcError {
+    /// Build from a JSON-RPC `error` object. Shared by both transports so the
+    /// fallbacks for a missing/non-integer `code` and missing `message` cannot
+    /// drift apart.
+    pub(crate) fn from_value(error: &Value) -> Self {
+        Self {
+            code: error["code"].as_i64().unwrap_or(0),
+            message: error["message"].as_str().unwrap_or("unknown").to_string(),
+        }
+    }
+}
+
 impl std::fmt::Display for McpRpcError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "mcp error {}: {}", self.code, self.message)
@@ -312,6 +340,14 @@ impl std::fmt::Display for McpRpcError {
 }
 
 impl std::error::Error for McpRpcError {}
+
+/// Build a JSON-RPC notification body. Shared by both transports' `notify`.
+pub(crate) fn rpc_notification(method: &str, params: Option<Value>) -> Value {
+    match params {
+        Some(params) => json!({"jsonrpc": "2.0", "method": method, "params": params}),
+        None => json!({"jsonrpc": "2.0", "method": method}),
+    }
+}
 
 /// A successful `tools/call` response whose MCP `isError` flag is true. This is
 /// a tool-level failure, not evidence that the server transport is unhealthy.
@@ -358,6 +394,42 @@ impl std::fmt::Display for McpAuthenticationError {
 
 impl std::error::Error for McpAuthenticationError {}
 
+/// A parsed JSON-RPC response plus the raw byte count of the wire message it
+/// came from. Pagination and the tool-result budget need a size, but
+/// re-serializing an already-validated reply costs another full copy; the
+/// transport records the bytes it actually read instead.
+#[derive(Clone, Debug)]
+pub(crate) struct WireMessage {
+    value: Value,
+    wire_bytes: usize,
+}
+
+impl WireMessage {
+    fn new(value: Value, wire_bytes: usize) -> Self {
+        Self { value, wire_bytes }
+    }
+}
+
+impl std::ops::Deref for WireMessage {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        &self.value
+    }
+}
+
+impl std::ops::DerefMut for WireMessage {
+    fn deref_mut(&mut self) -> &mut Value {
+        &mut self.value
+    }
+}
+
+impl PartialEq<Value> for WireMessage {
+    fn eq(&self, other: &Value) -> bool {
+        &self.value == other
+    }
+}
+
 /// A JSON-RPC message channel under [`McpClient`]: send a request and await its
 /// response, or fire a notification. Stdio (a persistent read loop keyed by id)
 /// and streamable HTTP (one POST per request) both implement it, so the
@@ -369,7 +441,7 @@ pub(crate) trait Transport: Send + Sync {
         method: &'a str,
         params: Value,
         timeout: Duration,
-    ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<WireMessage>> + Send + 'a>>;
 
     fn subscribe(&self) -> Option<tokio::sync::broadcast::Receiver<McpNotification>> {
         None
@@ -540,7 +612,7 @@ impl McpClient {
             let listed = result["tools"]
                 .as_array()
                 .context("tools/list result has no tools array")?;
-            total_bytes += serde_json::to_vec(&result)?.len();
+            total_bytes += result.wire_bytes;
             if total_bytes > MAX_LIST_BYTES || tools.len() + listed.len() > MAX_LIST_ITEMS {
                 bail!("tools/list result exceeds the tool catalog budget");
             }
@@ -599,7 +671,7 @@ impl McpClient {
             let listed = result["resources"]
                 .as_array()
                 .with_context(|| format!("{method} result has no resources array"))?;
-            total_bytes += serde_json::to_vec(&result)?.len();
+            total_bytes += result.wire_bytes;
             if total_bytes > MAX_LIST_BYTES || resources.len() + listed.len() > MAX_LIST_ITEMS {
                 bail!("{method} result exceeds the resource catalog budget");
             }
@@ -630,7 +702,7 @@ impl McpClient {
         let listed = result["contents"]
             .as_array()
             .context("resources/read result has no contents array")?;
-        if listed.len() > MAX_READ_CONTENTS || serde_json::to_vec(&result)?.len() > MAX_READ_BYTES {
+        if listed.len() > MAX_READ_CONTENTS || result.wire_bytes > MAX_READ_BYTES {
             bail!("resources/read result exceeds the resource content budget");
         }
         let contents = listed
@@ -639,7 +711,7 @@ impl McpClient {
             .collect::<Result<Vec<_>>>()?;
         Ok(McpReadResourceResult {
             contents,
-            raw: result,
+            raw: result.value,
         })
     }
 
@@ -661,13 +733,13 @@ impl McpClient {
                 CALL_TIMEOUT,
             )
             .await?;
-        validate_call_tool_result(&result)?;
+        validate_call_tool_result(&result, result.wire_bytes)?;
         if result["isError"].as_bool().unwrap_or(false) {
             return Err(anyhow::Error::new(McpToolCallError {
                 message: render_result(&result),
             }));
         }
-        Ok(result)
+        Ok(result.value)
     }
 
     /// The same call flattened to the plain text a tool_result carries — the
@@ -679,8 +751,50 @@ impl McpClient {
     }
 }
 
-fn validate_call_tool_result(result: &Value) -> Result<()> {
-    if serde_json::to_vec(result)?.len() > MAX_WIRE_MESSAGE_BYTES {
+/// Decoded length of canonical standard base64 without allocating the decoded
+/// bytes. Returns `None` for anything `STANDARD` would reject: wrong length,
+/// non-alphabet characters, misplaced padding, or non-zero trailing bits.
+fn base64_decoded_len(encoded: &str) -> Option<usize> {
+    fn sextet(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    let bytes = encoded.as_bytes();
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let padding = if bytes.ends_with(b"==") {
+        2
+    } else if bytes.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let data_len = bytes.len() - padding;
+    for &byte in &bytes[..data_len] {
+        sextet(byte)?;
+    }
+    if padding == 2 && sextet(bytes[data_len - 1])? & 0x0F != 0 {
+        return None;
+    }
+    if padding == 1 && sextet(bytes[data_len - 1])? & 0x03 != 0 {
+        return None;
+    }
+    Some(bytes.len() / 4 * 3 - padding)
+}
+
+fn validate_call_tool_result(result: &Value, wire_bytes: usize) -> Result<()> {
+    if wire_bytes > MAX_WIRE_MESSAGE_BYTES {
         bail!("tools/call result exceeds the tool result budget");
     }
     let content = result["content"]
@@ -696,10 +810,9 @@ fn validate_call_tool_result(result: &Value) -> Result<()> {
         let data = item["data"]
             .as_str()
             .context("tools/call image content has no base64 data")?;
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(data)
-            .context("tools/call image data is not valid base64")?;
-        if decoded.len() > MAX_CALL_IMAGE_BYTES {
+        let decoded_len =
+            base64_decoded_len(data).context("tools/call image data is not valid base64")?;
+        if decoded_len > MAX_CALL_IMAGE_BYTES {
             bail!("tools/call image exceeds the decoded image budget");
         }
     }
@@ -763,5 +876,40 @@ mod tests {
         assert!(prefix.starts_with('a'));
         assert!(prefix[1..].chars().all(|character| character == '界'));
         assert!(!shifted.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn base64_length_matches_the_decoder_for_valid_payloads() {
+        for encoded in ["", "aGk=", "aGVsbG8=", "u+/A", "AAAA", "AA=="] {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap();
+            assert_eq!(
+                base64_decoded_len(encoded),
+                Some(decoded.len()),
+                "{encoded}"
+            );
+        }
+    }
+
+    #[test]
+    fn base64_length_rejects_what_the_decoder_rejects() {
+        for encoded in [
+            "aGk",         // missing padding
+            "aGk==",       // non-canonical padding
+            "not-base64!", // invalid characters
+            "ab==",        // non-zero trailing bits
+            "aab=",        // non-zero trailing bits
+            "====",        // padding where data belongs
+            "a===",        // split padding
+        ] {
+            assert!(
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .is_err(),
+                "{encoded} should not decode"
+            );
+            assert_eq!(base64_decoded_len(encoded), None, "{encoded}");
+        }
     }
 }

@@ -14,6 +14,8 @@ use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+pub mod sse;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {

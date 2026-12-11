@@ -1,16 +1,16 @@
-/// Incremental SSE parser: feed arbitrary byte chunks, get complete frames.
-/// Handles frames split across chunk boundaries, LF/CRLF/lone-CR line
-/// terminators, multi-line data.
-///
-/// Buffers raw bytes and decodes only whole frames — never per chunk. A
-/// multibyte UTF-8 character (a CJK glyph, an emoji) split across a chunk
-/// boundary would be mangled into `U+FFFD` if each chunk were decoded on its
-/// own; a complete frame is always valid UTF-8 because the `\n`/`\r`
-/// separators are ASCII and can never fall inside a multibyte sequence.
+//! Incremental SSE parser: feed arbitrary byte chunks, get complete frames.
+//! Handles frames split across chunk boundaries, LF/CRLF/lone-CR line
+//! terminators, multi-line data.
+//!
+//! Byte-level framing lives in [`kloop_protocol::sse`]; this module keeps only
+//! the provider interpretation: `event:` and `data:` fields.
+
+use kloop_protocol::sse::SseFramer;
+use kloop_protocol::sse::frame_lines;
+
 #[derive(Default)]
 pub struct SseParser {
-    buf: Vec<u8>,
-    scan_from: usize,
+    framer: SseFramer,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -21,65 +21,29 @@ pub struct SseFrame {
 
 impl SseParser {
     pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<SseFrame>, crate::ProviderFailure> {
-        self.buf.extend_from_slice(chunk);
-        // Frames are parsed in place and the consumed prefix is dropped once at
-        // the end: draining per frame memmoves the whole remainder, which goes
-        // quadratic when one chunk carries thousands of small frames.
-        let mut frames = Vec::new();
-        let mut error = None;
-        let mut consumed = 0;
-        let mut scan_from = self.scan_from;
-        loop {
-            // Blank lines separate frames, and a stream may open with them.
-            // A trailing CR stays: the next chunk decides whether it was a
-            // lone CR or the first half of CRLF.
-            while consumed < self.buf.len() {
-                consumed += match self.buf[consumed] {
-                    b'\n' => 1,
-                    b'\r' if self.buf.get(consumed + 1) == Some(&b'\n') => 2,
-                    b'\r' if consumed + 1 < self.buf.len() => 1,
-                    _ => break,
-                };
-            }
-            scan_from = scan_from.max(consumed);
-            let Some((content_end, end)) = frame_end(&self.buf, scan_from) else {
-                break;
-            };
-            // Count the frame, not the blank-line separator: the separator's
-            // byte length depends on which line ending the server used and on
-            // where the chunk boundary fell, and the same frame must get the
-            // same verdict either way.
-            if content_end - consumed > crate::stream::STREAM_MAX_FRAME_BYTES {
-                error = Some(crate::ProviderFailure::response_too_large(format!(
+        let raw_frames = self
+            .framer
+            .feed(chunk, crate::stream::STREAM_MAX_FRAME_BYTES)
+            .map_err(|_| {
+                crate::ProviderFailure::response_too_large(format!(
                     "SSE frame exceeded {} bytes",
                     crate::stream::STREAM_MAX_FRAME_BYTES
-                )));
-                break;
-            }
-            let raw = match std::str::from_utf8(&self.buf[consumed..end]) {
-                Ok(raw) => raw,
-                Err(invalid) => {
-                    consumed = end;
-                    error = Some(crate::ProviderFailure::protocol(format!(
-                        "SSE frame was not valid UTF-8: {invalid}"
-                    )));
-                    break;
-                }
-            };
+                ))
+            })?;
+        let mut frames = Vec::new();
+        for frame in raw_frames {
+            let raw = std::str::from_utf8(&frame).map_err(|invalid| {
+                crate::ProviderFailure::protocol(format!(
+                    "SSE frame was not valid UTF-8: {invalid}"
+                ))
+            })?;
             frames.extend(parse_frame(raw));
-            consumed = end;
-            scan_from = end;
-        }
-        self.buf.drain(..consumed);
-        self.scan_from = self.buf.len().saturating_sub(2);
-        if let Some(error) = error {
-            return Err(error);
         }
         // Same rule as a complete frame: trailing line terminators may be the
         // start of the blank-line separator, so the unfinished frame is capped
         // by its content too. Otherwise the verdict would depend on how many
         // separator bytes happened to arrive with the last chunk.
-        if buffered_content_len(&self.buf) > crate::stream::STREAM_MAX_FRAME_BYTES {
+        if self.framer.buffered_content_len() > crate::stream::STREAM_MAX_FRAME_BYTES {
             return Err(crate::ProviderFailure::response_too_large(format!(
                 "unterminated SSE frame exceeded {} bytes",
                 crate::stream::STREAM_MAX_FRAME_BYTES
@@ -92,12 +56,13 @@ impl SseParser {
     /// non-retryable protocol violation; valid bytes without a blank-line frame
     /// terminator retain Plan 64's retryable incomplete-protocol classification.
     pub fn finish(&self) -> Result<(), crate::ProviderFailure> {
+        let buf = self.framer.residual();
         // A lone CR can only be resolved at EOF; a residual made of line
         // terminators is a trailing blank line, not an unfinished frame.
-        if self.buf.iter().all(|byte| matches!(byte, b'\r' | b'\n')) {
+        if buf.iter().all(|byte| matches!(byte, b'\r' | b'\n')) {
             return Ok(());
         }
-        std::str::from_utf8(&self.buf).map_err(|error| {
+        std::str::from_utf8(buf).map_err(|error| {
             crate::ProviderFailure::protocol(format!("SSE residual was not valid UTF-8: {error}"))
         })?;
         Err(crate::ProviderFailure::incomplete_protocol(
@@ -129,58 +94,6 @@ fn parse_frame(raw: &str) -> Option<SseFrame> {
         }
     }
     data.map(|data| SseFrame { event, data })
-}
-
-/// Length of an unfinished frame's content: everything before its trailing run
-/// of line terminators, which may be the start of the blank-line separator.
-fn buffered_content_len(buf: &[u8]) -> usize {
-    buf.iter()
-        .rposition(|byte| !matches!(byte, b'\r' | b'\n'))
-        .map_or(0, |last| last + 1)
-}
-
-/// Split a frame into lines, treating CRLF, LF, and a lone CR as terminators
-/// (the SSE spec's three line endings). Blank lines are dropped: inside a
-/// complete frame the only blank lines are the separator already split on.
-fn frame_lines(raw: &str) -> impl Iterator<Item = &str> {
-    raw.split(['\r', '\n']).filter(|line| !line.is_empty())
-}
-
-/// `(content_end, frame_end)` for the first blank-line frame separator at or
-/// after `scan_from`, or None if no complete frame is buffered yet.
-/// `content_end` is where the separator's first terminator starts (so it
-/// measures the frame itself), and `frame_end` is just past the separator.
-///
-/// A blank line is any two consecutive line terminators, so besides `\n\n`
-/// and `\r\n\r\n` this covers `\r\r`, `\r\n\n`, `\n\r\n`, `\r\n\r`,
-/// and the rest.
-///
-/// A CR at the end of the buffer is ambiguous: it is a lone CR terminator, or
-/// the first half of a CRLF that the next chunk completes. As the first
-/// terminator that cannot finish a frame, the scan simply stops; as the second
-/// it ends the frame either way, and any later LF is a leading blank line of
-/// the next frame.
-fn frame_end(buf: &[u8], scan_from: usize) -> Option<(usize, usize)> {
-    let mut i = scan_from;
-    let mut first_terminator = None;
-    while i < buf.len() {
-        let terminator = match buf[i] {
-            b'\n' => 1,
-            b'\r' if buf.get(i + 1) == Some(&b'\n') => 2,
-            b'\r' => 1,
-            _ => {
-                first_terminator = None;
-                i += 1;
-                continue;
-            }
-        };
-        if let Some(content_end) = first_terminator {
-            return Some((content_end, i + terminator));
-        }
-        first_terminator = Some(i);
-        i += terminator;
-    }
-    None
 }
 
 #[cfg(test)]

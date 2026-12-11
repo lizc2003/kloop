@@ -12,6 +12,7 @@
 //! "small crate, not a framework" line the SSE parser and HTML→text follow.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -33,10 +34,15 @@ use serde_json::Value;
 use serde_json::json;
 use sha2::Digest;
 use sha2::Sha256;
+use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use url::Url;
+
+use crate::error_body::bounded_detail;
+use crate::error_body::read_error_body;
 
 /// Refresh a token this many seconds before its absolute expiry so an in-flight
 /// request doesn't race the deadline. cc uses 300s, codex 30s; the 401
@@ -419,8 +425,14 @@ async fn await_callback(
     connection_timeout: Duration,
 ) -> Result<String> {
     let accept = async {
+        let listener_ref = &listener;
         loop {
-            let (mut stream, _) = listener.accept().await?;
+            // A peer that resets while the kernel is completing the accept, or
+            // a signal-interrupted accept, says nothing about the login.
+            let mut stream = next_callback_connection(|| async move {
+                listener_ref.accept().await.map(|(stream, _)| stream)
+            })
+            .await?;
             let outcome = tokio::time::timeout(
                 connection_timeout,
                 handle_callback_connection(&mut stream, expected_state),
@@ -439,14 +451,47 @@ async fn await_callback(
     }
 }
 
+/// Accept until a connection arrives, retrying the peer-level errors above.
+async fn next_callback_connection<F, Fut, S>(mut accept: F) -> Result<S>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = std::io::Result<S>>,
+{
+    loop {
+        match accept().await {
+            Ok(stream) => return Ok(stream),
+            Err(error) if transient_accept_error(&error) => continue,
+            Err(error) => return Err(error).context("OAuth callback accept failed"),
+        }
+    }
+}
+
+/// Accept errors that describe one failed peer, not the listener itself.
+fn transient_accept_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::Interrupted
+    )
+}
+
 /// One loopback connection. `Ok(Some(code))` is the authorization code,
-/// `Ok(None)` a request to ignore, and `Err` the authorization server's own
-/// `error=` redirect (with a matching state), which ends the login.
-async fn handle_callback_connection(
-    stream: &mut tokio::net::TcpStream,
+/// `Ok(None)` a request to ignore (including a read error on this connection),
+/// and `Err` the authorization server's own `error=` redirect (with a matching
+/// state), which ends the login.
+async fn handle_callback_connection<S>(
+    stream: &mut S,
     expected_state: &str,
-) -> Result<Option<String>> {
-    let line = read_request_line(stream).await?;
+) -> Result<Option<String>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let line = match read_request_line(stream).await {
+        Ok(line) => line,
+        // A reset, half-open socket, or garbage client is not the browser.
+        Err(_) => return Ok(None),
+    };
     let target = line.split_whitespace().nth(1).unwrap_or("");
     let params = parse_query(target);
     let state_matches = params
@@ -483,7 +528,10 @@ async fn handle_callback_connection(
 /// Read the HTTP request line (up to the first newline) — all we need is the
 /// `GET <target> HTTP/1.1`. Bounded so a misbehaving client can't stream
 /// forever.
-async fn read_request_line(stream: &mut tokio::net::TcpStream) -> Result<String> {
+async fn read_request_line<S>(stream: &mut S) -> Result<String>
+where
+    S: AsyncRead + Unpin,
+{
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
     while stream.read(&mut byte).await? == 1 {
@@ -507,7 +555,10 @@ fn parse_query(target: &str) -> HashMap<String, String> {
     }
 }
 
-async fn write_response(stream: &mut tokio::net::TcpStream, title: &str, message: &str) {
+async fn write_response<S>(stream: &mut S, title: &str, message: &str)
+where
+    S: AsyncWrite + Unpin,
+{
     let body = format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title></head>\
          <body style=\"font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto\">\
@@ -555,8 +606,9 @@ async fn exchange_code(
     let resp = http.post(params.token_endpoint).form(&form).send().await?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        bail!("token exchange failed: {status}: {body}");
+        let body = read_error_body(resp).await?;
+        let text = bounded_detail(&body, &[code, verifier]);
+        bail!("token exchange failed: {status}: {text}");
     }
     let parsed: TokenResponse = resp.json().await.context("token response is not JSON")?;
     Ok(parsed.into_token(None, now))
@@ -1073,7 +1125,11 @@ impl OAuthSession {
             .context("token refresh request failed")?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_error_body(resp).await?;
+            let text = bounded_detail(
+                &body,
+                &[refresh_token.as_str(), current.token.access_token.as_str()],
+            );
             // Only a definitive rejection means the stored credential is dead:
             // a 5xx/429 from the token endpoint is transient and must not make
             // every later request look like an auth failure.
@@ -1097,9 +1153,9 @@ impl OAuthSession {
                     }
                 }
                 self.mark_relogin_required();
-                bail!("token refresh failed: {status}: {body}; re-run `kloop mcp login`");
+                bail!("token refresh failed: {status}: {text}; re-run `kloop mcp login`");
             }
-            bail!("token refresh failed: {status}: {body}; will retry on the next request");
+            bail!("token refresh failed: {status}: {text}; will retry on the next request");
         }
         let parsed: TokenResponse = resp
             .json()
@@ -2675,5 +2731,105 @@ mod tests {
         assert_eq!(outcome.token.refresh_token.as_deref(), Some("rt-final"));
         assert_eq!(outcome.token_endpoint, format!("{base}/token"));
         assert_eq!(outcome.resource, format!("{base}/mcp"));
+    }
+
+    /// A stray loopback connection that fails while reading is not the browser
+    /// and must not end the login.
+    #[tokio::test]
+    async fn a_connection_that_resets_is_ignored() {
+        struct ResetStream;
+        impl tokio::io::AsyncRead for ResetStream {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionReset,
+                )))
+            }
+        }
+        impl tokio::io::AsyncWrite for ResetStream {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut stream = ResetStream;
+        assert_eq!(
+            handle_callback_connection(&mut stream, "state")
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn only_peer_level_accept_errors_are_retried() {
+        for kind in [
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::Interrupted,
+        ] {
+            assert!(
+                transient_accept_error(&std::io::Error::from(kind)),
+                "{kind:?}"
+            );
+        }
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::InvalidInput,
+        ] {
+            assert!(
+                !transient_accept_error(&std::io::Error::from(kind)),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_accept_error_is_retried_before_a_connection_arrives() {
+        let mut attempts = std::collections::VecDeque::from([
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+            Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+            Ok(()),
+        ]);
+        let accepted: () = next_callback_connection(|| {
+            std::future::ready(attempts.pop_front().expect("an attempt"))
+        })
+        .await
+        .unwrap();
+        assert_eq!(accepted, ());
+    }
+
+    #[tokio::test]
+    async fn a_terminal_accept_error_ends_the_wait() {
+        let mut attempts: std::collections::VecDeque<std::io::Result<()>> =
+            std::collections::VecDeque::from([Err(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied,
+            ))]);
+        assert!(
+            next_callback_connection(|| {
+                std::future::ready(attempts.pop_front().expect("an attempt"))
+            })
+            .await
+            .is_err()
+        );
     }
 }

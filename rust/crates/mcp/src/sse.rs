@@ -1,28 +1,16 @@
 //! Incremental SSE parser for streamable-HTTP responses: feed arbitrary byte
 //! chunks, get complete frames. Each MCP SSE frame's `data` is one JSON-RPC
-//! message. (A near-twin of provider's parser; kept local so the two crates
-//! stay decoupled and can diverge.)
+//! message.
 //!
-//! Buffers raw bytes and decodes only whole frames — a multibyte UTF-8
-//! character split across a chunk boundary would mangle into `U+FFFD` if each
-//! chunk were decoded on its own; a complete frame is always valid UTF-8
-//! because the `\n`/`\r` separators are ASCII.
-//!
-//! Line endings follow the SSE spec: CRLF, LF, or a lone CR. A lone CR separates
-//! both lines and (twice in a row) frames, which `str::lines` would not do.
-//!
-//! Scanning resumes where the previous feed stopped (minus a few bytes for a
-//! separator split across the boundary): a large frame arriving in many chunks
-//! costs one pass, not one pass per chunk.
+//! Byte-level framing lives in [`kloop_protocol::sse`]; this module keeps only
+//! the MCP interpretation: collect `data:` lines and join them with `\n`.
+
+use kloop_protocol::sse::SseFramer;
+use kloop_protocol::sse::frame_lines;
 
 #[derive(Default)]
 pub(crate) struct SseParser {
-    buf: Vec<u8>,
-    /// Rescan start from the previous feed: the last two bytes are examined
-    /// again so a separator split across the boundary is not missed.
-    scanned: usize,
-    #[cfg(test)]
-    pub(crate) examined: usize,
+    framer: SseFramer,
 }
 
 impl SseParser {
@@ -31,42 +19,13 @@ impl SseParser {
     /// crate wire cap; the same check runs on unfinished frames, so the
     /// verdict does not depend on where the separator falls across chunks.
     pub(crate) fn feed(&mut self, chunk: &[u8]) -> Result<Vec<String>, usize> {
-        self.buf.extend_from_slice(chunk);
+        let frames = self.framer.feed(chunk, crate::MAX_WIRE_MESSAGE_BYTES)?;
         let mut out = Vec::new();
-        // Frames are parsed in place and the consumed prefix is dropped once at
-        // the end: draining per frame memmoves the whole remainder, which goes
-        // quadratic when one chunk carries thousands of small frames.
-        let mut consumed = 0;
-        let mut scan_from = self.scanned;
-        loop {
-            // Line terminators before a frame are blank lines. Dropping them
-            // also removes the LF that may complete a CRLF whose CR already
-            // ended the previous frame, so it cannot inflate the next frame's
-            // wire budget.
-            while consumed < self.buf.len() {
-                consumed += match self.buf[consumed] {
-                    b'\n' => 1,
-                    b'\r' if self.buf.get(consumed + 1) == Some(&b'\n') => 2,
-                    b'\r' => 1,
-                    _ => break,
-                };
-            }
-            scan_from = scan_from.max(consumed);
-            // A terminator and the CR/LF pair it may extend may straddle the
-            // previous scan point. Never look behind `consumed`: the separator
-            // that closed the previous frame is not evidence of another one.
-            let start = scan_from.saturating_sub(2).max(consumed);
-            #[cfg(test)]
-            {
-                self.examined += self.buf.len().saturating_sub(start);
-            }
-            let Some((content_end, end)) = frame_end(&self.buf, start) else {
-                break;
-            };
-            if content_end - consumed > crate::MAX_WIRE_MESSAGE_BYTES {
-                return Err(content_end - consumed);
-            }
-            let raw = String::from_utf8_lossy(&self.buf[consumed..end]);
+        for frame in frames {
+            // A complete frame is valid UTF-8 except for payload bytes the
+            // server itself got wrong; keep the old lossy handling rather than
+            // failing the whole call.
+            let raw = String::from_utf8_lossy(&frame);
             let mut data_lines = Vec::new();
             for line in frame_lines(&raw) {
                 if let Some(rest) = line.strip_prefix("data:") {
@@ -77,11 +36,7 @@ impl SseParser {
             if !data_lines.is_empty() {
                 out.push(data_lines.join("\n"));
             }
-            consumed = end;
-            scan_from = end;
         }
-        self.buf.drain(..consumed);
-        self.scanned = self.buf.len().saturating_sub(2);
         Ok(out)
     }
 
@@ -90,51 +45,8 @@ impl SseParser {
     /// separator. The wire cap counts this so the same frame gets the same
     /// verdict whatever chunk boundary its separator lands on.
     pub(crate) fn buffered_content_len(&self) -> usize {
-        self.buf
-            .iter()
-            .rposition(|byte| !matches!(byte, b'\r' | b'\n'))
-            .map_or(0, |last| last + 1)
+        self.framer.buffered_content_len()
     }
-}
-
-/// Split a frame into lines, treating CRLF, LF, and a lone CR as terminators.
-/// Blank lines are dropped: inside a complete frame the only blank lines are
-/// the separator already split on.
-fn frame_lines(raw: &str) -> impl Iterator<Item = &str> {
-    raw.split(['\r', '\n']).filter(|line| !line.is_empty())
-}
-
-/// `(content_end, frame_end)` for the first blank-line frame separator at or
-/// after `from`, or None if no complete frame is buffered yet. `content_end` is
-/// where the separator's first terminator starts, so it measures the frame
-/// itself. A blank line is any two consecutive line terminators: `\n\n`,
-/// `\r\n\r\n`, `\r\r`, `\r\n\n`, `\n\r\n`, `\r\n\r`, and so on.
-///
-/// A CR at the end of the buffer is ambiguous: a lone CR terminator, or the
-/// first half of a CRLF the next chunk completes. It cannot finish a frame as
-/// the first terminator; as the second it ends the frame either way, leaving at
-/// most a leading LF on the next frame, which line splitting ignores.
-fn frame_end(buf: &[u8], from: usize) -> Option<(usize, usize)> {
-    let mut i = from;
-    let mut first_terminator = None;
-    while i < buf.len() {
-        let terminator = match buf[i] {
-            b'\n' => 1,
-            b'\r' if buf.get(i + 1) == Some(&b'\n') => 2,
-            b'\r' => 1,
-            _ => {
-                first_terminator = None;
-                i += 1;
-                continue;
-            }
-        };
-        if let Some(content_end) = first_terminator {
-            return Some((content_end, i + terminator));
-        }
-        first_terminator = Some(i);
-        i += terminator;
-    }
-    None
 }
 
 #[cfg(test)]
@@ -276,9 +188,10 @@ mod tests {
         assert_eq!(p.buffered_content_len(), 0);
     }
 
-    /// A frame split across many chunks is scanned once, not once per chunk.
+    /// A large frame spread over many chunks completes when its separator
+    /// finally arrives.
     #[test]
-    fn unfinished_frame_is_not_rescanned_from_the_start() {
+    fn unfinished_frame_is_buffered_across_chunks() {
         const CHUNK: usize = 16 * 1024;
         const CHUNKS: usize = 64; // 1 MiB, below the wire cap
         let mut p = SseParser::default();
@@ -286,13 +199,6 @@ mod tests {
             assert!(p.feed(&vec![b'x'; CHUNK]).unwrap().is_empty());
         }
         assert_eq!(p.buffered_content_len(), CHUNK * CHUNKS);
-        // The old parser examined the whole buffer every feed (CHUNKS/2 × the
-        // buffer size, ~32 MiB); the resuming scan touches each byte about once.
-        assert!(
-            p.examined < 2 * CHUNK * CHUNKS,
-            "examined {} bytes",
-            p.examined
-        );
 
         // A separator that straddles the boundary still closes the frame.
         assert!(p.feed(b"\n\n").unwrap().is_empty());

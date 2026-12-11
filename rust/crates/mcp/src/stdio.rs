@@ -43,8 +43,9 @@ use crate::McpTransportFailure;
 use crate::McpTransportHealth;
 use crate::McpTransportState;
 use crate::Transport;
+use crate::WireMessage;
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
+type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<WireMessage>>>>>;
 type SharedWriter = Arc<tokio::sync::Mutex<Box<dyn AsyncWrite + Send + Unpin>>>;
 
 /// `notifications/initialized` and other fire-and-forget writes reuse the
@@ -340,7 +341,7 @@ impl Transport for StdioTransport {
         method: &'a str,
         params: Value,
         timeout: Duration,
-    ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<WireMessage>> + Send + 'a>> {
         Box::pin(async move {
             if self.health.borrow().is_closed() {
                 bail!("{method}: MCP transport is closed");
@@ -427,10 +428,7 @@ impl Transport for StdioTransport {
             if self.health.borrow().is_closed() {
                 bail!("{method}: MCP transport is closed");
             }
-            let msg = match params {
-                Some(params) => json!({"jsonrpc": "2.0", "method": method, "params": params}),
-                None => json!({"jsonrpc": "2.0", "method": method}),
-            };
+            let msg = crate::rpc_notification(method, params);
             let deadline = tokio::time::Instant::now() + NOTIFY_TIMEOUT;
             let progress = WriteProgress::default();
             if let Err(error) = write_line_before(
@@ -714,11 +712,8 @@ async fn read_loop(
             continue; // response to a timed-out request; drop
         };
         let outcome = match msg.get("error") {
-            Some(err) => Err(anyhow::Error::new(McpRpcError {
-                code: err["code"].as_i64().unwrap_or(0),
-                message: err["message"].as_str().unwrap_or("unknown").to_string(),
-            })),
-            None => Ok(msg["result"].clone()),
+            Some(err) => Err(anyhow::Error::new(McpRpcError::from_value(err))),
+            None => Ok(WireMessage::new(msg["result"].clone(), line.len())),
         };
         let _ = tx.send(outcome);
     };

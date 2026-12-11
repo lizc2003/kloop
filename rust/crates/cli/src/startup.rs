@@ -1696,7 +1696,7 @@ allow_network = true
 trust_sandboxed = false
 [mcp.servers.remote]
 url = "https://mcp.example.test"
-http_headers = { Authorization = "SENTINEL-MCP" }
+http_headers = { X-Api-Key = "SENTINEL-MCP" }
 "#,
         );
         let config = UserConfig::from_parts(base.join("home/.kloop/config.toml"), root);

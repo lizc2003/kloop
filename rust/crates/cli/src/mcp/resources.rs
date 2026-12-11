@@ -296,7 +296,7 @@ impl McpResourceSource {
                 .mime_type
                 .as_deref()
                 .unwrap_or("application/octet-stream");
-            if supported_image_mime(mime) {
+            if kloop_mcp::is_supported_image_mime(mime) {
                 if let Some(blob) = &content.blob {
                     images.push(ContentBlock::Image {
                         source: ImageSource::Base64 {
@@ -497,23 +497,10 @@ fn rpc_code(error: &anyhow::Error) -> Option<i64> {
         .map(|rpc_error| rpc_error.code)
 }
 
-fn supported_image_mime(mime: &str) -> bool {
-    matches!(
-        mime,
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-    )
-}
-
 fn clean_resource_text(value: &str) -> String {
     value
         .chars()
-        .filter(|character| {
-            !character.is_control()
-                && !matches!(
-                    *character,
-                    '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
-                )
-        })
+        .filter(|character| !kloop_mcp::is_invisible_or_bidi(*character))
         .collect()
 }
 

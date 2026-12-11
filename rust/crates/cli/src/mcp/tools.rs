@@ -218,13 +218,7 @@ impl McpToolSource {
         self.server
             .name
             .chars()
-            .filter(|character| {
-                !character.is_control()
-                    && !matches!(
-                        *character,
-                        '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
-                    )
-            })
+            .filter(|character| !kloop_mcp::is_invisible_or_bidi(*character))
             .take(128)
             .collect()
     }

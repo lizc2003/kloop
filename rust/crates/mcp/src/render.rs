@@ -2,12 +2,13 @@
 //! plain text a `tool_result` carries, and — when a result actually carries a
 //! picture — canonical [`ContentBlock`]s that keep the image an image.
 
-use base64::Engine;
 use kloop_protocol::ContentBlock;
 use kloop_protocol::ImageSource;
 use serde_json::Value;
 
 use crate::MAX_CALL_IMAGE_BYTES;
+use crate::base64_decoded_len;
+use crate::is_supported_image_mime;
 
 /// Flatten a `CallToolResult`'s content array into the plain text a tool_result
 /// carries — the model-facing rendering. Exposed so the CLI can render the text
@@ -58,23 +59,13 @@ fn render_item(item: &Value) -> String {
     }
 }
 
-/// Media types the models accept as image blocks (Anthropic's set). An MCP
-/// image with any other mime stays text — a bad block would make the whole
-/// request fail, so degrade rather than risk it.
-fn supported_image_mime(mime: &str) -> bool {
-    matches!(
-        mime,
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-    )
-}
-
 fn usable_image(item: &Value) -> bool {
     item["type"] == "image"
-        && item["mimeType"].as_str().is_some_and(supported_image_mime)
+        && item["mimeType"]
+            .as_str()
+            .is_some_and(is_supported_image_mime)
         && item["data"].as_str().is_some_and(|data| {
-            base64::engine::general_purpose::STANDARD
-                .decode(data)
-                .is_ok_and(|decoded| decoded.len() <= MAX_CALL_IMAGE_BYTES)
+            base64_decoded_len(data).is_some_and(|decoded_len| decoded_len <= MAX_CALL_IMAGE_BYTES)
         })
 }
 
@@ -86,15 +77,17 @@ fn usable_image(item: &Value) -> bool {
 /// [`render_item`]), preserving order relative to the images.
 pub fn content_blocks(content: &Value) -> Option<Vec<ContentBlock>> {
     let items = content.as_array()?;
-    let has_usable_image = items.iter().any(usable_image);
-    if !has_usable_image {
+    // Decide each item once: the old code decoded every image in `any` and
+    // then again per item.
+    let usable: Vec<bool> = items.iter().map(usable_image).collect();
+    if !usable.iter().any(|usable| *usable) {
         return None;
     }
     let mut blocks = Vec::new();
     let mut pending = String::new();
-    for item in items {
+    for (item, usable) in items.iter().zip(usable) {
         let mime = item["mimeType"].as_str();
-        if usable_image(item) {
+        if usable {
             if !pending.is_empty() {
                 blocks.push(ContentBlock::Text {
                     text: std::mem::take(&mut pending),
