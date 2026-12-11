@@ -519,8 +519,12 @@ item reaches stage 3 while a slow one is still in stage 1. Concurrent callbacks
 must use their explicit scope: `parallel([(scope) => scope.agent(...)])`, or the
 fourth argument of a pipeline stage. Nested fan-out uses `scope.parallel` /
 `scope.pipeline`. Calling global `agent`/`parallel`/`pipeline` from such a
-callback fails closed because it has no topology-stable resume identity. Global
-`agent()` remains available before/after helpers and for top-level
+callback fails closed because it has no topology-stable resume identity. The
+check is a count of live helper callbacks, so it also rejects a top-level call
+made while a helper was started but not awaited: across an `await`, JS cannot
+tell a root continuation from a callback continuation. Await the helper
+(`await parallel(...)`, `await pipeline(...)`) before returning to top-level
+calls. Global `agent()` remains available before/after helpers and for top-level
 `Promise.all` calls whose invocation order is explicit. `AgentOptions` carries
 `agent_type` and `model` only: a program cannot set a child's round cap, which is
 the same fixed bound every other child gets.
@@ -707,9 +711,10 @@ declare function pipeline(items, ...stages /* (prev, item, index, scope) */);
 ```
 
 There is deliberately no `tools`, raw `__*` host bridge, filesystem, network,
-process, module import, `Date.now()`, or randomness in this runtime profile. The
-raw agent/log/phase functions are captured privately and removed before script
-execution. Workflow code controls deterministic topology; each child `agent()`
+process, module import, `Date.now()`, `performance.now()`, or randomness in this
+runtime profile. The raw agent/log/phase functions are captured privately and
+removed before script execution. Workflow code controls deterministic topology;
+each child `agent()`
 still re-enters the ordinary sub-agent runner and every child tool call still
 passes the normal catalog → hook → permission → sandbox → executor chain.
 Concurrent callbacks use `scope.agent` and propagate nested helpers through that
@@ -722,11 +727,14 @@ The meta literal and the body are checked on the parse tree, not by recursion:
 the tree is walked iteratively with a nesting limit (1024 levels for the script,
 64 for the meta literal), because a deeply nested source inside the size limit is
 too deep for the worker's stack. Only the node kinds that can name a forbidden
-construct are inspected, and `Math.random` is recognised by its object and
-property fields rather than by collapsing each node's whole text. `max_rounds`
-belongs to a structured `agent()` only (see the `schema` paragraph below); a
-plain Workflow agent carries the same fixed 200-round cap as `run_agent` and
-rejects the option instead of silently ignoring it.
+construct are inspected: an identifier named `Date` or `performance`, an
+`import`, and `Math.random` (recognised by its object and property fields rather
+than by collapsing each node's whole text). The Workflow prelude also clears
+`Date` and `performance` before the script runs, so an indirect spelling cannot
+reach the clock either. `max_rounds` belongs to a structured `agent()` only (see
+the `schema` paragraph below); a plain Workflow agent carries the same fixed
+200-round cap as `run_agent` and rejects the option instead of silently ignoring
+it.
 
 Each run is stored under `.kloop/workflow-runs/<run-id>/`; a versioned
 manifest governs its managed script, args, journal, terminal result/error, and

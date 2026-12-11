@@ -451,6 +451,37 @@ async fn unscoped_agent_inside_concurrent_helper_fails_closed() {
 }
 
 #[tokio::test]
+async fn root_call_while_helper_is_in_flight_fails_closed() {
+    // JS cannot tell a root continuation from a callback continuation across an
+    // await, so the live-callback counter deliberately rejects both. After the
+    // helper settles, root calls work again.
+    let out = run(
+        r#"let release;
+           const gate = new Promise((resolve) => { release = resolve; });
+           const p = parallel([async () => { await gate; return "helper"; }]);
+           let blocked;
+           try { await agent("root-too-early", {}); blocked = "RAN"; }
+           catch (e) { blocked = e.message; }
+           release();
+           const done = await p;
+           const later = await agent("root-after", {});
+           return JSON.stringify({ blocked, done, later });"#,
+        TestBridge::echo(),
+    )
+    .await
+    .unwrap();
+    let value: Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        value["blocked"]
+            .as_str()
+            .is_some_and(|m| m.contains("scope.agent")),
+        "{out}"
+    );
+    assert_eq!(value["done"], serde_json::json!(["helper"]));
+    assert_eq!(value["later"], "agent#root/agent/0[{}]: root-after");
+}
+
+#[tokio::test]
 async fn log_output_reaches_the_bridge() {
     let bridge = TestBridge::echo();
     run(
@@ -630,12 +661,51 @@ fn workflow_meta_parser_accepts_pure_literal_and_rejects_code() {
         "export const meta = buildMeta(); return 1;",
         "export const meta = { name: 'x', description: Date.now() }; return 1;",
         "export const meta = { name: 'x', description: 'x' }; return Math.random();",
+        "export const meta = { name: 'x', description: 'x' }; return performance.now();",
         // Dynamic import names the keyword itself (`import` node), not an
         // identifier, so it must be rejected before any agent work starts.
         "export const meta = { name: 'x', description: 'x' }; await agent('run'); await import('fs');",
         "return 1;",
     ] {
         assert!(prepare_workflow(bad).is_err(), "accepted bad script: {bad}");
+    }
+}
+
+#[test]
+fn workflow_meta_parser_decodes_javascript_string_escapes() {
+    let prepared = prepare_workflow(
+        r#"export const meta = {
+            name: "\u00e9\x21\u{1F600}\uD83D\uDE00\0\n",
+            description: 'line\
+continued',
+            phases: [{ title: "a\b\f\v\t\"\\\z", detail: "q\"q" }],
+        };
+        return 1;"#,
+    )
+    .unwrap();
+    assert_eq!(prepared.meta.name, "é!😀😀\0\n");
+    assert_eq!(prepared.meta.description, "linecontinued");
+    assert_eq!(prepared.meta.phases[0].title, "a\u{8}\u{c}\u{b}\t\"\\z");
+    assert_eq!(prepared.meta.phases[0].detail, "q\"q");
+}
+
+#[test]
+fn workflow_meta_parser_rejects_undecodable_escapes() {
+    for bad in [
+        r#"export const meta = { name: "\x2", description: "x" };"#,
+        r#"export const meta = { name: "\u12", description: "x" };"#,
+        r#"export const meta = { name: "\uD83D", description: "x" };"#,
+        r#"export const meta = { name: "\uDE00", description: "x" };"#,
+        r#"export const meta = { name: "\u{110000}", description: "x" };"#,
+        r#"export const meta = { name: "\u{DFFF}", description: "x" };"#,
+        r#"export const meta = { name: "\u{}", description: "x" };"#,
+        r#"export const meta = { name: "\08", description: "x" };"#,
+        r#"export const meta = { name: "\7", description: "x" };"#,
+    ] {
+        assert!(
+            prepare_workflow(bad).is_err(),
+            "accepted undecodable escape: {bad}"
+        );
     }
 }
 
@@ -659,6 +729,8 @@ async fn workflow_has_only_orchestration_globals_and_returns_json() {
             hiddenPhase: typeof __phase,
             process: typeof process,
             fetch: typeof fetch,
+            date: typeof globalThis.Date,
+            performance: typeof globalThis.performance,
         };"#,
     )
     .unwrap();
@@ -682,6 +754,8 @@ async fn workflow_has_only_orchestration_globals_and_returns_json() {
     assert_eq!(out["hiddenPhase"], "undefined");
     assert_eq!(out["process"], "undefined");
     assert_eq!(out["fetch"], "undefined");
+    assert_eq!(out["date"], "undefined");
+    assert_eq!(out["performance"], "undefined");
     assert_eq!(*bridge.phases.lock().unwrap(), vec!["Scan"]);
 }
 

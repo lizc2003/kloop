@@ -275,10 +275,10 @@ and every remaining hit is a question for the reviewer.
 
 The QuickJS engine (`kloop-codemode`) has two possible model-facing doors:
 `run_program` (orchestrate **tools**, plus agents) and `workflow` (orchestrate
-**agents only** — no `tools` object, no `Date`, no randomness, always background,
-durable `wf_*` resume). They are one implementation: `workflow` reuses the same
-engine, the same `HostBridge` seam and the same journal, and the two share their
-concurrency caps.
+**agents only** — no `tools` object, no `Date`, no `performance` clock, no
+randomness, always background, durable `wf_*` resume). They are one
+implementation: `workflow` reuses the same engine, the same `HostBridge` seam and
+the same journal, and the two share their concurrency caps.
 
 `SurfaceCapabilities::program` decides whether `run_program` (and `stop_program`,
 which has nothing to stop without it) reaches the model. **It is off by default,

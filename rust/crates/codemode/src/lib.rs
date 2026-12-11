@@ -115,6 +115,14 @@ const STOP_CPU: u8 = 2;
 const MAX_WORKFLOW_SOURCE_BYTES: usize = 512 * 1024;
 const MAX_WORKFLOW_ARGS_BYTES: usize = 512 * 1024;
 
+/// Which model-facing door is running. A Program orchestrates tools as well as
+/// agents; a Workflow has no tool surface but owns the live phase label.
+#[derive(Clone, Copy)]
+enum JsSurface {
+    Program,
+    Workflow,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowPhase {
@@ -276,30 +284,128 @@ fn decode_js_string(raw: &str) -> Result<String> {
         return Err(anyhow!("workflow: meta strings must use plain quotes"));
     }
     let inner = &raw[quote.len_utf8()..raw.len() - quote.len_utf8()];
+    let mut chars = inner.chars().peekable();
     let mut out = String::new();
-    let mut escaped = false;
-    for ch in inner.chars() {
-        if escaped {
-            out.push(match ch {
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                '\\' => '\\',
-                '\'' => '\'',
-                '"' => '"',
-                other => other,
-            });
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else {
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
             out.push(ch);
+            continue;
+        }
+        let escape = chars
+            .next()
+            .ok_or_else(|| anyhow!("workflow: unterminated escape in meta string"))?;
+        match escape {
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'b' => out.push('\u{0008}'),
+            'f' => out.push('\u{000c}'),
+            'v' => out.push('\u{000b}'),
+            '0' => {
+                if chars.peek().is_some_and(char::is_ascii_digit) {
+                    return Err(anyhow!(
+                        "workflow: octal escapes are not supported in meta strings"
+                    ));
+                }
+                out.push('\0');
+            }
+            '1'..='9' => {
+                return Err(anyhow!(
+                    "workflow: octal escapes are not supported in meta strings"
+                ));
+            }
+            'x' => {
+                let code = read_hex(&mut chars, 2, "\\x")?;
+                out.push(char::from_u32(code).expect("\\xHH is a valid code point"));
+            }
+            'u' => out.push(read_unicode_escape(&mut chars)?),
+            // Line continuations contribute nothing.
+            '\n' | '\u{2028}' | '\u{2029}' => {}
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+            }
+            // Any other escaped character stands for itself (NonEscapeCharacter).
+            other => out.push(other),
         }
     }
-    if escaped {
-        return Err(anyhow!("workflow: unterminated escape in meta string"));
-    }
     Ok(out)
+}
+
+fn read_hex(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    digits: usize,
+    escape: &str,
+) -> Result<u32> {
+    let mut value = 0;
+    for _ in 0..digits {
+        let ch = chars
+            .next()
+            .ok_or_else(|| anyhow!("workflow: truncated {escape} escape in meta string"))?;
+        let digit = ch
+            .to_digit(16)
+            .ok_or_else(|| anyhow!("workflow: invalid {escape} escape in meta string"))?;
+        value = value * 16 + digit;
+    }
+    Ok(value)
+}
+
+/// Decode `\uXXXX` (joining a surrogate pair) or `\u{...}`. A lone surrogate
+/// cannot be represented in a Rust `String`, so it is rejected rather than
+/// silently replaced.
+fn read_unicode_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<char> {
+    if chars.peek() == Some(&'{') {
+        chars.next();
+        let mut digits = String::new();
+        loop {
+            match chars.next() {
+                Some('}') => break,
+                Some(ch) if ch.is_ascii_hexdigit() => digits.push(ch),
+                Some(_) => {
+                    return Err(anyhow!(
+                        "workflow: invalid \\u{{...}} escape in meta string"
+                    ));
+                }
+                None => {
+                    return Err(anyhow!(
+                        "workflow: unterminated \\u{{...}} escape in meta string"
+                    ));
+                }
+            }
+        }
+        if digits.is_empty() {
+            return Err(anyhow!("workflow: empty \\u{{...}} escape in meta string"));
+        }
+        let code = u32::from_str_radix(&digits, 16)
+            .ok()
+            .and_then(char::from_u32)
+            .ok_or_else(|| anyhow!("workflow: invalid \\u{{...}} escape in meta string"))?;
+        return Ok(code);
+    }
+
+    let high = read_hex(chars, 4, "\\u")?;
+    match high {
+        0xD800..=0xDBFF => {
+            if chars.next() != Some('\\') || chars.next() != Some('u') {
+                return Err(anyhow!(
+                    "workflow: unpaired surrogate escape in meta string"
+                ));
+            }
+            let low = read_hex(chars, 4, "\\u")?;
+            if !(0xDC00..=0xDFFF).contains(&low) {
+                return Err(anyhow!(
+                    "workflow: unpaired surrogate escape in meta string"
+                ));
+            }
+            let code = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
+            Ok(char::from_u32(code).expect("a surrogate pair is a valid code point"))
+        }
+        0xDC00..=0xDFFF => Err(anyhow!(
+            "workflow: unpaired surrogate escape in meta string"
+        )),
+        _ => Ok(char::from_u32(high).expect("a BMP code point is valid")),
+    }
 }
 
 fn validate_meta(meta: &WorkflowMeta) -> Result<()> {
@@ -344,7 +450,7 @@ fn reject_nondeterminism(root: tree_sitter::Node<'_>, source: &str) -> Result<()
         }
         if is_nondeterministic(node, source)? {
             return Err(anyhow!(
-                "workflow: imports, Date, and randomness are unavailable for deterministic resume"
+                "workflow: imports, Date, performance, and randomness are unavailable for deterministic resume"
             ));
         }
         let mut cursor = node.walk();
@@ -364,7 +470,10 @@ fn is_nondeterministic(node: tree_sitter::Node<'_>, source: &str) -> Result<bool
         // Dynamic `import(...)` names the keyword itself, so the node is `import`
         // — not an identifier, which is why matching the callee text missed it.
         "import_statement" | "import" => Ok(true),
-        "identifier" => Ok(node_text(node, source)? == "Date"),
+        "identifier" => {
+            let name = node_text(node, source)?;
+            Ok(name == "Date" || name == "performance")
+        }
         "member_expression" => {
             let (Some(object), Some(property)) = (
                 node.child_by_field_name("object"),
@@ -398,8 +507,7 @@ pub async fn run_program(
         bridge,
         cancel,
         limits,
-        true,
-        false,
+        JsSurface::Program,
     )
     .await
 }
@@ -435,8 +543,7 @@ pub async fn run_workflow(
         bridge,
         cancel,
         limits,
-        false,
-        true,
+        JsSurface::Workflow,
     )
     .await?;
     serde_json::from_str(&raw).map_err(|e| anyhow!("workflow: invalid result JSON: {e}"))
@@ -448,8 +555,7 @@ async fn run_js(
     bridge: Arc<dyn HostBridge>,
     cancel: CancellationToken,
     limits: Limits,
-    tools_enabled: bool,
-    phase_enabled: bool,
+    surface: JsSurface,
 ) -> Result<String> {
     let rt = AsyncRuntime::new().map_err(|e| anyhow!("codemode: runtime init failed: {e}"))?;
     rt.set_memory_limit(limits.memory_bytes).await;
@@ -475,7 +581,7 @@ async fn run_js(
         biased;
         _ = cancel.cancelled() => Err(anyhow!("program interrupted")),
         result = ctx.async_with(async |ctx| {
-            install_host_functions(&ctx, bridge, tools_enabled, phase_enabled, host_activity)?;
+            install_host_functions(&ctx, bridge, surface, host_activity)?;
             ctx.eval::<(), _>(prelude.as_bytes())
                 .catch(&ctx)
                 .map_err(|e| anyhow!("codemode: prelude failed: {e}"))?;
@@ -544,13 +650,12 @@ async fn install_interrupt_handler(
 fn install_host_functions(
     ctx: &rquickjs::Ctx<'_>,
     bridge: Arc<dyn HostBridge>,
-    tools_enabled: bool,
-    phase_enabled: bool,
+    surface: JsSurface,
     host_activity: Arc<AtomicBool>,
 ) -> Result<()> {
     let globals = ctx.globals();
 
-    if tools_enabled {
+    if matches!(surface, JsSurface::Program) {
         let tool_bridge = bridge.clone();
         let tool_activity = host_activity.clone();
         let call_tool = Function::new(
@@ -599,7 +704,7 @@ fn install_host_functions(
         .set("__log", log)
         .map_err(|e| anyhow!("codemode: set __log: {e}"))?;
 
-    if phase_enabled {
+    if matches!(surface, JsSurface::Workflow) {
         let phase = Function::new(ctx.clone(), move |title: String| bridge.phase(title))
             .map_err(|e| anyhow!("codemode: install __phase: {e}"))?;
         globals
@@ -681,6 +786,7 @@ fn build_workflow_prelude(args: &str, meta: &str, max_items: usize) -> String {
             globalThis.phase = (title) => __hostPhase(String(title));
             // Deterministic resume: time and randomness are deliberately absent.
             globalThis.Date = undefined;
+            globalThis.performance = undefined;
             Math.random = undefined;
             {common}
         }})();
