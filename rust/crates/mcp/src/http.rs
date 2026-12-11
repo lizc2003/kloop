@@ -1231,7 +1231,7 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
     }
 
     #[tokio::test]
-    async fn plain_text_error_with_static_credentials_only_shows_status() {
+    async fn json_like_text_with_static_credentials_only_shows_status() {
         let secret = r"abc\/def";
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -1247,6 +1247,29 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
         );
         let error = client.list_tools().await.unwrap_err();
         assert_eq!(format!("{error:#}"), "mcp http 400 Bad Request");
+    }
+
+    #[tokio::test]
+    async fn plain_text_error_with_tenant_header_keeps_detail() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(header("X-Tenant", "acme"))
+            .respond_with(
+                ResponseTemplate::new(500)
+                    .set_body_string("upstream database unavailable for tenant acme"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = client(
+            server.uri(),
+            BTreeMap::from([("X-Tenant".to_string(), "acme".to_string())]),
+        );
+        let error = client.list_tools().await.unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "mcp http 500 Internal Server Error: upstream database unavailable for tenant [redacted]"
+        );
     }
 
     /// A 502 may have run the operation already, so a non-idempotent

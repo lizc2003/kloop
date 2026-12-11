@@ -71,9 +71,9 @@ connection setup has a separate connect budget, so a host that accepts and then
 stalls cannot pin the transport.
 
 MCP HTTP 请求和 OAuth token 交换、刷新共用错误体处理。最多读取 64 KiB，展示详情最多
-4096 个字符加截断标记。带有已知凭据的请求只展示完整 JSON 的脱敏详情，非 JSON、解析失败
-或超限截断的错误体只保留 HTTP 状态及客户端自己的提示。无凭据请求仍可展示经过控制字符
-过滤的文本摘要。
+4096 个字符加截断标记。完整 JSON 和完整的普通文本在展示前都会脱敏并过滤控制字符。
+请求带有待脱敏值时，超限截断的错误体，以及跳过开头空白和 BOM 后以 `{`、`[` 或 `"`
+开头却无法解析的错误体，只保留 HTTP 状态及客户端自己的提示。
 
 Abandoning a request also tells the server to stop: `notifications/cancelled`
 carries that request's id and a reason that distinguishes a client-side

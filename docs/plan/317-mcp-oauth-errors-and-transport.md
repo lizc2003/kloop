@@ -62,8 +62,8 @@
 - 错误体：新增 `mcp/src/error_body.rs`，读上限 64 KiB、按字符截 4096、替换已知 bearer 与静态头值（含
   `Bearer ` 前缀里的 token）；HTTP 非 2xx、token exchange、refresh 三处共用。复审后改为按原始字节
   解码静态头值（非 ASCII 的 obs-text 也能脱敏），完整 JSON 复用一次解析结果并按已知凭据脱敏。
-  带凭据的请求遇到非 JSON 或截断体时只显示 HTTP 状态及客户端自己的提示。无凭据请求仍有经过控制字符过滤的文本摘要，
-  摘要被截断时带标记。refresh 的 definitive 判定只读完整 JSON 对象里的顶层 `error`。
+  完整的普通文本按原文脱敏后展示。请求带有待脱敏值时，截断体和看起来像 JSON 却解析失败的错误体
+  只显示 HTTP 状态及客户端自己的提示。refresh 的 definitive 判定只读完整 JSON 对象里的顶层 `error`。
 - 第 3 条：HTTP 不补通知/拒绝 POST，`design/mcp.md` 写明响应流里的服务器消息也被丢弃。
 - 配置：`http_headers` 中任意大小写的 `Authorization` 在解析时报错，提示改用 `bearer_token` 或 OAuth。
 - 优化：base64 只做一次语法/长度检查、不再完整解码；tools/call 之后 CLI 走
@@ -88,4 +88,8 @@
   解码后的值和序列化结果上进行。超长的合法 `invalid_grant` 也按暂时失败处理。回归覆盖引号开头
   的纯文本回显、本地测试服务器返回的超限刷新响应，以及完整和截断错误对象的判定差异。
   `cargo test --locked -p kloop-mcp` 通过 111 项单测与 19 项集成测试，另通过
+  `cargo fmt -p kloop-mcp --check` 和 `git diff --check`。
+- 后续复审恢复了完整纯文本的脱敏摘要。带 `X-Tenant` 的 HTTP 500 回归核对诊断正文可见，
+  被回显的头值替换为 `[redacted]`。另有回归覆盖反斜杠原文匹配和带 BOM 的畸形 JSON。
+  `cargo test --locked -p kloop-mcp --lib` 通过 113 项单测，另通过
   `cargo fmt -p kloop-mcp --check` 和 `git diff --check`。

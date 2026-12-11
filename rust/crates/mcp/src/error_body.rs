@@ -1,6 +1,6 @@
 //! Bounded, redacted rendering of an upstream HTTP error body.
 //!
-//! 错误体最多读取 64 KiB。带凭据的请求只展示完整 JSON 的脱敏结果。
+//! 错误体最多读取 64 KiB。完整的纯文本和 JSON 都可以脱敏后展示。
 
 use anyhow::Context;
 use futures::StreamExt;
@@ -29,20 +29,25 @@ impl ErrorBody {
 
     /// 返回可附在 HTTP 状态后的错误详情。
     pub(crate) fn detail_suffix(self, secrets: &[&str]) -> String {
+        let needles = redaction_needles(secrets);
         let (text, truncated) = match self {
             Self::Json(mut value) => {
-                let needles = redaction_needles(secrets);
                 redact_value(&mut value, &needles);
                 let Ok(serialized) = serde_json::to_string(&value) else {
                     return String::new();
                 };
                 // 数字与布尔值会直接出现在序列化文本中。
-                (redact_text(&serialized, &needles), false)
+                (redact_text(serialized, &needles), false)
             }
-            Self::Text { text, truncated } if secrets.iter().all(|secret| secret.is_empty()) => {
-                (text, truncated)
+            Self::Text { text, truncated } => {
+                let start =
+                    text.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{FEFF}');
+                // 截断可能切开凭据，解析失败的 JSON 也可能仍含转义的凭据。
+                if !needles.is_empty() && (truncated || start.starts_with(['{', '[', '"'])) {
+                    return String::new();
+                }
+                (redact_text(text, &needles), truncated)
             }
-            Self::Text { .. } => return String::new(),
         };
         let text = sanitize_display(&text);
         if text.is_empty() {
@@ -120,8 +125,7 @@ fn sanitize_display(text: &str) -> String {
         .collect()
 }
 
-fn redact_text(text: &str, needles: &[&str]) -> String {
-    let mut text = text.to_string();
+fn redact_text(mut text: String, needles: &[&str]) -> String {
     for secret in needles {
         text = text.replace(secret, REDACTED);
     }
@@ -133,10 +137,7 @@ fn redact_text(text: &str, needles: &[&str]) -> String {
 /// escapes them again.
 fn redact_value(value: &mut Value, needles: &[&str]) {
     match value {
-        Value::String(text) => {
-            let redacted = redact_text(text, needles);
-            *text = redacted;
-        }
+        Value::String(text) => *text = redact_text(std::mem::take(text), needles),
         Value::Array(items) => {
             for item in items {
                 redact_value(item, needles);
@@ -146,7 +147,7 @@ fn redact_value(value: &mut Value, needles: &[&str]) {
             let mut redacted = serde_json::Map::with_capacity(map.len());
             for (key, mut value) in std::mem::take(map) {
                 redact_value(&mut value, needles);
-                redacted.insert(redact_text(&key, needles), value);
+                redacted.insert(redact_text(key, needles), value);
             }
             *map = redacted;
         }
@@ -212,14 +213,22 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_body_with_credentials_has_no_detail() {
+    fn truncated_or_json_like_text_with_credentials_has_no_detail() {
         for (raw, truncated) in [
             (r#""rejected" abc\/def"#, false),
+            ("\u{feff} {\"token\":\"abc\\u005c\\/def\"", false),
             (r#""abc\u005c\/def diagnostic"#, true),
             (r#"{"token":"abc\\\/def"}"#, true),
+            ("rejected abc", true),
         ] {
             assert_eq!(body(raw, truncated).detail_suffix(&[r"abc\/def"]), "");
         }
+    }
+
+    #[test]
+    fn complete_plain_text_redacts_the_original_credential_value() {
+        let detail = body(r"rejected abc\/def", false).detail_suffix(&[r"abc\/def"]);
+        assert_eq!(detail, ": rejected [redacted]");
     }
 
     #[test]
