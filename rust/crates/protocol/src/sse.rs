@@ -95,7 +95,15 @@ impl SseFramer {
             }
         }
         self.buf.drain(..consumed);
-        self.scan_from = self.buf.len().saturating_sub(2);
+        if outcome.is_some() {
+            // A callback error stops before scanning the rest of the buffer,
+            // and an oversized frame was left unconsumed. The next feed must
+            // re-examine from the start of the remaining bytes, not from the
+            // old buffer's tail.
+            self.scan_from = 0;
+        } else {
+            self.scan_from = self.buf.len().saturating_sub(2);
+        }
         match outcome {
             Some(error) => Err(error),
             None => Ok(()),
@@ -220,5 +228,34 @@ mod tests {
         let mut partial = SseFramer::default();
         assert!(collect(&mut partial, b"abc\r", 3).unwrap().is_empty());
         assert_eq!(partial.buffered_content_len(), 3);
+    }
+
+    #[test]
+    fn a_callback_error_does_not_skip_buffered_frames_on_retry() {
+        let mut framer = SseFramer::default();
+        let mut first = true;
+        let error = framer
+            .feed(b"data: one\n\ndata: two\n\n", 64, |_| {
+                if first {
+                    first = false;
+                    Err("stop")
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert_eq!(error, SseFeedError::Frame("stop"));
+
+        // The second frame was already in the buffer and must be found again.
+        let mut frames = Vec::new();
+        framer
+            .feed(b"", 64, |frame| {
+                frames.push(frame.to_vec());
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(lines(&frames[0]), vec!["data: two"]);
+        assert_eq!(framer.buffered_content_len(), 0);
     }
 }

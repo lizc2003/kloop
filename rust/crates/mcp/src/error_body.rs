@@ -74,21 +74,132 @@ pub(crate) fn bounded_detail(body: &ErrorBody, secrets: &[&str]) -> String {
     needles.dedup();
     needles.sort_unstable_by_key(|secret| std::cmp::Reverse(secret.len()));
 
-    // A JSON body is normalized first: an upstream that echoes a credential as
-    // `\u0073...` would otherwise survive a raw string replacement. Non-JSON
-    // bodies (HTML, plain text) stay as they came.
-    let mut text = match serde_json::from_str::<Value>(&body.text) {
-        Ok(value) => serde_json::to_string(&value).unwrap_or_else(|_| body.text.clone()),
-        Err(_) => body.text.clone(),
+    // Redact the decoded form, not the raw JSON text: re-serializing a JSON
+    // body escapes quotes and backslashes again, so a credential containing
+    // either would never match a literal replacement. A body cut by the read
+    // cap cannot be parsed, so decode its JSON escapes first; that also exposes
+    // `\u0073...` forms the raw text would hide.
+    let text = match serde_json::from_str::<Value>(&body.text) {
+        Ok(mut value) => {
+            redact_value(&mut value, &needles);
+            serde_json::to_string(&value).unwrap_or_else(|_| redact_text(&body.text, &needles))
+        }
+        Err(_) if looks_like_json(&body.text) => {
+            redact_text(&decode_json_escapes(&body.text), &needles)
+        }
+        Err(_) => redact_text(&body.text, &needles),
     };
-    for secret in needles {
-        text = text.replace(secret, REDACTED);
-    }
     let mut detail = clip_chars(&text, MAX_ERROR_DETAIL_CHARS, "…").into_owned();
     if body.truncated {
         detail.push('…');
     }
     detail
+}
+
+fn redact_text(text: &str, needles: &[&str]) -> String {
+    let mut text = text.to_string();
+    for secret in needles {
+        text = text.replace(secret, REDACTED);
+    }
+    text
+}
+
+/// Redact every string in a parsed JSON value, including object keys. This is
+/// what makes quote/backslash-bearing credentials match before serialization
+/// escapes them again.
+fn redact_value(value: &mut Value, needles: &[&str]) {
+    match value {
+        Value::String(text) => {
+            let redacted = redact_text(text, needles);
+            *text = redacted;
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_value(item, needles);
+            }
+        }
+        Value::Object(map) => {
+            let mut redacted = serde_json::Map::with_capacity(map.len());
+            for (key, mut value) in std::mem::take(map) {
+                redact_value(&mut value, needles);
+                redacted.insert(redact_text(&key, needles), value);
+            }
+            *map = redacted;
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn looks_like_json(text: &str) -> bool {
+    matches!(text.trim_start().chars().next(), Some('{' | '['))
+}
+
+/// Decode JSON string escapes anywhere in `text`, without requiring a complete
+/// document. Used only for a truncated body that looks like JSON; it is not a
+/// parser and leaves the surrounding punctuation alone.
+pub(crate) fn decode_json_escapes(text: &str) -> String {
+    use std::iter::Peekable;
+    use std::str::Chars;
+
+    fn read_hex4(chars: &mut Peekable<Chars<'_>>) -> Option<u32> {
+        let mut code = 0;
+        for _ in 0..4 {
+            code = code * 16 + chars.next()?.to_digit(16)?;
+        }
+        Some(code)
+    }
+
+    fn read_low_surrogate(chars: &mut Peekable<Chars<'_>>) -> Option<u32> {
+        let mut lookahead = chars.clone();
+        if lookahead.next() != Some('\\') || lookahead.next() != Some('u') {
+            return None;
+        }
+        let low = read_hex4(&mut lookahead)?;
+        if !(0xDC00..=0xDFFF).contains(&low) {
+            return None;
+        }
+        *chars = lookahead;
+        Some(low)
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character != '\\' {
+            out.push(character);
+            continue;
+        }
+        let Some(escape) = chars.next() else {
+            out.push('\\');
+            break;
+        };
+        match escape {
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            '/' => out.push('/'),
+            'b' => out.push('\u{0008}'),
+            'f' => out.push('\u{000C}'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'u' => match read_hex4(&mut chars) {
+                Some(high) if (0xD800..=0xDBFF).contains(&high) => {
+                    let code = read_low_surrogate(&mut chars)
+                        .map(|low| 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))
+                        .and_then(char::from_u32)
+                        .unwrap_or('\u{FFFD}');
+                    out.push(code);
+                }
+                Some(code) => out.push(char::from_u32(code).unwrap_or('\u{FFFD}')),
+                None => out.push_str("\\u"),
+            },
+            other => {
+                out.push('\\');
+                out.push(other);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -130,6 +241,31 @@ mod tests {
             &["sk-secret"],
         );
         assert!(!detail.contains("sk-secret"), "{detail}");
+        assert!(detail.contains(REDACTED), "{detail}");
+    }
+
+    #[test]
+    fn redacts_a_token_with_quotes_and_backslashes() {
+        let secret = "sk-\"quoted\"-\\slash";
+        let body = body(
+            serde_json::json!({"error": "bad", "token": secret}).to_string(),
+            false,
+        );
+        let detail = bounded_detail(&body, &[secret]);
+        assert!(!detail.contains(secret), "{detail}");
+        assert!(!detail.contains("quoted"), "{detail}");
+        assert!(detail.contains(REDACTED), "{detail}");
+    }
+
+    #[test]
+    fn truncated_json_is_unescaped_before_redaction() {
+        let body = body(
+            r#"{"error":"bad","token":"\u0073k-secret","detail":"truncated"#,
+            true,
+        );
+        let detail = bounded_detail(&body, &["sk-secret"]);
+        assert!(!detail.contains("sk-secret"), "{detail}");
+        assert!(!detail.contains("\\u0073"), "{detail}");
         assert!(detail.contains(REDACTED), "{detail}");
     }
 

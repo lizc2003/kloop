@@ -43,6 +43,7 @@ use url::Url;
 
 use crate::error_body::ErrorBody;
 use crate::error_body::bounded_detail;
+use crate::error_body::decode_json_escapes;
 use crate::error_body::read_error_body;
 
 /// Refresh a token this many seconds before its absolute expiry so an in-flight
@@ -1274,15 +1275,80 @@ fn refresh_failure_is_definitive(status: u16, body: &ErrorBody) -> bool {
     )
 }
 
-/// The `error` string of a truncated JSON object, without requiring the rest of
-/// the document. Used only for a body the read cap cut short, so a broken
-/// document is not promoted to a definitive rejection by accident.
+/// The top-level `error` string of a truncated JSON object, without requiring
+/// the rest of the document. Used only for a body the read cap cut short, so a
+/// broken document is not promoted to a definitive rejection by accident.
+/// Nested diagnostic fields are ignored: a nested `"error":"invalid_grant"`
+/// must not outvote a top-level `temporarily_unavailable`.
 fn error_field_from_prefix(body: &str) -> Option<String> {
-    let rest = &body[body.find("\"error\"")? + "\"error\"".len()..];
-    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+    let mut chars = body.chars().peekable();
+    let mut depth = 0usize;
+    let mut expecting_key = false;
+    let mut current_key: Option<String> = None;
+    let mut expecting_value = false;
+    while let Some(character) = chars.next() {
+        match character {
+            '{' | '[' => {
+                depth += 1;
+                if depth == 1 {
+                    expecting_key = character == '{';
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+            '"' => {
+                let value = read_json_string(&mut chars)?;
+                if depth == 1 {
+                    if expecting_key {
+                        current_key = Some(value);
+                        expecting_key = false;
+                    } else if expecting_value && current_key.as_deref() == Some("error") {
+                        return Some(value);
+                    } else {
+                        expecting_value = false;
+                    }
+                }
+            }
+            ':' if depth == 1 => {
+                if current_key.as_deref() == Some("error") {
+                    expecting_value = true;
+                }
+            }
+            ',' if depth == 1 => {
+                expecting_key = true;
+                current_key = None;
+                expecting_value = false;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Read one JSON string literal's contents into its decoded form. Returns
+/// `None` when the prefix ends before the closing quote.
+fn read_json_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
+    let mut raw = String::new();
+    loop {
+        match chars.next()? {
+            '"' => return Some(decode_json_escapes(&raw)),
+            '\\' => {
+                raw.push('\\');
+                let escape = chars.next()?;
+                raw.push(escape);
+                if escape == 'u' {
+                    for _ in 0..4 {
+                        raw.push(chars.next()?);
+                    }
+                }
+            }
+            character => raw.push(character),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2066,6 +2132,19 @@ mod tests {
                 truncated: false,
             }
         ));
+
+        // Only the top-level `error` counts. A nested diagnostic carrying
+        // `invalid_grant` must not outvote a top-level temporary failure.
+        let nested = ErrorBody {
+            text: r#"{"diagnostics":{"error":"invalid_grant"},"error":"temporarily_unavailable","detail":"#.to_string(),
+            truncated: true,
+        };
+        assert!(!refresh_failure_is_definitive(400, &nested));
+        let top_level = ErrorBody {
+            text: r#"{"diagnostics":{"error":"temporarily_unavailable"},"error":"invalid_grant","detail":"#.to_string(),
+            truncated: true,
+        };
+        assert!(refresh_failure_is_definitive(400, &top_level));
     }
 
     /// A stalled token endpoint must not pin the refresh: the request fails on
