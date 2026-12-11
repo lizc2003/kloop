@@ -4,12 +4,11 @@
 > 开工复核：QuickJS 的 `JS_NewContext` 确实执行 `JS_AddPerformance`，`performance.now()` 可用；
 > 其余三条成立。
 
-## 1. Workflow 的确定性检查漏了 `performance.now()` ✅
+## 1. Workflow 能读到 `performance.now()` ✅
 
 - QuickJS 默认安装 `performance`（`timeOrigin` + `now()`），workflow 因此能读时间。
-- 已做：静态检查把未局部绑定的 `Date` 和 `performance` 标识符拒绝；workflow prelude 另外把
-  `globalThis.performance` 置 `undefined`（与 `Date` 一样），间接写法也拿不到时钟。
-  错误文案补上 performance。
+- Workflow prelude 在执行前清除 `Date`、`performance` 和 `Math.random`。局部变量由
+  QuickJS 正常解析。
 
 ## 2. 有 helper 回调在跑时，根级的 `agent()` / `parallel()` / `pipeline()` 被拒 ✅
 
@@ -32,7 +31,7 @@
 
 ## 验收 ✅
 
-- workflow 里 `performance.now()` 在静态检查阶段被拒，`globalThis.performance` 运行时为 undefined。
+- Workflow 里调用全局时钟或随机函数时在运行阶段报错。同名局部变量可以正常使用。
 - 第 2 条按"有意限制"补了测试与 DESIGN 说明。
 - meta 字符串转义单测覆盖正常解码与不可解码转义。
 
@@ -41,9 +40,8 @@
 - **旧 run 的 journal 不能按新解码语义直接重放**。旧记录里的 prompt 来自错误解码；同一份脚本恢复时
   会匹配失败并重跑已完成的子 agent。Workflow manifest 升到版本 2，`resume_from_run_id` 先校验
   manifest，旧版本直接拒绝并提示新起 run，不会改写旧 manifest，也不会启动任务。
-- **静态检查豁免局部绑定**。先收集脚本里声明/参数绑定的名字；`Date`/`performance` 标识符与
-  `Math.random` 只在对应名字未被局部绑定时拒绝，`const performance = args.performance` 不再误拒。
-  运行时清除全局仍是最终保证。
+- **曾尝试按整份脚本的绑定名豁免静态检查**。它让 `const performance = args.performance`
+  通过，但混淆了词法作用域，也漏掉了 `for…of` 绑定。后续修订删掉了这项检查。
 - **代理对支持混合转义形式**：`\u{D83D}\u{DE00}`、`\uD83D\u{DE00}`，以及两个转义之间夹续行。
 - 验证：`cargo test -p kloop-codemode --lib` 33 项、`cargo test -p kloop-core --lib` 中的
   workflow 定向 15 项通过；`cargo fmt --all --check` 通过；
@@ -51,3 +49,12 @@
   `-D warnings` 被既有的 `collapsible_if`/`question_mark`/`too_many_arguments`/
   `cloned_ref_to_slice_refs` 报错挡住，临时 allow 这四项后通过。未跑 workspace 全量、
   parity、真实 API。
+
+## 静态检查简化（2026-12-11）
+
+- 静态检查在一次有深度上限的遍历中拒绝静态和动态 import。移除绑定预扫描及按名字做的时钟和
+  随机数检查，消除嵌套默认参数的重复扫描。
+- QuickJS 解析循环和其他局部绑定。调用被清除的全局能力时，错误在脚本执行到该处才出现。
+  此前发起的子 agent 调用可能已执行。
+- 验证：`cargo test --locked -p kloop-codemode --lib` 35 项通过，覆盖导入拒绝、深度上限、
+  循环绑定与全局调用报错。`cargo fmt -p kloop-codemode -- --check` 通过。

@@ -660,14 +660,24 @@ fn workflow_meta_parser_accepts_pure_literal_and_rejects_code() {
     for bad in [
         "export const meta = buildMeta(); return 1;",
         "export const meta = { name: 'x', description: Date.now() }; return 1;",
-        "export const meta = { name: 'x', description: 'x' }; return Math.random();",
-        "export const meta = { name: 'x', description: 'x' }; return performance.now();",
-        // Dynamic import names the keyword itself (`import` node), not an
-        // identifier, so it must be rejected before any agent work starts.
-        "export const meta = { name: 'x', description: 'x' }; await agent('run'); await import('fs');",
         "return 1;",
     ] {
         assert!(prepare_workflow(bad).is_err(), "accepted bad script: {bad}");
+    }
+}
+
+#[test]
+fn workflow_rejects_imports_during_preparation() {
+    for body in [
+        "import x from 'fs';",
+        "await agent('run'); await import('fs');",
+    ] {
+        let source = format!("export const meta = {{ name: 'x', description: 'x' }}; {body}");
+        let error = prepare_workflow(&source).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "workflow: module imports are unavailable"
+        );
     }
 }
 
@@ -702,17 +712,58 @@ fn workflow_meta_decodes_surrogate_pairs_in_both_escape_forms() {
     assert_eq!(prepared.meta.name, "😀😀😀");
 }
 
-#[test]
-fn workflow_allows_locally_shadowed_clock_names() {
+#[tokio::test]
+async fn workflow_allows_locally_shadowed_clock_and_random_names() {
     let prepared = prepare_workflow(
         r#"export const meta = { name: 'shadow', description: 'shadow' };
-           const performance = args.performance;
            const Date = { now: () => 1 };
            const Math = { random: () => 2 };
-           return [performance, Date.now(), Math.random()];"#,
+           const scores = [];
+           for (const performance of args.reports) {
+               scores.push(performance + Date.now() + Math.random());
+           }
+           return scores;"#,
     )
     .unwrap();
-    assert!(prepared.body.contains("args.performance"));
+    let result = run_workflow(
+        &prepared,
+        &serde_json::json!({"reports": [10, 20]}),
+        TestBridge::echo(),
+        CancellationToken::new(),
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, serde_json::json!([13, 23]));
+}
+
+#[tokio::test]
+async fn workflow_clock_and_random_calls_fail_at_runtime() {
+    for (expression, expected) in [
+        ("Date.now()", "cannot read property 'now' of undefined"),
+        (
+            "performance.now()",
+            "cannot read property 'now' of undefined",
+        ),
+        ("Math.random()", "not a function"),
+    ] {
+        let source =
+            format!("export const meta = {{ name: 'x', description: 'x' }}; return {expression};");
+        let prepared = prepare_workflow(&source).unwrap();
+        let error = run_workflow(
+            &prepared,
+            &Value::Null,
+            TestBridge::echo(),
+            CancellationToken::new(),
+            Limits::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(expected),
+            "{expression}: {error}"
+        );
+    }
 }
 
 #[test]
@@ -758,6 +809,7 @@ async fn workflow_has_only_orchestration_globals_and_returns_json() {
             fetch: typeof fetch,
             date: typeof globalThis.Date,
             performance: typeof globalThis.performance,
+            random: typeof globalThis.Math.random,
         };"#,
     )
     .unwrap();
@@ -783,6 +835,7 @@ async fn workflow_has_only_orchestration_globals_and_returns_json() {
     assert_eq!(out["fetch"], "undefined");
     assert_eq!(out["date"], "undefined");
     assert_eq!(out["performance"], "undefined");
+    assert_eq!(out["random"], "undefined");
     assert_eq!(*bridge.phases.lock().unwrap(), vec!["Scan"]);
 }
 

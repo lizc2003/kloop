@@ -723,23 +723,19 @@ per-item/no-stage-barrier. `phase()` updates display-only background detail and
 `log()` emits live notes; neither is a checkpoint, transaction, idempotency, or
 exactly-once boundary, and neither changes the return value.
 
-The meta literal and the body are checked on the parse tree, not by recursion:
-the tree is walked iteratively with a nesting limit (1024 levels for the script,
-64 for the meta literal), because a deeply nested source inside the size limit is
-too deep for the worker's stack. Only the node kinds that can name a forbidden
-construct are inspected: an identifier named `Date` or `performance` when that
-name is not locally bound, an `import`, and `Math.random` (recognised by its
-object and property fields rather than by collapsing each node's whole text,
-and likewise skipped when `Math` is locally bound). A script can therefore read
-`args.performance` into a local `performance`; the Workflow prelude also clears
-the globals `Date` and `performance` before the script runs, so an indirect
-spelling cannot reach the clock either. Meta strings are decoded as JavaScript
-string literals, including `\xHH`, `\uXXXX`, `\u{...}`, line continuations, and
-a surrogate pair split across escape forms; a lone surrogate is rejected because
-Rust strings cannot represent it. `max_rounds` belongs to a structured `agent()`
-only (see the `schema` paragraph below); a plain Workflow agent carries the same
-fixed 200-round cap as `run_agent` and rejects the option instead of silently
-ignoring it.
+Preparation walks the script parse tree iteratively, rejects static and dynamic
+imports, and enforces a 1024-level nesting limit. Meta decoding has a separate
+64-level limit. The Workflow prelude clears global `Date`, `performance`, and
+`Math.random` before the body runs. QuickJS resolves local bindings normally.
+Calling a disabled clock or random function raises a runtime error at that point,
+after any preceding agent calls.
+
+Meta strings are decoded as JavaScript string literals, including `\xHH`,
+`\uXXXX`, `\u{...}`, line continuations, and surrogate pairs split across escape
+forms. A lone surrogate is rejected because Rust strings cannot represent it.
+`max_rounds` belongs to a structured `agent()` only (see the `schema` paragraph
+below). A plain Workflow agent carries the same fixed 200-round cap as `run_agent`
+and rejects the option.
 
 Each run is stored under `.kloop/workflow-runs/<run-id>/`; a versioned
 manifest governs its managed script, args, journal, terminal result/error, and
