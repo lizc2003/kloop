@@ -155,7 +155,9 @@ fn redact_value(value: &mut Value, needles: &[&str]) {
 }
 
 fn looks_like_json(text: &str) -> bool {
-    matches!(text.trim_start().chars().next(), Some('{' | '['))
+    // A top-level JSON string is a valid error body too; a truncated one needs
+    // the same escape decoding as an object/array.
+    matches!(text.trim_start().chars().next(), Some('{' | '[' | '"'))
 }
 
 /// Decode JSON string escapes anywhere in `text`, without requiring a complete
@@ -315,6 +317,15 @@ mod tests {
             "{detail:?}"
         );
         assert!(detail.contains('\u{FFFD}'), "{detail:?}");
+    }
+
+    #[test]
+    fn truncated_top_level_string_is_unescaped_before_redaction() {
+        let body = body(r#""\u0073k-secret diagnostic"#, true);
+        let detail = bounded_detail(&body, &["sk-secret"]);
+        assert!(!detail.contains("sk-secret"), "{detail}");
+        assert!(!detail.contains("\\u0073"), "{detail}");
+        assert!(detail.contains(REDACTED), "{detail}");
     }
 
     #[test]

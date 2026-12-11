@@ -1295,6 +1295,11 @@ fn error_field_from_prefix(body: &str) -> Option<String> {
     while let Some(character) = chars.next() {
         match character {
             '{' | '[' => {
+                if depth == 1 && expecting_value {
+                    // A non-string value (object/array) is not the error code.
+                    expecting_value = false;
+                    current_key = None;
+                }
                 depth += 1;
                 if depth == 1 {
                     expecting_key = character == '{';
@@ -1328,6 +1333,12 @@ fn error_field_from_prefix(body: &str) -> Option<String> {
                 expecting_key = true;
                 current_key = None;
                 expecting_value = false;
+            }
+            _ if depth == 1 && expecting_value && !character.is_whitespace() => {
+                // `null`, a number, a bool, ... is a complete value; a later
+                // string is not this key's value (malformed JSON).
+                expecting_value = false;
+                current_key = None;
             }
             _ => {}
         }
@@ -2159,6 +2170,21 @@ mod tests {
             truncated: true,
         };
         assert!(!refresh_failure_is_definitive(400, &html));
+
+        // Malformed values are not silently skipped: a later string is not
+        // this `error` value, and a nested object is not a string value.
+        for text in [
+            r#"{"error": null "invalid_grant","detail":"#,
+            r#"{"error": {"message":"invalid_grant"},"detail":"#,
+            r#"{"error": true "invalid_grant","detail":"#,
+            r#"{"error": 400 "invalid_grant","detail":"#,
+        ] {
+            let malformed = ErrorBody {
+                text: text.to_string(),
+                truncated: true,
+            };
+            assert!(!refresh_failure_is_definitive(400, &malformed), "{text}");
+        }
     }
 
     /// A stalled token endpoint must not pin the refresh: the request fails on

@@ -72,7 +72,7 @@
   与 `rpc_notification` 供两个传输共用；字节层 SSE 分帧下沉到 `kloop-protocol::sse`，event/data 与
   JSON-RPC `data` 解释仍各留一份。复审后分帧改为回调借用切片，不再逐帧复制整块。
 - 验证：`cargo test -p kloop-protocol --lib`（24）、`cargo test -p kloop-provider --lib`（71）、
-  `cargo test -p kloop-mcp`（109 lib + 19 client）、`cargo test -p kloop --bin kloop mcp::`（35）与
+  `cargo test -p kloop-mcp`（110 lib + 19 client）、`cargo test -p kloop --bin kloop mcp::`（35）与
   startup 快照用例、`cargo check -p kloop`、`cargo fmt --all --check`、`git diff --check`。
   未跑 `make check`、parity、真实 API。
 - 再次复审：JSON 错误体在解析后的 `Value` 上递归脱敏（含 key），避免重新序列化把引号/反斜杠转义后匹配不到；
@@ -81,3 +81,5 @@
 - 第三次复审：序列化结果再跑一次文本脱敏，覆盖 JSON 数字/布尔回显的凭据；错误详情统一过滤控制字符与
   bidi/零宽字符（保留换行和 tab），截断 JSON 解码出的 `\u001b` 不会进终端；OAuth 前缀回退只接受以
   `{` 开头的截断体，HTML 错误页里的 JSON 片段不会误触发重登录；SSE 复用测试改为失败帧后留两个完整帧。
+- 第四次复审：截断体以 `"` 开头时也按 JSON 解转义（顶层 JSON 字符串）；OAuth 前缀扫描在 `error` 冒号后
+  遇到 `null`/数字/布尔/对象/数组等非字符串值时清掉待取值状态，畸形 JSON 不会把后续字符串当成 error 值。
