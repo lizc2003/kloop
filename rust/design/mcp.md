@@ -70,6 +70,11 @@ follow a completed side effect. Every HTTP request carries its own deadline and
 connection setup has a separate connect budget, so a host that accepts and then
 stalls cannot pin the transport.
 
+MCP HTTP 请求和 OAuth token 交换、刷新共用错误体处理。最多读取 64 KiB，展示详情最多
+4096 个字符加截断标记。带有已知凭据的请求只展示完整 JSON 的脱敏详情，非 JSON、解析失败
+或超限截断的错误体只保留 HTTP 状态及客户端自己的提示。无凭据请求仍可展示经过控制字符
+过滤的文本摘要。
+
 Abandoning a request also tells the server to stop: `notifications/cancelled`
 carries that request's id and a reason that distinguishes a client-side
 interruption from the request's own timeout. Both transports only cancel a
@@ -159,13 +164,15 @@ same reason, without letting a store read error mask the rejection). A removed
 entry (logout) is never recreated. Every OAuth request — discovery,
 registration, exchange, refresh — carries its own deadline, so a stalled token
 endpoint cannot hold a request or the per-credential refresh lock for longer
-than that. A refresh rejected for good (400/401 carrying
-`invalid_grant`/`invalid_client`/`unauthorized_client`) marks the server as
-needing a fresh login only when no newer credential was stored meanwhile; the
-flag clears on the next successful refresh, and 5xx/429 or network failures stay
-transient and are retried by the next request. A refreshed token that cannot be
-written stays in memory without advancing the on-disk baseline (so this process
-keeps using the rotated refresh token and can persist once the store recovers,
+than that.
+
+刷新收到 400/401 时，只有完整且可解析的 JSON 对象的顶层 `error` 为 `invalid_grant`、
+`invalid_client` 或 `unauthorized_client`，且期间没有存入更新的凭据，才标记为需要重登。
+截断体、畸形响应、5xx/429 或网络故障都按暂时失败处理，下次请求会重试。刷新成功后清除重登标记。
+
+A refreshed token that cannot be written stays in memory without advancing the
+on-disk baseline (so this process keeps using the rotated refresh token and can
+persist once the store recovers,
 though an unwritable store cannot inform peer processes), and is reported on the
 front-end's note channel (the TUI transcript while the TUI runs, reverting to
 `eprint_note` as soon as the TUI exits).

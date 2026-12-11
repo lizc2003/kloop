@@ -61,8 +61,9 @@
   其余 accept 错误仍终止。`next_callback_connection` 的单测覆盖“一次瞬时错误后正常返回”。
 - 错误体：新增 `mcp/src/error_body.rs`，读上限 64 KiB、按字符截 4096、替换已知 bearer 与静态头值（含
   `Bearer ` 前缀里的 token）；HTTP 非 2xx、token exchange、refresh 三处共用。复审后改为按原始字节
-  解码静态头值（非 ASCII 的 obs-text 也能脱敏），JSON 体先解析再序列化，转义后的 token 也能命中；
-  截断状态随结果返回，refresh 的 definitive 判定在截断时从 `error` 字段前缀取值，界面消息带截断标记。
+  解码静态头值（非 ASCII 的 obs-text 也能脱敏），完整 JSON 复用一次解析结果并按已知凭据脱敏。
+  带凭据的请求遇到非 JSON 或截断体时只显示 HTTP 状态及客户端自己的提示。无凭据请求仍有经过控制字符过滤的文本摘要，
+  摘要被截断时带标记。refresh 的 definitive 判定只读完整 JSON 对象里的顶层 `error`。
 - 第 3 条：HTTP 不补通知/拒绝 POST，`design/mcp.md` 写明响应流里的服务器消息也被丢弃。
 - 配置：`http_headers` 中任意大小写的 `Authorization` 在解析时报错，提示改用 `bearer_token` 或 OAuth。
 - 优化：base64 只做一次语法/长度检查、不再完整解码；tools/call 之后 CLI 走
@@ -83,3 +84,8 @@
   `{` 开头的截断体，HTML 错误页里的 JSON 片段不会误触发重登录；SSE 复用测试改为失败帧后留两个完整帧。
 - 第四次复审：截断体以 `"` 开头时也按 JSON 解转义（顶层 JSON 字符串）；OAuth 前缀扫描在 `error` 冒号后
   遇到 `null`/数字/布尔/对象/数组等非字符串值时清掉待取值状态，畸形 JSON 不会把后续字符串当成 error 值。
+- 收尾复审删除了截断 JSON 的手写解转义和 OAuth 前缀扫描。完整 JSON 共用一次解析，脱敏仍在
+  解码后的值和序列化结果上进行。超长的合法 `invalid_grant` 也按暂时失败处理。回归覆盖引号开头
+  的纯文本回显、本地测试服务器返回的超限刷新响应，以及完整和截断错误对象的判定差异。
+  `cargo test --locked -p kloop-mcp` 通过 111 项单测与 19 项集成测试，另通过
+  `cargo fmt -p kloop-mcp --check` 和 `git diff --check`。

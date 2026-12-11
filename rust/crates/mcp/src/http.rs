@@ -38,7 +38,6 @@ use crate::McpRpcError;
 use crate::McpSessionReinitialized;
 use crate::Transport;
 use crate::WireMessage;
-use crate::error_body::bounded_detail;
 use crate::error_body::read_error_body;
 use crate::oauth::OAuthSession;
 use crate::oauth::RefreshOutcome;
@@ -385,8 +384,8 @@ impl HttpTransport {
                 secrets.push(bearer);
             }
             let body = read_error_body(resp).await.map_err(Attempt::Fatal)?;
-            let text = bounded_detail(&body, &secrets);
-            let msg = anyhow!("mcp http {status}: {text}");
+            let detail = body.detail_suffix(&secrets);
+            let msg = anyhow!("mcp http {status}{detail}");
             // 429/503 are explicit backpressure ("not processed"). Other
             // server errors may have run the operation, so only idempotent
             // methods replay them; 4xx is terminal.
@@ -1184,9 +1183,11 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
     async fn error_body_is_bounded_and_redacted() {
         const SECRET: &str = "sk-super-secret";
         let server = MockServer::start().await;
-        let body = format!("rejected bearer {SECRET}\n{}", "x".repeat(100_000));
         Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(400).set_body_string(body))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": format!("rejected bearer {SECRET}"),
+                "message": "x".repeat(8_000),
+            })))
             .mount(&server)
             .await;
 
@@ -1212,7 +1213,10 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
         const SECRET: &str = "sk-秘密-ключ";
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(400).set_body_string(format!("rejected {SECRET}")))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_json(json!({"error": format!("rejected {SECRET}")})),
+            )
             .mount(&server)
             .await;
 
@@ -1224,6 +1228,25 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
         let message = format!("{error:#}");
         assert!(!message.contains(SECRET), "{message}");
         assert!(message.contains("[redacted]"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn plain_text_error_with_static_credentials_only_shows_status() {
+        let secret = r"abc\/def";
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_string(format!(r#""rejected" {secret}"#)),
+            )
+            .mount(&server)
+            .await;
+
+        let client = client(
+            server.uri(),
+            BTreeMap::from([("X-Api-Key".to_string(), secret.to_string())]),
+        );
+        let error = client.list_tools().await.unwrap_err();
+        assert_eq!(format!("{error:#}"), "mcp http 400 Bad Request");
     }
 
     /// A 502 may have run the operation already, so a non-idempotent

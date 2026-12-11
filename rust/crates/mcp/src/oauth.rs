@@ -42,8 +42,6 @@ use tokio::net::TcpListener;
 use url::Url;
 
 use crate::error_body::ErrorBody;
-use crate::error_body::bounded_detail;
-use crate::error_body::decode_json_escapes;
 use crate::error_body::read_error_body;
 
 /// Refresh a token this many seconds before its absolute expiry so an in-flight
@@ -609,8 +607,8 @@ async fn exchange_code(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = read_error_body(resp).await?;
-        let text = bounded_detail(&body, &[code, verifier]);
-        bail!("token exchange failed: {status}: {text}");
+        let detail = body.detail_suffix(&[code, verifier]);
+        bail!("token exchange failed: {status}{detail}");
     }
     let parsed: TokenResponse = resp.json().await.context("token response is not JSON")?;
     Ok(parsed.into_token(None, now))
@@ -1128,14 +1126,13 @@ impl OAuthSession {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = read_error_body(resp).await?;
-            let text = bounded_detail(
-                &body,
-                &[refresh_token.as_str(), current.token.access_token.as_str()],
-            );
+            let definitive = refresh_failure_is_definitive(status.as_u16(), &body);
+            let detail =
+                body.detail_suffix(&[refresh_token.as_str(), current.token.access_token.as_str()]);
             // Only a definitive rejection means the stored credential is dead:
             // a 5xx/429 from the token endpoint is transient and must not make
             // every later request look like an auth failure.
-            if refresh_failure_is_definitive(status.as_u16(), &body) {
+            if definitive {
                 // A browser login can finish while the provider request is
                 // pending. Its credential is newer than this rejection, so
                 // adopt it instead of demanding another login. A store read
@@ -1155,9 +1152,9 @@ impl OAuthSession {
                     }
                 }
                 self.mark_relogin_required();
-                bail!("token refresh failed: {status}: {text}; re-run `kloop mcp login`");
+                bail!("token refresh failed: {status}{detail}; re-run `kloop mcp login`");
             }
-            bail!("token refresh failed: {status}: {text}; will retry on the next request");
+            bail!("token refresh failed: {status}{detail}; will retry on the next request");
         }
         let parsed: TokenResponse = resp
             .json()
@@ -1251,121 +1248,16 @@ async fn store_refreshed(
         .context("cannot persist the refreshed OAuth credential")
 }
 
-/// A token endpoint rejected the refresh for good: only 400/401 carrying one
-/// of OAuth's terminal error codes (RFC 6749 §5.2) means logging in again is
-/// the only way forward. Everything else (5xx, 429, an unparsable body) is
-/// treated as transient and left for the next request.
+/// 只有完整错误对象中的 OAuth 拒绝码才会触发重登。
 fn refresh_failure_is_definitive(status: u16, body: &ErrorBody) -> bool {
-    if !matches!(status, 400 | 401) {
+    let ErrorBody::Json(value) = body else {
         return false;
-    }
-    let error = serde_json::from_str::<Value>(&body.text)
-        .ok()
-        .and_then(|doc| doc["error"].as_str().map(str::to_string))
-        .or_else(|| {
-            // A body cut at the read cap is not valid JSON, but the terminal
-            // `error` field normally sits before the oversized diagnostic.
-            body.truncated
-                .then(|| error_field_from_prefix(&body.text))
-                .flatten()
-        });
-    matches!(
-        error.as_deref(),
-        Some("invalid_grant" | "invalid_client" | "unauthorized_client")
-    )
-}
-
-/// The top-level `error` string of a truncated JSON object, without requiring
-/// the rest of the document. Used only for a body the read cap cut short, so a
-/// broken document is not promoted to a definitive rejection by accident.
-/// Nested diagnostic fields are ignored: a nested `"error":"invalid_grant"`
-/// must not outvote a top-level `temporarily_unavailable`.
-fn error_field_from_prefix(body: &str) -> Option<String> {
-    // The fallback is for a JSON object cut off mid-document, not for arbitrary
-    // text that happens to contain a JSON fragment (an HTML error page).
-    let body = body.trim_start_matches('\u{FEFF}').trim_start();
-    if !body.starts_with('{') {
-        return None;
-    }
-    let mut chars = body.chars().peekable();
-    let mut depth = 0usize;
-    let mut expecting_key = false;
-    let mut current_key: Option<String> = None;
-    let mut expecting_value = false;
-    while let Some(character) = chars.next() {
-        match character {
-            '{' | '[' => {
-                if depth == 1 && expecting_value {
-                    // A non-string value (object/array) is not the error code.
-                    expecting_value = false;
-                    current_key = None;
-                }
-                depth += 1;
-                if depth == 1 {
-                    expecting_key = character == '{';
-                }
-            }
-            '}' | ']' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    break;
-                }
-            }
-            '"' => {
-                let value = read_json_string(&mut chars)?;
-                if depth == 1 {
-                    if expecting_key {
-                        current_key = Some(value);
-                        expecting_key = false;
-                    } else if expecting_value && current_key.as_deref() == Some("error") {
-                        return Some(value);
-                    } else {
-                        expecting_value = false;
-                    }
-                }
-            }
-            ':' if depth == 1 => {
-                if current_key.as_deref() == Some("error") {
-                    expecting_value = true;
-                }
-            }
-            ',' if depth == 1 => {
-                expecting_key = true;
-                current_key = None;
-                expecting_value = false;
-            }
-            _ if depth == 1 && expecting_value && !character.is_whitespace() => {
-                // `null`, a number, a bool, ... is a complete value; a later
-                // string is not this key's value (malformed JSON).
-                expecting_value = false;
-                current_key = None;
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Read one JSON string literal's contents into its decoded form. Returns
-/// `None` when the prefix ends before the closing quote.
-fn read_json_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
-    let mut raw = String::new();
-    loop {
-        match chars.next()? {
-            '"' => return Some(decode_json_escapes(&raw)),
-            '\\' => {
-                raw.push('\\');
-                let escape = chars.next()?;
-                raw.push(escape);
-                if escape == 'u' {
-                    for _ in 0..4 {
-                        raw.push(chars.next()?);
-                    }
-                }
-            }
-            character => raw.push(character),
-        }
-    }
+    };
+    matches!(status, 400 | 401)
+        && matches!(
+            value.get("error").and_then(Value::as_str),
+            Some("invalid_grant" | "invalid_client" | "unauthorized_client")
+        )
 }
 
 #[cfg(test)]
@@ -2108,82 +2000,72 @@ mod tests {
         assert!(session.needs_relogin());
     }
 
+    #[tokio::test]
+    async fn oversized_refresh_error_keeps_the_credential() {
+        let server = MockServer::start().await;
+        let body = format!(
+            r#"{{"error":"invalid_grant","detail":"{}"}}"#,
+            "x".repeat(64 * 1024)
+        );
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(body))
+            .mount(&server)
+            .await;
+        let session = test_session(
+            format!("{}/token", server.uri()),
+            expired("at-old", "rt-bad"),
+            None,
+        );
+
+        let error = session.bearer().await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "token refresh failed: 400 Bad Request; will retry on the next request"
+        );
+        assert!(!session.needs_relogin());
+    }
+
     #[test]
-    fn only_terminal_rejections_are_definitive() {
-        let body = |text: &str| ErrorBody {
-            text: text.to_string(),
-            truncated: false,
-        };
+    fn only_complete_terminal_rejections_are_definitive() {
         let grant = r#"{"error":"invalid_grant"}"#;
-        assert!(refresh_failure_is_definitive(400, &body(grant)));
-        assert!(refresh_failure_is_definitive(
-            401,
-            &body(r#"{"error":"invalid_client"}"#)
-        ));
-        assert!(refresh_failure_is_definitive(
-            400,
-            &body(r#"{"error":"unauthorized_client"}"#)
-        ));
-        // Transient or ambiguous: keep the credential and retry later.
-        assert!(!refresh_failure_is_definitive(503, &body(grant)));
-        assert!(!refresh_failure_is_definitive(429, &body(grant)));
-        assert!(!refresh_failure_is_definitive(500, &body(grant)));
-        assert!(!refresh_failure_is_definitive(400, &body("not json")));
-        assert!(!refresh_failure_is_definitive(
-            400,
-            &body(r#"{"error":"temporarily_unavailable"}"#)
-        ));
-        assert!(!refresh_failure_is_definitive(401, &body("")));
-
-        // A body cut by the read cap still yields its error code, but the
-        // fallback is limited to truncated bodies.
-        let truncated = ErrorBody {
-            text: r#"{"error":"invalid_grant","detail":"diagnostic"#.to_string(),
-            truncated: true,
-        };
-        assert!(refresh_failure_is_definitive(400, &truncated));
-        assert!(!refresh_failure_is_definitive(
-            400,
-            &ErrorBody {
-                text: truncated.text,
-                truncated: false,
-            }
-        ));
-
-        // Only the top-level `error` counts. A nested diagnostic carrying
-        // `invalid_grant` must not outvote a top-level temporary failure.
-        let nested = ErrorBody {
-            text: r#"{"diagnostics":{"error":"invalid_grant"},"error":"temporarily_unavailable","detail":"#.to_string(),
-            truncated: true,
-        };
-        assert!(!refresh_failure_is_definitive(400, &nested));
-        let top_level = ErrorBody {
-            text: r#"{"diagnostics":{"error":"temporarily_unavailable"},"error":"invalid_grant","detail":"#.to_string(),
-            truncated: true,
-        };
-        assert!(refresh_failure_is_definitive(400, &top_level));
-
-        // A truncated non-JSON page may contain a JSON-looking fragment; it is
-        // not an authorization-server error object.
-        let html = ErrorBody {
-            text: r#"<html><body>upstream diagnostic {"error":"invalid_grant"}</body>"#.to_string(),
-            truncated: true,
-        };
-        assert!(!refresh_failure_is_definitive(400, &html));
-
-        // Malformed values are not silently skipped: a later string is not
-        // this `error` value, and a nested object is not a string value.
-        for text in [
-            r#"{"error": null "invalid_grant","detail":"#,
-            r#"{"error": {"message":"invalid_grant"},"detail":"#,
-            r#"{"error": true "invalid_grant","detail":"#,
-            r#"{"error": 400 "invalid_grant","detail":"#,
+        for (status, text, truncated, definitive) in [
+            (400, grant, false, true),
+            (401, r#"{"error":"invalid_client"}"#, false, true),
+            (400, r#"{"error":"unauthorized_client"}"#, false, true),
+            (503, grant, false, false),
+            (429, grant, false, false),
+            (500, grant, false, false),
+            (400, "not json", false, false),
+            (401, "", false, false),
+            (400, r#"{"error":"temporarily_unavailable"}"#, false, false),
+            (
+                400,
+                r#"{"diagnostics":{"error":"invalid_grant"}}"#,
+                false,
+                false,
+            ),
+            (400, r#"{"error":null}"#, false, false),
+            (400, grant, true, false),
+            (
+                400,
+                r#"{"error":"invalid_grant","detail":"cut"#,
+                true,
+                false,
+            ),
+            (
+                400,
+                r#"{"error"::"invalid_grant","detail":"cut"#,
+                true,
+                false,
+            ),
         ] {
-            let malformed = ErrorBody {
-                text: text.to_string(),
-                truncated: true,
-            };
-            assert!(!refresh_failure_is_definitive(400, &malformed), "{text}");
+            let body = ErrorBody::from_bytes(text.as_bytes(), truncated);
+            assert_eq!(
+                refresh_failure_is_definitive(status, &body),
+                definitive,
+                "{status} {text:?}, truncated={truncated}"
+            );
         }
     }
 
