@@ -1281,6 +1281,12 @@ fn refresh_failure_is_definitive(status: u16, body: &ErrorBody) -> bool {
 /// Nested diagnostic fields are ignored: a nested `"error":"invalid_grant"`
 /// must not outvote a top-level `temporarily_unavailable`.
 fn error_field_from_prefix(body: &str) -> Option<String> {
+    // The fallback is for a JSON object cut off mid-document, not for arbitrary
+    // text that happens to contain a JSON fragment (an HTML error page).
+    let body = body.trim_start_matches('\u{FEFF}').trim_start();
+    if !body.starts_with('{') {
+        return None;
+    }
     let mut chars = body.chars().peekable();
     let mut depth = 0usize;
     let mut expecting_key = false;
@@ -2145,6 +2151,14 @@ mod tests {
             truncated: true,
         };
         assert!(refresh_failure_is_definitive(400, &top_level));
+
+        // A truncated non-JSON page may contain a JSON-looking fragment; it is
+        // not an authorization-server error object.
+        let html = ErrorBody {
+            text: r#"<html><body>upstream diagnostic {"error":"invalid_grant"}</body>"#.to_string(),
+            truncated: true,
+        };
+        assert!(!refresh_failure_is_definitive(400, &html));
     }
 
     /// A stalled token endpoint must not pin the refresh: the request fails on

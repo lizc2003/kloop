@@ -72,9 +72,12 @@
   与 `rpc_notification` 供两个传输共用；字节层 SSE 分帧下沉到 `kloop-protocol::sse`，event/data 与
   JSON-RPC `data` 解释仍各留一份。复审后分帧改为回调借用切片，不再逐帧复制整块。
 - 验证：`cargo test -p kloop-protocol --lib`（24）、`cargo test -p kloop-provider --lib`（71）、
-  `cargo test -p kloop-mcp`（107 lib + 19 client）、`cargo test -p kloop --bin kloop mcp::`（35）与
+  `cargo test -p kloop-mcp`（109 lib + 19 client）、`cargo test -p kloop --bin kloop mcp::`（35）与
   startup 快照用例、`cargo check -p kloop`、`cargo fmt --all --check`、`git diff --check`。
   未跑 `make check`、parity、真实 API。
 - 再次复审：JSON 错误体在解析后的 `Value` 上递归脱敏（含 key），避免重新序列化把引号/反斜杠转义后匹配不到；
   截断的 JSON 先解转义再匹配；OAuth 截断前缀只认顶层 `error`，嵌套诊断里的 `invalid_grant` 不再误触发重登录；
   SSE 分帧器在回调失败或帧超限后把 `scan_from` 归零，后续 `feed` 不会跳过已缓冲的帧。
+- 第三次复审：序列化结果再跑一次文本脱敏，覆盖 JSON 数字/布尔回显的凭据；错误详情统一过滤控制字符与
+  bidi/零宽字符（保留换行和 tab），截断 JSON 解码出的 `\u001b` 不会进终端；OAuth 前缀回退只接受以
+  `{` 开头的截断体，HTML 错误页里的 JSON 片段不会误触发重登录；SSE 复用测试改为失败帧后留两个完整帧。

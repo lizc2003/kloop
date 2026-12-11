@@ -235,7 +235,7 @@ mod tests {
         let mut framer = SseFramer::default();
         let mut first = true;
         let error = framer
-            .feed(b"data: one\n\ndata: two\n\n", 64, |_| {
+            .feed(b"data: one\n\ndata: two\n\ndata: three\n\n", 64, |_| {
                 if first {
                     first = false;
                     Err("stop")
@@ -246,7 +246,8 @@ mod tests {
             .unwrap_err();
         assert_eq!(error, SseFeedError::Frame("stop"));
 
-        // The second frame was already in the buffer and must be found again.
+        // Two complete frames were already in the buffer and must both be
+        // found again; a cursor at the old tail would skip the first boundary.
         let mut frames = Vec::new();
         framer
             .feed(b"", 64, |frame| {
@@ -254,8 +255,9 @@ mod tests {
                 Ok::<(), ()>(())
             })
             .unwrap();
-        assert_eq!(frames.len(), 1);
+        assert_eq!(frames.len(), 2);
         assert_eq!(lines(&frames[0]), vec!["data: two"]);
+        assert_eq!(lines(&frames[1]), vec!["data: three"]);
         assert_eq!(framer.buffered_content_len(), 0);
     }
 }

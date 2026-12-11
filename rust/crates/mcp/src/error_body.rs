@@ -82,18 +82,42 @@ pub(crate) fn bounded_detail(body: &ErrorBody, secrets: &[&str]) -> String {
     let text = match serde_json::from_str::<Value>(&body.text) {
         Ok(mut value) => {
             redact_value(&mut value, &needles);
-            serde_json::to_string(&value).unwrap_or_else(|_| redact_text(&body.text, &needles))
+            let serialized =
+                serde_json::to_string(&value).unwrap_or_else(|_| redact_text(&body.text, &needles));
+            // Numbers and booleans serialize as bare text, so a credential
+            // echoed as `123456` needs this final pass even though string
+            // values were already redacted.
+            redact_text(&serialized, &needles)
         }
         Err(_) if looks_like_json(&body.text) => {
             redact_text(&decode_json_escapes(&body.text), &needles)
         }
         Err(_) => redact_text(&body.text, &needles),
     };
+    let text = sanitize_display(&text);
     let mut detail = clip_chars(&text, MAX_ERROR_DETAIL_CHARS, "…").into_owned();
     if body.truncated {
         detail.push('…');
     }
     detail
+}
+
+/// Keep the detail safe for a terminal and the model: JSON escapes decoded
+/// from a truncated body turn `\u001b` and friends into real control
+/// characters, and bidi/zero-width text can reorder the line. Newline and tab
+/// are the only layout characters kept.
+fn sanitize_display(text: &str) -> String {
+    text.chars()
+        .map(|character| {
+            if matches!(character, '\n' | '\t') {
+                character
+            } else if crate::is_invisible_or_bidi(character) {
+                '\u{FFFD}'
+            } else {
+                character
+            }
+        })
+        .collect()
 }
 
 fn redact_text(text: &str, needles: &[&str]) -> String {
@@ -267,6 +291,30 @@ mod tests {
         assert!(!detail.contains("sk-secret"), "{detail}");
         assert!(!detail.contains("\\u0073"), "{detail}");
         assert!(detail.contains(REDACTED), "{detail}");
+    }
+
+    #[test]
+    fn redacts_a_numeric_credential() {
+        let body = body(
+            serde_json::json!({"error": "bad", "token": 123456}).to_string(),
+            false,
+        );
+        let detail = bounded_detail(&body, &["123456"]);
+        assert!(!detail.contains("123456"), "{detail}");
+        assert!(detail.contains(REDACTED), "{detail}");
+    }
+
+    #[test]
+    fn decoded_control_characters_are_not_shown_raw() {
+        let body = body(r#"{"error":"bad","token":"\u001b[31mred","detail":"#, true);
+        let detail = bounded_detail(&body, &[]);
+        assert!(
+            !detail
+                .chars()
+                .any(|character| character.is_control() && !matches!(character, '\n' | '\t')),
+            "{detail:?}"
+        );
+        assert!(detail.contains('\u{FFFD}'), "{detail:?}");
     }
 
     #[test]
