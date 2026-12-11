@@ -41,6 +41,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use url::Url;
 
+use crate::error_body::ErrorBody;
 use crate::error_body::bounded_detail;
 use crate::error_body::read_error_body;
 
@@ -1253,17 +1254,35 @@ async fn store_refreshed(
 /// of OAuth's terminal error codes (RFC 6749 §5.2) means logging in again is
 /// the only way forward. Everything else (5xx, 429, an unparsable body) is
 /// treated as transient and left for the next request.
-fn refresh_failure_is_definitive(status: u16, body: &str) -> bool {
+fn refresh_failure_is_definitive(status: u16, body: &ErrorBody) -> bool {
     if !matches!(status, 400 | 401) {
         return false;
     }
-    let error = serde_json::from_str::<Value>(body)
+    let error = serde_json::from_str::<Value>(&body.text)
         .ok()
-        .and_then(|doc| doc["error"].as_str().map(str::to_string));
+        .and_then(|doc| doc["error"].as_str().map(str::to_string))
+        .or_else(|| {
+            // A body cut at the read cap is not valid JSON, but the terminal
+            // `error` field normally sits before the oversized diagnostic.
+            body.truncated
+                .then(|| error_field_from_prefix(&body.text))
+                .flatten()
+        });
     matches!(
         error.as_deref(),
         Some("invalid_grant" | "invalid_client" | "unauthorized_client")
     )
+}
+
+/// The `error` string of a truncated JSON object, without requiring the rest of
+/// the document. Used only for a body the read cap cut short, so a broken
+/// document is not promoted to a definitive rejection by accident.
+fn error_field_from_prefix(body: &str) -> Option<String> {
+    let rest = &body[body.find("\"error\"")? + "\"error\"".len()..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
 }
 
 #[cfg(test)]
@@ -2008,26 +2027,45 @@ mod tests {
 
     #[test]
     fn only_terminal_rejections_are_definitive() {
+        let body = |text: &str| ErrorBody {
+            text: text.to_string(),
+            truncated: false,
+        };
         let grant = r#"{"error":"invalid_grant"}"#;
-        assert!(refresh_failure_is_definitive(400, grant));
+        assert!(refresh_failure_is_definitive(400, &body(grant)));
         assert!(refresh_failure_is_definitive(
             401,
-            r#"{"error":"invalid_client"}"#
+            &body(r#"{"error":"invalid_client"}"#)
         ));
         assert!(refresh_failure_is_definitive(
             400,
-            r#"{"error":"unauthorized_client"}"#
+            &body(r#"{"error":"unauthorized_client"}"#)
         ));
         // Transient or ambiguous: keep the credential and retry later.
-        assert!(!refresh_failure_is_definitive(503, grant));
-        assert!(!refresh_failure_is_definitive(429, grant));
-        assert!(!refresh_failure_is_definitive(500, grant));
-        assert!(!refresh_failure_is_definitive(400, "not json"));
+        assert!(!refresh_failure_is_definitive(503, &body(grant)));
+        assert!(!refresh_failure_is_definitive(429, &body(grant)));
+        assert!(!refresh_failure_is_definitive(500, &body(grant)));
+        assert!(!refresh_failure_is_definitive(400, &body("not json")));
         assert!(!refresh_failure_is_definitive(
             400,
-            r#"{"error":"temporarily_unavailable"}"#
+            &body(r#"{"error":"temporarily_unavailable"}"#)
         ));
-        assert!(!refresh_failure_is_definitive(401, ""));
+        assert!(!refresh_failure_is_definitive(401, &body("")));
+
+        // A body cut by the read cap still yields its error code, but the
+        // fallback is limited to truncated bodies.
+        let truncated = ErrorBody {
+            text: r#"{"error":"invalid_grant","detail":"diagnostic"#.to_string(),
+            truncated: true,
+        };
+        assert!(refresh_failure_is_definitive(400, &truncated));
+        assert!(!refresh_failure_is_definitive(
+            400,
+            &ErrorBody {
+                text: truncated.text,
+                truncated: false,
+            }
+        ));
     }
 
     /// A stalled token endpoint must not pin the refresh: the request fails on

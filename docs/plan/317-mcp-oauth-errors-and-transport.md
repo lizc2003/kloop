@@ -60,14 +60,18 @@
 - 回调：读错误按“忽略这条连接”处理；accept 的 ConnectionAborted/ConnectionReset/Interrupted 继续等待，
   其余 accept 错误仍终止。`next_callback_connection` 的单测覆盖“一次瞬时错误后正常返回”。
 - 错误体：新增 `mcp/src/error_body.rs`，读上限 64 KiB、按字符截 4096、替换已知 bearer 与静态头值（含
-  `Bearer ` 前缀里的 token）；HTTP 非 2xx、token exchange、refresh 三处共用。
+  `Bearer ` 前缀里的 token）；HTTP 非 2xx、token exchange、refresh 三处共用。复审后改为按原始字节
+  解码静态头值（非 ASCII 的 obs-text 也能脱敏），JSON 体先解析再序列化，转义后的 token 也能命中；
+  截断状态随结果返回，refresh 的 definitive 判定在截断时从 `error` 字段前缀取值，界面消息带截断标记。
 - 第 3 条：HTTP 不补通知/拒绝 POST，`design/mcp.md` 写明响应流里的服务器消息也被丢弃。
 - 配置：`http_headers` 中任意大小写的 `Authorization` 在解析时报错，提示改用 `bearer_token` 或 OAuth。
-- 优化：base64 只做一次语法/长度检查、不再完整解码；分页、资源读取与 tools/call 预算改用传输层记录的
+- 优化：base64 只做一次语法/长度检查、不再完整解码；tools/call 之后 CLI 走
+  `content_blocks_validated`，不再重复扫描同一张图；分页、资源读取与 tools/call 预算改用传输层记录的
   原始线上字节数，不再整体重序列化。
 - 去重：`kloop-mcp` 导出 `is_invisible_or_bidi` 与 `is_supported_image_mime`；`McpRpcError::from_value`
   与 `rpc_notification` 供两个传输共用；字节层 SSE 分帧下沉到 `kloop-protocol::sse`，event/data 与
-  JSON-RPC `data` 解释仍各留一份。
-- 验证：`cargo test -p kloop-protocol --lib`、`cargo test -p kloop-provider --lib`、
-  `cargo test -p kloop-mcp`（lib + client）、`cargo test -p kloop --bin kloop mcp::` 与
-  startup 快照用例、`cargo check -p kloop`、`cargo fmt --all`。未跑 `make check`、parity、真实 API。
+  JSON-RPC `data` 解释仍各留一份。复审后分帧改为回调借用切片，不再逐帧复制整块。
+- 验证：`cargo test -p kloop-protocol --lib`（23）、`cargo test -p kloop-provider --lib`（71）、
+  `cargo test -p kloop-mcp`（105 lib + 19 client）、`cargo test -p kloop --bin kloop mcp::`（35）与
+  startup 快照用例、`cargo check -p kloop`、`cargo fmt --all --check`、`git diff --check`。
+  未跑 `make check`、parity、真实 API。

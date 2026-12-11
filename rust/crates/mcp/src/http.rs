@@ -372,11 +372,15 @@ impl HttpTransport {
             if code == 401 {
                 return Err(Attempt::Fatal(anyhow::Error::new(McpAuthenticationError)));
             }
-            let mut secrets: Vec<&str> = self
+            // `HeaderValue::to_str` rejects non-ASCII bytes that `HeaderValue::from_str`
+            // accepts (obs-text), so decode the raw bytes the same lossy way as
+            // the body; otherwise that credential would never be redacted.
+            let secret_values: Vec<String> = self
                 .base_headers
                 .values()
-                .filter_map(|value| value.to_str().ok())
+                .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
                 .collect();
+            let mut secrets: Vec<&str> = secret_values.iter().map(String::as_str).collect();
             if let Some((bearer, _)) = &used_bearer {
                 secrets.push(bearer);
             }
@@ -1199,6 +1203,27 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             "{}",
             message.chars().count()
         );
+    }
+
+    /// A non-ASCII static header value is valid obs-text, but `to_str` cannot
+    /// read it; the error body must still redact it.
+    #[tokio::test]
+    async fn non_ascii_static_header_secret_is_redacted() {
+        const SECRET: &str = "sk-秘密-ключ";
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(format!("rejected {SECRET}")))
+            .mount(&server)
+            .await;
+
+        let client = client(
+            server.uri(),
+            BTreeMap::from([("X-Api-Key".to_string(), SECRET.to_string())]),
+        );
+        let error = client.list_tools().await.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(!message.contains(SECRET), "{message}");
+        assert!(message.contains("[redacted]"), "{message}");
     }
 
     /// A 502 may have run the operation already, so a non-idempotent

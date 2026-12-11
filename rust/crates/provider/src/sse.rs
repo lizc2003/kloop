@@ -5,6 +5,7 @@
 //! Byte-level framing lives in [`kloop_protocol::sse`]; this module keeps only
 //! the provider interpretation: `event:` and `data:` fields.
 
+use kloop_protocol::sse::SseFeedError;
 use kloop_protocol::sse::SseFramer;
 use kloop_protocol::sse::frame_lines;
 
@@ -21,24 +22,24 @@ pub struct SseFrame {
 
 impl SseParser {
     pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<SseFrame>, crate::ProviderFailure> {
-        let raw_frames = self
-            .framer
-            .feed(chunk, crate::stream::STREAM_MAX_FRAME_BYTES)
-            .map_err(|_| {
-                crate::ProviderFailure::response_too_large(format!(
+        let mut frames = Vec::new();
+        self.framer
+            .feed(chunk, crate::stream::STREAM_MAX_FRAME_BYTES, |frame| {
+                let raw = std::str::from_utf8(frame).map_err(|invalid| {
+                    crate::ProviderFailure::protocol(format!(
+                        "SSE frame was not valid UTF-8: {invalid}"
+                    ))
+                })?;
+                frames.extend(parse_frame(raw));
+                Ok(())
+            })
+            .map_err(|error| match error {
+                SseFeedError::TooLarge(_) => crate::ProviderFailure::response_too_large(format!(
                     "SSE frame exceeded {} bytes",
                     crate::stream::STREAM_MAX_FRAME_BYTES
-                ))
+                )),
+                SseFeedError::Frame(error) => error,
             })?;
-        let mut frames = Vec::new();
-        for frame in raw_frames {
-            let raw = std::str::from_utf8(&frame).map_err(|invalid| {
-                crate::ProviderFailure::protocol(format!(
-                    "SSE frame was not valid UTF-8: {invalid}"
-                ))
-            })?;
-            frames.extend(parse_frame(raw));
-        }
         // Same rule as a complete frame: trailing line terminators may be the
         // start of the blank-line separator, so the unfinished frame is capped
         // by its content too. Otherwise the verdict would depend on how many

@@ -5,6 +5,7 @@
 //! Byte-level framing lives in [`kloop_protocol::sse`]; this module keeps only
 //! the MCP interpretation: collect `data:` lines and join them with `\n`.
 
+use kloop_protocol::sse::SseFeedError;
 use kloop_protocol::sse::SseFramer;
 use kloop_protocol::sse::frame_lines;
 
@@ -19,24 +20,29 @@ impl SseParser {
     /// crate wire cap; the same check runs on unfinished frames, so the
     /// verdict does not depend on where the separator falls across chunks.
     pub(crate) fn feed(&mut self, chunk: &[u8]) -> Result<Vec<String>, usize> {
-        let frames = self.framer.feed(chunk, crate::MAX_WIRE_MESSAGE_BYTES)?;
         let mut out = Vec::new();
-        for frame in frames {
-            // A complete frame is valid UTF-8 except for payload bytes the
-            // server itself got wrong; keep the old lossy handling rather than
-            // failing the whole call.
-            let raw = String::from_utf8_lossy(&frame);
-            let mut data_lines = Vec::new();
-            for line in frame_lines(&raw) {
-                if let Some(rest) = line.strip_prefix("data:") {
-                    data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+        self.framer
+            .feed(chunk, crate::MAX_WIRE_MESSAGE_BYTES, |frame| {
+                // A complete frame is valid UTF-8 except for payload bytes the
+                // server itself got wrong; keep the old lossy handling rather
+                // than failing the whole call.
+                let raw = String::from_utf8_lossy(frame);
+                let mut data_lines = Vec::new();
+                for line in frame_lines(&raw) {
+                    if let Some(rest) = line.strip_prefix("data:") {
+                        data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+                    }
+                    // event:/id:/retry:/comments (":...") are irrelevant here.
                 }
-                // event:/id:/retry:/comments (":...") are irrelevant here.
-            }
-            if !data_lines.is_empty() {
-                out.push(data_lines.join("\n"));
-            }
-        }
+                if !data_lines.is_empty() {
+                    out.push(data_lines.join("\n"));
+                }
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .map_err(|error| match error {
+                SseFeedError::TooLarge(content_len) => content_len,
+                SseFeedError::Frame(never) => match never {},
+            })?;
         Ok(out)
     }
 

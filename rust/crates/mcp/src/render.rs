@@ -69,6 +69,32 @@ fn usable_image(item: &Value) -> bool {
         })
 }
 
+/// The `content_blocks` path after `validate_call_tool_result`: base64 validity
+/// and the decoded size were already checked once for every image. Only the
+/// length formula remains (O(1)), so a large image is not scanned twice.
+fn usable_image_validated(item: &Value) -> bool {
+    item["type"] == "image"
+        && item["mimeType"]
+            .as_str()
+            .is_some_and(is_supported_image_mime)
+        && item["data"]
+            .as_str()
+            .is_some_and(|data| decoded_base64_len_validated(data) <= MAX_CALL_IMAGE_BYTES)
+}
+
+/// Decoded length of canonical base64 that has already passed validation.
+/// Computing padding is O(1); callers must not use this on untrusted input.
+fn decoded_base64_len_validated(encoded: &str) -> usize {
+    let padding = if encoded.ends_with("==") {
+        2
+    } else if encoded.ends_with('=') {
+        1
+    } else {
+        0
+    };
+    (encoded.len() / 4 * 3).saturating_sub(padding)
+}
+
 /// Build canonical content blocks from an MCP content array **when it carries
 /// at least one usable image** — so the model sees the picture instead of an
 /// `[image: …]` tag. Returns `None` for a text-only (or image-free) result,
@@ -76,6 +102,21 @@ fn usable_image(item: &Value) -> bool {
 /// every non-image item folds into `Text` blocks (rendered as in
 /// [`render_item`]), preserving order relative to the images.
 pub fn content_blocks(content: &Value) -> Option<Vec<ContentBlock>> {
+    content_blocks_with(content, usable_image)
+}
+
+/// [`content_blocks`] for a result already accepted by
+/// [`McpClient::call_tool_structured`](crate::McpClient::call_tool_structured):
+/// every image's base64 validity and decoded size were checked there, so this
+/// path skips a second full scan of the payload.
+pub fn content_blocks_validated(content: &Value) -> Option<Vec<ContentBlock>> {
+    content_blocks_with(content, usable_image_validated)
+}
+
+fn content_blocks_with(
+    content: &Value,
+    usable_image: impl Fn(&Value) -> bool,
+) -> Option<Vec<ContentBlock>> {
     let items = content.as_array()?;
     // Decide each item once: the old code decoded every image in `any` and
     // then again per item.
@@ -110,4 +151,20 @@ pub fn content_blocks(content: &Value) -> Option<Vec<ContentBlock>> {
         blocks.push(ContentBlock::Text { text: pending });
     }
     Some(blocks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn validated_and_unvalidated_paths_agree_for_a_valid_image() {
+        let content = json!([
+            {"type": "text", "text": "before"},
+            {"type": "image", "mimeType": "image/png", "data": "aGk="},
+            {"type": "text", "text": "after"},
+        ]);
+        assert_eq!(content_blocks(&content), content_blocks_validated(&content));
+    }
 }

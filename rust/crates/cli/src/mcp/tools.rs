@@ -703,7 +703,7 @@ impl ToolSource for McpToolSource {
             let structured =
                 self.classify_request(client.call_tool_structured(&raw, input).await)?;
             let text = kloop_mcp::render_result(&structured);
-            let blocks = kloop_mcp::content_blocks(&structured["content"]);
+            let blocks = kloop_mcp::content_blocks_validated(&structured["content"]);
             Ok(SourceOutput {
                 text,
                 blocks,

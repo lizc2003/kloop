@@ -3377,3 +3377,9 @@ Plan 316 的 fork 即使在写盘前取到租约，Config 构建失败也会先�
 就能取消整个登录。修法是分开两层判据——单条连接的读错误映射成“忽略这条连接”，accept 只对
 ConnectionAborted / ConnectionReset / Interrupted 继续等待，其余（如权限或 fd 耗尽）仍失败；
 再给 accept 循环一个可注入的 seam，测试“一次瞬时错误之后仍拿到连接”，而不是只测错误分类。
+
+482. **给错误体设上限时，展示用的截断不能顺带改变业务判定。** OAuth refresh 是否要重新登录取决于
+token 端点错误体里的 `error` 字段；把响应体截到 64 KiB 后再做 JSON 解析，一个带超长诊断字段的
+`invalid_grant` 会解析失败，被当成暂时故障而继续重试。读取结果因此要同时带“是否截断”，展示侧
+加可见标记，语义侧在截断时从 JSON 前缀里单独取 `error` 字段。同理，脱敏要按原始头值字节解码
+（`HeaderValue::to_str` 会拒绝非 ASCII），并把 JSON 体规范化后再匹配，否则转义后的凭据会漏掉。

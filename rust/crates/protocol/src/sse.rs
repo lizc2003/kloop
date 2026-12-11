@@ -23,22 +23,41 @@ pub struct SseFramer {
     scan_from: usize,
 }
 
+/// Failure from [`SseFramer::feed`]: the frame cap was exceeded, or the
+/// caller's frame handler rejected a frame.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SseFeedError<E> {
+    TooLarge(usize),
+    Frame(E),
+}
+
 impl SseFramer {
-    /// Feed a chunk; return the raw bytes of any completed frames. `Err(bytes)`
-    /// reports a complete frame whose content exceeds `max_frame_bytes`; the
-    /// same check must be run on an unfinished frame via
+    /// Feed a chunk and hand each completed frame's raw bytes to `on_frame`.
+    /// The slice borrows the framer's buffer, so the caller parses in place;
+    /// nothing is copied per frame.
+    ///
+    /// `TooLarge(bytes)` reports a complete frame whose content exceeds
+    /// `max_frame_bytes`; the same check must be run on an unfinished frame via
     /// [`Self::buffered_content_len`], so the verdict does not depend on where
-    /// the separator falls across chunks.
+    /// the separator falls across chunks. `Frame` carries the handler's own
+    /// error and stops at that frame.
     ///
     /// Frames are parsed in place and the consumed prefix is dropped once at
     /// the end: draining per frame memmoves the whole remainder, which goes
     /// quadratic when one chunk carries thousands of small frames.
-    pub fn feed(&mut self, chunk: &[u8], max_frame_bytes: usize) -> Result<Vec<Vec<u8>>, usize> {
+    pub fn feed<F, E>(
+        &mut self,
+        chunk: &[u8],
+        max_frame_bytes: usize,
+        mut on_frame: F,
+    ) -> Result<(), SseFeedError<E>>
+    where
+        F: FnMut(&[u8]) -> Result<(), E>,
+    {
         self.buf.extend_from_slice(chunk);
-        let mut frames = Vec::new();
         let mut consumed = 0;
         let mut scan_from = self.scan_from;
-        let mut oversized = None;
+        let mut outcome = None;
         loop {
             // Blank lines separate frames, and a stream may open with them.
             // A trailing CR stays: the next chunk decides whether it was a
@@ -64,18 +83,22 @@ impl SseFramer {
             // same verdict either way.
             let content_len = content_end - consumed;
             if content_len > max_frame_bytes {
-                oversized = Some(content_len);
+                outcome = Some(SseFeedError::TooLarge(content_len));
                 break;
             }
-            frames.push(self.buf[consumed..end].to_vec());
+            let frame_start = consumed;
             consumed = end;
             scan_from = end;
+            if let Err(error) = on_frame(&self.buf[frame_start..end]) {
+                outcome = Some(SseFeedError::Frame(error));
+                break;
+            }
         }
         self.buf.drain(..consumed);
         self.scan_from = self.buf.len().saturating_sub(2);
-        match oversized {
-            Some(content_len) => Err(content_len),
-            None => Ok(frames),
+        match outcome {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 
@@ -151,11 +174,27 @@ mod tests {
             .collect()
     }
 
+    fn collect(framer: &mut SseFramer, chunk: &[u8], max: usize) -> Result<Vec<Vec<u8>>, usize> {
+        let mut frames = Vec::new();
+        match framer.feed(chunk, max, |frame| {
+            frames.push(frame.to_vec());
+            Ok::<(), std::convert::Infallible>(())
+        }) {
+            Ok(()) => Ok(frames),
+            Err(SseFeedError::TooLarge(content_len)) => Err(content_len),
+            Err(SseFeedError::Frame(never)) => match never {},
+        }
+    }
+
     #[test]
     fn frames_split_across_chunks_and_leading_blank_lines() {
         let mut framer = SseFramer::default();
-        assert!(framer.feed(b"\r\ndata: one\r", 64).unwrap().is_empty());
-        let frames = framer.feed(b"\n\r\ndata: two\n\n", 64).unwrap();
+        assert!(
+            collect(&mut framer, b"\r\ndata: one\r", 64)
+                .unwrap()
+                .is_empty()
+        );
+        let frames = collect(&mut framer, b"\n\r\ndata: two\n\n", 64).unwrap();
         assert_eq!(frames.len(), 2);
         assert_eq!(lines(&frames[0]), vec!["data: one"]);
         assert_eq!(lines(&frames[1]), vec!["data: two"]);
@@ -165,9 +204,9 @@ mod tests {
     #[test]
     fn trailing_cr_at_chunk_boundary_waits_for_the_next_byte() {
         let mut framer = SseFramer::default();
-        assert!(framer.feed(b"data: ok\r", 64).unwrap().is_empty());
-        assert!(framer.feed(b"\n", 64).unwrap().is_empty());
-        let frames = framer.feed(b"\n", 64).unwrap();
+        assert!(collect(&mut framer, b"data: ok\r", 64).unwrap().is_empty());
+        assert!(collect(&mut framer, b"\n", 64).unwrap().is_empty());
+        let frames = collect(&mut framer, b"\n", 64).unwrap();
         assert_eq!(frames.len(), 1);
         assert_eq!(lines(&frames[0]), vec!["data: ok"]);
     }
@@ -175,11 +214,11 @@ mod tests {
     #[test]
     fn complete_and_unfinished_frames_share_the_content_cap() {
         let mut whole = SseFramer::default();
-        assert_eq!(whole.feed(b"abc\n\n", 3).unwrap().len(), 1);
-        assert_eq!(whole.feed(b"abcd\n\n", 3), Err(4));
+        assert_eq!(collect(&mut whole, b"abc\n\n", 3).unwrap().len(), 1);
+        assert_eq!(collect(&mut whole, b"abcd\n\n", 3), Err(4));
 
         let mut partial = SseFramer::default();
-        assert!(partial.feed(b"abc\r", 3).unwrap().is_empty());
+        assert!(collect(&mut partial, b"abc\r", 3).unwrap().is_empty());
         assert_eq!(partial.buffered_content_len(), 3);
     }
 }

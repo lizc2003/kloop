@@ -36,6 +36,7 @@ use crate::oauth::OAuthSession;
 use crate::stdio::StdioTransport;
 
 pub use crate::render::content_blocks;
+pub use crate::render::content_blocks_validated;
 pub use crate::render::render_result;
 
 /// Sent in `initialize`. Servers negotiate back the version they support;
