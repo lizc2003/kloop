@@ -6,9 +6,10 @@
 ## 背景
 
 - kloop 现在把 Chat 轨推理当作只读 transcript 数据：`provider_request_view` 对 Chat 目标
-  无条件剥掉 reasoning（`core/src/history.rs:1146` 的 `chat_target`），出站翻译遇到 Thinking
-  直接拒绝（`provider/src/openai.rs:181`），设计注释写明 “what Chat must not do is replay it”
-  （`core/src/provider_route.rs:567`）。
+  无条件剥掉 reasoning（`core/src/history.rs` `provider_request_view` 里的 `chat_target`），出站翻译
+  遇到 Thinking 直接拒绝（`provider/src/openai.rs` `to_openai_messages` 的 assistant 分支；user 分支与
+  `split_blocks_for_chat` 的同类拒绝不涉及回放），设计注释写明 “what Chat must not do is replay it”
+  （`core/src/provider_route.rs`，搜这句原文）。
 - pi 的 Chat 轨相反：推理文本来自哪个字段、或 OpenRouter/Kimi 的 `reasoning_details` 原始
   JSON，都存进 thinking signature；同一模型下一轮原样写回，换模型时剥掉
   （`packages/ai/src/api/openai-completions.ts:1254-1418`、
@@ -27,9 +28,12 @@
 
 1. **记录来源**
    - Chat 流解析时，把 Thinking 的来源写进 `ContentBlock::Thinking.signature`：
-     - 原始推理字段：存字段名（`reasoning_content` / `reasoning` / `reasoning_text`）；
+     - 原始推理字段：存字段名（`reasoning_content` / `reasoning` / `reasoning_text`）。plan 319 复审后
+       解析按这个顺序取第一个非空字段，记录的就是被选中的那个；
      - `reasoning_details`：存原始 JSON（至少保留 OpenRouter 的 `reasoning.text` /
        `reasoning.summary` / `reasoning.encrypted` 和 Kimi 的 `summary` / `encrypted` 形状）；
+     - GitHub Copilot 的 `reasoning_opaque`：pi 同样存进签名并回放（`openai-completions-reasoning.ts`
+       的 `opaque` 形状），开工时定是否纳入；
      - 没有来源（旧 transcript、无法识别的形状）：保持空签名，表示不可回放。
    - 签名格式必须是可判别的，不能把字段名和 JSON 混在一个字符串里靠猜；实现时用带
      tag 的序列化（例如 `{"kind":"field","name":…}` / `{"kind":"details","details":…}`），

@@ -85,6 +85,22 @@ fn openai(server: &MockServer) -> Provider {
     }
 }
 
+async fn ok_events(server: &MockServer) -> Vec<StreamEvent> {
+    collect(openai(server))
+        .await
+        .into_iter()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn terminal(outcome: AssistantOutcome, usage: Option<Usage>) -> StreamEvent {
+    StreamEvent::Terminal {
+        outcome,
+        usage,
+        reasoning_removals: Default::default(),
+    }
+}
+
 /// With nothing declared, the chat rail asks for the same output cap as
 /// Responses, and for the same reason: reasoning tokens come out of this
 /// budget too, and there is no "retry with a bigger cap" step behind either
@@ -558,44 +574,221 @@ async fn reasoning_text_alias_becomes_thinking_block() {
     )
     .await;
 
-    let ok: Vec<StreamEvent> = collect(openai(&server))
-        .await
-        .into_iter()
-        .map(|e| e.unwrap())
-        .collect();
-    assert!(matches!(&ok[0], StreamEvent::ThinkingDelta(t) if t == "hmm"));
-    assert!(matches!(
-        &ok[2],
-        StreamEvent::BlockDone(AssistantBlock::Thinking { thinking, .. }) if thinking == "hmm"
-    ));
+    assert_eq!(
+        ok_events(&server).await,
+        vec![
+            StreamEvent::ThinkingDelta("hmm".into()),
+            StreamEvent::TextDelta("4".into()),
+            StreamEvent::BlockDone(AssistantBlock::Thinking {
+                thinking: "hmm".into(),
+                signature: String::new(),
+            }),
+            StreamEvent::BlockDone(AssistantBlock::Text { text: "4".into() }),
+            terminal(AssistantOutcome::EndTurn, None),
+        ]
+    );
 }
 
-/// Non-empty aliases still have to agree; a disagreement is a broken wire,
-/// not a vendor spelling difference.
+/// Like pi, the first non-empty spelling in `reasoning_content`, `reasoning`,
+/// `reasoning_text` order wins. An empty one is absent, and a second filled
+/// one is the gateway mirroring itself, not a reason to fail the turn.
 #[tokio::test]
-async fn conflicting_reasoning_aliases_fail_closed() {
+async fn reasoning_aliases_take_the_first_non_empty_spelling() {
     let server = MockServer::start().await;
     mount_sse(
         &server,
         sse_body(
-            &[json!({"choices": [{"index": 0, "delta": {
-                "reasoning_content": "left",
-                "reasoning_text": "right",
-            }}]})],
-            false,
+            &[
+                json!({"choices": [{"index": 0, "delta": {
+                    "reasoning_content": "",
+                    "reasoning": "a",
+                    "reasoning_text": "x",
+                }}]}),
+                json!({"choices": [{"index": 0, "delta": {
+                    "reasoning_content": "b",
+                    "reasoning_text": "y",
+                }}]}),
+                json!({"choices": [{"index": 0, "delta": {"content": "4"}, "finish_reason": "stop"}]}),
+            ],
+            true,
         ),
     )
     .await;
 
-    let events = collect(openai(&server)).await;
-    assert_eq!(events.len(), 1);
-    let error = events.into_iter().next().unwrap().unwrap_err();
-    assert_eq!(error.kind(), &ProviderFailureKind::Protocol);
-    assert!(error.to_string().contains("reasoning aliases conflicted"));
+    assert_eq!(
+        ok_events(&server).await,
+        vec![
+            StreamEvent::ThinkingDelta("a".into()),
+            StreamEvent::ThinkingDelta("b".into()),
+            StreamEvent::TextDelta("4".into()),
+            StreamEvent::BlockDone(AssistantBlock::Thinking {
+                thinking: "ab".into(),
+                signature: String::new(),
+            }),
+            StreamEvent::BlockDone(AssistantBlock::Text { text: "4".into() }),
+            terminal(AssistantOutcome::EndTurn, None),
+        ]
+    );
+}
+
+/// `null` reads as absent inside a tool call too: gateways serialize the unset
+/// `id`, `type`, `name` and `arguments` of a continuation delta, or a whole
+/// `function`, as null (pi reads each of them through `?.`).
+#[tokio::test]
+async fn null_tool_call_fields_read_as_absent() {
+    let server = MockServer::start().await;
+    mount_sse(
+        &server,
+        sse_body(
+            &[
+                json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0, "id": "c1", "type": "function",
+                    "function": {"name": "bash", "arguments": null},
+                }]}}]}),
+                json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0, "id": null, "type": null,
+                    "function": {"name": null, "arguments": "{\"command\":\"ls\"}"},
+                }]}}]}),
+                json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0, "id": null, "type": null, "function": null,
+                }]}}]}),
+                json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+            ],
+            true,
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        ok_events(&server).await,
+        vec![
+            StreamEvent::BlockDone(AssistantBlock::ToolUse {
+                id: "c1".into(),
+                name: "bash".into(),
+                input: json!({"command": "ls"}),
+            }),
+            terminal(AssistantOutcome::ToolUse, None),
+        ]
+    );
+}
+
+/// Without a wire index, deltas join by call id and a new id starts a new
+/// call, as in pi. A final `message` never carries an index at all, so the
+/// same rule reads it.
+#[tokio::test]
+async fn tool_calls_without_an_index_join_by_id() {
+    let streamed = vec![
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+            "id": "c1", "type": "function",
+            "function": {"name": "bash", "arguments": "{\"comm"},
+        }]}}]}),
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+            "id": "c1", "function": {"arguments": "and\":\"ls\"}"},
+        }]}}]}),
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+            "id": "c2", "type": "function",
+            "function": {"name": "read_file", "arguments": "{\"path\":\"x\"}"},
+        }]}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+    ];
+    let message = vec![json!({"choices": [{
+        "index": 0,
+        "message": {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "c1", "type": "function",
+             "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}},
+            {"id": "c2", "type": "function",
+             "function": {"name": "read_file", "arguments": "{\"path\":\"x\"}"}},
+        ]},
+        "finish_reason": "tool_calls",
+    }]})];
+
+    let server = MockServer::start().await;
+    for wire in [streamed, message] {
+        server.reset().await;
+        mount_sse(&server, sse_body(&wire, true)).await;
+        assert_eq!(
+            ok_events(&server).await,
+            vec![
+                StreamEvent::BlockDone(AssistantBlock::ToolUse {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    input: json!({"command": "ls"}),
+                }),
+                StreamEvent::BlockDone(AssistantBlock::ToolUse {
+                    id: "c2".into(),
+                    name: "read_file".into(),
+                    input: json!({"path": "x"}),
+                }),
+                terminal(AssistantOutcome::ToolUse, None),
+            ]
+        );
+    }
+}
+
+/// A frame without a choice is skipped, as in pi: Azure opens with
+/// content-filter results under `choices: []` and no usage, and bookkeeping
+/// frames may carry no `choices` at all. A choice may omit its index or carry
+/// only the terminal, and Moonshot reports usage on the choice. Structure of
+/// the wrong type is still bad data.
+#[tokio::test]
+async fn frames_and_choices_without_semantic_structure_are_tolerated() {
+    let server = MockServer::start().await;
+    mount_sse(
+        &server,
+        sse_body(
+            &[
+                json!({"choices": [], "prompt_filter_results": [
+                    {"prompt_index": 0, "content_filter_results": {}}
+                ]}),
+                json!({"id": "chatcmpl-1", "object": "chat.completion.chunk"}),
+                json!({"choices": null}),
+                json!({"choices": [{"delta": {"content": "hi"}}]}),
+                json!({"choices": [{
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 1},
+                }]}),
+            ],
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(
+        ok_events(&server).await,
+        vec![
+            StreamEvent::TextDelta("hi".into()),
+            StreamEvent::BlockDone(AssistantBlock::Text { text: "hi".into() }),
+            terminal(
+                AssistantOutcome::EndTurn,
+                Some(Usage {
+                    input_tokens: 5,
+                    output_tokens: 1,
+                    ..Default::default()
+                }),
+            ),
+        ]
+    );
+
+    for (frame, message) in [
+        (json!({"choices": {"index": 0}}), "choices was not an array"),
+        (json!([1]), "frame was not a JSON object"),
+        (
+            json!({"choices": [{"index": 0, "delta": "hi"}]}),
+            "choice delta was not an object",
+        ),
+    ] {
+        server.reset().await;
+        mount_sse(&server, sse_body(&[frame], false)).await;
+        let events = collect(openai(&server)).await;
+        assert_eq!(events.len(), 1, "{message}");
+        let error = events.into_iter().next().unwrap().unwrap_err();
+        assert_eq!(error.kind(), &ProviderFailureKind::Protocol);
+        assert!(error.to_string().contains(message), "{error}");
+    }
 }
 
 /// An unknown finish reason names the value that arrived, like the Responses
-/// rail's unknown-event error.
+/// rail's unknown-event error, and does not retry: it is a wire change.
 #[tokio::test]
 async fn unknown_finish_reason_names_the_value() {
     let server = MockServer::start().await;
@@ -614,10 +807,71 @@ async fn unknown_finish_reason_names_the_value() {
     let events = collect(openai(&server)).await;
     let error = events.last().unwrap().as_ref().unwrap_err();
     assert_eq!(error.kind(), &ProviderFailureKind::Protocol);
+    assert!(!error.is_retryable());
     assert!(
         error.to_string().contains("thinking_done"),
         "unknown reason must be named: {error}"
     );
+}
+
+/// `end` is another spelling of stop (pi maps it too). `error` and
+/// `network_error` are the upstream failing mid-generation: retryable like any
+/// stream error, with OpenRouter's native reason kept for the report, and the
+/// usual no-replay-after-output gate still applies.
+#[tokio::test]
+async fn finish_reason_end_and_upstream_errors() {
+    let server = MockServer::start().await;
+    mount_sse(
+        &server,
+        sse_body(
+            &[json!({"choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "end"}]})],
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(
+        ok_events(&server).await,
+        vec![
+            StreamEvent::TextDelta("hi".into()),
+            StreamEvent::BlockDone(AssistantBlock::Text { text: "hi".into() }),
+            terminal(AssistantOutcome::EndTurn, None),
+        ]
+    );
+
+    for (choice, label) in [
+        (
+            json!({"index": 0, "delta": {}, "finish_reason": "error",
+                   "native_finish_reason": "MALFORMED_FUNCTION_CALL"}),
+            "finish_reason error (native_finish_reason: MALFORMED_FUNCTION_CALL)",
+        ),
+        (
+            json!({"index": 0, "delta": {}, "finish_reason": "network_error"}),
+            "finish_reason network_error",
+        ),
+    ] {
+        server.reset().await;
+        mount_sse(&server, sse_body(&[json!({"choices": [choice]})], true)).await;
+        let events = collect(openai(&server)).await;
+        assert_eq!(events.len(), 1, "{label}");
+        let error = events.into_iter().next().unwrap().unwrap_err();
+        assert_eq!(error.kind(), &ProviderFailureKind::Protocol);
+        assert!(error.is_retryable(), "{error}");
+        assert!(!error.after_semantic_output(), "{error}");
+        assert!(error.to_string().contains(label), "{error}");
+    }
+
+    server.reset().await;
+    mount_sse(
+        &server,
+        sse_body(
+            &[json!({"choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "error"}]})],
+            true,
+        ),
+    )
+    .await;
+    let events = collect(openai(&server)).await;
+    let error = events.last().unwrap().as_ref().unwrap_err();
+    assert!(error.after_semantic_output(), "{error}");
 }
 
 /// Cached prompt tokens ride INSIDE prompt_tokens on the OpenAI wire; the
@@ -949,13 +1203,28 @@ async fn finish_reason_is_low_latency_but_later_complete_semantic_frames_fail_cl
         })]
     ));
 
+    // OpenRouter repeats the terminal on a trailing frame (pi keeps a test for
+    // it): the same reason again is not new data and the stream completes.
     server.reset().await;
-    mount_sse(&server, sse_body(&[finish.clone(), finish], false)).await;
-    let events = collect(openai(&server)).await;
-    assert_eq!(events.len(), 1);
-    let error = events.into_iter().next().unwrap().unwrap_err();
-    assert_eq!(error.kind(), &ProviderFailureKind::Protocol);
-    assert!(!error.is_retryable());
+    mount_sse(&server, sse_body(&[finish.clone(), finish.clone()], false)).await;
+    assert_eq!(
+        ok_events(&server).await,
+        vec![terminal(AssistantOutcome::EndTurn, None)]
+    );
+
+    // A different reason, or content, after the terminal contradicts the
+    // outcome already in hand.
+    for late in [
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]}),
+        json!({"choices": [{"index": 0, "delta": {"content": "more"}}]}),
+    ] {
+        server.reset().await;
+        mount_sse(&server, sse_body(&[finish.clone(), late], false)).await;
+        let events = collect(openai(&server)).await;
+        let error = events.last().unwrap().as_ref().unwrap_err();
+        assert_eq!(error.kind(), &ProviderFailureKind::Protocol);
+        assert!(!error.is_retryable());
+    }
 
     server.reset().await;
     mount_bytes(&server, b"data: \xff\n\n".to_vec()).await;

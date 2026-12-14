@@ -174,14 +174,19 @@ HTTP path reads, so a relay that files an exhausted quota under a transient type
 still stops; every other stream error — transient upstream, overload, and
 rate-limit conditions included — defaults to retryable, the inverse of the
 HTTP-status allowlist and gated by the same no-semantic-output rule. Both paths
-ask one module (`provider/src/classify.rs`). A named Chat `event: error` frame is recognized
+ask one module (`provider/src/classify.rs`). A Chat `finish_reason` of `error`
+or `network_error` is the same kind of upstream failure reported in the terminal
+and retries like one, carrying OpenRouter's `native_finish_reason` in the
+message; an unknown reason is a wire change and does not retry. A named Chat `event: error` frame is recognized
 and read rather than rejected as an unknown event name. A Chat stream that
 reports `usage` more than once — a gateway attaching its own copy to the
 `finish_reason` frame on top of the trailing empty-choices frame
-`include_usage` promises — keeps the last report rather than failing.
+`include_usage` promises — keeps the last report rather than failing; a report
+on the choice instead of the frame (Moonshot) is read when the frame has none.
 `finish_reason` is the semantic terminal, not the end of the body: the rail keeps
 reading for the usage tail, bounded by a five-second post-terminal grace, because
-that frame often arrives on its own flush. A provider that closes without
+that frame often arrives on its own flush. A trailing frame that repeats the same
+`finish_reason` (OpenRouter) adds nothing and is accepted; a different one fails. A provider that closes without
 `[DONE]`, or whose connection ends or idles mid-frame after the terminal, ends
 the stream with the outcome already in hand and only the usage missing. Bad data
 that did arrive still fails closed: a complete frame the parser rejects (invalid

@@ -1,6 +1,7 @@
 # Plan 319 — provider：Chat 轨未知字段、截断 helper 与签名注释
 
 > 2026-12-08 立；✅ 2026-12-14 完成。2026-12-14 第 1 条定为按 pi 宽松解析；推理回放拆到 plan 324。
+> 2026-12-14 复审：用户要求参照 pi 让方案更合理，第 1 条的宽松范围扩到帧、choice、tool call 三层，见第 4 条。
 > 开工复核：三处白名单、两处截断、`thinking_signature` 的 None 语义都成立；来源：2026-12-08 代码扫描（HANDOFF 〇⁷）。
 
 ## 1. Chat 轨的字段白名单 ✅
@@ -12,7 +13,7 @@
 - 做法（2026-12-14 用户定：按 pi 的宽松解析）：
   - 删掉三处未知键拒绝：delta/message 负载、tool call 条目、tool function。未知键一律忽略，
     值为 null 的键等同缺失；已知语义字段仍做类型校验。
-  - 补 `reasoning_text` 别名，与 `reasoning_content` / `reasoning` 一起做冲突校验。
+  - 补 `reasoning_text` 别名，与 `reasoning_content` / `reasoning` 一起做冲突校验（复审改为按优先级取值，见第 4 条）。
   - `finish_reason` 未知时像 pi 一样把原因带进报错（有界）。
   - `reasoning_details` 的消费与回放不在本条内，另见 plan 324。
 - 实现：未知键校验从三处删除；`reasoning_text` 加入别名冲突校验；未知 `finish_reason` 用
@@ -41,6 +42,31 @@
 - 实现：`protocol/src/lib.rs` 的字段注释写明两种含义；`provider_route.rs`、`history.rs`
   两处守卫各加一句约束说明。`rust/design/foundations.md` 与 `running.md` 的现有表述已经正确，
   未改。验证：纯注释改动，未编译/跑测试。
+
+## 4. 复审：参照 pi 再对齐 Chat 解析 ✅
+
+- 起因：第 1 条只删了键白名单，没有承诺的“null 等同缺失”在 tool call 内不成立（`type`、`function`、
+  `arguments` 为 null 仍报错）；对照 pi（`refs/pi/packages/ai/src/api/openai-completions.ts`）还有几处
+  无语义结构上的硬失败。
+- 改动（`provider/src/openai.rs`）：
+  - null 一律等同缺失，含 tool call 内的 `index`/`type`/`function`/`arguments`。
+  - tool call 改为按到达顺序累积：有 wire index 时按 index 归并（标准线路不变）；没有 index 时按 id
+    归并，二者都没有就开新调用，与 pi 一致。非流式 `message.tool_calls` 本来就不带 index，因此一起修好。
+  - 推理三个别名按 `reasoning_content` > `reasoning` > `reasoning_text` 取第一个非空，去掉冲突报错：
+    这条轨的推理不回放，两字段不一致只影响展示，不值得让整轮以不可重试错误失败；plan 324 需要的
+    “来自哪个字段”也由这个优先级给出。三个字段仍做类型校验。
+  - `finish_reason`：补 `end`；`error`/`network_error` 按流内错误处理，可重试（已输出内容后仍由
+    `after_semantic_output` 拦住重采样），报错带 OpenRouter 的 `native_finish_reason`；尾帧重复同一
+    原因时接受（pi 有 OpenRouter 的对应测试），原因不同仍失败。
+  - 帧级：没有 choice 的帧（`choices` 缺失、为 null 或为空数组，如 Azure 内容过滤的首帧）直接跳过；
+    choice 可缺 `index`、可只带 `finish_reason` 不带 delta；choice 上的 `usage`（Moonshot）在帧上没有
+    usage 时读取。类型不对（`choices` 非数组、帧非对象、delta 非对象）仍是协议错误。
+  - 未采纳：pi 的 `detectCompat` 兼容表、`supportsFinishReason` 开关、grammar/custom tool call，以及
+    缺最终 id/name 时放行（kloop 仍按“缺最终工具身份即失败”）。
+- 验证：`cargo test -p kloop-provider --test openai` 43 项（新增 null 字段、无 index 归并（流式与
+  `message` 两种）、别名优先级、帧/choice 宽松、`end`/`error`/`network_error` 五组，重复 finish 用例改为
+  同值放行、异值失败）、`cargo test -p kloop-provider --lib` 71 项、`cargo clippy -p kloop-provider
+  --all-targets -D warnings`、`cargo fmt -p kloop-provider --check`。
 
 ## 验收
 

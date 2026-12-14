@@ -302,9 +302,14 @@ cargo run -- --mock
 # ([DONE] only ends the transport). Complete frames and EOF residuals are strict
 # UTF-8; malformed JSON, unknown semantic events, unclosed output items,
 # unclosed message parts, missing final tool identity, and non-object arguments
-# fail closed. Chat delta payloads are the exception on the field level: unknown
-# keys are ignored (vendor replay metadata and gateway extensions), while known
-# semantic fields are still type-checked and named when they fail. Responses
+# fail closed. Chat parsing is the exception on structure that carries no
+# semantics (aligned with pi): unknown keys are ignored (vendor replay metadata
+# and gateway extensions), `null` reads as absent at every level including inside
+# tool calls, frames without a choice are skipped, a choice may omit its index
+# or delta, and a tool call without a wire index joins by id. Known semantic
+# fields are still type-checked and named when they fail. The three reasoning
+# spellings (`reasoning_content`, `reasoning`, `reasoning_text`) take the first
+# non-empty one in that order. Responses
 # message/function_call item status remains required. A
 # reasoning item may omit status on added/done (a production wire shape); when
 # present, added must still say in_progress, while done accepts completed or

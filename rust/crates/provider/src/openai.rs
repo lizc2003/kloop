@@ -1,7 +1,7 @@
 //! OpenAI-compat chat/completions adapter: translates the canonical history
 //! to chat messages and the tool_calls delta stream back into StreamEvents.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -217,32 +217,130 @@ struct CallAcc {
     args: String,
 }
 
+/// Tool calls in first-arrival order. The wire index joins the deltas of one
+/// call; a delta without an index (some compat endpoints, and every final
+/// `message`) is joined by its id instead, and one with neither starts a new
+/// call, as pi does. An indexed delta never falls back to its id, so standard
+/// wires keep the strict index-keyed path.
+#[derive(Default)]
+struct ToolCalls {
+    calls: Vec<CallAcc>,
+    by_index: HashMap<u64, usize>,
+    by_id: HashMap<String, usize>,
+}
+
+impl ToolCalls {
+    fn apply(&mut self, call: &Value) -> Result<(), ProviderFailure> {
+        let call = call
+            .as_object()
+            .ok_or_else(|| RAIL.protocol("tool call was not an object"))?;
+        let index = present(call, "index")
+            .map(|index| {
+                index
+                    .as_u64()
+                    .ok_or_else(|| RAIL.protocol("tool call index was not an unsigned integer"))
+            })
+            .transpose()?;
+        if let Some(kind) = present(call, "type")
+            && kind.as_str() != Some("function")
+        {
+            return Err(RAIL.protocol("tool call type was not function"));
+        }
+        let id = call.get("id").unwrap_or(&Value::Null);
+        let known = match index {
+            Some(index) => self.by_index.get(&index).copied(),
+            None => id.as_str().and_then(|id| self.by_id.get(id)).copied(),
+        };
+        let slot = known.unwrap_or_else(|| {
+            self.calls.push(CallAcc::default());
+            self.calls.len() - 1
+        });
+        if let Some(index) = index {
+            self.by_index.insert(index, slot);
+        }
+        let acc = &mut self.calls[slot];
+        crate::lock_identity(RAIL, &mut acc.id, id, "id", crate::EmptyIdentity::Deferred)?;
+        if let Some(id) = &acc.id
+            && !self.by_id.contains_key(id)
+        {
+            self.by_id.insert(id.clone(), slot);
+        }
+        if let Some(function) = present(call, "function") {
+            let function = function
+                .as_object()
+                .ok_or_else(|| RAIL.protocol("tool call function was not an object"))?;
+            crate::lock_identity(
+                RAIL,
+                &mut acc.name,
+                function.get("name").unwrap_or(&Value::Null),
+                "name",
+                crate::EmptyIdentity::Deferred,
+            )?;
+            if let Some(arguments) = present(function, "arguments") {
+                let arguments = arguments
+                    .as_str()
+                    .ok_or_else(|| RAIL.protocol("tool arguments fragment was not a string"))?;
+                acc.args.push_str(arguments);
+            }
+        }
+        Ok(())
+    }
+}
+
 const RAIL: super::Rail = super::Rail::new("openai-compat");
 
-fn map_finish_reason(reason: &str) -> Result<AssistantOutcome, ProviderFailure> {
+fn map_finish_reason(
+    reason: &str,
+    native: Option<&str>,
+) -> Result<AssistantOutcome, ProviderFailure> {
     match reason {
-        "stop" | "end_turn" => Ok(AssistantOutcome::EndTurn),
+        "stop" | "end" | "end_turn" => Ok(AssistantOutcome::EndTurn),
         "tool_calls" | "function_call" | "tool_use" => Ok(AssistantOutcome::ToolUse),
         "length" | "max_tokens" => Ok(AssistantOutcome::OutputLimit(
             OutputLimitKind::MaxOutputTokens,
         )),
         "content_filter" => Ok(AssistantOutcome::Filtered),
         "refusal" => Ok(AssistantOutcome::Refused),
+        // The upstream failed mid-generation and said so in the terminal
+        // (OpenRouter relays the cause in `native_finish_reason`). That is a
+        // stream error, not a wire change, so it retries like one; the stream
+        // layer still refuses to replay once output was emitted.
+        "error" | "network_error" => Err(ProviderFailure::incomplete_protocol(format!(
+            "openai-compat stream ended with finish_reason {}",
+            finish_label(reason, native)
+        ))),
         // Name what arrived: an unknown finish_reason is a wire change, and
         // without the value the report costs another capture to identify.
         _ => Err(RAIL.protocol(format!(
             "returned an unknown finish reason: {}",
-            kloop_protocol::clip_chars(reason, 80, "…")
+            finish_label(reason, native)
         ))),
     }
+}
+
+fn finish_label(reason: &str, native: Option<&str>) -> String {
+    let clipped = kloop_protocol::clip_chars(reason, 80, "…");
+    match native.filter(|native| !native.is_empty() && *native != reason) {
+        Some(native) => format!(
+            "{clipped} (native_finish_reason: {})",
+            kloop_protocol::clip_chars(native, 80, "…")
+        ),
+        None => clipped.into_owned(),
+    }
+}
+
+/// A known field with `null` read as absent: gateways serialize unset
+/// optionals as `null` at every level of a frame.
+fn present<'a>(object: &'a serde_json::Map<String, Value>, field: &str) -> Option<&'a Value> {
+    object.get(field).filter(|value| !value.is_null())
 }
 
 fn semantic_string<'a>(
     object: &'a serde_json::Map<String, Value>,
     field: &str,
 ) -> Result<Option<&'a str>, ProviderFailure> {
-    match object.get(field) {
-        None | Some(Value::Null) => Ok(None),
+    match present(object, field) {
+        None => Ok(None),
         Some(Value::String(value)) => Ok(Some(value)),
         Some(_) => Err(RAIL.protocol(format!("delta {field} was not a string"))),
     }
@@ -254,7 +352,7 @@ async fn apply_choice_payload(
     thinking: &mut String,
     display_text: &mut String,
     refusal_seen: &mut bool,
-    calls: &mut BTreeMap<u64, CallAcc>,
+    calls: &mut ToolCalls,
     sink: &StreamSink,
 ) -> Result<bool, ProviderFailure> {
     if let Some(role) = semantic_string(payload, "role")?
@@ -265,32 +363,18 @@ async fn apply_choice_payload(
 
     let mut semantic = false;
     // Three vendor spellings of the same channel (llama.cpp, OpenRouter and
-    // others each picked one). Empty strings are absent, and any two non-empty
-    // values must agree. Unknown keys are ignored: gateways attach replay
-    // metadata (`reasoning_details`, `extra_content`, null `function_call`)
-    // that this rail does not consume, and an old client that hard-failed on
-    // them could not talk to those gateways at all.
+    // others each picked one). Like pi, take the first non-empty one in this
+    // order: a gateway that fills two is mirroring itself, and this rail never
+    // replays its reasoning, so a disagreement is not worth a failed turn.
+    // Unknown keys are ignored: gateways attach replay metadata
+    // (`reasoning_details`, `extra_content`, null `function_call`) that this
+    // rail does not consume.
     let mut reasoning_piece = None;
-    for (field, value) in [
-        (
-            "reasoning_content",
-            semantic_string(payload, "reasoning_content")?,
-        ),
-        ("reasoning", semantic_string(payload, "reasoning")?),
-        (
-            "reasoning_text",
-            semantic_string(payload, "reasoning_text")?,
-        ),
-    ] {
-        let Some(value) = value.filter(|value| !value.is_empty()) else {
-            continue;
-        };
-        match reasoning_piece {
-            Some(existing) if existing != value => {
-                return Err(RAIL.protocol(format!("reasoning aliases conflicted at {field}")));
-            }
-            Some(_) => {}
-            None => reasoning_piece = Some(value),
+    for field in ["reasoning_content", "reasoning", "reasoning_text"] {
+        if let Some(piece) = semantic_string(payload, field)?
+            && !piece.is_empty()
+        {
+            reasoning_piece.get_or_insert(piece);
         }
     }
     if let Some(piece) = reasoning_piece {
@@ -314,53 +398,13 @@ async fn apply_choice_payload(
         sink.text_delta(piece.to_string()).await?;
     }
 
-    if let Some(tool_calls) = payload.get("tool_calls") {
-        let Some(tool_calls) = tool_calls.as_array() else {
-            if tool_calls.is_null() {
-                return Ok(semantic);
-            }
-            return Err(RAIL.protocol("delta tool_calls was not an array"));
-        };
+    if let Some(tool_calls) = present(payload, "tool_calls") {
+        let tool_calls = tool_calls
+            .as_array()
+            .ok_or_else(|| RAIL.protocol("delta tool_calls was not an array"))?;
         for call in tool_calls {
             semantic = true;
-            if !call.is_object() {
-                return Err(RAIL.protocol("tool call was not an object"));
-            }
-            let index = call["index"]
-                .as_u64()
-                .ok_or_else(|| RAIL.protocol("tool call was missing its wire index"))?;
-            if let Some(kind) = call.get("type")
-                && kind.as_str() != Some("function")
-            {
-                return Err(RAIL.protocol("tool call type was not function"));
-            }
-            let acc = calls.entry(index).or_default();
-            crate::lock_identity(
-                RAIL,
-                &mut acc.id,
-                &call["id"],
-                "id",
-                crate::EmptyIdentity::Deferred,
-            )?;
-            let function = call.get("function");
-            if let Some(function) = function {
-                let function = function
-                    .as_object()
-                    .ok_or_else(|| RAIL.protocol("tool call function was not an object"))?;
-                crate::lock_identity(
-                    RAIL,
-                    &mut acc.name,
-                    function.get("name").unwrap_or(&Value::Null),
-                    "name",
-                    crate::EmptyIdentity::Deferred,
-                )?;
-                if let Some(arguments) = function.get("arguments") {
-                    let arguments = arguments
-                        .as_str()
-                        .ok_or_else(|| RAIL.protocol("tool arguments fragment was not a string"))?;
-                    acc.args.push_str(arguments);
-                }
-            }
+            calls.apply(call)?;
         }
     }
     Ok(semantic)
@@ -379,8 +423,9 @@ pub(super) async fn stream(
     let mut display_text = String::new();
     let mut thinking = String::new();
     let mut refusal_seen = false;
-    let mut calls = BTreeMap::new();
+    let mut calls = ToolCalls::default();
     let mut choice_index = None;
+    let mut finish_reason: Option<String> = None;
     let mut outcome = None;
     let mut usage = None;
     let mut transport_done = false;
@@ -409,24 +454,20 @@ pub(super) async fn stream(
             continue;
         }
         let value = crate::parse_sse_json("openai-compat", &frame.data)?;
-        if !value["error"].is_null() {
+        let frame_object = value
+            .as_object()
+            .ok_or_else(|| RAIL.protocol("frame was not a JSON object"))?;
+        if let Some(error) = present(frame_object, "error") {
             return Err(crate::classify::stream_failure(
                 "openai-compat",
-                crate::error_label(&value["error"]),
-                &value["error"],
+                crate::error_label(error),
+                error,
                 cred.secret(),
             ));
         }
 
-        // `include_usage` puts the authoritative report in the trailing
-        // empty-choices frame, but a gateway may also attach a copy to the
-        // `finish_reason` frame (observed on a GLM route: both frames carried
-        // byte-identical usage). A later report therefore overwrites rather
-        // than failing the stream.
-        if let Some(raw_usage) = value.get("usage")
-            && !raw_usage.is_null()
-        {
-            usage = Some(crate::openai_usage(
+        let parse_usage = |raw_usage: &Value| {
+            crate::openai_usage(
                 RAIL,
                 raw_usage,
                 crate::UsageFields {
@@ -434,70 +475,104 @@ pub(super) async fn stream(
                     output: "completion_tokens",
                     details: "prompt_tokens_details",
                 },
-            )?);
+            )
+        };
+        // `include_usage` puts the authoritative report in the trailing
+        // empty-choices frame, but a gateway may also attach a copy to the
+        // `finish_reason` frame (observed on a GLM route: both frames carried
+        // byte-identical usage). A later report therefore overwrites rather
+        // than failing the stream.
+        let frame_usage = present(frame_object, "usage");
+        if let Some(raw_usage) = frame_usage {
+            usage = Some(parse_usage(raw_usage)?);
         }
 
-        let choices = value
-            .get("choices")
-            .and_then(Value::as_array)
-            .ok_or_else(|| RAIL.protocol("frame was missing choices"))?;
-        if choices.is_empty() {
-            if value.get("usage").is_none_or(Value::is_null) {
-                return Err(RAIL.protocol("empty choices frame did not contain usage"));
-            }
-            continue;
+        // A frame without a choice carries nothing semantic: the usage tail
+        // `include_usage` promises, or a preamble such as Azure's content
+        // filter results (`choices: []` and no usage). pi skips both alike.
+        let choices = match present(frame_object, "choices") {
+            None => continue,
+            Some(Value::Array(choices)) => choices,
+            Some(_) => return Err(RAIL.protocol("frame choices was not an array")),
+        };
+        let choice = match choices.as_slice() {
+            [] => continue,
+            [choice] => choice
+                .as_object()
+                .ok_or_else(|| RAIL.protocol("choice was not an object"))?,
+            _ => return Err(RAIL.protocol("returned more than one logical choice")),
+        };
+        // Moonshot reports usage on the choice instead of the frame (pi reads
+        // both); a frame-level report wins when a frame carries the two.
+        if frame_usage.is_none()
+            && let Some(raw_usage) = present(choice, "usage")
+        {
+            usage = Some(parse_usage(raw_usage)?);
         }
-        if choices.len() != 1 {
-            return Err(RAIL.protocol("returned more than one logical choice"));
-        }
-        let choice = &choices[0];
-        let index = choice["index"]
-            .as_u64()
-            .ok_or_else(|| RAIL.protocol("choice was missing its index"))?;
-        match choice_index {
-            Some(current) if current != index => {
-                return Err(RAIL.protocol("choice index changed during streaming"));
+        if let Some(index) = present(choice, "index") {
+            let index = index
+                .as_u64()
+                .ok_or_else(|| RAIL.protocol("choice index was not an unsigned integer"))?;
+            match choice_index {
+                Some(current) if current != index => {
+                    return Err(RAIL.protocol("choice index changed during streaming"));
+                }
+                None => choice_index = Some(index),
+                Some(_) => {}
             }
-            None => choice_index = Some(index),
-            Some(_) => {}
         }
 
-        let payload = match (choice.get("delta"), choice.get("message")) {
-            (Some(Value::Object(delta)), None) => delta,
-            (None, Some(Value::Object(message))) => message,
-            (Some(Value::Object(_)), Some(Value::Object(_))) => {
+        let payload = match (present(choice, "delta"), present(choice, "message")) {
+            (Some(Value::Object(payload)), None) | (None, Some(Value::Object(payload))) => {
+                Some(payload)
+            }
+            // A choice that only carries `finish_reason` (or nothing) is read
+            // for its terminal alone.
+            (None, None) => None,
+            (Some(_), Some(_)) => {
                 return Err(RAIL.protocol("choice contained both delta and final message"));
             }
-            _ => return Err(RAIL.protocol("choice was missing a delta object")),
+            _ => return Err(RAIL.protocol("choice delta was not an object")),
         };
-        let semantic = apply_choice_payload(
-            payload,
-            &mut thinking,
-            &mut display_text,
-            &mut refusal_seen,
-            &mut calls,
-            sink,
-        )
-        .await?;
+        let semantic = match payload {
+            Some(payload) => {
+                apply_choice_payload(
+                    payload,
+                    &mut thinking,
+                    &mut display_text,
+                    &mut refusal_seen,
+                    &mut calls,
+                    sink,
+                )
+                .await?
+            }
+            None => false,
+        };
         if outcome.is_some() && semantic {
             return Err(RAIL.protocol("semantic delta arrived after finish reason"));
         }
 
-        if let Some(reason) = choice.get("finish_reason")
-            && !reason.is_null()
-        {
+        if let Some(reason) = present(choice, "finish_reason") {
             let reason = reason
                 .as_str()
                 .ok_or_else(|| RAIL.protocol("finish_reason was not a string"))?;
-            if outcome.is_some() {
-                return Err(RAIL.protocol("received duplicate finish_reason"));
+            match finish_reason.as_deref() {
+                // OpenRouter's trailing frame can repeat the terminal (pi keeps
+                // a test for it); the same reason again adds nothing, while a
+                // different one contradicts the outcome already in hand.
+                Some(previous) if previous == reason => {}
+                Some(_) => return Err(RAIL.protocol("finish_reason changed after the terminal")),
+                None => {
+                    let native = present(choice, "native_finish_reason").and_then(Value::as_str);
+                    let mapped = map_finish_reason(reason, native)?;
+                    outcome = Some(if refusal_seen && mapped == AssistantOutcome::EndTurn {
+                        AssistantOutcome::Refused
+                    } else {
+                        mapped
+                    });
+                    finish_reason = Some(reason.to_string());
+                }
             }
-            let mapped = map_finish_reason(reason)?;
-            outcome = Some(if refusal_seen && mapped == AssistantOutcome::EndTurn {
-                AssistantOutcome::Refused
-            } else {
-                mapped
-            });
         }
 
         if outcome.is_some() {
@@ -524,7 +599,7 @@ pub(super) async fn stream(
     if !display_text.is_empty() {
         blocks.push(AssistantBlock::Text { text: display_text });
     }
-    for (_, acc) in calls {
+    for acc in calls.calls {
         let id = acc
             .id
             .ok_or_else(|| RAIL.protocol("tool call completed without an id"))?;

@@ -26,7 +26,7 @@
 
 **Plan 319 ✅：Chat 轨按 pi 放宽字段、截断 helper 收拢（2026-12-14）**。Chat 轨删除 delta/message、
 tool call、tool function 三处未知键白名单：未知键忽略、`null` 等同缺失，已知语义字段仍做类型校验；
-补 `reasoning_text` 别名并保留非空别名冲突报错；未知 `finish_reason` 用 `clip_chars` 有界点名。
+补 `reasoning_text` 别名；未知 `finish_reason` 用 `clip_chars` 有界点名。
 `bounded_reason`、`sanitized_http_error` 以及 core 的 `agent_preview`、`program_preview`、
 `summary_line`、`approval_replay::clip` 改走 `kloop_protocol::clip_chars`，输出逐字节一致。
 `thinking_signature` 保留旧 receipt 处理，字段注释与两处守卫写明 `None` 的两种含义。推理回放
@@ -34,6 +34,11 @@ tool call、tool function 三处未知键白名单：未知键忽略、`null` �
 --test openai` 39 项、`-p kloop-provider --lib` 71 项、core `agent_preview` 1 项与 codemode 54 项
 通过，`cargo fmt -p kloop-provider -p kloop-core -- --check`、`git diff --check` 通过；未跑
 workspace 全量、parity、真实 API。
+同日复审参照 pi 再对齐（plan 319 第 4 条）：tool call 内 null 等同缺失、无 index 时按 id 归并（顺带修好
+`message.tool_calls`）；推理别名改按优先级取第一个非空、去掉冲突报错；`finish_reason` 补 `end`，
+`error`/`network_error` 可重试并带 `native_finish_reason`，尾帧重复同值接受；无 choice 的帧跳过，
+choice 可缺 index/delta，choice 上的 usage 作后备。验证：provider openai 43 项、lib 71 项、provider
+clippy 与 fmt。
 
 **Plan 316 ✅：server 协议边角与读循环负载（2026-12-10）**。无人等待的交互响应改为静默丢弃，不再回
 带同号 id 的错误（会撞上客户端自己的请求）；resume/fork 的 locate、inspect、copy、recover 移到阻塞池，
@@ -199,7 +204,7 @@ sub-agent 只读；索引按 mtime 倒序、超预算整条丢最旧，`list` �
 | **316** ✅ server 协议与读循环 | 未匹配响应回了带 id 的错误；resume/fork 阻塞读循环；投影线性扫描；拷贝与重复 | 中 | 第 1 条已复核，其余待复核 |
 | **317** ✅ MCP | OAuth 回调被杂散连接打断；错误体无界未脱敏；HTTP 丢通知；双 Authorization；SSE 分帧器共享 | 中大 | 已复核；HTTP 保持不支持服务器通知 |
 | **318** ✅ codemode | `performance.now()` 漏拦；根级调用被全局计数器误拒；meta 转义 | 小 | 四条都已实现；时钟由运行时禁用，根级拒绝为有意限制；复审修旧 run 失效与代理对 |
-| **319** ✅ provider | Chat 轨未知字段按 pi 放宽；截断 helper；`thinking_signature` 注释 | 小 | 已复核；推理回放拆到 324 |
+| **319** ✅ provider | Chat 轨按 pi 放宽（未知键、null、帧/choice/tool call 结构、finish_reason）；截断 helper；`thinking_signature` 注释 | 小 | 已复核；推理回放拆到 324 |
 | **320** 落盘失败提示 | `persist_into` 直接 `eprintln!` 打乱 TUI，改经 Ui；结构化回合终止行；spill 多次遍历 | 小中 | 已复核（终止行待复核） |
 | **321** core 死代码与 helper | 零调用 / 仅测试用的公开函数（含 `run_compaction` 兼容包装）；私有目录、文案、plural、有界读取、后台收尾等重复 | 中 | 调用点已脚本 + grep 核对 |
 | **322** memory 收尾与过期注释 | 正文 `\r\r` 丢空行；工具阻塞 worker；重复检查与格式；七处过期注释 | 小 | 已复核 |
