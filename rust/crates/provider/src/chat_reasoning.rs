@@ -149,7 +149,8 @@ impl StreamedReplay {
 /// 把一条 assistant 消息的推理按来源写回 Chat 消息（pi 的 `resolveReasoningReplay`）：
 /// 第一份 details 优先，其次最后一个 opaque，最后取第一个有正文的块记录的字段。正文按
 /// 块拼接，空白块不算正文。details 里有 Kimi 条目时按 opencode 的做法：条目只留类型和
-/// 内容（流式的 `index` 不回传），正文同时写回原始字段，没有记录字段时用 `reasoning_content`。
+/// 内容（流式的 `index` 不回传），正文同时写回原始字段，没有记录字段时用 `reasoning_content`；
+/// 只收到 encrypted、没有正文时也写空串——Kimi 要求回放的 assistant 消息带这个字段。
 pub(crate) fn write_replay(message: &mut Value, reasoning: &[(&str, ChatReasoningSignature)]) {
     let texts: Vec<&str> = reasoning
         .iter()
@@ -177,7 +178,7 @@ pub(crate) fn write_replay(message: &mut Value, reasoning: &[(&str, ChatReasonin
                 })
                 .collect(),
         );
-        if kimi && !text.is_empty() {
+        if kimi {
             let field = field.unwrap_or(ChatReasoningField::ReasoningContent);
             message[field.wire_name()] = Value::String(text);
         }
@@ -273,8 +274,12 @@ fn parse_detail(raw: &Value) -> Option<Map<String, Value>> {
     })
 }
 
+/// null 和空串都算没给。空串若算一个值，后一帧补来的真值就成了冲突，`append_detail` 里
+/// 对空 format、空 id 的补齐永远走不到。
 fn present<'a>(detail: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
-    detail.get(key).filter(|value| !value.is_null())
+    detail
+        .get(key)
+        .filter(|value| !value.is_null() && value.as_str() != Some(""))
 }
 
 fn non_empty_str<'a>(detail: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -285,7 +290,8 @@ fn non_empty_str<'a>(detail: &'a Map<String, Value>, key: &str) -> Option<&'a st
 }
 
 /// 两个分片在 id、index、format 上各有不同的非空值，或者各带一个不同的签名：它们是两个
-/// 条目，不能拼接（opencode 的冲突判定；pi 只看 index）。
+/// 条目，不能拼接（opencode 的冲突判定；pi 只看 index）。与 opencode 不同，空串不算一个值，
+/// 否则先到的空 format 会把同一条推理的正文和后到的签名拆成两条。
 fn conflicting(last: &Map<String, Value>, next: &Map<String, Value>) -> bool {
     let differs =
         |key| matches!((present(last, key), present(next, key)), (Some(a), Some(b)) if a != b);
@@ -542,6 +548,25 @@ mod tests {
         }
     }
 
+    /// 空串的 id、format 不算一个值：先到的空值不会把同一条推理拆开，后一帧的真值补上去
+    /// （opencode 会在这里拆成一条无签名的正文和一条无正文的签名）。
+    #[test]
+    fn empty_identity_values_do_not_split_an_entry() {
+        let mut replay = StreamedReplay::default();
+        replay.note_detail_deltas(&[
+            json!({"type": "reasoning.text", "text": "The", "id": "", "format": "", "index": 0}),
+        ]);
+        replay.note_detail_deltas(&[json!({"type": "reasoning.text", "text": " user",
+            "id": "r1", "format": "openai-responses-v1", "signature": "sig", "index": 0})]);
+        assert_eq!(
+            details_of(replay),
+            vec![
+                json!({"type": "reasoning.text", "text": "The user", "id": "r1",
+                        "format": "openai-responses-v1", "signature": "sig", "index": 0})
+            ]
+        );
+    }
+
     /// 完整 message 里的条目已是成品：相邻、同类、都没有 index 也不拼。
     #[test]
     fn complete_message_details_keep_their_boundaries() {
@@ -609,8 +634,8 @@ mod tests {
     }
 
     /// 写回规则：OpenRouter 的 details 只写 details；Kimi 的 details 只留类型和内容，正文同时
-    /// 写回记录的字段（没有就用 `reasoning_content`）；opaque 带上它记录的字段和正文；字段形状
-    /// 取第一个有正文的块；多块正文以换行拼接，空白块不算。
+    /// 写回记录的字段（没有就用 `reasoning_content`，没有正文就写空串）；opaque 带上它记录的
+    /// 字段和正文；字段形状取第一个有正文的块；多块正文以换行拼接，空白块不算。
     #[test]
     fn replay_writes_the_recorded_fields_back() {
         let field = |name| ChatReasoningSignature::Field { name };
@@ -681,6 +706,17 @@ mod tests {
                 vec![("s", kimi(None))],
                 json!({"role": "assistant", "reasoning_content": "s",
                        "reasoning_details": kimi_wire}),
+            ),
+            (
+                vec![(
+                    "",
+                    ChatReasoningSignature::Details {
+                        details: vec![object(json!({"type": "encrypted", "encrypted": "e"}))],
+                        field: None,
+                    },
+                )],
+                json!({"role": "assistant", "reasoning_content": "",
+                       "reasoning_details": [{"type": "encrypted", "encrypted": "e"}]}),
             ),
         ];
         for (reasoning, expected) in cases {

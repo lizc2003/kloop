@@ -960,6 +960,40 @@ async fn kimi_summary_stands_in_for_missing_reasoning_content() {
     );
 }
 
+/// Kimi expects `reasoning_content` on every replayed assistant message, so a
+/// turn that streamed only an encrypted entry sends it empty, as opencode does.
+#[tokio::test]
+async fn kimi_encrypted_only_still_sends_reasoning_content() {
+    let (events, assistant) = replayed_assistant(&[
+        json!({"choices": [{"index": 0, "delta": {"reasoning_details": [
+            {"index": 0, "type": "encrypted", "encrypted": "opaque"},
+        ]}}]}),
+        read_call(),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+    ])
+    .await;
+    assert_eq!(
+        streamed_reasoning(&events),
+        (
+            String::new(),
+            Some(details(
+                json!([{"index": 0, "type": "encrypted", "encrypted": "opaque"}]),
+                None
+            ))
+        )
+    );
+    assert_eq!(
+        assistant,
+        json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": read_call_wire(),
+            "reasoning_content": "",
+            "reasoning_details": [{"type": "encrypted", "encrypted": "opaque"}],
+        })
+    );
+}
+
 /// GitHub Copilot sends one `reasoning_opaque` per reasoning segment; like pi,
 /// the last one goes back with the whole text, in the field the text came in.
 /// An opaque value with no text goes back alone.

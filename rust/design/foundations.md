@@ -281,7 +281,10 @@ opaque, and opaque over the bare field. Details entries streamed as deltas are
 merged as pi merges them: adjacent text or summary fragments join, a late
 signature or format fills in, and encrypted entries stay separate. Two fragments
 that each carry a different id, index, format or signature are two entries and
-are not joined, which is opencode's conflict rule. Entries that arrive in a
+are not joined, which is opencode's conflict rule, except that an empty string
+counts as absent. If a fragment carried `format: ""` and a later fragment of the
+same index brought the real format and the signature, opencode's rule would split
+the text from its signature. Entries that arrive in a
 complete `message` are finished and are never joined. Two dialects are kept.
 OpenRouter's `reasoning.text` / `reasoning.summary` / `reasoning.encrypted`
 entries are the structured form of the same reasoning. Kimi's `summary` /
@@ -293,7 +296,9 @@ signature is what the upstream needs to continue. On the same route the adapter
 writes the source back. OpenRouter details go back verbatim and the raw field is
 then not written. Kimi details go back with only their type and payload, and the
 stream-only `index` is not echoed. The text goes back in its field as well,
-`reasoning_content` when none was recorded, following opencode's Kimi cases.
+`reasoning_content` when none was recorded, and as an empty string when only
+encrypted entries came, because Kimi expects that field on every replayed
+assistant message; this follows opencode's Kimi cases.
 Opaque goes back next to the text in its field; otherwise the text goes back in
 its field. An assistant message left with reasoning only is not
 sent, since Chat requires text or tool calls. Thinking whose signature is empty
@@ -303,12 +308,19 @@ signed. If that leaves no reasoning in a message, the message's provenance is
 cleared, as on a route change. Reasoning from another rail is never sent as Chat
 reasoning, and Chat reasoning is never sent to another rail. Chat never carries
 redacted reasoning. Gemini's `extra_content` thought signatures are not
-replayed. The context estimate serializes the stored block, so when details
-repeat the text, that reasoning counts twice while it goes out once. Before
-replay the same text counted once and went out not at all, so the margin is
-unchanged, and the next usage report re-anchors the estimate. Correcting it
-would mean decoding provider signatures inside the estimator, which runs on
-every predictive check.
+replayed. The context estimate serializes the stored block, not the request
+view. On the reasoning's own route, when details repeat the text, that reasoning
+counts twice while it goes out once; before replay the same text counted once
+and went out not at all, so the margin there is unchanged. After a route change
+the request view strips the whole block while the estimate still counts text and
+details, so the margin grows to about twice what it was before replay. Anthropic
+signatures and Responses `encrypted_content` behave the same way. The error is
+high, and it lasts only until a usage report re-anchors the estimate, so it
+shows only where no anchor covers the reasoning: right after resume, or anything
+else that clears the anchor, the first request on a new route can predict
+overflow early.
+Correcting it would mean estimating the request view of the current route on
+every predictive check, for all three rails, not decoding Chat signatures alone.
 
 ## Blocking IO and the async runtime (plan 265)
 

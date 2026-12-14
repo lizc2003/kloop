@@ -33,8 +33,11 @@ encrypted details 或 opaque 时，留下正文为空的块，照样回放。投
 Chat。新模块 `provider/src/chat_reasoning.rs`，provider 加了 `serde` 依赖。验证：provider 全部测试、core lib
 1646 项、provider clippy、fmt；未跑全量、parity、真实网关。
 同日复审修订：完整 message 里的 details 不再合并；增量合并加 opencode 的冲突判定；补上 Kimi 方言
-（`summary` / `encrypted`，回放时写回 `reasoning_content`，并去掉 index）。估算重复计数没有比改动前变大，
-只记进 DESIGN。详见 plan 324「复审修订」。
+（`summary` / `encrypted`，回放时写回 `reasoning_content`，并去掉 index）。估算重复计数只记进 DESIGN。
+详见 plan 324「复审修订」。
+二次复审：Kimi 只有加密条目时也写回空串 `reasoning_content`（opencode 同样如此）；冲突判定和 id 补齐都把
+空串当作没给，空 format 不再把正文和签名拆开。上一轮“估算高估量不变”的说法只在同路由成立：换路由后高估约为回放之前
+的两倍，与 Anthropic 签名、Responses 加密推理同类，改正了 DESIGN 的说法，代码不改。详见 plan 324「二次复审」。
 真实网关只测了一种：经一个 OpenAI 兼容网关的 chat 路由，Claude 的 `reasoning_content` 同路由回放通过（代理确认第二次
 请求带着推理，返回 200）。DeepSeek/GLM、OpenRouter details、Copilot opaque、Kimi 都还没测，现有凭据不覆盖，
 见 plan 324「真实网关验证」。

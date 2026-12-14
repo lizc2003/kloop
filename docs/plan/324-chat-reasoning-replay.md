@@ -164,3 +164,25 @@ Kimi / OpenRouter 网关验证。
   chat 路由上没有这两个模型。所以“这类模型在工具调用轮次要求回放推理”这个动机，还没在真实端点上验证。
 - **未测：OpenRouter `reasoning_details`、Copilot `reasoning_opaque`、Kimi 方言。** 配置里没有这几个网关。
 - 配置注意：Messages 轨的 base_url 不带 `/v1`，同一网关改走 chat 路由时要自己补上，否则 404。
+
+## 二次复审（2026-12-14）
+
+用户又转来三条审查意见，同样要求权衡修复的必要性和代价。
+
+1. **Kimi 只返回加密条目时漏发 `reasoning_content`（P2）：修。** 写回时原来只在正文非空时写这个字段。
+   opencode 的注释写明 Kimi 要求回放的 assistant 消息带上它，details 里有 Kimi 条目而正文为空时就写空串。
+   现在照做：有 Kimi 条目就写，正文可以是空串。改动只是去掉一个条件。
+2. **空 format 把同一条推理的正文和签名拆开（P2）：修。** 这条冲突判定是照 opencode 抄的，opencode 也会把
+   `""` 当作一个值。我们的合并步骤本来会把空 format 补成真值，冲突判定却先把它拦下，两处自相矛盾。
+   现在冲突判定和 id 的补齐都把空串当作没给，与签名一直用的非空判定一致。代价是在没有 index、没有 id 的
+   边缘情况下，一条空 format 的条目会和后面带 format 的条目拼成一条，这和 pi 只看 index 的行为相同。
+3. **“高估的量没有变”只在同路由成立（P3）：不改代码，改正 DESIGN 的说法。** 上一轮第 3 条的结论说宽了。
+   换路由后请求投影整块剥掉推理，估算仍计正文和 details，高估约是回放之前的两倍。只在没有锚点覆盖这些推理
+   时才看得到，例如恢复会话后在新路由上的第一次请求，可能提前预测溢出。Anthropic 的签名和 Responses 的
+   `encrypted_content` 早就是这样。要修，就得让每次预测按当前路由的请求投影去估，三条轨一起改，超出本 plan
+   的范围。
+
+验证：`cargo test -p kloop-provider --lib chat_reasoning` 10 项、`--test openai` 60 项通过。新增空 id/format
+合并、Kimi 只有加密条目的写回和端到端用例。两处修复都做过变异检查：逐一改回原样，对应用例失败。`cargo clippy
+-p kloop-provider --all-targets -- -D warnings`、fmt 通过。没有跑全量、parity，也没有真实 Kimi / OpenRouter
+网关可验。
