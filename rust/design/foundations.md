@@ -258,19 +258,41 @@ Anthropic 的 `thinking` 开始块可以省略 `signature`，适配器先以空�
 
 Every provider-produced assistant message also carries private replay
 provenance: provider endpoint identity, API family, and exact final wire model.
-Anthropic Messages and OpenAI Responses replay reasoning text plus
-signature/encrypted/redacted payloads only on an exact match; legacy reasoning
-without provenance, a provider/family switch, or a model switch fails closed
-before network I/O and cannot silently fall back. OpenAI Chat keeps its existing
-intentional boundary and strips reasoning instead of replaying it — including
-the reasoning it produced itself, since a chat model that streams
-`reasoning_content` writes signature-less thinking into history under chat
-provenance; that shape is valid to store and read back, and only replay is
-withheld. Compaction
+Reasoning replays only on an exact match of provider, endpoint, API family and
+model. The route revision is not compared: changing effort, or switching away
+and back, still sends a model its own reasoning. Anthropic Messages and OpenAI
+Responses replay reasoning text plus signature/encrypted/redacted payloads;
+legacy reasoning without provenance, a provider/family switch, or a model switch
+fails closed before network I/O and cannot silently fall back. Compaction
 keeps the recent tail verbatim, while resume and fork preserve this provenance
 with the complete message. Public `thread/read` and event snapshots remove the
 private provenance, signatures, encrypted content, and redacted blobs; only the
 same display reasoning text already emitted by live `reasoning` items remains.
+
+Reasoning replay on OpenAI Chat (plan 324, the way pi does it) has no
+provider-level signature contract — the Chat receipt's `thinking_signature`
+stays absent. Each thinking block instead records its source in its signature,
+as JSON tagged by `kind`: `field` names the raw field its text first came in
+(`reasoning_content`, `reasoning` or `reasoning_text`); `details` holds
+OpenRouter's `reasoning_details`, with stream deltas merged as pi merges them
+(adjacent text or summary entries on the same index join, a late signature or
+format fills in, encrypted entries and other indexes stay separate); `opaque`
+holds GitHub Copilot's last `reasoning_opaque`, with the field of its text when
+there was one. When a response carries several, details win over opaque, and
+opaque over the bare field. A response that streamed only encrypted details or
+an opaque value still leaves a thinking block, with empty text, because the
+signature is what the upstream needs to continue. On the same route the adapter
+writes the source back. Details go back verbatim and the raw field is then not
+written; opaque goes back next to the text in its field; otherwise the text
+goes back in its field. An assistant message left with reasoning only is not
+sent, since Chat requires text or tool calls. Thinking whose signature is empty
+or does not decode is stripped by the request view, because it cannot prove its
+source: this covers sessions written before plan 324, and anything another rail
+signed. If that leaves no reasoning in a message, the message's provenance is
+cleared, as on a route change. Reasoning from another rail is never sent as Chat
+reasoning, and Chat reasoning is never sent to another rail. Chat never carries
+redacted reasoning. Gemini's `extra_content` thought signatures are not
+replayed.
 
 ## Blocking IO and the async runtime (plan 265)
 

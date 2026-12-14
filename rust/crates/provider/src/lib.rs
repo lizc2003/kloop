@@ -2,6 +2,7 @@
 //! Anthropic Messages shape; adapters translate at this boundary only.
 
 mod anthropic;
+mod chat_reasoning;
 mod classify;
 mod failure;
 mod openai;
@@ -20,6 +21,8 @@ use std::sync::OnceLock;
 use serde_json::Value;
 use serde_json::json;
 
+pub use chat_reasoning::ChatReasoningField;
+pub use chat_reasoning::ChatReasoningSignature;
 pub use failure::ProviderFailure;
 pub use failure::ProviderFailureKind;
 pub use failure::TimeoutStage;
@@ -733,11 +736,6 @@ impl Provider {
             if !message.has_reasoning() {
                 continue;
             }
-            if attempt.api_family == ProviderApiFamily::OpenAiChatCompletions {
-                return Err(ProviderFailure::protocol(
-                    "chat provider request view must not contain reasoning",
-                ));
-            }
             if !message
                 .provider_provenance
                 .as_ref()
@@ -1260,8 +1258,10 @@ mod tests {
         }
     }
 
+    /// Chat 推理与另外两条轨走同一判定（plan 324）：同一 provider / endpoint / 模型的
+    /// 推理放行，嵌在工具结果里、没有 provenance 的推理仍拒绝。
     #[test]
-    fn final_reasoning_guard_rejects_nested_or_chat_reasoning() {
+    fn final_reasoning_guard_rejects_nested_but_admits_exact_chat_reasoning() {
         let mock = Provider::mock(Vec::new());
         let mock_attempt = mock.attempt_identity("test", 1, "model-a");
         let nested = Message::assistant(vec![kloop_protocol::ContentBlock::ToolResult {
@@ -1284,19 +1284,22 @@ mod tests {
             base: "https://chat.invalid".into(),
             output_cap_field: ChatOutputCapField::MaxTokens,
         };
-        let chat_attempt = chat.attempt_identity("chat", 1, "chat-model");
+        // `response_provenance` 固定以 "test" 为 provider id。
+        let chat_attempt = chat.attempt_identity("test", 1, "chat-model");
         let chat_reasoning = Message::assistant_from_provider(
             vec![kloop_protocol::ContentBlock::Thinking {
-                thinking: "must be removed by core".into(),
-                signature: "opaque".into(),
+                thinking: "replayed on the same route".into(),
+                signature: ChatReasoningSignature::Field {
+                    name: ChatReasoningField::ReasoningContent,
+                }
+                .encode(),
             }],
             chat.response_provenance("chat-model"),
         );
-        let error = chat
-            .validate_reasoning_replay(&chat_attempt, &[chat_reasoning])
-            .unwrap_err();
-        assert_eq!(error.kind(), &ProviderFailureKind::Protocol);
-        assert!(error.to_string().contains("must not contain reasoning"));
+        assert!(
+            chat.validate_reasoning_replay(&chat_attempt, &[chat_reasoning])
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1325,7 +1328,7 @@ mod tests {
         assert!(
             chat.validate_reasoning_replay(&attempt, &[foreign])
                 .is_err(),
-            "chat strips reasoning only after the core request view validates its source"
+            "chat replays only reasoning the same route produced"
         );
     }
 

@@ -6,12 +6,15 @@ use std::time::Duration;
 
 use kloop_protocol::AssistantBlock;
 use kloop_protocol::AssistantOutcome;
+use kloop_protocol::ContentBlock;
 use kloop_protocol::Message;
 use kloop_protocol::OutputLimitKind;
 use kloop_protocol::ReasoningEffort;
 use kloop_protocol::StreamEvent;
 use kloop_protocol::Usage;
 use kloop_provider::ChatOutputCapField;
+use kloop_provider::ChatReasoningField;
+use kloop_provider::ChatReasoningSignature;
 use kloop_provider::Credential;
 use kloop_provider::Provider;
 use kloop_provider::ProviderFailure;
@@ -447,8 +450,8 @@ async fn null_cached_tokens_counts_as_no_hit() {
 }
 
 /// reasoning_content deltas (deepseek-style; plain `reasoning` also accepted)
-/// stream as ThinkingDelta and finalize into a signature-less Thinking block
-/// ahead of the text block.
+/// stream as ThinkingDelta and finalize into a Thinking block ahead of the text
+/// block, signed with the field the text first came in.
 #[tokio::test]
 async fn reasoning_content_becomes_thinking_block() {
     let server = MockServer::start().await;
@@ -477,16 +480,17 @@ async fn reasoning_content_becomes_thinking_block() {
     assert!(matches!(
         &ok[3],
         StreamEvent::BlockDone(AssistantBlock::Thinking { thinking, signature })
-            if thinking == "hmm, two" && signature.is_empty()
+            if thinking == "hmm, two" && *signature == field_signature(ChatReasoningField::ReasoningContent)
     ));
     assert!(matches!(&ok[4], StreamEvent::BlockDone(AssistantBlock::Text { text }) if text == "4"));
     assert!(matches!(&ok[5], StreamEvent::Terminal { .. }));
     assert_eq!(ok.len(), 6);
 }
 
-/// Unknown delta keys are ignored, not fatal. Gateways attach replay metadata
-/// (`reasoning_details`), null legacy fields (`function_call`) and their own
-/// extensions; failing on any of them made those routes unusable.
+/// Unknown delta keys are ignored, not fatal. Gateways attach metadata this
+/// rail does not consume (`extra_content`), null legacy fields
+/// (`function_call`) and their own extensions; failing on any of them made
+/// those routes unusable.
 #[tokio::test]
 async fn unknown_delta_fields_are_ignored() {
     let server = MockServer::start().await;
@@ -496,7 +500,7 @@ async fn unknown_delta_fields_are_ignored() {
             &[
                 json!({"choices": [{"index": 0, "delta": {
                     "content": "ok",
-                    "reasoning_details": [{"type": "reasoning.text", "text": "why"}],
+                    "extra_content": {"google": {"thought_signature": "sig"}},
                     "function_call": null,
                     "vendor_extension": {"nested": true},
                 }}]}),
@@ -582,7 +586,7 @@ async fn reasoning_text_alias_becomes_thinking_block() {
             StreamEvent::TextDelta("4".into()),
             StreamEvent::BlockDone(AssistantBlock::Thinking {
                 thinking: "hmm".into(),
-                signature: String::new(),
+                signature: field_signature(ChatReasoningField::ReasoningText),
             }),
             StreamEvent::BlockDone(AssistantBlock::Text { text: "4".into() }),
             terminal(AssistantOutcome::EndTurn, None),
@@ -624,9 +628,335 @@ async fn reasoning_aliases_take_the_first_non_empty_spelling() {
             StreamEvent::TextDelta("4".into()),
             StreamEvent::BlockDone(AssistantBlock::Thinking {
                 thinking: "ab".into(),
-                signature: String::new(),
+                signature: field_signature(ChatReasoningField::Reasoning),
             }),
             StreamEvent::BlockDone(AssistantBlock::Text { text: "4".into() }),
+            terminal(AssistantOutcome::EndTurn, None),
+        ]
+    );
+}
+
+fn field_signature(name: ChatReasoningField) -> String {
+    ChatReasoningSignature::Field { name }.encode()
+}
+
+fn details(entries: Value) -> ChatReasoningSignature {
+    ChatReasoningSignature::Details {
+        details: entries
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.as_object().unwrap().clone())
+            .collect(),
+    }
+}
+
+/// The one Thinking block a response streamed, its signature decoded so that
+/// `reasoning_details` compare as JSON objects, not as serialized text.
+fn streamed_reasoning(events: &[StreamEvent]) -> (String, Option<ChatReasoningSignature>) {
+    let mut thinking = events.iter().filter_map(|event| match event {
+        StreamEvent::BlockDone(AssistantBlock::Thinking {
+            thinking,
+            signature,
+        }) => Some((thinking.clone(), ChatReasoningSignature::decode(signature))),
+        _ => None,
+    });
+    let block = thinking.next().expect("a thinking block");
+    assert!(thinking.next().is_none());
+    block
+}
+
+/// Stream `chunks`, record what came back the way core does (with provenance
+/// for the same model), then send that history to the same model again and
+/// return the assistant message of the second request body.
+async fn replayed_assistant(chunks: &[Value]) -> (Vec<StreamEvent>, Value) {
+    let server = MockServer::start().await;
+    mount_sse(&server, sse_body(chunks, true)).await;
+    let provider = Arc::new(openai(&server));
+    let mut events = Vec::new();
+    let mut rx = provider.stream("test-model", "s", &[Message::user_text("hi")], &[]);
+    while let Some(event) = rx.recv().await {
+        events.push(event.unwrap());
+    }
+    let blocks: Vec<ContentBlock> = events
+        .iter()
+        .filter_map(|event| match event {
+            StreamEvent::BlockDone(block) => Some(block.clone().into_content_block()),
+            _ => None,
+        })
+        .collect();
+    let results: Vec<ContentBlock> = blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { id, .. } => Some(ContentBlock::ToolResult {
+                tool_use_id: id.clone(),
+                content: "ok".into(),
+                is_error: false,
+            }),
+            _ => None,
+        })
+        .collect();
+    let mut history = vec![
+        Message::user_text("hi"),
+        Message::assistant_from_provider(blocks, provider.response_provenance("test-model")),
+    ];
+    if !results.is_empty() {
+        history.push(Message::tool_results(results));
+    }
+    let mut rx = provider.stream("test-model", "s", &history, &[]);
+    while let Some(event) = rx.recv().await {
+        event.unwrap();
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    let body: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    let assistant = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .cloned()
+        .expect("an assistant message");
+    (events, assistant)
+}
+
+fn read_call() -> Value {
+    tool_delta(tool_call("c1", "read_file"))
+}
+
+fn read_call_wire() -> Value {
+    json!([{
+        "id": "c1",
+        "type": "function",
+        "function": {"name": "read_file", "arguments": "{}"},
+    }])
+}
+
+/// DeepSeek/GLM-shaped models refuse a tool-call turn whose own reasoning is
+/// not sent back (plan 324). Each raw spelling goes back in the field it came
+/// in, next to the call it led to.
+#[tokio::test]
+async fn raw_reasoning_replays_in_the_field_it_came_in() {
+    for field in [
+        ChatReasoningField::ReasoningContent,
+        ChatReasoningField::Reasoning,
+        ChatReasoningField::ReasoningText,
+    ] {
+        let name = field.wire_name();
+        let (events, assistant) = replayed_assistant(&[
+            json!({"choices": [{"index": 0, "delta": {name: "need a file"}}]}),
+            read_call(),
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+        ])
+        .await;
+        assert_eq!(
+            streamed_reasoning(&events),
+            (
+                "need a file".to_string(),
+                Some(ChatReasoningSignature::Field { name: field })
+            ),
+            "{name}"
+        );
+        assert_eq!(
+            assistant,
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": read_call_wire(),
+                name: "need a file",
+            }),
+            "{name}"
+        );
+    }
+}
+
+/// OpenRouter streams the readable text in `reasoning` and the structured,
+/// signed form in `reasoning_details`. The details are merged like pi does and
+/// go back verbatim; the raw field is then not written, the details being the
+/// structured form of the same reasoning.
+#[tokio::test]
+async fn reasoning_details_replay_instead_of_the_raw_field() {
+    let (events, assistant) = replayed_assistant(&[
+        json!({"choices": [{"index": 0, "delta": {
+            "reasoning": "Plan",
+            "reasoning_details": [
+                {"type": "reasoning.text", "text": "Plan", "format": "anthropic-claude-v1", "index": 0},
+            ],
+        }}]}),
+        json!({"choices": [{"index": 0, "delta": {
+            "reasoning": ".",
+            "reasoning_details": [{"type": "reasoning.text", "text": ".", "index": 0}],
+        }}]}),
+        json!({"choices": [{"index": 0, "delta": {
+            "reasoning_details": [{"type": "reasoning.text", "signature": "sig", "index": 0}],
+        }}]}),
+        json!({"choices": [{"index": 0, "delta": {"content": "ok"}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+    ])
+    .await;
+    let merged = json!([{
+        "type": "reasoning.text",
+        "text": "Plan.",
+        "format": "anthropic-claude-v1",
+        "index": 0,
+        "signature": "sig",
+    }]);
+    assert_eq!(
+        streamed_reasoning(&events),
+        ("Plan.".to_string(), Some(details(merged.clone())))
+    );
+    assert_eq!(
+        assistant,
+        json!({"role": "assistant", "content": "ok", "reasoning_details": merged})
+    );
+}
+
+/// Encrypted reasoning with nothing readable still leaves a Thinking block —
+/// empty text, details signature — and still goes back: it is what lets the
+/// upstream resume its chain of thought after the tool result.
+#[tokio::test]
+async fn encrypted_details_alone_still_replay() {
+    let encrypted = json!({"type": "reasoning.encrypted", "id": "c1", "data": "blob"});
+    let (events, assistant) = replayed_assistant(&[
+        json!({"choices": [{"index": 0, "delta": {"reasoning_details": [encrypted.clone()]}}]}),
+        read_call(),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+    ])
+    .await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, StreamEvent::ThinkingDelta(_))),
+        "nothing readable streamed: {events:?}"
+    );
+    assert_eq!(
+        streamed_reasoning(&events),
+        (String::new(), Some(details(json!([encrypted.clone()]))))
+    );
+    assert_eq!(
+        assistant,
+        json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": read_call_wire(),
+            "reasoning_details": [encrypted],
+        })
+    );
+}
+
+/// GitHub Copilot sends one `reasoning_opaque` per reasoning segment; like pi,
+/// the last one goes back with the whole text, in the field the text came in.
+/// An opaque value with no text goes back alone.
+#[tokio::test]
+async fn reasoning_opaque_replays_with_its_text() {
+    let (events, assistant) = replayed_assistant(&[
+        json!({"choices": [{"index": 0, "delta": {"reasoning_text": "Read"}}]}),
+        json!({"choices": [{"index": 0, "delta": {
+            "reasoning_text": " it.",
+            "reasoning_opaque": "op-1",
+        }}]}),
+        read_call(),
+        json!({"choices": [{"index": 0, "delta": {"reasoning_opaque": "op-2"}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+    ])
+    .await;
+    assert_eq!(
+        streamed_reasoning(&events),
+        (
+            "Read it.".to_string(),
+            Some(ChatReasoningSignature::Opaque {
+                field: Some(ChatReasoningField::ReasoningText),
+                opaque: "op-2".into(),
+            })
+        )
+    );
+    assert_eq!(
+        assistant,
+        json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": read_call_wire(),
+            "reasoning_text": "Read it.",
+            "reasoning_opaque": "op-2",
+        })
+    );
+
+    let (events, assistant) = replayed_assistant(&[
+        json!({"choices": [{"index": 0, "delta": {
+            "content": "Checking.",
+            "reasoning_opaque": "op-only",
+        }}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+    ])
+    .await;
+    assert_eq!(
+        streamed_reasoning(&events),
+        (
+            String::new(),
+            Some(ChatReasoningSignature::Opaque {
+                field: None,
+                opaque: "op-only".into(),
+            })
+        )
+    );
+    assert_eq!(
+        assistant,
+        json!({"role": "assistant", "content": "Checking.", "reasoning_opaque": "op-only"})
+    );
+}
+
+/// The replay fields are known semantic fields now, so a wrong type is bad
+/// data, not an unknown extension. Entries of a type this rail does not know
+/// are skipped (pi does too): they only fail to replay.
+#[tokio::test]
+async fn replay_fields_are_type_checked() {
+    for delta in [
+        json!({"reasoning_details": "bad"}),
+        json!({"reasoning_details": {"type": "reasoning.encrypted", "data": "x"}}),
+        json!({"reasoning_opaque": 7}),
+    ] {
+        let server = MockServer::start().await;
+        mount_sse(
+            &server,
+            sse_body(
+                &[
+                    json!({"choices": [{"index": 0, "delta": delta}]}),
+                    json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+                ],
+                true,
+            ),
+        )
+        .await;
+        let events = collect(openai(&server)).await;
+        assert!(
+            matches!(
+                events.last(),
+                Some(Err(error)) if error.kind() == &ProviderFailureKind::Protocol
+            ),
+            "{delta}: {events:?}"
+        );
+    }
+
+    let server = MockServer::start().await;
+    mount_sse(
+        &server,
+        sse_body(
+            &[
+                json!({"choices": [{"index": 0, "delta": {
+                    "content": "ok",
+                    "reasoning_details": [{"type": "reasoning.future", "data": "x"}],
+                }}]}),
+                json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+            ],
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(
+        ok_events(&server).await,
+        vec![
+            StreamEvent::TextDelta("ok".into()),
+            StreamEvent::BlockDone(AssistantBlock::Text { text: "ok".into() }),
             terminal(AssistantOutcome::EndTurn, None),
         ]
     );

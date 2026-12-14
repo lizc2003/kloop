@@ -1142,16 +1142,20 @@ fn provider_request_view(
             })
         })?;
 
-        let chat_target = attempt.identity().api_family == ProviderApiFamily::OpenAiChatCompletions;
         let signature_mismatch = attempt.provider().thinking_signature_policy()
             == Some(kloop_protocol::ThinkingSignaturePolicy::Required)
             && message
                 .content
                 .iter()
                 .any(ContentBlock::has_unsigned_thinking);
-        if !chat_target && !signature_mismatch && source.exact_replay_compatible(attempt.identity())
-        {
-            projected.push(message.clone());
+        // 不比较 revision：改 effort、A → B → A 切回都会推进 revision，发回去的仍是同一个
+        // 模型自己的推理。
+        if !signature_mismatch && source.exact_replay_compatible(attempt.identity()) {
+            if attempt.identity().api_family == ProviderApiFamily::OpenAiChatCompletions {
+                projected.extend(chat_replay_view(message));
+            } else {
+                projected.push(message.clone());
+            }
             continue;
         }
         // Either durable change kind authorizes the strip: a `/provider` the user
@@ -1166,7 +1170,7 @@ fn provider_request_view(
                     ProviderRouteSource::ExplicitSwitch | ProviderRouteSource::Reopened
                 )
             });
-        if !chat_target && !sanctioned_switch {
+        if !sanctioned_switch {
             return Err(kloop_provider::ProviderFailure::protocol(
                 "reasoning mismatch is not authorized by a durable explicit provider switch",
             ));
@@ -1184,6 +1188,30 @@ fn provider_request_view(
         }
     }
     Ok(projected)
+}
+
+/// Chat 没有 provider 级签名契约，同一路由上的推理能不能回放，看每个 Thinking 块自己记录
+/// 的来源（plan 324）。空签名（旧会话、没有来源）或解不开的签名证明不了能原样写回，剥掉；
+/// 推理剥光后与换路由时一样清掉 provenance，空的 assistant 消息不发。
+fn chat_replay_view(message: &Message) -> Option<Message> {
+    let assistant = message.role == Role::Assistant;
+    let mut message = message.clone();
+    message.content = std::mem::take(&mut message.content)
+        .into_iter()
+        .filter_map(|block| match block {
+            ContentBlock::Thinking { ref signature, .. }
+                if assistant
+                    && kloop_provider::ChatReasoningSignature::decode(signature).is_some() =>
+            {
+                Some(block)
+            }
+            block => block.into_without_reasoning(),
+        })
+        .collect();
+    if !message.has_reasoning() {
+        message.provider_provenance = None;
+    }
+    (!assistant || !message.content.is_empty()).then_some(message)
 }
 
 /// The token estimate every context number in the session is built from: an
@@ -2668,55 +2696,235 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir.path());
     }
 
-    /// The chat rail produces reasoning of its own — DeepSeek- and GLM-shaped
-    /// models stream `reasoning_content`, which the adapter keeps as
-    /// signature-less thinking. The next turn on that same route must strip it,
-    /// exactly as a switched-away block is stripped, instead of rejecting the
-    /// history as a shape the chat family could not have produced.
-    #[test]
-    fn chat_produced_reasoning_is_stripped_not_rejected() {
-        use crate::provider_route::ProviderCatalog;
+    fn chat_catalog(ids: &[&str]) -> std::sync::Arc<crate::provider_route::ProviderCatalog> {
+        use crate::provider_route::{ProviderCatalog, ProviderCatalogEntry};
+        use kloop_protocol::ProviderAvailabilityCode;
         use kloop_provider::Provider;
 
-        let (_catalog, route) = ProviderCatalog::from_provider(
-            "chat",
-            Provider::OpenAiCompat {
-                cred: kloop_provider::Credential::bearer("unused"),
-                base: "https://chat.invalid".into(),
-                output_cap_field: kloop_provider::ChatOutputCapField::MaxTokens,
-            },
-            "chat-model",
-            vec!["chat-model".into()],
-        )
-        .unwrap();
+        let entries = ids
+            .iter()
+            .map(|id| {
+                let base = format!("https://{id}.invalid");
+                let make = move || Provider::OpenAiCompat {
+                    cred: kloop_provider::Credential::bearer("unused"),
+                    base: base.clone(),
+                    output_cap_field: kloop_provider::ChatOutputCapField::MaxTokens,
+                };
+                ProviderCatalogEntry {
+                    id: id.to_string(),
+                    api_family: ProviderApiFamily::OpenAiChatCompletions,
+                    endpoint_fingerprint: make().endpoint_fingerprint(),
+                    default_model: "chat-model".into(),
+                    models: vec!["chat-model".into(), "other-model".into()],
+                    context_window: None,
+                    max_output_tokens: None,
+                    availability: ProviderAvailabilityCode::Ready,
+                    default_effort: None,
+                    factory: std::sync::Arc::new(move || Ok(make())),
+                }
+            })
+            .collect();
+        std::sync::Arc::new(ProviderCatalog::new(entries).unwrap())
+    }
+
+    fn chat_thinking(text: &str, signature: String) -> ContentBlock {
+        ContentBlock::Thinking {
+            thinking: text.into(),
+            signature,
+        }
+    }
+
+    fn reasoning_content() -> String {
+        kloop_provider::ChatReasoningSignature::Field {
+            name: kloop_provider::ChatReasoningField::ReasoningContent,
+        }
+        .encode()
+    }
+
+    /// The same message with its reasoning stripped, as a route change leaves it.
+    fn without_reasoning(message: &Message) -> Message {
+        let mut message = message.clone();
+        message
+            .content
+            .retain(|block| !matches!(block, ContentBlock::Thinking { .. }));
+        message.provider_provenance = None;
+        message
+    }
+
+    /// Chat 推理按块自己记录的来源回放（plan 324）：同一路由上带 Chat 签名的推理连同
+    /// provenance 原样保留；空签名（旧会话、没有来源）和别的轨的签名证明不了能原样写回，
+    /// 剥掉——同一条消息里可回放的块照留，剥光时清掉 provenance，只剩推理的消息整条不发。
+    /// transcript 不被改写。
+    #[test]
+    fn chat_reasoning_replays_on_its_own_route_by_signature() {
+        let catalog = chat_catalog(&["chat"]);
+        let route = catalog.initial_route("chat", None).unwrap();
         let dir = temp_dir("chat-self-reasoning");
         let mut history = History::new(dir.path().to_path_buf());
         history.ensure_initial_provider_route(&route).unwrap();
+        let attempt = route.primary_attempt();
         history.record(Message::user_text("question"));
         history.record_provider_assistant(
             vec![
-                ContentBlock::Thinking {
-                    thinking: "streamed as reasoning_content".into(),
-                    signature: String::new(),
-                },
+                chat_thinking("signed", reasoning_content()),
                 ContentBlock::Text {
                     text: "answer".into(),
                 },
             ],
-            &route.primary_attempt(),
+            &attempt,
+        );
+        history.record(Message::user_text("again"));
+        history.record_provider_assistant(
+            vec![
+                chat_thinking("no source", String::new()),
+                ContentBlock::Text {
+                    text: "second".into(),
+                },
+            ],
+            &attempt,
+        );
+        history.record(Message::user_text("mixed"));
+        history.record_provider_assistant(
+            vec![
+                chat_thinking("kept", reasoning_content()),
+                chat_thinking("foreign", "anthropic-signature".into()),
+                ContentBlock::Text {
+                    text: "third".into(),
+                },
+            ],
+            &attempt,
+        );
+        history.record(Message::user_text("cut off"));
+        history.record_provider_assistant(
+            vec![chat_thinking("only reasoning", String::new())],
+            &attempt,
+        );
+        let canonical = history.messages().to_vec();
+
+        let mut mixed = canonical[5].clone();
+        mixed.content.remove(1);
+        assert_eq!(
+            history.provider_request_view(&attempt).unwrap(),
+            vec![
+                canonical[0].clone(),
+                canonical[1].clone(),
+                canonical[2].clone(),
+                without_reasoning(&canonical[3]),
+                canonical[4].clone(),
+                mixed,
+                canonical[6].clone(),
+            ]
+        );
+        assert_eq!(history.messages(), canonical);
+    }
+
+    /// 回放看的是 provider / endpoint / 模型，不看 revision：只改 effort 推进了 revision，
+    /// 推理照常回放；A → B → A 切回后 A 自己的推理照常回放，B 期间的消息不带推理。签名随
+    /// 消息落盘，恢复会话后投影不变。
+    #[test]
+    fn chat_reasoning_follows_the_model_not_the_revision() {
+        use crate::provider_route::{EffortRequest, SessionProviderState};
+
+        let catalog = chat_catalog(&["a", "b"]);
+        let state = SessionProviderState::new(std::sync::Arc::clone(&catalog), "a", None).unwrap();
+        let initial = state.freeze();
+        let dir = temp_dir("chat-reasoning-revisions");
+        let _ = std::fs::remove_dir_all(dir.path());
+        let session = dir.path().join("session.jsonl");
+        let mut history = History::new(dir.path().to_path_buf());
+        history.attach_rollout(Rollout::new_with_initial_route(session.clone(), &initial).unwrap());
+        history.record(Message::user_text("question"));
+        history.record_provider_assistant(
+            vec![
+                chat_thinking("a reasons", reasoning_content()),
+                ContentBlock::ToolUse {
+                    id: "call".into(),
+                    name: "read_file".into(),
+                    input: serde_json::json!({"path": "a"}),
+                },
+            ],
+            &initial.primary_attempt(),
+        );
+        history.record(tool_results(&[("call", "ok".into())]));
+
+        history
+            .switch_provider(
+                &state,
+                1,
+                "a",
+                None,
+                EffortRequest::Set(Some(kloop_protocol::ReasoningEffort::High)),
+            )
+            .unwrap();
+        assert_eq!(state.freeze().revision(), 2);
+        assert_eq!(
+            history
+                .provider_request_view(&state.freeze().primary_attempt())
+                .unwrap(),
+            history.messages()
         );
 
-        let view = history
-            .provider_request_view(&route.primary_attempt())
+        history
+            .switch_provider(&state, 2, "b", None, EffortRequest::Inherit)
             .unwrap();
-        assert_eq!(view.len(), 2);
+        let on_b = state.freeze();
         assert_eq!(
-            view[1].content,
-            vec![ContentBlock::Text {
-                text: "answer".into(),
-            }]
+            history
+                .provider_request_view(&on_b.primary_attempt())
+                .unwrap()[1],
+            without_reasoning(&history.messages()[1])
         );
-        assert_eq!(view[1].provider_provenance, None);
+        history.record(Message::user_text("next"));
+        history.record_provider_assistant(
+            vec![
+                chat_thinking("b reasons", reasoning_content()),
+                ContentBlock::Text {
+                    text: "b answer".into(),
+                },
+            ],
+            &on_b.primary_attempt(),
+        );
+        assert_eq!(
+            history
+                .provider_request_view(&on_b.primary_attempt())
+                .unwrap()[4],
+            history.messages()[4]
+        );
+
+        history
+            .switch_provider(&state, 3, "a", None, EffortRequest::Inherit)
+            .unwrap();
+        let canonical = history.messages().to_vec();
+        let back_on_a = vec![
+            canonical[0].clone(),
+            canonical[1].clone(),
+            canonical[2].clone(),
+            canonical[3].clone(),
+            without_reasoning(&canonical[4]),
+        ];
+        assert_eq!(
+            history
+                .provider_request_view(&state.freeze().primary_attempt())
+                .unwrap(),
+            back_on_a
+        );
+        assert_eq!(history.messages(), canonical);
+
+        drop(history);
+        let mut resumed = History::resume(
+            dir.path().to_path_buf(),
+            crate::rollout::resume_session(&session).unwrap(),
+        );
+        assert_eq!(resumed.messages(), canonical);
+        let (route, reopened) = resumed.adopt_provider_route(&state.freeze()).unwrap();
+        assert_eq!(reopened, None);
+        assert_eq!(
+            resumed
+                .provider_request_view(&route.primary_attempt())
+                .unwrap(),
+            back_on_a
+        );
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 
     #[test]
@@ -2788,7 +2996,7 @@ mod tests {
                 let mut blocks = vec![ContentBlock::Thinking {
                     thinking: "readable reasoning".into(),
                     signature: if source.api_family == ProviderApiFamily::OpenAiChatCompletions {
-                        String::new()
+                        reasoning_content()
                     } else {
                         "opaque reasoning".into()
                     },
@@ -2833,9 +3041,7 @@ mod tests {
                 let view = history
                     .provider_request_view(&next.primary_attempt())
                     .unwrap();
-                let expected = if next.same_route(&initial)
-                    && next.api_family() != ProviderApiFamily::OpenAiChatCompletions
-                {
+                let expected = if next.same_route(&initial) {
                     &canonical
                 } else {
                     &stripped

@@ -645,10 +645,11 @@ mod tests {
     }
 
     /// And the same route with reasoning in it: a chat model that streams
-    /// `reasoning_content` writes signature-less thinking under chat
-    /// provenance, so refusing that shape on read would make the session it
-    /// wrote unopenable. Stripping reasoning is the request projection's job,
-    /// not the validator's.
+    /// `reasoning_content` writes thinking under chat provenance, so refusing
+    /// that shape on read would make the session it wrote unopenable. Whether it
+    /// replays — by route and by the source its signature records — is the
+    /// request projection's call, not the validator's; an empty signature reads
+    /// back as well.
     #[test]
     fn chat_reasoning_provenance_survives_read() {
         let path = temp_file("chat-reasoning-provenance");
@@ -670,6 +671,13 @@ mod tests {
             vec![
                 ContentBlock::Thinking {
                     thinking: "streamed as reasoning_content".into(),
+                    signature: kloop_provider::ChatReasoningSignature::Field {
+                        name: kloop_provider::ChatReasoningField::ReasoningContent,
+                    }
+                    .encode(),
+                },
+                ContentBlock::Thinking {
+                    thinking: "no recorded source".into(),
                     signature: String::new(),
                 },
                 ContentBlock::Text {

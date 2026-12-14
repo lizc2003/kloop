@@ -303,8 +303,8 @@ cargo run -- --mock
 # UTF-8; malformed JSON, unknown semantic events, unclosed output items,
 # unclosed message parts, missing final tool identity, and non-object arguments
 # fail closed. Chat parsing is the exception on structure that carries no
-# semantics (aligned with pi): unknown keys are ignored (vendor replay metadata
-# and gateway extensions), `null` reads as absent at every level including inside
+# semantics (aligned with pi): unknown keys are ignored (gateway extensions such
+# as Gemini's `extra_content`), `null` reads as absent at every level including inside
 # tool calls, frames without a choice are skipped, a choice may omit its index
 # or delta, and a tool call without a wire index joins by id. An index-less call
 # keeps its absolute arrival slot and the indexed calls fill the remaining slots
@@ -318,7 +318,10 @@ cargo run -- --mock
 # `{"error": ...}` wrapper. Known semantic
 # fields are still type-checked and named when they fail. The three reasoning
 # spellings (`reasoning_content`, `reasoning`, `reasoning_text`) take the first
-# non-empty one in that order. Responses
+# non-empty one in that order. `reasoning_details` must be an array and
+# `reasoning_opaque` a string; a details entry of an unknown type is skipped. Both
+# only feed the replay signature (Chat reasoning replay, foundations.md) and,
+# like text, may not arrive after finish_reason. Responses
 # message/function_call item status remains required. A
 # reasoning item may omit status on added/done (a production wire shape); when
 # present, added must still say in_progress, while done accepts completed or
@@ -378,8 +381,10 @@ cargo run -- --mock
 # carries that distinction in the item's status field. Core turn errors retain
 # AssistantOutcome or ProviderFailure rather than recovering either from text.
 # Assistant history binds reasoning to provider endpoint identity + API family +
-# exact final wire model. Messages/Responses replay only an exact match; legacy,
-# cross-provider/family/model reasoning fails before I/O, while Chat strips it.
+# exact final wire model. All three rails replay only an exact match (the route
+# revision is not compared); legacy, cross-provider/family/model reasoning fails
+# before I/O. Chat additionally replays only thinking whose signature records a
+# Chat source, and the request view strips the rest (plan 324).
 # Responses 终态通过 `input_transformations` 回报的 reasoning 丢弃按原因记入会话诊断，跳过 `turn_boundary`。
 # Native thread/read and event snapshots omit replay provenance and opaque bytes.
 # Tool-call ids are the other thing a switch carries across (plan 207), and they
@@ -414,7 +419,8 @@ cargo run -- --mock
 # The cross-rail evaluator keeps both credentials in process memory (it does not
 # write a temporary provider config) and runs Anthropic → Chat → Responses →
 # Anthropic in one native session while checking route receipts, provenance,
-# usage, Chat's no-reasoning history contract and public redaction:
+# usage, that the Chat turn left no reasoning (the run assumes a non-reasoning
+# chat model; its continuity expectations depend on it) and public redaction:
 # KLOOP_EFFORT=high cargo test -p kloop-server --test server \
 #   real_three_rail_route_switch_contract -- --exact --ignored --nocapture
 

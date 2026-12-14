@@ -11,6 +11,9 @@ use super::ProviderFailure;
 use super::SseFrames;
 use super::StreamCompletion;
 use super::StreamSink;
+use super::chat_reasoning::ChatReasoningField;
+use super::chat_reasoning::ChatReasoningSignature;
+use super::chat_reasoning::StreamedReplay;
 use kloop_protocol::AssistantBlock;
 use kloop_protocol::AssistantOutcome;
 use kloop_protocol::ContentBlock;
@@ -97,6 +100,7 @@ pub(super) fn to_openai_messages(
             Role::Assistant => {
                 let mut text = String::new();
                 let mut tool_calls = Vec::new();
+                let mut reasoning = Vec::new();
                 for block in &msg.content {
                     match block {
                         ContentBlock::Text { text: t } => text.push_str(t),
@@ -108,15 +112,34 @@ pub(super) fn to_openai_messages(
                                 "arguments": serde_json::to_string(input).unwrap_or_default(),
                             },
                         })),
-                        ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {
+                        // 来源已由 core 的请求投影按路由核对过；这里只认本轨写出的签名，
+                        // 其余推理本该在投影里剥掉，到这一步是防御性拒绝。
+                        ContentBlock::Thinking {
+                            thinking,
+                            signature,
+                        } => {
+                            let replay =
+                                ChatReasoningSignature::decode(signature).ok_or_else(|| {
+                                    RAIL.protocol(
+                                        "received reasoning without a chat replay signature",
+                                    )
+                                })?;
+                            reasoning.push((thinking.as_str(), replay));
+                        }
+                        ContentBlock::RedactedThinking { .. } => {
                             return Err(RAIL.protocol(
-                                "received reasoning that was not removed by the authorized request view",
+                                "received redacted reasoning, which the chat rail cannot carry",
                             ));
                         }
                         // Assistant messages never carry images (top-level
                         // images ride on user messages).
                         ContentBlock::ToolResult { .. } | ContentBlock::Image { .. } => {}
                     }
+                }
+                // 只有推理的消息（例如推理途中撞上输出上限）不发：Chat 要求 assistant
+                // 至少有正文或工具调用，pi 同样跳过。回放之前，投影剥掉推理后也会丢掉它。
+                if text.is_empty() && tool_calls.is_empty() {
+                    continue;
                 }
                 let mut m = json!({"role": "assistant"});
                 m["content"] = if text.is_empty() {
@@ -127,6 +150,7 @@ pub(super) fn to_openai_messages(
                 if !tool_calls.is_empty() {
                     m["tool_calls"] = Value::Array(tool_calls);
                 }
+                super::chat_reasoning::write_replay(&mut m, &reasoning);
                 out.push(m);
             }
             Role::User => {
@@ -412,6 +436,7 @@ fn semantic_string<'a>(
 async fn apply_choice_payload(
     payload: &serde_json::Map<String, Value>,
     thinking: &mut String,
+    replay: &mut StreamedReplay,
     display_text: &mut String,
     refusal_seen: &mut bool,
     calls: &mut ToolCalls,
@@ -426,23 +451,37 @@ async fn apply_choice_payload(
     let mut semantic = false;
     // Three vendor spellings of the same channel (llama.cpp, OpenRouter and
     // others each picked one). Like pi, take the first non-empty one in this
-    // order: a gateway that fills two is mirroring itself, and this rail never
-    // replays its reasoning, so a disagreement is not worth a failed turn.
-    // Unknown keys are ignored: gateways attach replay metadata
-    // (`reasoning_details`, `extra_content`, null `function_call`) that this
-    // rail does not consume.
+    // order: a gateway that fills two is mirroring itself, so a disagreement is
+    // not worth a failed turn. The spelling the text first came in is the one
+    // it is replayed in. Unknown keys are ignored: gateways attach fields
+    // (`extra_content`, null `function_call`) that this rail does not consume.
     let mut reasoning_piece = None;
-    for field in ["reasoning_content", "reasoning", "reasoning_text"] {
-        if let Some(piece) = semantic_string(payload, field)?
+    for field in ChatReasoningField::PRIORITY {
+        if let Some(piece) = semantic_string(payload, field.wire_name())?
             && !piece.is_empty()
         {
-            reasoning_piece.get_or_insert(piece);
+            reasoning_piece.get_or_insert((field, piece));
         }
     }
-    if let Some(piece) = reasoning_piece {
+    if let Some((field, piece)) = reasoning_piece {
         semantic = true;
+        replay.note_field(field);
         thinking.push_str(piece);
         sink.thinking_delta(piece.to_string()).await?;
+    }
+    // 回放元数据不出现在显示流里，但会写进本条消息的签名，所以算语义内容：终止之后
+    // 才到就是流坏了。
+    if let Some(opaque) = semantic_string(payload, "reasoning_opaque")?
+        && !opaque.is_empty()
+    {
+        semantic = true;
+        replay.note_opaque(opaque);
+    }
+    if let Some(details) = present(payload, "reasoning_details") {
+        let details = details
+            .as_array()
+            .ok_or_else(|| RAIL.protocol("delta reasoning_details was not an array"))?;
+        semantic |= replay.note_details(details);
     }
     if let Some(piece) = semantic_string(payload, "content")?
         && !piece.is_empty()
@@ -484,6 +523,7 @@ pub(super) async fn stream(
     let mut frames = SseFrames::new(resp.bytes_stream());
     let mut display_text = String::new();
     let mut thinking = String::new();
+    let mut replay = StreamedReplay::default();
     let mut refusal_seen = false;
     let mut calls = ToolCalls::default();
     let mut choice_index = None;
@@ -606,6 +646,7 @@ pub(super) async fn stream(
                 apply_choice_payload(
                     payload,
                     &mut thinking,
+                    &mut replay,
                     &mut display_text,
                     &mut refusal_seen,
                     &mut calls,
@@ -673,10 +714,13 @@ pub(super) async fn stream(
     }
 
     let mut blocks = Vec::new();
-    if !thinking.is_empty() {
+    // 只收到 encrypted details 或 opaque 时正文为空，块仍要留下：签名是上游恢复推理
+    // 连续性要的东西。
+    let signature = replay.into_signature();
+    if !thinking.is_empty() || !signature.is_empty() {
         blocks.push(AssistantBlock::Thinking {
             thinking,
-            signature: String::new(),
+            signature,
         });
     }
     if !display_text.is_empty() {
@@ -784,29 +828,88 @@ mod tests {
         );
     }
 
-    /// Chat translation is not a second reasoning projection owner. Any
-    /// reasoning left after the core request view fails closed.
+    /// 出站只写回本轨签名记录的来源；core 的请求投影负责剥掉来源不明的推理，漏到这里的
+    /// 空签名、别的轨的签名和 redacted 块都拒绝，不会当成 Chat 推理发出去。
     #[test]
-    fn thinking_blocks_are_rejected_by_outbound_translation() {
-        let messages = vec![
+    fn reasoning_without_a_chat_signature_is_rejected_by_outbound_translation() {
+        let thinking = |signature: &str| {
             Message::assistant(vec![
                 ContentBlock::Thinking {
                     thinking: "pondering".into(),
-                    signature: String::new(),
+                    signature: signature.into(),
                 },
                 ContentBlock::Text { text: "hi".into() },
+            ])
+        };
+        let redacted_user = Message {
+            role: Role::User,
+            content: vec![ContentBlock::RedactedThinking { data: "d".into() }],
+            provider_provenance: None,
+            injected: None,
+            subdirectory_instructions: Vec::new(),
+        };
+        let redacted_assistant =
+            Message::assistant(vec![ContentBlock::RedactedThinking { data: "d".into() }]);
+        for (messages, expected) in [
+            (vec![thinking("")], "without a chat replay signature"),
+            (
+                vec![thinking("anthropic-signature")],
+                "without a chat replay signature",
+            ),
+            (vec![redacted_assistant], "redacted reasoning"),
+            (vec![redacted_user], "authorized request view"),
+        ] {
+            let error = to_openai_messages("s", &messages).unwrap_err();
+            assert_eq!(error.kind(), &super::super::ProviderFailureKind::Protocol);
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    /// 同一路由的推理按签名写回；只有推理的 assistant 消息不发（Chat 要求正文或工具
+    /// 调用），与回放之前投影把它整条丢掉的结果相同。
+    #[test]
+    fn signed_reasoning_is_written_back_and_reasoning_only_messages_are_skipped() {
+        let field = ChatReasoningSignature::Field {
+            name: ChatReasoningField::ReasoningContent,
+        }
+        .encode();
+        let messages = vec![
+            Message::user_text("q"),
+            Message::assistant(vec![ContentBlock::Thinking {
+                thinking: "cut off mid-thought".into(),
+                signature: field.clone(),
+            }]),
+            Message::user_text("continue"),
+            Message::assistant(vec![
+                ContentBlock::Thinking {
+                    thinking: "need ls".into(),
+                    signature: field,
+                },
+                ContentBlock::ToolUse {
+                    id: "t1".into(),
+                    name: "bash".into(),
+                    input: json!({"command": "ls"}),
+                },
             ]),
-            Message {
-                role: Role::User,
-                content: vec![ContentBlock::RedactedThinking { data: "d".into() }],
-                provider_provenance: None,
-                injected: None,
-                subdirectory_instructions: Vec::new(),
-            },
         ];
-        let error = to_openai_messages("s", &messages).unwrap_err();
-        assert_eq!(error.kind(), &super::super::ProviderFailureKind::Protocol);
-        assert!(error.to_string().contains("authorized request view"));
+        assert_eq!(
+            to_openai_messages("s", &messages).unwrap(),
+            vec![
+                json!({"role": "system", "content": "s"}),
+                json!({"role": "user", "content": "q"}),
+                json!({"role": "user", "content": "continue"}),
+                json!({
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "t1",
+                        "type": "function",
+                        "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"},
+                    }],
+                    "reasoning_content": "need ls",
+                }),
+            ]
+        );
     }
 
     /// A tool-calls-only assistant message must serialize content as null,

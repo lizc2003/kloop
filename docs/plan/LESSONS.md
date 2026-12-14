@@ -3449,3 +3449,13 @@ z.ai 无正文超窗的判定从 `is_empty()` 改成 `trim().is_empty()`。适�
 发给 core，core 把任何已流出文本当作可回放的部分输出（续写里空白本身就是内容），此时再报溢出只会被归为
 “输出之后失败”，整轮结束且不压缩——比留作输出上限多花一次续写更糟。适配器能单独决定的只有还没发出去的
 东西；涉及已发出内容的分类，先沿 core 的失败路径走一遍，确认两边对“有没有输出”的定义相同。
+
+495. **去掉一条剥离规则前，先找它顺带保证了什么。** Plan 324 让 Chat 推理在同路由回放，原来的投影是
+“剥掉推理，再丢掉变空的 assistant 消息”。后半句顺带保证了只有推理的 assistant 消息（推理途中撞上输出上限）
+从不发给上游，而 Chat 要求 assistant 消息至少有正文或工具调用。回放之后这种消息会留在请求视图里，所以要在
+出站补上同样的跳过（pi 也这样做）。改掉“剥掉/过滤”一类规则时，把它产出的形状列一遍，看下游哪些假设靠它成立。
+
+496. **用 `cargo tree -i` 查 feature，要分清 build-dependency。** 查 `serde_json` 是否开了 `preserve_order` 时，
+`cargo tree --workspace -e features -i serde_json` 列出了它，但来源只有 tree-sitter 的 build-dependency。resolver 2 下
+build-dependency 的 feature 不和普通依赖统一，加 `-e normal` 后一处都没有。初版据此在测试注释里写了“键序随
+编译范围变”，复核才发现理由不成立。判断运行时代码看到哪些 feature，用 `-e normal`。

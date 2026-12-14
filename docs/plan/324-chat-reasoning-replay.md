@@ -1,6 +1,6 @@
 # Plan 324 — Chat 轨推理回放（按 pi 模式）
 
-> 2026-12-14 立；待实现。由 plan 319 的第 1 条拆分而来：319 只做宽松解析，本 plan 处理
+> 2026-12-14 立；✅ 2026-12-14 完成。由 plan 319 的第 1 条拆分而来：319 只做宽松解析，本 plan 处理
 > “Chat 推理从只进 transcript 变成同路由可回放”。
 > 2026-12-14 用户定：回放判定用 `exact_replay_compatible`（不比较 revision），与 Messages / Responses
 > 两条轨及 pi 一致；plan 319 第 5 条曾改为 `matches_attempt`，已撤回。
@@ -37,7 +37,8 @@ provider、endpoint 或模型时剥掉**。不比较 revision：会话内改 eff
      - `reasoning_details`：存原始 JSON（至少保留 OpenRouter 的 `reasoning.text` /
        `reasoning.summary` / `reasoning.encrypted` 和 Kimi 的 `summary` / `encrypted` 形状）；
      - GitHub Copilot 的 `reasoning_opaque`：pi 同样存进签名并回放（`openai-completions-reasoning.ts`
-       的 `opaque` 形状），开工时定是否纳入；
+       的 `opaque` 形状）。2026-12-14 开工时用户定：纳入，存 `{field?, opaque}`，同一条消息取最后一个
+       opaque 值，回放时和推理文本一起写回；
      - 没有来源（旧 transcript、无法识别的形状）：保持空签名，表示不可回放。
    - 签名格式必须是可判别的，不能把字段名和 JSON 混在一个字符串里靠猜；实现时用带
      tag 的序列化（例如 `{"kind":"field","name":…}` / `{"kind":"details","details":…}`），
@@ -94,3 +95,31 @@ provider、endpoint 或模型时剥掉**。不比较 revision：会话内改 eff
 - grammar / `custom` tool call：kloop 没有该抽象，按未知键忽略。
 - Gemini `extra_content.google.thought_signature`：pi 的 Chat 轨也不处理。
 - pi 的 provider 兼容矩阵、模型元数据表、成本/缓存字段。
+
+## 完成记录（2026-12-14）
+
+- **签名**：新模块 `provider/src/chat_reasoning.rs`。`ChatReasoningSignature` 以 `kind` 为 tag 序列化成 JSON，
+  有 `field` / `details` / `opaque` 三种形状；`decode` 对空串、裸字段名、别的轨的签名、空 details、
+  不合法的条目、空 opaque 一律返回 `None`。字段优先级、details 的合并规则（同 index 相邻的 text/summary
+  拼接，补齐晚到的 signature/format/id/index，只带签名的 text 补空串）、写回时的取舍（details 优先，其次最后一个
+  opaque，最后取第一个有正文的块的字段）都照 pi。`kloop-provider` 新增 `serde` 依赖。
+- **解析**：`reasoning_details` 不是数组、`reasoning_opaque` 不是字符串时报协议错；details 里不认识的条目
+  跳过。两者算语义内容，终止之后才到同样失败。只收到 encrypted details 或 opaque 时，留下正文为空、带签名的
+  Thinking 块。
+- **出站**：`to_openai_messages` 按签名写回；签名解不开的 Thinking、redacted 块拒绝。只有推理、没有正文和工具调用的
+  assistant 消息不发（pi 同样跳过）：回放之前，投影剥掉推理后也会丢掉这种消息，行为不变。user 分支与
+  `split_blocks_for_chat` 的拒绝保持不变。
+- **投影与守卫**：`provider_request_view` 去掉 `chat_target`，Chat 目标在 `exact_replay_compatible` 时走
+  `chat_replay_view`：assistant 消息里签名可解的 Thinking 保留，其余推理剥掉；剥光后清掉 provenance，空 assistant
+  消息不发。来源不相容时和另外两条轨一样，要有 durable switch 授权才剥。`Provider::validate_reasoning_replay`
+  删掉 Chat 的提前拒绝。
+- **文档**：`rust/design/foundations.md` 的 provenance 段拆出 Chat 回放一段，`rust/design/running.md` 更新了
+  未知键说明、回放字段的类型校验、回放规则，以及真实三轨测试的描述（那个测试假设 Chat 模型不产生推理，
+  测试本身没改）。
+- **验证**：`cargo test -p kloop-provider` 全部通过（lib 78 项、openai 56 项等），`cargo test -p kloop-core --lib`
+  1646 项通过、2 项忽略。core 第一次跑时 bash/shell_env 几项起进程的用例失败，重跑全部通过，这些用例与本次改动无关。
+  `cargo clippy -p kloop-provider --all-targets -- -D warnings` 通过。core 的 clippy 在 main 上原本就报错
+  （lib 3 处：memory.rs、permissions；测试代码里另有 `cloned_ref_to_slice_refs`），本次改动的文件里没有新增。
+  `cargo fmt` 检查通过。
+  没有跑 workspace 全量、parity 和真实 API；真实网关（DeepSeek/GLM 的 `reasoning_content`、OpenRouter details、
+  Copilot opaque）的回放是否被接受还没有验证。

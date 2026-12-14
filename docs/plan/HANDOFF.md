@@ -24,6 +24,15 @@
 
 ## 最近完成
 
+**Plan 324 ✅：Chat 轨推理回放（2026-12-14）**。按 pi 的做法，Chat 推理从只进 transcript 改成同路由回放。
+来源记在 Thinking 块的 signature 里，是带 `kind` tag 的 JSON，三种形状：原始字段名、OpenRouter 的
+`reasoning_details`（流式 delta 照 pi 合并）、Copilot 的 `reasoning_opaque`（用户定纳入，取最后一个值）。
+出站按来源写回：details 原样写回，不再写原字段；opaque 和正文一起写回；其余情况正文写回原字段。只收到
+encrypted details 或 opaque 时，留下正文为空的块，照样回放。投影用 `exact_replay_compatible`，不比较 revision。
+空签名或解不开的 Chat 推理投影时剥掉；只有推理的 assistant 消息不发。`validate_reasoning_replay` 不再提前拒绝
+Chat。新模块 `provider/src/chat_reasoning.rs`，provider 加了 `serde` 依赖。验证：provider 全部测试、core lib
+1646 项、provider clippy、fmt；未跑全量、parity、真实网关。
+
 **Plan 319 ✅：Chat 轨按 pi 放宽字段、截断 helper 收拢（2026-12-14）**。Chat 轨删除 delta/message、
 tool call、tool function 三处未知键白名单：未知键忽略、`null` 等同缺失，已知语义字段仍做类型校验；
 补 `reasoning_text` 别名；未知 `finish_reason` 用 `clip_chars` 有界点名。
@@ -224,7 +233,7 @@ sub-agent 只读；索引按 mtime 倒序、超预算整条丢最旧，`list` �
 | **321** core 死代码与 helper | 零调用 / 仅测试用的公开函数（含 `run_compaction` 兼容包装）；私有目录、文案、plural、有界读取、后台收尾等重复 | 中 | 调用点已脚本 + grep 核对 |
 | **322** memory 收尾与过期注释 | 正文 `\r\r` 丢空行；工具阻塞 worker；重复检查与格式；七处过期注释 | 小 | 已复核 |
 | **323** 补扫未覆盖模块（只读） | shell/sandbox/bash 后台/子代理/codemode、CLI 与 TUI 主体等未逐行读的部分 | 大，分批 | — |
-| **324** Chat 推理回放 | 把 Chat 推理从只进 transcript 改成同路由回放（pi 模式）；319 只做宽松解析 | 中 | 已复核；由 319 拆分 |
+| **324** ✅ Chat 推理回放 | 把 Chat 推理从只进 transcript 改成同路由回放（pi 模式）；319 只做宽松解析 | 中 | 已复核；由 319 拆分 |
 
 - **建议顺序**：先做错漏 310、311、313、315、320，再做 312、314、316、317、318；319 已定按 pi 宽松解析，
   323 先问用户；321、322 是整理，可穿插；324 是 319 拆出的推理回放，排在 319 之后。

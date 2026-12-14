@@ -563,11 +563,11 @@ pub fn validate_provenance(
         return Err(ProvenanceMismatch::IdentityMismatch);
     }
     // Only Anthropic has redacted reasoning: Responses carries reasoning as an
-    // encrypted blob, and Chat as signature-less thinking of its own —
-    // DeepSeek- and GLM-shaped models stream `reasoning_content`, which the
-    // chat adapter keeps for the transcript and this projection strips before
-    // the request. Chat reasoning is therefore a real shape, not a corrupt one;
-    // what Chat must not do is replay it.
+    // encrypted blob, and Chat as thinking whose signature records where it
+    // came from — the `reasoning_content` field DeepSeek- and GLM-shaped models
+    // stream, or a gateway's `reasoning_details` / `reasoning_opaque` — so the
+    // same route can write it back (plan 324). Chat thinking is therefore a
+    // real shape, never a redacted one.
     let shape_agrees = match reasoning {
         ReasoningShape::None | ReasoningShape::Plain => true,
         ReasoningShape::Redacted => !matches!(
