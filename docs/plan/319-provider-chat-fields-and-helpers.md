@@ -29,19 +29,25 @@
   改用 `clip_chars(…, 4096, "… [truncated]")`；core 收拢 `agent_preview`、`program_preview`、
   `summary_line`、`approval_replay::clip`。其余 `chars().take(` 是无条件截断或始终追加后缀，
   输出不等价，未改。验证：provider 上述 110 项、core `agent_preview` 1 项与 codemode 54 项通过。
+- 复审补漏：`rollout/sessions.rs` 的 `user_snippet` 也是“超长才加 …”，先截断再把换行换成空格与原
+  输出一致，改用 `clip_chars`，补 `user_snippet_flattens_newlines_and_marks_truncation`；provider 里三处
+  `clip_chars(…, 80, "…")` 收成 `wire_value_excerpt`，引用线上值的长度上限只写一处。
 
 ## 3. `thinking_signature` 的注释与旧语义 ✅
 
 - `protocol/src/lib.rs` 的 `ProviderRouteReceipt::thinking_signature` 注释说"缺席即旧 receipt"。可是 Chat / Responses / Mock
   三条轨每次写入的都是 None，因为它们没有签名契约。
 - core 里另有按"旧 receipt"处理的分支，参见 history 测试 `thinking_signature_legacy_receipts_adopt_the_configured_policy`。
-- 决定（2026-12-14）：保留旧 receipt 行为，只修正注释。`None` 同时表示“该轨无签名契约”
-  （Chat / Responses / Mock 的正常值）和“旧 Messages receipt 未记录策略”；重开时按当前配置
-  补 revision。删掉守卫会让旧 Anthropic 会话在打开前就 `RouteDrift`，而这段处理本身就是
-  这个含义的实现，不是另一套格式。
-- 实现：`protocol/src/lib.rs` 的字段注释写明两种含义；`provider_route.rs`、`history.rs`
-  两处守卫各加一句约束说明。`rust/design/foundations.md` 与 `running.md` 的现有表述已经正确，
-  未改。验证：纯注释改动，未编译/跑测试。
+- 初版决定（2026-12-14）：保留旧 receipt 行为，只修正注释。复审时发现理由不成立：会话打开先走
+  `adopt_or_initialize_provider_route`，整对象比较 receipt，缺策略与配置不同就按普通路由差异补
+  `reopened` revision，之后 `from_timeline` 恢复的是这条新 receipt；两处 `is_some() &&` 守卫只在
+  rewind 回退恢复与请求投影里给缺策略的 Messages receipt 开口子，是兼容分支。
+- 决定（2026-12-14 用户定）：按“不考虑兼容性”删除兼容分支。
+- 实现：`provider_route.rs` 的 `restore_route` 与 `history.rs` 的 `provider_request_view` 改为策略
+  直接相等比较；`protocol/src/lib.rs` 字段注释改为“只有 Messages 记录策略，缺策略的 Messages receipt
+  与任何配置都不相符”；history 测试 `thinking_signature_legacy_receipts_adopt_the_configured_policy`
+  换成 `messages_receipt_without_signature_policy_matches_no_route`（恢复报 `RouteDrift`、请求投影报错）；
+  `foundations.md` 删去旧 receipt 的特殊说明。验证见第 4 条之后的复审验证。
 
 ## 4. 复审：参照 pi 再对齐 Chat 解析 ✅
 
@@ -74,3 +80,10 @@
   未知 `finish_reason` 的报错带原因。
 - 截断改动前后输出逐字节一致。
 - 第 3 条按决定改注释或删分支，同步 DESIGN。
+
+## 复审验证（第 2、3 条补改）
+
+- `cargo test -p kloop-core --lib -- history:: provider_route rewind rollout::sessions` 115 项（含新
+  `messages_receipt_without_signature_policy_matches_no_route`）、`rollout::sessions::tests::user_snippet` 1 项；
+  `cargo test -p kloop-provider` 全部通过（lib 71、openai 43、responses 57 等）；`cargo test -p kloop-protocol --lib`；
+  三个 crate 的 fmt。`cargo clippy -p kloop-core … -D warnings` 只报未改文件里的既有问题，改动文件无告警。

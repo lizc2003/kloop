@@ -311,12 +311,7 @@ impl ProviderCatalog {
         }
         self.validate_receipt(receipt)?;
         let resolved = self.resolve(&receipt.provider_id, &receipt.model)?;
-        // `None` is legitimate: rails without a signature contract always write
-        // it, and an older Messages receipt predates the field. Only a recorded
-        // policy can drift from configuration.
-        if receipt.thinking_signature.is_some()
-            && receipt.thinking_signature != resolved.provider.thinking_signature_policy()
-        {
+        if receipt.thinking_signature != resolved.provider.thinking_signature_policy() {
             return Err(SwitchError::RouteDrift(receipt.provider_id.clone()));
         }
         // Effort is session-local and absent from the durable timeline, so a

@@ -216,9 +216,10 @@ Anthropic 的 `thinking` 开始块可以省略 `signature`，适配器先以空�
 正文和签名都为空的块仍丢弃，仅含签名的块仍保留。显式携带的签名和 signature_delta
 必须是字符串，null、字段类型错误及其他流式结构错误在两种策略下都拒绝。
 
-签名策略写入 Messages 路由 receipt。同一 profile 修改策略后，重开会话会新增
-`reopened` revision；旧 receipt 缺少此字段表示策略未知，首次重开同样记录当前策略，
-不直接推断为 `required`。切到 `required` 时，采样和压缩共用的请求投影会移除含
+签名策略写入 Messages 路由 receipt，其他三条轨记为缺席。同一 profile 修改策略后，重开会话会新增
+`reopened` revision。缺少策略的 Messages receipt 与任何配置都不相符，不做“采用当前策略”的特殊处理：
+直接恢复它或在它之下投影请求都会拒绝，打开会话时则和其他路由差异一样补一条 `reopened` revision。
+切到 `required` 时，采样和压缩共用的请求投影会移除含
 无签名正文的消息中的全部推理，保留正文、工具调用及结果，并标记 `continuity: filtered`；
 过滤后为空的 assistant 消息不发送。仅含已签名推理的消息仍可原样回放，避免因策略
 变化而无谓损失上下文。原始历史不修改，切回 `optional` 后同一端点和模型上的推理可

@@ -870,7 +870,7 @@ fn terminal_outcome(
                     OutputLimitKind::MaxOutputTokens,
                 )),
                 _ => Ok(AssistantOutcome::Incomplete(IncompleteReason::Provider(
-                    kloop_protocol::clip_chars(reason, 80, "…").into_owned(),
+                    crate::wire_value_excerpt(reason).into_owned(),
                 ))),
             }
         }
@@ -1367,7 +1367,7 @@ pub(super) async fn stream(
             _ => {
                 return Err(RAIL.protocol(format!(
                     "returned an unknown semantic event: {}",
-                    kloop_protocol::clip_chars(event, 80, "…")
+                    crate::wire_value_excerpt(event)
                 )));
             }
         }

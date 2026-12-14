@@ -566,6 +566,13 @@ pub(crate) fn validate_assistant_output(
     calls.validate_against(rail, outcome)
 }
 
+/// A value the provider sent (an event type, a finish reason) quoted in a
+/// protocol error. Bounded so a broken stream cannot flood the report with its
+/// own payload; one limit for every rail.
+pub(crate) fn wire_value_excerpt(value: &str) -> std::borrow::Cow<'_, str> {
+    kloop_protocol::clip_chars(value, 80, "…")
+}
+
 /// Bounded, char-boundary-safe view of what the model emitted. Long enough to
 /// show a whole ordinary tool call, short enough not to flood a terminal with
 /// a runaway one.

@@ -1152,15 +1152,7 @@ fn user_snippet(messages: &[Message], max_chars: usize) -> String {
         }
         for block in &message.content {
             if let ContentBlock::Text { text } = block {
-                let mut snippet: String = text
-                    .chars()
-                    .take(max_chars)
-                    .map(|c| if c == '\n' { ' ' } else { c })
-                    .collect();
-                if text.chars().count() > max_chars {
-                    snippet.push('…');
-                }
-                return snippet;
+                return kloop_protocol::clip_chars(text, max_chars, "…").replace('\n', " ");
             }
         }
     }
@@ -1175,6 +1167,13 @@ mod tests {
     use kloop_protocol::{AssistantOutcome, IncompleteReason};
     use kloop_provider::ProviderFailure;
     use serde_json::{Value, json};
+
+    #[test]
+    fn user_snippet_flattens_newlines_and_marks_truncation() {
+        let messages = vec![Message::user_text("ab\ncd\nef")];
+        assert_eq!(user_snippet(&messages, 4), "ab c…");
+        assert_eq!(user_snippet(&messages, 8), "ab cd ef");
+    }
 
     #[test]
     fn a_live_session_can_be_inspected_but_cannot_get_a_second_writer() {

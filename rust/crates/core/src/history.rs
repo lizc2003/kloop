@@ -1092,10 +1092,7 @@ fn provider_request_view(
         || active.provider_id != attempt.identity().provider_id
         || active.api_family != attempt.identity().api_family
         || active.endpoint_fingerprint != attempt.identity().endpoint_fingerprint
-        // `None` covers rails without a signature contract and older receipts;
-        // only a recorded policy can disagree with the frozen attempt.
-        || (active.thinking_signature.is_some()
-            && active.thinking_signature != attempt.provider().thinking_signature_policy())
+        || active.thinking_signature != attempt.provider().thinking_signature_policy()
     {
         return Err(kloop_provider::ProviderFailure::protocol(
             "frozen provider attempt does not match the active durable route",
@@ -1448,73 +1445,53 @@ mod tests {
         std::fs::remove_dir_all(dir.path()).unwrap();
     }
 
+    /// A Messages receipt always records its signature policy, so one without
+    /// it matches no configured route: restoring it and projecting a request
+    /// under it both refuse. There is no fallback that adopts the configured
+    /// policy in its place.
     #[test]
-    fn thinking_signature_legacy_receipts_adopt_the_configured_policy() {
-        use kloop_provider::ThinkingSignaturePolicy::{Optional, Required};
+    fn messages_receipt_without_signature_policy_matches_no_route() {
+        use kloop_provider::ThinkingSignaturePolicy::Optional;
 
-        for (policy, signature, continuity) in [
-            (Required, "", ReasoningContinuity::Filtered),
-            (Optional, "", ReasoningContinuity::Preserved),
-            (Required, "opaque", ReasoningContinuity::Preserved),
-        ] {
-            let (_, old_route) = signature_route(Optional);
-            let (_, opening) = signature_route(policy);
-            let dir = temp_dir(&format!("signature-legacy-{policy:?}-{signature}"));
-            std::fs::create_dir_all(dir.path()).unwrap();
-            let session = dir.path().join("session.jsonl");
-            let mut history = History::new(dir.path().to_path_buf());
-            history.attach_rollout(
-                Rollout::new_with_initial_route(session.clone(), &old_route).unwrap(),
-            );
-            history.record_provider_assistant(
-                vec![
-                    ContentBlock::Thinking {
-                        thinking: "legacy thought".into(),
-                        signature: signature.into(),
-                    },
-                    ContentBlock::Text {
-                        text: "answer".into(),
-                    },
-                ],
-                &old_route.primary_attempt(),
-            );
-            let canonical = history.messages().to_vec();
-            drop(history);
-            // 旧格式没有策略字段，不能把缺席直接解释为 Required。
-            let legacy = std::fs::read_to_string(&session)
-                .unwrap()
-                .lines()
-                .map(|line| {
-                    let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
-                    value.as_object_mut().unwrap().remove("thinking_signature");
-                    format!("{value}\n")
-                })
-                .collect::<String>();
-            std::fs::write(&session, legacy).unwrap();
-            let resumed = crate::rollout::resume_session(&session).unwrap();
-            let mut history = History::resume(dir.path().to_path_buf(), resumed);
-            let (adopted, reopened) = history.adopt_provider_route(&opening).unwrap();
-            assert_eq!(adopted.revision(), 2);
-            assert_eq!(reopened.unwrap().continuity, continuity);
-            let expected = match continuity {
-                ReasoningContinuity::Preserved => canonical.clone(),
-                ReasoningContinuity::Filtered => {
-                    vec![Message::assistant(vec![ContentBlock::Text {
-                        text: "answer".into(),
-                    }])]
-                }
-            };
-            assert_eq!(
-                history
-                    .provider_request_view(&adopted.primary_attempt())
-                    .unwrap(),
-                expected
-            );
-            assert_eq!(history.messages(), canonical);
-            assert_eq!(history.adopt_provider_route(&opening).unwrap().1, None);
-            drop(history);
-            std::fs::remove_dir_all(dir.path()).unwrap();
-        }
+        let (catalog, route) = signature_route(Optional);
+        let dir = temp_dir("signature-policy-missing");
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let session = dir.path().join("session.jsonl");
+        let mut history = History::new(dir.path().to_path_buf());
+        history.attach_rollout(Rollout::new_with_initial_route(session.clone(), &route).unwrap());
+        history.record_provider_assistant(
+            vec![ContentBlock::Text {
+                text: "answer".into(),
+            }],
+            &route.primary_attempt(),
+        );
+        drop(history);
+        let stripped = std::fs::read_to_string(&session)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
+                value.as_object_mut().unwrap().remove("thinking_signature");
+                format!("{value}\n")
+            })
+            .collect::<String>();
+        std::fs::write(&session, stripped).unwrap();
+
+        let resumed = crate::rollout::resume_session(&session).unwrap();
+        let receipt = resumed.snapshot.provider_routes.last().unwrap().clone();
+        assert_eq!(receipt.thinking_signature, None);
+        assert!(matches!(
+            catalog.restore_route(&receipt),
+            Err(crate::provider_route::SwitchError::RouteDrift(provider)) if provider == "messages"
+        ));
+        let history = History::resume(dir.path().to_path_buf(), resumed);
+        assert!(
+            history
+                .provider_request_view(&route.primary_attempt())
+                .is_err()
+        );
+        drop(history);
+        std::fs::remove_dir_all(dir.path()).unwrap();
     }
 
     #[test]

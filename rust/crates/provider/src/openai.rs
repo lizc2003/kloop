@@ -319,11 +319,11 @@ fn map_finish_reason(
 }
 
 fn finish_label(reason: &str, native: Option<&str>) -> String {
-    let clipped = kloop_protocol::clip_chars(reason, 80, "…");
+    let clipped = crate::wire_value_excerpt(reason);
     match native.filter(|native| !native.is_empty() && *native != reason) {
         Some(native) => format!(
             "{clipped} (native_finish_reason: {})",
-            kloop_protocol::clip_chars(native, 80, "…")
+            crate::wire_value_excerpt(native)
         ),
         None => clipped.into_owned(),
     }
