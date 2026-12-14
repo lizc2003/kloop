@@ -725,6 +725,87 @@ async fn tool_calls_without_an_index_join_by_id() {
     }
 }
 
+/// Core batches and runs tool calls in the order they arrive, so an indexed
+/// call must keep its wire-index order even when a later delta lands first.
+/// A read must not overtake a write because its chunk arrived earlier.
+#[tokio::test]
+async fn indexed_tool_calls_keep_wire_index_order() {
+    let server = MockServer::start().await;
+    mount_sse(
+        &server,
+        sse_body(
+            &[
+                json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 1, "id": "c2", "type": "function",
+                    "function": {"name": "read_file", "arguments": "{\"path\":\"x\"}"},
+                }]}}]}),
+                json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0, "id": "c1", "type": "function",
+                    "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"},
+                }]}}]}),
+                json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+            ],
+            true,
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        ok_events(&server).await,
+        vec![
+            StreamEvent::BlockDone(AssistantBlock::ToolUse {
+                id: "c1".into(),
+                name: "bash".into(),
+                input: json!({"command": "ls"}),
+            }),
+            StreamEvent::BlockDone(AssistantBlock::ToolUse {
+                id: "c2".into(),
+                name: "read_file".into(),
+                input: json!({"path": "x"}),
+            }),
+            terminal(AssistantOutcome::ToolUse, None),
+        ]
+    );
+}
+
+/// A call first seen by id (no index) must absorb a later delta that adds its
+/// index, rather than opening a second slot and failing the whole turn with a
+/// duplicate id. pi looks up the id when the index misses.
+#[tokio::test]
+async fn tool_call_index_binds_to_a_known_id() {
+    let server = MockServer::start().await;
+    mount_sse(
+        &server,
+        sse_body(
+            &[
+                json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "id": "c1", "type": "function",
+                    "function": {"name": "bash", "arguments": "{\"comm"},
+                }]}}]}),
+                json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0, "id": "c1",
+                    "function": {"arguments": "and\":\"ls\"}"},
+                }]}}]}),
+                json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+            ],
+            true,
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        ok_events(&server).await,
+        vec![
+            StreamEvent::BlockDone(AssistantBlock::ToolUse {
+                id: "c1".into(),
+                name: "bash".into(),
+                input: json!({"command": "ls"}),
+            }),
+            terminal(AssistantOutcome::ToolUse, None),
+        ]
+    );
+}
+
 /// A frame without a choice is skipped, as in pi: Azure opens with
 /// content-filter results under `choices: []` and no usage, and bookkeeping
 /// frames may carry no `choices` at all. A choice may omit its index or carry
@@ -815,9 +896,10 @@ async fn unknown_finish_reason_names_the_value() {
 }
 
 /// `end` is another spelling of stop (pi maps it too). `error` and
-/// `network_error` are the upstream failing mid-generation: retryable like any
-/// stream error, with OpenRouter's native reason kept for the report, and the
-/// usual no-replay-after-output gate still applies.
+/// `network_error` are the upstream failing mid-generation; the shared
+/// classifier keeps quota fatal and maps an overflow native reason to
+/// compaction instead of retrying it, and the usual no-replay-after-output
+/// gate still applies.
 #[tokio::test]
 async fn finish_reason_end_and_upstream_errors() {
     let server = MockServer::start().await;
@@ -838,15 +920,33 @@ async fn finish_reason_end_and_upstream_errors() {
         ]
     );
 
-    for (choice, label) in [
+    for (choice, label, kind, retryable) in [
         (
             json!({"index": 0, "delta": {}, "finish_reason": "error",
                    "native_finish_reason": "MALFORMED_FUNCTION_CALL"}),
-            "finish_reason error (native_finish_reason: MALFORMED_FUNCTION_CALL)",
+            "MALFORMED_FUNCTION_CALL",
+            ProviderFailureKind::Protocol,
+            true,
         ),
         (
             json!({"index": 0, "delta": {}, "finish_reason": "network_error"}),
-            "finish_reason network_error",
+            "stream error (network_error)",
+            ProviderFailureKind::Protocol,
+            true,
+        ),
+        (
+            json!({"index": 0, "delta": {}, "finish_reason": "error",
+                   "native_finish_reason": "insufficient_quota"}),
+            "insufficient_quota",
+            ProviderFailureKind::Protocol,
+            false,
+        ),
+        (
+            json!({"index": 0, "delta": {}, "finish_reason": "error",
+                   "native_finish_reason": "model_context_window_exceeded"}),
+            "context window exceeded",
+            ProviderFailureKind::ContextOverflow,
+            false,
         ),
     ] {
         server.reset().await;
@@ -854,9 +954,11 @@ async fn finish_reason_end_and_upstream_errors() {
         let events = collect(openai(&server)).await;
         assert_eq!(events.len(), 1, "{label}");
         let error = events.into_iter().next().unwrap().unwrap_err();
-        assert_eq!(error.kind(), &ProviderFailureKind::Protocol);
-        assert!(error.is_retryable(), "{error}");
-        assert!(!error.after_semantic_output(), "{error}");
+        assert_eq!(error.kind(), &kind, "{error}");
+        assert_eq!(error.is_retryable(), retryable, "{error}");
+        if kind == ProviderFailureKind::Protocol {
+            assert!(!error.after_semantic_output(), "{error}");
+        }
         assert!(error.to_string().contains(label), "{error}");
     }
 
@@ -872,6 +974,54 @@ async fn finish_reason_end_and_upstream_errors() {
     let events = collect(openai(&server)).await;
     let error = events.last().unwrap().as_ref().unwrap_err();
     assert!(error.after_semantic_output(), "{error}");
+}
+
+/// The terminal reason is upstream-authored text too: a gateway that echoes the
+/// request credential into it must not have it read back out in a retry note or
+/// a rollout terminal. Both the known `error` path (via the shared classifier)
+/// and the unknown-reason path (via `finish_label`) go through redaction.
+#[tokio::test]
+async fn finish_reason_never_carries_the_key_back() {
+    let server = MockServer::start().await;
+    for choice in [
+        json!({"index": 0, "delta": {}, "finish_reason": "error",
+               "native_finish_reason": "rejected Authorization: Bearer test-key"}),
+        json!({"index": 0, "delta": {}, "finish_reason": "Bearer test-key"}),
+    ] {
+        server.reset().await;
+        mount_sse(&server, sse_body(&[json!({"choices": [choice]})], true)).await;
+        let events = collect(openai(&server)).await;
+        let error = events.into_iter().next().unwrap().unwrap_err();
+        let rendered = error.to_string();
+        assert!(!rendered.contains("test-key"), "{rendered}");
+        assert!(rendered.contains("[redacted]"), "{rendered}");
+    }
+}
+
+/// A bare error object under `event: error` is still an error frame, not a
+/// choice-less frame to skip. Swallowing it would let a failed stream end as if
+/// it had completed.
+#[tokio::test]
+async fn named_error_frame_without_a_wrapper_is_not_swallowed() {
+    let server = MockServer::start().await;
+    let error = json!({
+        "message": "Upstream service temporarily unavailable",
+        "type": "upstream_error",
+    });
+    mount_sse(&server, format!("event: error\ndata: {error}\n\n")).await;
+
+    let events = collect(openai(&server)).await;
+    assert_eq!(events.len(), 1);
+    let error = events.into_iter().next().unwrap().unwrap_err();
+    assert_eq!(error.kind(), &ProviderFailureKind::Protocol);
+    assert!(error.is_retryable());
+    assert!(error.to_string().contains("upstream_error"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("Upstream service temporarily unavailable"),
+        "{error}"
+    );
 }
 
 /// Cached prompt tokens ride INSIDE prompt_tokens on the OpenAI wire; the

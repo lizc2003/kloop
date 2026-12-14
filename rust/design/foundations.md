@@ -176,13 +176,22 @@ rate-limit conditions included — defaults to retryable, the inverse of the
 HTTP-status allowlist and gated by the same no-semantic-output rule. Both paths
 ask one module (`provider/src/classify.rs`). A Chat `finish_reason` of `error`
 or `network_error` is the same kind of upstream failure reported in the terminal
-and retries like one, carrying OpenRouter's `native_finish_reason` in the
-message; an unknown reason is a wire change and does not retry. A named Chat `event: error` frame is recognized
-and read rather than rejected as an unknown event name. A Chat stream that
+and goes through that classifier: quota wording stays fatal, a context-window
+overflow asks for compaction, and everything else retries, carrying OpenRouter's
+`native_finish_reason` in the message. That message is redacted before it is
+rendered, like every other provider-authored string; an unknown reason is a wire
+change, does not retry, and is redacted and bounded before it is named. A named
+Chat `event: error` frame is recognized
+and read rather than rejected as an unknown event name, including a bare error
+object without the `{"error": ...}` wrapper. A Chat stream that
 reports `usage` more than once — a gateway attaching its own copy to the
 `finish_reason` frame on top of the trailing empty-choices frame
 `include_usage` promises — keeps the last report rather than failing; a report
 on the choice instead of the frame (Moonshot) is read when the frame has none.
+Chat tool calls are emitted in wire-index order, which is the order core batches
+and runs them; a call first seen by id absorbs a later index for that id instead
+of becoming a second call, and calls that never carried an index keep arrival
+order after the indexed ones.
 `finish_reason` is the semantic terminal, not the end of the body: the rail keeps
 reading for the usage tail, bounded by a five-second post-terminal grace, because
 that frame often arrives on its own flush. A trailing frame that repeats the same

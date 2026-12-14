@@ -306,7 +306,10 @@ cargo run -- --mock
 # semantics (aligned with pi): unknown keys are ignored (vendor replay metadata
 # and gateway extensions), `null` reads as absent at every level including inside
 # tool calls, frames without a choice are skipped, a choice may omit its index
-# or delta, and a tool call without a wire index joins by id. Known semantic
+# or delta, and a tool call without a wire index joins by id. Indexed calls are
+# emitted in wire-index order because core batches execution in block order;
+# a new index for a known id binds to that call. An `event: error` frame may
+# carry a bare error object without the `{"error": ...}` wrapper. Known semantic
 # fields are still type-checked and named when they fail. The three reasoning
 # spellings (`reasoning_content`, `reasoning`, `reasoning_text`) take the first
 # non-empty one in that order. Responses

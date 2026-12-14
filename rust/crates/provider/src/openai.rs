@@ -215,13 +215,17 @@ struct CallAcc {
     id: Option<String>,
     name: Option<String>,
     args: String,
+    /// First wire index seen for this call; also its execution order key.
+    index: Option<u64>,
 }
 
-/// Tool calls in first-arrival order. The wire index joins the deltas of one
-/// call; a delta without an index (some compat endpoints, and every final
-/// `message`) is joined by its id instead, and one with neither starts a new
-/// call, as pi does. An indexed delta never falls back to its id, so standard
-/// wires keep the strict index-keyed path.
+/// Tool calls in wire-index order. The index joins the deltas of one call;
+/// an index that is new but whose id is already known joins that call and
+/// binds the index to it, as pi does. A delta with neither index nor known id
+/// starts a new call; calls that never carried an index keep arrival order
+/// after the indexed ones. Indexed calls are emitted by index because core
+/// batches and runs tools in the order it receives them, and a later write
+/// must not overtake an earlier read just because its delta arrived first.
 #[derive(Default)]
 struct ToolCalls {
     calls: Vec<CallAcc>,
@@ -248,14 +252,30 @@ impl ToolCalls {
         }
         let id = call.get("id").unwrap_or(&Value::Null);
         let known = match index {
-            Some(index) => self.by_index.get(&index).copied(),
+            Some(index) => self
+                .by_index
+                .get(&index)
+                .copied()
+                .or_else(|| id.as_str().and_then(|id| self.by_id.get(id)).copied()),
             None => id.as_str().and_then(|id| self.by_id.get(id)).copied(),
         };
-        let slot = known.unwrap_or_else(|| {
-            self.calls.push(CallAcc::default());
-            self.calls.len() - 1
-        });
+        let slot = match known {
+            Some(slot) => slot,
+            None => {
+                self.calls.push(CallAcc::default());
+                self.calls.len() - 1
+            }
+        };
         if let Some(index) = index {
+            match self.calls[slot].index {
+                Some(existing) if existing != index => {
+                    return Err(RAIL.protocol(format!(
+                        "tool call index changed from {existing} to {index}"
+                    )));
+                }
+                Some(_) => {}
+                None => self.calls[slot].index = Some(index),
+            }
             self.by_index.insert(index, slot);
         }
         let acc = &mut self.calls[slot];
@@ -292,6 +312,7 @@ const RAIL: super::Rail = super::Rail::new("openai-compat");
 fn map_finish_reason(
     reason: &str,
     native: Option<&str>,
+    secret: &str,
 ) -> Result<AssistantOutcome, ProviderFailure> {
     match reason {
         "stop" | "end" | "end_turn" => Ok(AssistantOutcome::EndTurn),
@@ -303,29 +324,36 @@ fn map_finish_reason(
         "refusal" => Ok(AssistantOutcome::Refused),
         // The upstream failed mid-generation and said so in the terminal
         // (OpenRouter relays the cause in `native_finish_reason`). That is a
-        // stream error, not a wire change, so it retries like one; the stream
-        // layer still refuses to replay once output was emitted.
-        "error" | "network_error" => Err(ProviderFailure::incomplete_protocol(format!(
-            "openai-compat stream ended with finish_reason {}",
-            finish_label(reason, native)
-        ))),
+        // stream error, not a wire change, so it goes through the same
+        // classifier as an error frame: quota wording stays fatal and context
+        // overflow still asks for compaction. The stream layer still refuses to
+        // replay once output was emitted.
+        "error" | "network_error" => Err(crate::classify::stream_failure(
+            "openai-compat",
+            reason,
+            &json!({"type": reason, "message": native.unwrap_or_default()}),
+            secret,
+        )),
         // Name what arrived: an unknown finish_reason is a wire change, and
         // without the value the report costs another capture to identify.
         _ => Err(RAIL.protocol(format!(
             "returned an unknown finish reason: {}",
-            finish_label(reason, native)
+            finish_label(reason, native, secret)
         ))),
     }
 }
 
-fn finish_label(reason: &str, native: Option<&str>) -> String {
-    let clipped = crate::wire_value_excerpt(reason);
-    match native.filter(|native| !native.is_empty() && *native != reason) {
-        Some(native) => format!(
-            "{clipped} (native_finish_reason: {})",
-            crate::wire_value_excerpt(native)
-        ),
-        None => clipped.into_owned(),
+/// The finish reason comes from the wire, so it is redacted before it is
+/// clipped and rendered: a gateway that echoes the request credential into its
+/// terminal would otherwise put it into the retry note and the rollout.
+fn finish_label(reason: &str, native: Option<&str>, secret: &str) -> String {
+    let raw = match native.filter(|native| !native.is_empty() && *native != reason) {
+        Some(native) => format!("{reason} (native_finish_reason: {native})"),
+        None => reason.to_string(),
+    };
+    match crate::stream::redact_secret(&raw, secret) {
+        Some(redacted) => crate::wire_value_excerpt(&redacted).into_owned(),
+        None => "[finish reason redacted]".into(),
     }
 }
 
@@ -457,7 +485,12 @@ pub(super) async fn stream(
         let frame_object = value
             .as_object()
             .ok_or_else(|| RAIL.protocol("frame was not a JSON object"))?;
-        if let Some(error) = present(frame_object, "error") {
+        // Some relays send a bare error object under `event: error` instead of
+        // wrapping it in `{"error": ...}`; the event name is the declaration.
+        let named_error = frame.event.as_deref() == Some("error");
+        if let Some(error) =
+            present(frame_object, "error").or_else(|| named_error.then_some(&value))
+        {
             return Err(crate::classify::stream_failure(
                 "openai-compat",
                 crate::error_label(error),
@@ -564,7 +597,7 @@ pub(super) async fn stream(
                 Some(_) => return Err(RAIL.protocol("finish_reason changed after the terminal")),
                 None => {
                     let native = present(choice, "native_finish_reason").and_then(Value::as_str);
-                    let mapped = map_finish_reason(reason, native)?;
+                    let mapped = map_finish_reason(reason, native, cred.secret())?;
                     outcome = Some(if refusal_seen && mapped == AssistantOutcome::EndTurn {
                         AssistantOutcome::Refused
                     } else {
@@ -599,7 +632,12 @@ pub(super) async fn stream(
     if !display_text.is_empty() {
         blocks.push(AssistantBlock::Text { text: display_text });
     }
-    for acc in calls.calls {
+    let mut calls = calls.calls;
+    calls.sort_by_key(|acc| match acc.index {
+        Some(index) => (0, index),
+        None => (1, 0),
+    });
+    for acc in calls {
         let id = acc
             .id
             .ok_or_else(|| RAIL.protocol("tool call completed without an id"))?;

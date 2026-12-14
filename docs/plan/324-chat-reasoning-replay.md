@@ -40,9 +40,14 @@
      测试整对象断言。
 
 2. **投影**
-   - `provider_request_view` 去掉 `chat_target` 的无条件剥离。Chat 消息仍只
-     `exact_replay_compatible(attempt.identity())` 时原样保留；路由变化继续走现有
-     `sanctioned_switch` 投影路径，把 reasoning 剥掉并把 provenance 清空。
+   - `provider_request_view` 去掉 `chat_target` 的无条件剥离。Chat 消息只在
+     `matches_attempt(attempt.identity())` 时原样保留——它要求 `route_revision` 也相等，
+     不能用 `exact_replay_compatible`（后者故意忽略 revision，A → B → A 会把旧 A 的推理
+     重新发给 A）。路由变化继续走现有 `sanctioned_switch` 投影路径，把 reasoning 剥掉并把
+     provenance 清空。
+   - `Provider::validate_reasoning_replay`（`provider/src/lib.rs`）目前在任何 Chat reasoning
+     到达序列化之前直接拒绝；这条入口校验必须同步改成：Chat 目标允许带有
+     `matches_attempt` provenance 的 reasoning，其余 Chat reasoning 仍拒绝。
    - 空签名或不可识别签名的 Chat Thinking 不参与回放，投影时剥掉；不能把“无法证明来源”的
      推理发给上游。
    - `ReasoningShape` 的 block-shape 校验保持：Chat 出现 redacted thinking 仍视为不合法。
@@ -69,9 +74,11 @@
 - Chat 单测/集成测试：
   - 同一路由：`reasoning_content` / `reasoning` / `reasoning_text` 原字段回放；`reasoning_details`
     原始 JSON 回放；空签名不回放。
-  - 换 provider/model/endpoint/revision 后 reasoning 被剥掉，transcript 不被改写。
+  - 换 provider/model/endpoint/revision 后 reasoning 被剥掉，transcript 不被改写；
+    A → B → A 的第三个 A 不能回放旧 A 的推理（revision 不等）。
   - 只收到 encrypted details、没有可读推理时仍回放 details。
-  - Chat 出站不再因 Thinking 块报 “not removed by the authorized request view”。
+  - Chat 出站不再因 Thinking 块报 “not removed by the authorized request view”，
+    `Provider::validate_reasoning_replay` 也不再在最前面拒绝 Chat reasoning。
 - core history 定向测试覆盖投影与恢复；同步 `rust/design/running.md` 与
   `rust/design/foundations.md` 中关于 Chat 推理/`thinking_signature` 的段落。
 - 不跑 workspace 全量、parity、真实 API；需要真实网关验证时单列。

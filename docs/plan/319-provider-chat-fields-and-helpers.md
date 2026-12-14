@@ -87,3 +87,24 @@
   `messages_receipt_without_signature_policy_matches_no_route`）、`rollout::sessions::tests::user_snippet` 1 项；
   `cargo test -p kloop-provider` 全部通过（lib 71、openai 43、responses 57 等）；`cargo test -p kloop-protocol --lib`；
   三个 crate 的 fmt。`cargo clippy -p kloop-core … -D warnings` 只报未改文件里的既有问题，改动文件无告警。
+
+## 5. 复审修订：错误面与工具顺序（2026-12-14）
+
+- `finish_label` 把上游 `finish_reason` / `native_finish_reason` 直接拼进错误，绕过了本仓“上游文本
+  必须先脱敏”的规则。现在先 `redact_secret` 再 `wire_value_excerpt`；secret 短到无法安全做子串
+  匹配时整段替换，避免前缀泄漏。
+- `error` / `network_error` 从固定 `incomplete_protocol` 改为走 `classify::stream_failure`：
+  `insufficient_quota` 仍然致命，`model_context_window_exceeded` 映射到上下文溢出触发压缩，其余
+  保持可重试；`native_finish_reason` 作为 message 参与分类和脱敏。
+- 工具调用收尾按首次 wire index 稳定排序，恢复有索引调用的原有执行顺序（core 按到达顺序切并发
+  批次）；未索引调用保持到达顺序排在后面。
+- index 未命中时回查 id，把新 index 绑定到已有调用；同一调用的 index 变化直接报错，不再拆成两条
+  后在终态报重复 id。
+- `event: error` 直接携带错误对象（没有 `error` 包装）时也按错误帧处理，不再被“无 choice 跳过”
+  分支吞掉。
+- plan 324 的投影从 `exact_replay_compatible`（忽略 revision）改为 `matches_attempt`，补上
+  A → B → A 不回放旧 A 推理的验收，并把 `Provider::validate_reasoning_replay` 的 Chat 拒绝列入
+  必改项。
+- 验证：`cargo test -p kloop-provider --test openai` 47 项（新增脱敏、配额/溢出分类、直传错误帧、
+  index 顺序、id→index 归并五组）、`cargo test -p kloop-provider --lib` 71 项、
+  `cargo fmt -p kloop-provider -- --check`。未跑 workspace 全量、parity、真实 API。
