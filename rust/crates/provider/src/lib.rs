@@ -566,11 +566,24 @@ pub(crate) fn validate_assistant_output(
     calls.validate_against(rail, outcome)
 }
 
-/// A value the provider sent (an event type, a finish reason) quoted in a
-/// protocol error. Bounded so a broken stream cannot flood the report with its
-/// own payload; one limit for every rail.
-pub(crate) fn wire_value_excerpt(value: &str) -> std::borrow::Cow<'_, str> {
-    kloop_protocol::clip_chars(value, 80, "…")
+/// A value the provider sent (an event type, a finish reason, an error label)
+/// quoted in a failure or a recorded outcome. Redacted before it is bounded —
+/// clipping first could keep a prefix of the credential — and bounded so a
+/// broken stream cannot flood the report with its own payload; one limit for
+/// every rail.
+///
+/// When the secret is too short for [`stream::redact_secret`] to replace, a
+/// value that does not contain it at all is still named: that is the same
+/// guarantee substring replacement gives a long secret, and these values are
+/// short identifiers a short-key local server would otherwise lose on every
+/// error. A value that does contain it is dropped wholesale.
+pub(crate) fn wire_value_excerpt(value: &str, secret: &str) -> String {
+    let safe = match stream::redact_secret(value, secret) {
+        Some(redacted) => redacted,
+        None if !value.contains(secret) => value.to_string(),
+        None => return "[redacted]".into(),
+    };
+    kloop_protocol::clip_chars(&safe, 80, "…").into_owned()
 }
 
 /// Bounded, char-boundary-safe view of what the model emitted. Long enough to
@@ -1123,6 +1136,26 @@ async fn emit_blocks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wire_value_excerpt_redacts_before_clipping() {
+        let secret = "sk-0123456789";
+        assert_eq!(
+            wire_value_excerpt("Bearer sk-0123456789", secret),
+            "Bearer [redacted]"
+        );
+        // The secret straddles the clip point: redaction must run first, or a
+        // prefix of it would survive the cut.
+        let long = format!("{}{secret}", "x".repeat(75));
+        assert_eq!(
+            wire_value_excerpt(&long, secret),
+            format!("{}[reda…", "x".repeat(75))
+        );
+        // A short secret cannot be replaced, but a value without it is safe.
+        assert_eq!(wire_value_excerpt("server_error", "abc"), "server_error");
+        assert_eq!(wire_value_excerpt("key abc rejected", "abc"), "[redacted]");
+        assert_eq!(wire_value_excerpt("server_error", ""), "server_error");
+    }
 
     #[test]
     fn tool_input_requires_complete_json_object() {

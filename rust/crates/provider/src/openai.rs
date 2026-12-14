@@ -215,17 +215,15 @@ struct CallAcc {
     id: Option<String>,
     name: Option<String>,
     args: String,
-    /// First wire index seen for this call; also its execution order key.
+    /// First wire index seen for this call; the execution order key when every
+    /// call in the response carries one.
     index: Option<u64>,
 }
 
-/// Tool calls in wire-index order. The index joins the deltas of one call;
-/// an index that is new but whose id is already known joins that call and
-/// binds the index to it, as pi does. A delta with neither index nor known id
-/// starts a new call; calls that never carried an index keep arrival order
-/// after the indexed ones. Indexed calls are emitted by index because core
-/// batches and runs tools in the order it receives them, and a later write
-/// must not overtake an earlier read just because its delta arrived first.
+/// Tool calls of one response. The index joins the deltas of one call; an
+/// index that is new but whose id is already known joins that call and binds
+/// the index to it, as pi does. A delta with neither index nor known id starts
+/// a new call. See [`ToolCalls::into_ordered`] for the emission order.
 #[derive(Default)]
 struct ToolCalls {
     calls: Vec<CallAcc>,
@@ -305,6 +303,20 @@ impl ToolCalls {
         }
         Ok(())
     }
+
+    /// Core batches and runs tools in the order it receives them, so the order
+    /// here is execution order. When every call carries a wire index, that
+    /// index is the model's order even if a later call's delta landed first.
+    /// A response that mixes indexed and index-less calls has no single index
+    /// space, so arrival order stands: an index-less write that came first must
+    /// not be overtaken by an indexed read.
+    fn into_ordered(self) -> Vec<CallAcc> {
+        let mut calls = self.calls;
+        if calls.iter().all(|call| call.index.is_some()) {
+            calls.sort_by_key(|call| call.index);
+        }
+        calls
+    }
 }
 
 const RAIL: super::Rail = super::Rail::new("openai-compat");
@@ -320,20 +332,31 @@ fn map_finish_reason(
         "length" | "max_tokens" => Ok(AssistantOutcome::OutputLimit(
             OutputLimitKind::MaxOutputTokens,
         )),
-        "content_filter" => Ok(AssistantOutcome::Filtered),
+        // z.ai's safety interception.
+        "content_filter" | "sensitive" => Ok(AssistantOutcome::Filtered),
         "refusal" => Ok(AssistantOutcome::Refused),
+        // z.ai stops at the model's context window with this reason; it is the
+        // same token, and the same typed outcome, as the Messages rail's
+        // stop_reason. The output so far is kept.
+        "model_context_window_exceeded" => Ok(AssistantOutcome::OutputLimit(
+            OutputLimitKind::ModelContextWindow,
+        )),
         // The upstream failed mid-generation and said so in the terminal
         // (OpenRouter relays the cause in `native_finish_reason`). That is a
         // stream error, not a wire change, so it goes through the same
-        // classifier as an error frame: quota wording stays fatal and context
-        // overflow still asks for compaction. The stream layer still refuses to
+        // classifier as an error frame, keyed on the most specific label: a
+        // native `authentication_error` or `insufficient_quota` stays fatal and
+        // an overflow asks for compaction. The stream layer still refuses to
         // replay once output was emitted.
-        "error" | "network_error" => Err(crate::classify::stream_failure(
-            "openai-compat",
-            reason,
-            &json!({"type": reason, "message": native.unwrap_or_default()}),
-            secret,
-        )),
+        "error" | "network_error" => {
+            let label = native.filter(|native| !native.is_empty()).unwrap_or(reason);
+            Err(crate::classify::stream_failure(
+                "openai-compat",
+                label,
+                &json!({"type": label, "message": format!("finish_reason {reason}")}),
+                secret,
+            ))
+        }
         // Name what arrived: an unknown finish_reason is a wire change, and
         // without the value the report costs another capture to identify.
         _ => Err(RAIL.protocol(format!(
@@ -343,18 +366,15 @@ fn map_finish_reason(
     }
 }
 
-/// The finish reason comes from the wire, so it is redacted before it is
-/// clipped and rendered: a gateway that echoes the request credential into its
-/// terminal would otherwise put it into the retry note and the rollout.
+/// The finish reason comes from the wire, so it goes through the redacting
+/// excerpt: a gateway that echoes the request credential into its terminal
+/// would otherwise put it into the error and the rollout.
 fn finish_label(reason: &str, native: Option<&str>, secret: &str) -> String {
     let raw = match native.filter(|native| !native.is_empty() && *native != reason) {
         Some(native) => format!("{reason} (native_finish_reason: {native})"),
         None => reason.to_string(),
     };
-    match crate::stream::redact_secret(&raw, secret) {
-        Some(redacted) => crate::wire_value_excerpt(&redacted).into_owned(),
-        None => "[finish reason redacted]".into(),
-    }
+    crate::wire_value_excerpt(&raw, secret)
 }
 
 /// A known field with `null` read as absent: gateways serialize unset
@@ -632,12 +652,7 @@ pub(super) async fn stream(
     if !display_text.is_empty() {
         blocks.push(AssistantBlock::Text { text: display_text });
     }
-    let mut calls = calls.calls;
-    calls.sort_by_key(|acc| match acc.index {
-        Some(index) => (0, index),
-        None => (1, 0),
-    });
-    for acc in calls {
+    for acc in calls.into_ordered() {
         let id = acc
             .id
             .ok_or_else(|| RAIL.protocol("tool call completed without an id"))?;

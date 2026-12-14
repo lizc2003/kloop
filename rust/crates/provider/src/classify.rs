@@ -138,9 +138,12 @@ pub(crate) fn stream_failure(
     if !is_throttle_label(label) && is_overflow_text(&text) {
         return ProviderFailure::context_overflow();
     }
+    // The raw label classifies; only a redacted, bounded copy is rendered. A
+    // relay writes the code/type as freely as the message, at any length.
+    let shown = crate::wire_value_excerpt(label, secret);
     let message = match crate::error_detail(error, secret) {
-        Some(detail) => format!("{rail} stream error ({label}): {detail}"),
-        None => format!("{rail} stream error ({label})"),
+        Some(detail) => format!("{rail} stream error ({shown}): {detail}"),
+        None => format!("{rail} stream error ({shown})"),
     };
     if is_fatal_stream_error(label) || is_quota_text(&text) {
         ProviderFailure::protocol(message)

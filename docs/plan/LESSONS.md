@@ -3436,3 +3436,10 @@ UTF-16 码元再合并，不能对第一个转义立即要求它是完整 Rust `
 Messages 会话在打开前就 `RouteDrift`”为由保留了它。实际打开路径先 `adopt_or_initialize_provider_route`
 整对象比较 receipt，缺策略与配置不同就按普通路由差异补一条 revision，之后才恢复。守卫只在 rewind 回退恢复和
 请求投影里给旧数据开口子，是纯兼容代码。“删了会坏”的说法要有调用链证据，不能凭字段语义推断。
+
+493. **错误用例的线路形状要来自真实线路，脱敏要放在共享出口。** Plan 319 第 5 条为“溢出触发压缩”造了
+`finish_reason: "error"` + `native_finish_reason: "model_context_window_exceeded"` 的用例，测试通过，
+但 z.ai 实际是把这个值直接放在 `finish_reason` 里，仍落进未知分支。分类表里每条正则旁的来源注释就是
+该线路形状的出处，写用例前先照它核对。同一轮只在 Chat 的 `finish_label` 里补了脱敏，错误帧标签、
+Responses 的 incomplete reason 仍原样渲染；“上游文本先脱敏”这类规则要落在所有调用方共用的那个
+helper 里，才不会一处一处地漏。

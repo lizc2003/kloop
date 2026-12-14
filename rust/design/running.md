@@ -306,9 +306,11 @@ cargo run -- --mock
 # semantics (aligned with pi): unknown keys are ignored (vendor replay metadata
 # and gateway extensions), `null` reads as absent at every level including inside
 # tool calls, frames without a choice are skipped, a choice may omit its index
-# or delta, and a tool call without a wire index joins by id. Indexed calls are
-# emitted in wire-index order because core batches execution in block order;
-# a new index for a known id binds to that call. An `event: error` frame may
+# or delta, and a tool call without a wire index joins by id. Calls are emitted
+# in wire-index order when all carry one (core batches execution in block order),
+# otherwise in arrival order; a new index for a known id binds to that call.
+# z.ai's `model_context_window_exceeded` and `sensitive` finish reasons map to
+# the context-window output limit and a filtered response. An `event: error` frame may
 # carry a bare error object without the `{"error": ...}` wrapper. Known semantic
 # fields are still type-checked and named when they fail. The three reasoning
 # spellings (`reasoning_content`, `reasoning`, `reasoning_text`) take the first

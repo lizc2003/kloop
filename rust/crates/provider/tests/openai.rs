@@ -7,6 +7,7 @@ use std::time::Duration;
 use kloop_protocol::AssistantBlock;
 use kloop_protocol::AssistantOutcome;
 use kloop_protocol::Message;
+use kloop_protocol::OutputLimitKind;
 use kloop_protocol::ReasoningEffort;
 use kloop_protocol::StreamEvent;
 use kloop_protocol::Usage;
@@ -806,6 +807,83 @@ async fn tool_call_index_binds_to_a_known_id() {
     );
 }
 
+/// A response that mixes index-less and indexed calls has no single index
+/// space, so arrival order stands: the index-less write that came first runs
+/// before the indexed read that came second.
+#[tokio::test]
+async fn mixed_index_tool_calls_keep_arrival_order() {
+    let server = MockServer::start().await;
+    mount_sse(
+        &server,
+        sse_body(
+            &[
+                json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "id": "c1", "type": "function",
+                    "function": {"name": "write_file", "arguments": "{\"path\":\"x\"}"},
+                }]}}]}),
+                json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0, "id": "c2", "type": "function",
+                    "function": {"name": "read_file", "arguments": "{\"path\":\"x\"}"},
+                }]}}]}),
+                json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+            ],
+            true,
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        ok_events(&server).await,
+        vec![
+            StreamEvent::BlockDone(AssistantBlock::ToolUse {
+                id: "c1".into(),
+                name: "write_file".into(),
+                input: json!({"path": "x"}),
+            }),
+            StreamEvent::BlockDone(AssistantBlock::ToolUse {
+                id: "c2".into(),
+                name: "read_file".into(),
+                input: json!({"path": "x"}),
+            }),
+            terminal(AssistantOutcome::ToolUse, None),
+        ]
+    );
+}
+
+/// One call cannot move to a second wire index: that is two calls sharing an
+/// id, and merging them would splice their arguments.
+#[tokio::test]
+async fn tool_call_index_cannot_change_for_a_known_id() {
+    let server = MockServer::start().await;
+    mount_sse(
+        &server,
+        sse_body(
+            &[
+                json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0, "id": "c1", "type": "function",
+                    "function": {"name": "bash", "arguments": "{}"},
+                }]}}]}),
+                json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 1, "id": "c1", "function": {"arguments": ""},
+                }]}}]}),
+            ],
+            false,
+        ),
+    )
+    .await;
+
+    let events = collect(openai(&server)).await;
+    assert_eq!(events.len(), 1);
+    let error = events.into_iter().next().unwrap().unwrap_err();
+    assert_eq!(error.kind(), &ProviderFailureKind::Protocol);
+    assert!(
+        error
+            .to_string()
+            .contains("tool call index changed from 0 to 1"),
+        "{error}"
+    );
+}
+
 /// A frame without a choice is skipped, as in pi: Azure opens with
 /// content-filter results under `choices: []` and no usage, and bookkeeping
 /// frames may carry no `choices` at all. A choice may omit its index or carry
@@ -897,9 +975,10 @@ async fn unknown_finish_reason_names_the_value() {
 
 /// `end` is another spelling of stop (pi maps it too). `error` and
 /// `network_error` are the upstream failing mid-generation; the shared
-/// classifier keeps quota fatal and maps an overflow native reason to
-/// compaction instead of retrying it, and the usual no-replay-after-output
-/// gate still applies.
+/// classifier, keyed on the native reason when there is one, keeps quota and
+/// permanent errors fatal and maps an overflow native reason to compaction
+/// instead of retrying it, and the usual no-replay-after-output gate still
+/// applies.
 #[tokio::test]
 async fn finish_reason_end_and_upstream_errors() {
     let server = MockServer::start().await;
@@ -948,6 +1027,13 @@ async fn finish_reason_end_and_upstream_errors() {
             ProviderFailureKind::ContextOverflow,
             false,
         ),
+        (
+            json!({"index": 0, "delta": {}, "finish_reason": "error",
+                   "native_finish_reason": "authentication_error"}),
+            "stream error (authentication_error): finish_reason error",
+            ProviderFailureKind::Protocol,
+            false,
+        ),
     ] {
         server.reset().await;
         mount_sse(&server, sse_body(&[json!({"choices": [choice]})], true)).await;
@@ -990,6 +1076,65 @@ async fn finish_reason_never_carries_the_key_back() {
     ] {
         server.reset().await;
         mount_sse(&server, sse_body(&[json!({"choices": [choice]})], true)).await;
+        let events = collect(openai(&server)).await;
+        let error = events.into_iter().next().unwrap().unwrap_err();
+        let rendered = error.to_string();
+        assert!(!rendered.contains("test-key"), "{rendered}");
+        assert!(rendered.contains("[redacted]"), "{rendered}");
+    }
+}
+
+/// z.ai's own terminal vocabulary: `model_context_window_exceeded` is the
+/// Messages rail's typed context-window stop, with the output kept, and
+/// `sensitive` is its safety interception.
+#[tokio::test]
+async fn zai_finish_reasons_map_to_typed_outcomes() {
+    let server = MockServer::start().await;
+    for (reason, outcome) in [
+        (
+            "model_context_window_exceeded",
+            AssistantOutcome::OutputLimit(OutputLimitKind::ModelContextWindow),
+        ),
+        ("sensitive", AssistantOutcome::Filtered),
+    ] {
+        server.reset().await;
+        mount_sse(
+            &server,
+            sse_body(
+                &[json!({"choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": reason}]})],
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(
+            ok_events(&server).await,
+            vec![
+                StreamEvent::TextDelta("hi".into()),
+                StreamEvent::BlockDone(AssistantBlock::Text { text: "hi".into() }),
+                terminal(outcome, None),
+            ],
+            "{reason}"
+        );
+    }
+}
+
+/// An error frame's code/type is relay-authored like its message: it
+/// classifies raw but is rendered only after redaction, wrapped or bare.
+#[tokio::test]
+async fn stream_error_label_never_carries_the_key_back() {
+    let server = MockServer::start().await;
+    for body in [
+        format!(
+            "data: {}\n\n",
+            json!({"error": {"code": "key test-key rejected", "message": "denied"}})
+        ),
+        format!(
+            "event: error\ndata: {}\n\n",
+            json!({"type": "Bearer test-key", "message": "denied"})
+        ),
+    ] {
+        server.reset().await;
+        mount_sse(&server, body).await;
         let events = collect(openai(&server)).await;
         let error = events.into_iter().next().unwrap().unwrap_err();
         let rendered = error.to_string();

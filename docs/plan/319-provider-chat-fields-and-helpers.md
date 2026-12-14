@@ -108,3 +108,31 @@
 - 验证：`cargo test -p kloop-provider --test openai` 47 项（新增脱敏、配额/溢出分类、直传错误帧、
   index 顺序、id→index 归并五组）、`cargo test -p kloop-provider --lib` 71 项、
   `cargo fmt -p kloop-provider -- --check`。未跑 workspace 全量、parity、真实 API。
+
+## 6. 第三轮复审：脱敏出口、z.ai 终止原因、混合顺序（2026-12-14）
+
+- 来源：对 d0c4d071 的审查与 viewer 审查合并，用户同意一并修。
+- 脱敏收到共享出口：
+  - `wire_value_excerpt(value, secret)` 先脱敏再截断。secret 短到 `redact_secret` 无法替换时，
+    值里根本不含它就照常显示（与长 secret 子串替换的保证相同），含它才整段丢弃；否则短 key 的
+    本地服务每次出错都会丢掉 `server_error` 这类标签。
+  - `classify::stream_failure` 用原始标签分类，渲染用 `wire_value_excerpt`：Chat 包装/裸错误帧、
+    Anthropic `error`、Responses `response.failed`/`error` 四个入口一起覆盖（viewer 第 1 条；原先
+    只有 message 脱敏，标签既不脱敏也不截断，这是共享函数的既有缺口，不只裸帧入口）。
+  - Responses 的 `IncompleteReason::Provider` 与未知事件名同样走它（第 5 条只修了 Chat）。
+- `finish_reason`：
+  - 第 5 条的溢出用例造的是 `error` + native 的形状，z.ai 实际直接发
+    `finish_reason: "model_context_window_exceeded"`（classify 表与 pi 的 overflow.ts 都注明），原先
+    落进未知分支成为不可重试协议错误。现映射为 `OutputLimit(ModelContextWindow)`，与 Messages 轨
+    同名 stop_reason 一致并保留已输出内容；同一份智谱文档的 `sensitive` 映射为 `Filtered`。
+    第 5 条“`model_context_window_exceeded` 映射到上下文溢出”只对 native 形状成立。
+  - `error`/`network_error` 以 native 为分类标签（无 native 时用 reason），message 写
+    `finish_reason {reason}`：native 的 `authentication_error` 等致命标签不再被重试（viewer 第 3 条），
+    报错也看得出来自 finish_reason。
+- 工具顺序：全部调用都带 index 才按 index 排序，否则保留到达顺序；混合时没有统一的 index 空间，
+  第 5 条的“有 index 的排前面”会让先到的无 index 写操作被后到的有 index 读操作超车（viewer 第 2 条）。
+- 未改：Responses `on_lifecycle` 的 “response identity changed from {seen} to {id}” 仍原样引用上游 id。
+- 验证：`cargo test -p kloop-provider` 全部通过（lib 72 含 `wire_value_excerpt_redacts_before_clipping`、
+  openai 51 新增 z.ai 终止原因、错误帧标签脱敏、混合顺序、index 变化四组并给上游错误补
+  `authentication_error`、anthropic 36、responses 57）；`cargo clippy -p kloop-provider --all-targets
+  -- -D warnings`；`cargo fmt -p kloop-provider -- --check`。未跑 workspace 全量、parity、真实 API。

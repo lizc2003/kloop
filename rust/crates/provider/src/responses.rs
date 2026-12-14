@@ -808,6 +808,7 @@ fn terminal_outcome(
     event: &str,
     response: &Value,
     output: &OutputSummary,
+    secret: &str,
 ) -> Result<AssistantOutcome, ProviderFailure> {
     let status = RAIL.required_str(&response["status"], "response status")?;
     match event {
@@ -870,7 +871,7 @@ fn terminal_outcome(
                     OutputLimitKind::MaxOutputTokens,
                 )),
                 _ => Ok(AssistantOutcome::Incomplete(IncompleteReason::Provider(
-                    crate::wire_value_excerpt(reason).into_owned(),
+                    crate::wire_value_excerpt(reason, secret),
                 ))),
             }
         }
@@ -1275,7 +1276,12 @@ impl ResponseStream {
     }
 
     /// `response.completed` / `response.incomplete`: the semantic terminal.
-    fn on_terminal(&mut self, event: &str, value: &Value) -> Result<(), ProviderFailure> {
+    fn on_terminal(
+        &mut self,
+        event: &str,
+        value: &Value,
+        secret: &str,
+    ) -> Result<(), ProviderFailure> {
         let response = &value["response"];
         let expected = self
             .response_id
@@ -1288,7 +1294,7 @@ impl ResponseStream {
         if id != expected {
             return Err(RAIL.protocol("terminal response identity changed"));
         }
-        let outcome = terminal_outcome(event, response, &self.output)?;
+        let outcome = terminal_outcome(event, response, &self.output, secret)?;
         self.completed_calls
             .validate_against("openai-responses", &outcome)?;
         self.completion = Some(StreamCompletion {
@@ -1357,7 +1363,9 @@ pub(super) async fn stream(
             "response.function_call_arguments.delta" => state.on_arguments_delta(&value)?,
             "response.function_call_arguments.done" => state.on_arguments_done(&value)?,
             "response.output_item.done" => state.on_item_done(&value, sink).await?,
-            "response.completed" | "response.incomplete" => state.on_terminal(event, &value)?,
+            "response.completed" | "response.incomplete" => {
+                state.on_terminal(event, &value, cred.secret())?
+            }
             "response.failed" | "error" => {
                 return Err(stream_failure(event, &value, cred.secret()));
             }
@@ -1367,7 +1375,7 @@ pub(super) async fn stream(
             _ => {
                 return Err(RAIL.protocol(format!(
                     "returned an unknown semantic event: {}",
-                    crate::wire_value_excerpt(event)
+                    crate::wire_value_excerpt(event, cred.secret())
                 )));
             }
         }

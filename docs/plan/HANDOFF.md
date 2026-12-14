@@ -45,6 +45,10 @@ clippy 与 fmt。截断收拢补上 `rollout/sessions.rs` 的 `user_snippet`，p
 分类（配额致命、上下文溢出触发压缩），有索引的工具调用按 index 稳定排序，index 未命中回查 id 归并，
 `event: error` 直传错误对象不再被无 choice 分支吞掉；plan 324 改用含 revision 的 `matches_attempt`。
 验证：provider openai 47 项、lib 71 项、fmt；未跑全量。
+第三轮复审（plan 319 第 6 条）：错误帧标签与所有引用线上值的地方统一走先脱敏后截断的
+`wire_value_excerpt`（三条轨）；z.ai 的 `model_context_window_exceeded`/`sensitive` 映射为上下文窗口
+输出上限与 Filtered；`error`/`network_error` 以 native 为分类标签；混合 index 的工具调用保留到达顺序。
+验证：`cargo test -p kloop-provider` 全部、provider clippy 与 fmt。
 
 **Plan 316 ✅：server 协议边角与读循环负载（2026-12-10）**。无人等待的交互响应改为静默丢弃，不再回
 带同号 id 的错误（会撞上客户端自己的请求）；resume/fork 的 locate、inspect、copy、recover 移到阻塞池，
