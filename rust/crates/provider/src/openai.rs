@@ -308,9 +308,10 @@ impl ToolCalls {
     /// here is execution order. A wire index is the model's order even when a
     /// later call's delta landed first, so indexed calls are sorted by it among
     /// themselves. An index-less call has no place in that order and keeps its
-    /// arrival position: sorting the indexed calls in place means neither an
-    /// index-less write that came first is overtaken by an indexed read, nor
-    /// does one index-less call undo the order of the indexed ones.
+    /// absolute arrival slot; the indexed calls fill the remaining slots in
+    /// index order. One index-less call therefore cannot undo the order of the
+    /// indexed ones, but an indexed call that arrives after it can still be
+    /// sorted into a slot before it — global index order wins over arrival.
     fn into_ordered(self) -> Vec<CallAcc> {
         let mut indexed = Vec::new();
         // `None` marks a position an indexed call fills once they are sorted.
@@ -658,6 +659,12 @@ pub(super) async fn stream(
     // anything, when the prompt alone fills the window. With no text or call
     // there is nothing to continue from, and asking to continue only grows the
     // prompt; it is an overflow, which compaction can fix.
+    //
+    // Empty, not blank: whitespace already went out as a `TextDelta`, and core
+    // replays any streamed text (whitespace is content in a continuation), so
+    // an overflow here would end the turn as failed-after-output instead of
+    // compacting. Left as an output limit it costs one continuation round,
+    // whose longer prompt overflows with nothing written and compacts.
     if outcome == AssistantOutcome::OutputLimit(OutputLimitKind::ModelContextWindow)
         && display_text.is_empty()
         && calls.calls.is_empty()

@@ -23,8 +23,9 @@
 ## 决定
 
 按 pi 的模式实现：**同一 provider / API 类型 / endpoint / 模型产生的推理原样回放，换到别的
-provider、endpoint 或模型时剥掉**。不比较 revision：只改 effort、重开会话时配置有差异、A → B → A
-切回 A，revision 都会变，但发回去的是同一个模型自己的推理，与另外两条轨的规则一致。签名随消息走，不给 Chat 增加 provider 级签名策略；`ProviderRouteReceipt::thinking_signature`
+provider、endpoint 或模型时剥掉**。不比较 revision：会话内改 effort、A → B → A 切回 A，revision
+都会变，但发回去的是同一个模型自己的推理，与另外两条轨的规则一致。（重开会话不一定推进 revision：
+`adopt_provider_route` 用上一条 receipt 的 effort 比较，只改配置里的默认 effort 时沿用原 revision。）签名随消息走，不给 Chat 增加 provider 级签名策略；`ProviderRouteReceipt::thinking_signature`
 继续保持 Chat 为 `None`。
 
 ## 设计
@@ -45,7 +46,7 @@ provider、endpoint 或模型时剥掉**。不比较 revision：只改 effort、
 2. **投影**
    - `provider_request_view` 去掉 `chat_target` 的无条件剥离。Chat 消息在
      `exact_replay_compatible(attempt.identity())` 时原样保留，与 Messages / Responses 同一判定；
-     不用 `matches_attempt`：它要求 revision 相等，只改 effort 或重开会话就会丢掉之前全部推理。
+     不用 `matches_attempt`：它要求 revision 相等，会话内改 effort 或 A → B → A 切回后就会丢掉之前全部推理。
      provider / endpoint / 模型变化继续走现有 `sanctioned_switch` 投影路径，把 reasoning 剥掉并把
      provenance 清空。
    - `Provider::validate_reasoning_replay`（`provider/src/lib.rs`）目前在任何 Chat reasoning

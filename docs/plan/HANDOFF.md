@@ -51,6 +51,9 @@ clippy 与 fmt。截断收拢补上 `rollout/sessions.rs` 的 `user_snippet`，p
 `error`/`network_error` 以 native 为分类标签。验证：`cargo test -p kloop-provider` 全部、provider clippy 与 fmt。
 第四轮（第 7 条）：无正文无调用的 `model_context_window_exceeded` 改报上下文溢出走压缩；有索引的工具调用
 原位按 index 排序、无索引调用保留到达位置。验证：provider openai 51 项、lib 72 项、clippy、fmt。
+第五轮（第 8 条）：纯空白正文的超窗停止仍按输出上限（core 回放已流出的空白，provider 单改 trim 会让整轮失败
+而不压缩），注释与用例钉住；混合排序措辞收窄为无索引调用占绝对槽位、后到的小 index 仍可排到它前面；
+plan 324 不再说重开会话必然推进 revision。验证同上。
 
 **Plan 316 ✅：server 协议边角与读循环负载（2026-12-10）**。无人等待的交互响应改为静默丢弃，不再回
 带同号 id 的错误（会撞上客户端自己的请求）；resume/fork 的 locate、inspect、copy、recover 移到阻塞池，

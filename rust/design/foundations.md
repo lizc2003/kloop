@@ -189,7 +189,11 @@ own terminals map to typed outcomes: `model_context_window_exceeded` is the same
 context-window output limit the Messages rail reports under that token, and
 `sensitive` is a filtered response. When that context-window stop arrives with
 no text and no tool call, the prompt alone filled the window: it is a context
-overflow for compaction, since asking to continue would only grow the prompt. An unknown reason is a wire
+overflow for compaction, since asking to continue would only grow the prompt.
+Whitespace is text here, not nothing: it has already streamed, and core replays
+any streamed text, so an overflow then would end the turn as failed after
+output; as an output limit it costs one continuation round, whose longer prompt
+overflows with nothing written and compacts. An unknown reason is a wire
 change, does not retry, and is redacted and bounded before it is named. A named
 Chat `event: error` frame is recognized
 and read rather than rejected as an unknown event name, including a bare error
@@ -199,9 +203,11 @@ reports `usage` more than once — a gateway attaching its own copy to the
 `include_usage` promises — keeps the last report rather than failing; a report
 on the choice instead of the frame (Moonshot) is read when the frame has none.
 Chat tool calls are emitted in execution order, which is the order core batches
-and runs them: indexed calls are sorted by wire index among themselves, and an
-index-less call keeps its arrival position, so neither an earlier index-less
-write is overtaken nor one index-less call undoes the index order around it. A
+and runs them: an index-less call keeps its absolute arrival slot, and the
+indexed calls fill the remaining slots in wire-index order. One index-less call
+therefore cannot undo the index order around it, but a later-arriving lower
+index can still land in a slot ahead of it (index 1, index-less, index 0 runs as
+index 0, index-less, index 1); global index order wins over arrival. A
 call first seen by id absorbs a later index for that id instead of becoming a
 second call; one call moving to a second index fails.
 `finish_reason` is the semantic terminal, not the end of the body: the rail keeps

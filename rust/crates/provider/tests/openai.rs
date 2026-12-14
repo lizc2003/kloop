@@ -852,6 +852,20 @@ async fn mixed_index_tool_calls_sort_indexed_calls_in_place() {
                 tool_use("b", "bash"),
             ],
         ),
+        // The index-less call keeps its middle slot; index 0, though it arrived
+        // last, takes the first slot ahead of it.
+        (
+            vec![
+                indexed(1, "r1", "read_file"),
+                tool_call("w", "write_file"),
+                indexed(0, "r0", "read_file"),
+            ],
+            vec![
+                tool_use("r0", "read_file"),
+                tool_use("w", "write_file"),
+                tool_use("r1", "read_file"),
+            ],
+        ),
     ];
     let server = MockServer::start().await;
     for (calls, mut expected) in cases {
@@ -1102,22 +1116,22 @@ async fn finish_reason_never_carries_the_key_back() {
 /// Messages rail's typed context-window stop, with the output kept, and
 /// `sensitive` is its safety interception. The context-window stop with
 /// nothing written is the prompt alone filling the window: an overflow for
-/// compaction, not a truncation to continue.
+/// compaction, not a truncation to continue. Whitespace counts as written: it
+/// already reached core, which replays streamed text, so it stays a truncation.
 #[tokio::test]
 async fn zai_finish_reasons_map_to_typed_outcomes() {
     let server = MockServer::start().await;
-    for (reason, outcome) in [
-        (
-            "model_context_window_exceeded",
-            AssistantOutcome::OutputLimit(OutputLimitKind::ModelContextWindow),
-        ),
-        ("sensitive", AssistantOutcome::Filtered),
+    let window = AssistantOutcome::OutputLimit(OutputLimitKind::ModelContextWindow);
+    for (reason, content, outcome) in [
+        ("model_context_window_exceeded", "hi", window.clone()),
+        ("model_context_window_exceeded", "\n", window),
+        ("sensitive", "hi", AssistantOutcome::Filtered),
     ] {
         server.reset().await;
         mount_sse(
             &server,
             sse_body(
-                &[json!({"choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": reason}]})],
+                &[json!({"choices": [{"index": 0, "delta": {"content": content}, "finish_reason": reason}]})],
                 true,
             ),
         )
@@ -1125,11 +1139,13 @@ async fn zai_finish_reasons_map_to_typed_outcomes() {
         assert_eq!(
             ok_events(&server).await,
             vec![
-                StreamEvent::TextDelta("hi".into()),
-                StreamEvent::BlockDone(AssistantBlock::Text { text: "hi".into() }),
+                StreamEvent::TextDelta(content.into()),
+                StreamEvent::BlockDone(AssistantBlock::Text {
+                    text: content.into()
+                }),
                 terminal(outcome, None),
             ],
-            "{reason}"
+            "{reason} {content:?}"
         );
     }
 

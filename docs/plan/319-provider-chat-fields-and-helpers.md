@@ -151,7 +151,7 @@
 - 混合排序：第 6 条“全部带 index 才排序”会让一个无 index 调用打乱其他调用的 index 顺序（index 1 读、
   index 0 写、无 index 调用依次到达 → 先读后写）。改为有索引调用在它们占的位置上按 index 原地排序，
   无索引调用保留到达位置，两种混合情况都对。用例 `mixed_index_tool_calls_sort_indexed_calls_in_place`
-  覆盖两种排列。
+  覆盖两种排列。（“都对”说过了头，见第 8 条。）
 - 文档覆盖面：DESIGN 与 HANDOFF 写成“所有引用线上值的地方都已脱敏”，实际 Responses 的 response id
   变更、item 类型/状态报错仍原样拼接。按实际覆盖范围改写措辞，不改代码：要覆盖就得把 secret 穿过 item
   解析的各层，代价明显更高，而网关把凭据回显进 response id 或 item 类型/状态的可能性很低。第 5、6 条
@@ -159,3 +159,22 @@
 - 验证：`cargo test -p kloop-provider --test openai` 51 项（z.ai 用例补无正文溢出、混合排序用例改写为
   两种排列）、`--lib` 72 项、`cargo clippy -p kloop-provider --all-targets -- -D warnings`、
   `cargo fmt -p kloop-provider -- --check`。未跑 workspace 全量、parity、真实 API。
+
+## 8. 第五轮复审：纯空白超窗、混合排序措辞、plan 324 的 revision 说法（2026-12-14）
+
+- 来源：两份审查合并，按必要性与代价取舍。
+- 纯空白正文 + `model_context_window_exceeded`：**不修，钉住现状**。只把 provider 的判定改成
+  `trim().is_empty()` 会更糟：空白已作为 `TextDelta` 发出，core 的 `replayable_partial` 不 trim，
+  报溢出会归为 `AfterOutput`，而 `context_overflow` 不可重试，整轮直接失败、不压缩。要做对还得改
+  core 的“算不算已输出”判定，但 core 刻意把续写里的空白当内容（`absorb_answer_text`），动它会波及
+  所有轨的流中断续写。现状下纯空白走一次续写，下一轮 prompt 更长、无正文超窗后压缩，多花一次请求
+  能自愈。provider 判定旁补注释说明为何是 empty 不是 blank，z.ai 用例补一个 `"\n"` 的输出上限。
+- 混合排序措辞：第 7 条与 DESIGN 写的“先到的无 index 写不会被超车”代码并不保证。实现是无索引调用
+  占住绝对到达槽位，有索引调用按 index 填其余槽位：index 1 读、无 index 写、index 0 读依次到达，
+  执行为 index 0 读、写、index 1 读。改成按连续 indexed run 分段排序能避免这种超车，但放弃全局 index
+  顺序，代价更大；只收窄措辞（代码注释、foundations.md、running.md），用例补夹在中间的排列。
+- plan 324：重开会话不一定推进 revision（`adopt_provider_route` 用上一条 receipt 的 effort 比较），
+  改用会话内改 effort 与 A → B → A 作例子。
+- 验证：`cargo test -p kloop-provider --test openai` 51 项（z.ai 用例补纯空白、混合排序用例补夹在中间的
+  排列）、`--lib` 72 项、`cargo clippy -p kloop-provider --all-targets -- -D warnings`、
+  `cargo fmt -p kloop-provider -- --check`。core 未改，未跑 core 测试；未跑 workspace 全量、parity、真实 API。
