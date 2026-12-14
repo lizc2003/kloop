@@ -104,7 +104,8 @@
   分支吞掉。
 - plan 324 的投影从 `exact_replay_compatible`（忽略 revision）改为 `matches_attempt`，补上
   A → B → A 不回放旧 A 推理的验收，并把 `Provider::validate_reasoning_replay` 的 Chat 拒绝列入
-  必改项。
+  必改项。（2026-12-14 用户定撤回 `matches_attempt` 与这条验收：plan 324 仍用 `exact_replay_compatible`，
+  理由见该 plan 的“决定”；`validate_reasoning_replay` 一项保留。）
 - 验证：`cargo test -p kloop-provider --test openai` 47 项（新增脱敏、配额/溢出分类、直传错误帧、
   index 顺序、id→index 归并五组）、`cargo test -p kloop-provider --lib` 71 项、
   `cargo fmt -p kloop-provider -- --check`。未跑 workspace 全量、parity、真实 API。

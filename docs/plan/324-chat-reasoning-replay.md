@@ -2,6 +2,8 @@
 
 > 2026-12-14 立；待实现。由 plan 319 的第 1 条拆分而来：319 只做宽松解析，本 plan 处理
 > “Chat 推理从只进 transcript 变成同路由可回放”。
+> 2026-12-14 用户定：回放判定用 `exact_replay_compatible`（不比较 revision），与 Messages / Responses
+> 两条轨及 pi 一致；plan 319 第 5 条曾改为 `matches_attempt`，已撤回。
 
 ## 背景
 
@@ -20,8 +22,9 @@
 
 ## 决定
 
-按 pi 的模式实现：**同路由（provider/model/endpoint/revision 完全一致）回放，路由或模型变化
-时剥掉**。签名随消息走，不给 Chat 增加 provider 级签名策略；`ProviderRouteReceipt::thinking_signature`
+按 pi 的模式实现：**同一 provider / API 类型 / endpoint / 模型产生的推理原样回放，换到别的
+provider、endpoint 或模型时剥掉**。不比较 revision：只改 effort、重开会话时配置有差异、A → B → A
+切回 A，revision 都会变，但发回去的是同一个模型自己的推理，与另外两条轨的规则一致。签名随消息走，不给 Chat 增加 provider 级签名策略；`ProviderRouteReceipt::thinking_signature`
 继续保持 Chat 为 `None`。
 
 ## 设计
@@ -40,14 +43,15 @@
      测试整对象断言。
 
 2. **投影**
-   - `provider_request_view` 去掉 `chat_target` 的无条件剥离。Chat 消息只在
-     `matches_attempt(attempt.identity())` 时原样保留——它要求 `route_revision` 也相等，
-     不能用 `exact_replay_compatible`（后者故意忽略 revision，A → B → A 会把旧 A 的推理
-     重新发给 A）。路由变化继续走现有 `sanctioned_switch` 投影路径，把 reasoning 剥掉并把
+   - `provider_request_view` 去掉 `chat_target` 的无条件剥离。Chat 消息在
+     `exact_replay_compatible(attempt.identity())` 时原样保留，与 Messages / Responses 同一判定；
+     不用 `matches_attempt`：它要求 revision 相等，只改 effort 或重开会话就会丢掉之前全部推理。
+     provider / endpoint / 模型变化继续走现有 `sanctioned_switch` 投影路径，把 reasoning 剥掉并把
      provenance 清空。
    - `Provider::validate_reasoning_replay`（`provider/src/lib.rs`）目前在任何 Chat reasoning
-     到达序列化之前直接拒绝；这条入口校验必须同步改成：Chat 目标允许带有
-     `matches_attempt` provenance 的 reasoning，其余 Chat reasoning 仍拒绝。
+     到达序列化之前直接拒绝；这条入口校验必须同步改成：Chat 目标允许 provenance 满足
+     `exact_replay_compatible` 的 reasoning（与其后对 Messages / Responses 的同一检查合并），其余
+     Chat reasoning 仍拒绝。
    - 空签名或不可识别签名的 Chat Thinking 不参与回放，投影时剥掉；不能把“无法证明来源”的
      推理发给上游。
    - `ReasoningShape` 的 block-shape 校验保持：Chat 出现 redacted thinking 仍视为不合法。
@@ -74,8 +78,9 @@
 - Chat 单测/集成测试：
   - 同一路由：`reasoning_content` / `reasoning` / `reasoning_text` 原字段回放；`reasoning_details`
     原始 JSON 回放；空签名不回放。
-  - 换 provider/model/endpoint/revision 后 reasoning 被剥掉，transcript 不被改写；
-    A → B → A 的第三个 A 不能回放旧 A 的推理（revision 不等）。
+  - 换 provider / endpoint / 模型后 reasoning 被剥掉，transcript 不被改写。
+  - 只改 effort（revision 变化、模型不变）后推理照常回放；A → B → A 切回 A 时，A 自己产生的推理
+    照常回放，B 期间的消息不带推理。
   - 只收到 encrypted details、没有可读推理时仍回放 details。
   - Chat 出站不再因 Thinking 块报 “not removed by the authorized request view”，
     `Provider::validate_reasoning_replay` 也不再在最前面拒绝 Chat reasoning。
