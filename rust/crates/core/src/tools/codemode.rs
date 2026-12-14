@@ -387,11 +387,7 @@ fn program_output(out: String) -> String {
 /// background program while it runs.
 fn program_preview(source: &str) -> String {
     let line = source.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    let mut preview: String = line.trim().chars().take(80).collect();
-    if preview.len() < line.trim().len() {
-        preview.push('…');
-    }
-    preview
+    kloop_protocol::clip_chars(line.trim(), 80, "…").into_owned()
 }
 
 /// Fire-and-forget program spawn (plan 24, `run_program {"background": true}`):
@@ -853,11 +849,7 @@ the program:\n",
 /// [`one_line`]: they have no catalog entry, so this is all the model gets.
 fn summary_line(s: &str) -> String {
     let line = one_line(s);
-    let mut kept: String = line.chars().take(MANIFEST_SUMMARY_CHARS).collect();
-    if line.chars().nth(MANIFEST_SUMMARY_CHARS).is_some() {
-        kept.push('…');
-    }
-    kept
+    kloop_protocol::clip_chars(&line, MANIFEST_SUMMARY_CHARS, "…").into_owned()
 }
 
 fn one_line(s: &str) -> String {

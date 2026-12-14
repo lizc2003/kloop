@@ -699,7 +699,8 @@ pub struct ProviderRouteReceipt {
     pub api_family: ProviderApiFamily,
     pub endpoint_fingerprint: String,
     pub model: String,
-    /// 缺席表示旧 receipt 未记录策略；重开时补一条 revision，才能授权有损投影。
+    /// 缺席有两种含义：该轨没有签名契约（Chat / Responses / Mock），或旧 Messages
+    /// receipt 未记录策略。重开时按当前配置解析，必要时补一条 revision，才能授权有损投影。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_signature: Option<ThinkingSignaturePolicy>,
     /// The reasoning effort this route samples at. Absent means no effort field

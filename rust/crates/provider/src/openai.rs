@@ -228,7 +228,12 @@ fn map_finish_reason(reason: &str) -> Result<AssistantOutcome, ProviderFailure> 
         )),
         "content_filter" => Ok(AssistantOutcome::Filtered),
         "refusal" => Ok(AssistantOutcome::Refused),
-        _ => Err(RAIL.protocol("returned an unknown finish reason")),
+        // Name what arrived: an unknown finish_reason is a wire change, and
+        // without the value the report costs another capture to identify.
+        _ => Err(RAIL.protocol(format!(
+            "returned an unknown finish reason: {}",
+            kloop_protocol::clip_chars(reason, 80, "…")
+        ))),
     }
 }
 
@@ -252,20 +257,6 @@ async fn apply_choice_payload(
     calls: &mut BTreeMap<u64, CallAcc>,
     sink: &StreamSink,
 ) -> Result<bool, ProviderFailure> {
-    const ALLOWED_FIELDS: &[&str] = &[
-        "role",
-        "content",
-        "reasoning_content",
-        "reasoning",
-        "refusal",
-        "tool_calls",
-    ];
-    if payload
-        .keys()
-        .any(|field| !ALLOWED_FIELDS.contains(&field.as_str()))
-    {
-        return Err(RAIL.protocol("returned an unknown semantic delta field"));
-    }
     if let Some(role) = semantic_string(payload, "role")?
         && role != "assistant"
     {
@@ -273,18 +264,36 @@ async fn apply_choice_payload(
     }
 
     let mut semantic = false;
-    let reasoning_content = semantic_string(payload, "reasoning_content")?;
-    let reasoning = semantic_string(payload, "reasoning")?;
-    let reasoning_piece = match (reasoning_content, reasoning) {
-        (Some(left), Some(right)) if left != right => {
-            return Err(RAIL.protocol("reasoning aliases conflicted"));
+    // Three vendor spellings of the same channel (llama.cpp, OpenRouter and
+    // others each picked one). Empty strings are absent, and any two non-empty
+    // values must agree. Unknown keys are ignored: gateways attach replay
+    // metadata (`reasoning_details`, `extra_content`, null `function_call`)
+    // that this rail does not consume, and an old client that hard-failed on
+    // them could not talk to those gateways at all.
+    let mut reasoning_piece = None;
+    for (field, value) in [
+        (
+            "reasoning_content",
+            semantic_string(payload, "reasoning_content")?,
+        ),
+        ("reasoning", semantic_string(payload, "reasoning")?),
+        (
+            "reasoning_text",
+            semantic_string(payload, "reasoning_text")?,
+        ),
+    ] {
+        let Some(value) = value.filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        match reasoning_piece {
+            Some(existing) if existing != value => {
+                return Err(RAIL.protocol(format!("reasoning aliases conflicted at {field}")));
+            }
+            Some(_) => {}
+            None => reasoning_piece = Some(value),
         }
-        (Some(value), _) | (_, Some(value)) => Some(value),
-        (None, None) => None,
-    };
-    if let Some(piece) = reasoning_piece
-        && !piece.is_empty()
-    {
+    }
+    if let Some(piece) = reasoning_piece {
         semantic = true;
         thinking.push_str(piece);
         sink.thinking_delta(piece.to_string()).await?;
@@ -314,9 +323,9 @@ async fn apply_choice_payload(
         };
         for call in tool_calls {
             semantic = true;
-            let call_object = call
-                .as_object()
-                .ok_or_else(|| RAIL.protocol("tool call was not an object"))?;
+            if !call.is_object() {
+                return Err(RAIL.protocol("tool call was not an object"));
+            }
             let index = call["index"]
                 .as_u64()
                 .ok_or_else(|| RAIL.protocol("tool call was missing its wire index"))?;
@@ -351,18 +360,6 @@ async fn apply_choice_payload(
                         .ok_or_else(|| RAIL.protocol("tool arguments fragment was not a string"))?;
                     acc.args.push_str(arguments);
                 }
-                if function
-                    .keys()
-                    .any(|field| !matches!(field.as_str(), "name" | "arguments"))
-                {
-                    return Err(RAIL.protocol("tool function contained an unknown field"));
-                }
-            }
-            if call_object
-                .keys()
-                .any(|field| !matches!(field.as_str(), "index" | "id" | "type" | "function"))
-            {
-                return Err(RAIL.protocol("tool call contained an unknown field"));
             }
         }
     }

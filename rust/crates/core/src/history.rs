@@ -1092,6 +1092,8 @@ fn provider_request_view(
         || active.provider_id != attempt.identity().provider_id
         || active.api_family != attempt.identity().api_family
         || active.endpoint_fingerprint != attempt.identity().endpoint_fingerprint
+        // `None` covers rails without a signature contract and older receipts;
+        // only a recorded policy can disagree with the frozen attempt.
         || (active.thinking_signature.is_some()
             && active.thinking_signature != attempt.provider().thinking_signature_policy())
     {

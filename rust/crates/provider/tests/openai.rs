@@ -467,6 +467,159 @@ async fn reasoning_content_becomes_thinking_block() {
     assert_eq!(ok.len(), 6);
 }
 
+/// Unknown delta keys are ignored, not fatal. Gateways attach replay metadata
+/// (`reasoning_details`), null legacy fields (`function_call`) and their own
+/// extensions; failing on any of them made those routes unusable.
+#[tokio::test]
+async fn unknown_delta_fields_are_ignored() {
+    let server = MockServer::start().await;
+    mount_sse(
+        &server,
+        sse_body(
+            &[
+                json!({"choices": [{"index": 0, "delta": {
+                    "content": "ok",
+                    "reasoning_details": [{"type": "reasoning.text", "text": "why"}],
+                    "function_call": null,
+                    "vendor_extension": {"nested": true},
+                }}]}),
+                json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+            ],
+            true,
+        ),
+    )
+    .await;
+
+    let events = collect(openai(&server)).await;
+    assert!(matches!(
+        events.as_slice(),
+        [
+            Ok(StreamEvent::TextDelta(text)),
+            Ok(StreamEvent::BlockDone(AssistantBlock::Text { text: block_text })),
+            Ok(StreamEvent::Terminal {
+                outcome: AssistantOutcome::EndTurn,
+                ..
+            })
+        ] if text == "ok" && block_text == "ok"
+    ));
+}
+
+/// The same leniency applies inside a tool call: Gemini's compat surface puts
+/// thought signatures in `extra_content`, and other gateways add fields to
+/// either level.
+#[tokio::test]
+async fn unknown_tool_call_fields_are_ignored() {
+    let server = MockServer::start().await;
+    mount_sse(
+        &server,
+        sse_body(
+            &[
+                json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "c1",
+                    "type": "function",
+                    "extra_content": {"google": {"thought_signature": "sig"}},
+                    "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}", "vendor": 1},
+                }]}}]}),
+                json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+            ],
+            true,
+        ),
+    )
+    .await;
+
+    let events = collect(openai(&server)).await;
+    assert!(matches!(
+        events.as_slice(),
+        [
+            Ok(StreamEvent::BlockDone(AssistantBlock::ToolUse { id, name, input })),
+            Ok(StreamEvent::Terminal {
+                outcome: AssistantOutcome::ToolUse,
+                ..
+            })
+        ] if id == "c1" && name == "bash" && input == &json!({"command": "ls"})
+    ));
+}
+
+/// `reasoning_text` is the third vendor spelling of the reasoning channel.
+#[tokio::test]
+async fn reasoning_text_alias_becomes_thinking_block() {
+    let server = MockServer::start().await;
+    mount_sse(
+        &server,
+        sse_body(
+            &[
+                json!({"choices": [{"index": 0, "delta": {"reasoning_text": "hmm"}}]}),
+                json!({"choices": [{"index": 0, "delta": {"content": "4"}}]}),
+                json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+            ],
+            true,
+        ),
+    )
+    .await;
+
+    let ok: Vec<StreamEvent> = collect(openai(&server))
+        .await
+        .into_iter()
+        .map(|e| e.unwrap())
+        .collect();
+    assert!(matches!(&ok[0], StreamEvent::ThinkingDelta(t) if t == "hmm"));
+    assert!(matches!(
+        &ok[2],
+        StreamEvent::BlockDone(AssistantBlock::Thinking { thinking, .. }) if thinking == "hmm"
+    ));
+}
+
+/// Non-empty aliases still have to agree; a disagreement is a broken wire,
+/// not a vendor spelling difference.
+#[tokio::test]
+async fn conflicting_reasoning_aliases_fail_closed() {
+    let server = MockServer::start().await;
+    mount_sse(
+        &server,
+        sse_body(
+            &[json!({"choices": [{"index": 0, "delta": {
+                "reasoning_content": "left",
+                "reasoning_text": "right",
+            }}]})],
+            false,
+        ),
+    )
+    .await;
+
+    let events = collect(openai(&server)).await;
+    assert_eq!(events.len(), 1);
+    let error = events.into_iter().next().unwrap().unwrap_err();
+    assert_eq!(error.kind(), &ProviderFailureKind::Protocol);
+    assert!(error.to_string().contains("reasoning aliases conflicted"));
+}
+
+/// An unknown finish reason names the value that arrived, like the Responses
+/// rail's unknown-event error.
+#[tokio::test]
+async fn unknown_finish_reason_names_the_value() {
+    let server = MockServer::start().await;
+    mount_sse(
+        &server,
+        sse_body(
+            &[
+                json!({"choices": [{"index": 0, "delta": {"content": "hi"}}]}),
+                json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "thinking_done"}]}),
+            ],
+            true,
+        ),
+    )
+    .await;
+
+    let events = collect(openai(&server)).await;
+    let error = events.last().unwrap().as_ref().unwrap_err();
+    assert_eq!(error.kind(), &ProviderFailureKind::Protocol);
+    assert!(
+        error.to_string().contains("thinking_done"),
+        "unknown reason must be named: {error}"
+    );
+}
+
 /// Cached prompt tokens ride INSIDE prompt_tokens on the OpenAI wire; the
 /// adapter subtracts them out so input_tokens is the uncached remainder on
 /// both rails and total() never double-counts.

@@ -302,7 +302,10 @@ cargo run -- --mock
 # ([DONE] only ends the transport). Complete frames and EOF residuals are strict
 # UTF-8; malformed JSON, unknown semantic events, unclosed output items,
 # unclosed message parts, missing final tool identity, and non-object arguments
-# fail closed. Responses message/function_call item status remains required. A
+# fail closed. Chat delta payloads are the exception on the field level: unknown
+# keys are ignored (vendor replay metadata and gateway extensions), while known
+# semantic fields are still type-checked and named when they fail. Responses
+# message/function_call item status remains required. A
 # reasoning item may omit status on added/done (a production wire shape); when
 # present, added must still say in_progress, while done accepts completed or
 # incomplete: a response that runs out of output budget stamps incomplete on

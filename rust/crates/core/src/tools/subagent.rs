@@ -1131,11 +1131,7 @@ fn build_sub_config(
 /// agent while it runs.
 fn agent_preview(prompt: &str) -> String {
     let line = prompt.lines().next().unwrap_or("");
-    let mut preview: String = line.chars().take(80).collect();
-    if preview.len() < line.len() {
-        preview.push('…');
-    }
-    preview
+    kloop_protocol::clip_chars(line, 80, "…").into_owned()
 }
 
 #[cfg(test)]

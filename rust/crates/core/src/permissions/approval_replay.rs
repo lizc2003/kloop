@@ -479,12 +479,7 @@ fn corpus_root() -> Option<PathBuf> {
 }
 
 fn clip(text: &str, chars: usize) -> String {
-    if text.chars().count() <= chars {
-        return text.to_string();
-    }
-    let mut clipped: String = text.chars().take(chars).collect();
-    clipped.push('…');
-    clipped
+    kloop_protocol::clip_chars(text, chars, "…").into_owned()
 }
 
 #[tokio::test]

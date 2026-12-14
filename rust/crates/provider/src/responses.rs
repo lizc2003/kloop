@@ -768,15 +768,6 @@ fn finish_item(
     }
 }
 
-fn bounded_reason(reason: &str) -> String {
-    let mut chars = reason.chars();
-    let mut bounded: String = chars.by_ref().take(80).collect();
-    if chars.next().is_some() {
-        bounded.push('…');
-    }
-    bounded
-}
-
 /// What the item stream said about this response, read once at the terminal.
 /// Three booleans that only ever travel together, so they travel as one thing
 /// rather than as a positional argument list nobody can read at the call site.
@@ -879,7 +870,7 @@ fn terminal_outcome(
                     OutputLimitKind::MaxOutputTokens,
                 )),
                 _ => Ok(AssistantOutcome::Incomplete(IncompleteReason::Provider(
-                    bounded_reason(reason),
+                    kloop_protocol::clip_chars(reason, 80, "…").into_owned(),
                 ))),
             }
         }
@@ -1376,7 +1367,7 @@ pub(super) async fn stream(
             _ => {
                 return Err(RAIL.protocol(format!(
                     "returned an unknown semantic event: {}",
-                    bounded_reason(event)
+                    kloop_protocol::clip_chars(event, 80, "…")
                 )));
             }
         }

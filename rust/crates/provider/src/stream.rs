@@ -490,12 +490,7 @@ pub(crate) fn sanitized_http_error(text: &str, secret: &str) -> String {
     let Some(redacted) = redact_secret(text, secret) else {
         return "[response body redacted]".into();
     };
-    let mut chars = redacted.chars();
-    let mut bounded: String = chars.by_ref().take(4096).collect();
-    if chars.next().is_some() {
-        bounded.push_str("… [truncated]");
-    }
-    bounded
+    kloop_protocol::clip_chars(&redacted, 4096, "… [truncated]").into_owned()
 }
 
 pub(crate) fn retry_after_delay(value: &str, now: SystemTime) -> Option<Duration> {
