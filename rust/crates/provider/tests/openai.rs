@@ -807,47 +807,61 @@ async fn tool_call_index_binds_to_a_known_id() {
     );
 }
 
-/// A response that mixes index-less and indexed calls has no single index
-/// space, so arrival order stands: the index-less write that came first runs
-/// before the indexed read that came second.
-#[tokio::test]
-async fn mixed_index_tool_calls_keep_arrival_order() {
-    let server = MockServer::start().await;
-    mount_sse(
-        &server,
-        sse_body(
-            &[
-                json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
-                    "id": "c1", "type": "function",
-                    "function": {"name": "write_file", "arguments": "{\"path\":\"x\"}"},
-                }]}}]}),
-                json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
-                    "index": 0, "id": "c2", "type": "function",
-                    "function": {"name": "read_file", "arguments": "{\"path\":\"x\"}"},
-                }]}}]}),
-                json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
-            ],
-            true,
-        ),
-    )
-    .await;
+fn tool_delta(call: Value) -> Value {
+    json!({"choices": [{"index": 0, "delta": {"tool_calls": [call]}}]})
+}
 
-    assert_eq!(
-        ok_events(&server).await,
-        vec![
-            StreamEvent::BlockDone(AssistantBlock::ToolUse {
-                id: "c1".into(),
-                name: "write_file".into(),
-                input: json!({"path": "x"}),
-            }),
-            StreamEvent::BlockDone(AssistantBlock::ToolUse {
-                id: "c2".into(),
-                name: "read_file".into(),
-                input: json!({"path": "x"}),
-            }),
-            terminal(AssistantOutcome::ToolUse, None),
-        ]
-    );
+fn tool_call(id: &str, name: &str) -> Value {
+    json!({"id": id, "type": "function", "function": {"name": name, "arguments": "{}"}})
+}
+
+fn tool_use(id: &str, name: &str) -> StreamEvent {
+    StreamEvent::BlockDone(AssistantBlock::ToolUse {
+        id: id.into(),
+        name: name.into(),
+        input: json!({}),
+    })
+}
+
+/// Indexed calls are sorted by wire index among themselves, and an index-less
+/// call keeps its arrival position. So an index-less write that came first is
+/// not overtaken by an indexed read, and one index-less call does not undo the
+/// order of the indexed calls around it.
+#[tokio::test]
+async fn mixed_index_tool_calls_sort_indexed_calls_in_place() {
+    let indexed = |index: u64, id: &str, name: &str| {
+        let mut call = tool_call(id, name);
+        call["index"] = json!(index);
+        call
+    };
+    let finish = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]});
+    let cases = [
+        (
+            vec![tool_call("w", "write_file"), indexed(0, "r", "read_file")],
+            vec![tool_use("w", "write_file"), tool_use("r", "read_file")],
+        ),
+        (
+            vec![
+                indexed(1, "r", "read_file"),
+                indexed(0, "w", "write_file"),
+                tool_call("b", "bash"),
+            ],
+            vec![
+                tool_use("w", "write_file"),
+                tool_use("r", "read_file"),
+                tool_use("b", "bash"),
+            ],
+        ),
+    ];
+    let server = MockServer::start().await;
+    for (calls, mut expected) in cases {
+        server.reset().await;
+        let mut wire: Vec<Value> = calls.into_iter().map(tool_delta).collect();
+        wire.push(finish.clone());
+        mount_sse(&server, sse_body(&wire, true)).await;
+        expected.push(terminal(AssistantOutcome::ToolUse, None));
+        assert_eq!(ok_events(&server).await, expected);
+    }
 }
 
 /// One call cannot move to a second wire index: that is two calls sharing an
@@ -1086,7 +1100,9 @@ async fn finish_reason_never_carries_the_key_back() {
 
 /// z.ai's own terminal vocabulary: `model_context_window_exceeded` is the
 /// Messages rail's typed context-window stop, with the output kept, and
-/// `sensitive` is its safety interception.
+/// `sensitive` is its safety interception. The context-window stop with
+/// nothing written is the prompt alone filling the window: an overflow for
+/// compaction, not a truncation to continue.
 #[tokio::test]
 async fn zai_finish_reasons_map_to_typed_outcomes() {
     let server = MockServer::start().await;
@@ -1116,6 +1132,20 @@ async fn zai_finish_reasons_map_to_typed_outcomes() {
             "{reason}"
         );
     }
+
+    server.reset().await;
+    mount_sse(
+        &server,
+        sse_body(
+            &[json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "model_context_window_exceeded"}]})],
+            true,
+        ),
+    )
+    .await;
+    let events = collect(openai(&server)).await;
+    assert_eq!(events.len(), 1);
+    let error = events.into_iter().next().unwrap().unwrap_err();
+    assert!(error.is_context_overflow(), "{error}");
 }
 
 /// An error frame's code/type is relay-authored like its message: it

@@ -305,17 +305,30 @@ impl ToolCalls {
     }
 
     /// Core batches and runs tools in the order it receives them, so the order
-    /// here is execution order. When every call carries a wire index, that
-    /// index is the model's order even if a later call's delta landed first.
-    /// A response that mixes indexed and index-less calls has no single index
-    /// space, so arrival order stands: an index-less write that came first must
-    /// not be overtaken by an indexed read.
+    /// here is execution order. A wire index is the model's order even when a
+    /// later call's delta landed first, so indexed calls are sorted by it among
+    /// themselves. An index-less call has no place in that order and keeps its
+    /// arrival position: sorting the indexed calls in place means neither an
+    /// index-less write that came first is overtaken by an indexed read, nor
+    /// does one index-less call undo the order of the indexed ones.
     fn into_ordered(self) -> Vec<CallAcc> {
-        let mut calls = self.calls;
-        if calls.iter().all(|call| call.index.is_some()) {
-            calls.sort_by_key(|call| call.index);
+        let mut indexed = Vec::new();
+        // `None` marks a position an indexed call fills once they are sorted.
+        let mut layout = Vec::with_capacity(self.calls.len());
+        for call in self.calls {
+            if call.index.is_some() {
+                indexed.push(call);
+                layout.push(None);
+            } else {
+                layout.push(Some(call));
+            }
         }
-        calls
+        indexed.sort_by_key(|call| call.index);
+        let mut indexed = indexed.into_iter();
+        layout
+            .into_iter()
+            .filter_map(|slot| slot.or_else(|| indexed.next()))
+            .collect()
     }
 }
 
@@ -641,6 +654,16 @@ pub(super) async fn stream(
             "openai-compat stream ended before finish_reason",
         ));
     };
+    // z.ai also stops with `model_context_window_exceeded` before writing
+    // anything, when the prompt alone fills the window. With no text or call
+    // there is nothing to continue from, and asking to continue only grows the
+    // prompt; it is an overflow, which compaction can fix.
+    if outcome == AssistantOutcome::OutputLimit(OutputLimitKind::ModelContextWindow)
+        && display_text.is_empty()
+        && calls.calls.is_empty()
+    {
+        return Err(ProviderFailure::context_overflow());
+    }
 
     let mut blocks = Vec::new();
     if !thinking.is_empty() {

@@ -177,16 +177,19 @@ HTTP-status allowlist and gated by the same no-semantic-output rule. Both paths
 ask one module (`provider/src/classify.rs`). The error's code/type label
 classifies raw but is rendered only after redaction and bounding
 (`wire_value_excerpt`), on every rail: a relay writes it as freely as the
-message. The same excerpt names every other wire value an error or a recorded
-outcome quotes (unknown events and finish reasons, a Responses incomplete
-reason). A Chat `finish_reason` of `error`
+message. The same excerpt names unknown event types and finish reasons and the
+Responses incomplete reason a recorded outcome keeps. Not yet covered: the
+Responses errors that quote a changed response id or an output item's type and
+status still render those strings as received. A Chat `finish_reason` of `error`
 or `network_error` is the same kind of upstream failure reported in the terminal
 and goes through that classifier, keyed on OpenRouter's `native_finish_reason`
 when present: quota and permanent labels (`authentication_error`, …) stay fatal,
 a context-window overflow asks for compaction, and everything else retries. z.ai's
 own terminals map to typed outcomes: `model_context_window_exceeded` is the same
 context-window output limit the Messages rail reports under that token, and
-`sensitive` is a filtered response. An unknown reason is a wire
+`sensitive` is a filtered response. When that context-window stop arrives with
+no text and no tool call, the prompt alone filled the window: it is a context
+overflow for compaction, since asking to continue would only grow the prompt. An unknown reason is a wire
 change, does not retry, and is redacted and bounded before it is named. A named
 Chat `event: error` frame is recognized
 and read rather than rejected as an unknown event name, including a bare error
@@ -196,10 +199,11 @@ reports `usage` more than once — a gateway attaching its own copy to the
 `include_usage` promises — keeps the last report rather than failing; a report
 on the choice instead of the frame (Moonshot) is read when the frame has none.
 Chat tool calls are emitted in execution order, which is the order core batches
-and runs them: wire-index order when every call carries an index, arrival order
-when a response mixes indexed and index-less calls (there is no single index
-space to sort by). A call first seen by id absorbs a later index for that id
-instead of becoming a second call; one call moving to a second index fails.
+and runs them: indexed calls are sorted by wire index among themselves, and an
+index-less call keeps its arrival position, so neither an earlier index-less
+write is overtaken nor one index-less call undoes the index order around it. A
+call first seen by id absorbs a later index for that id instead of becoming a
+second call; one call moving to a second index fails.
 `finish_reason` is the semantic terminal, not the end of the body: the rail keeps
 reading for the usage tail, bounded by a five-second post-terminal grace, because
 that frame often arrives on its own flush. A trailing frame that repeats the same

@@ -95,9 +95,10 @@
   匹配时整段替换，避免前缀泄漏。
 - `error` / `network_error` 从固定 `incomplete_protocol` 改为走 `classify::stream_failure`：
   `insufficient_quota` 仍然致命，`model_context_window_exceeded` 映射到上下文溢出触发压缩，其余
-  保持可重试；`native_finish_reason` 作为 message 参与分类和脱敏。
+  保持可重试；`native_finish_reason` 作为 message 参与分类和脱敏。（已被第 6、7 条修订：以 native
+  为分类标签；z.ai 直接发的该值另行映射。）
 - 工具调用收尾按首次 wire index 稳定排序，恢复有索引调用的原有执行顺序（core 按到达顺序切并发
-  批次）；未索引调用保持到达顺序排在后面。
+  批次）；未索引调用保持到达顺序排在后面。（**已被取代**，现行规则见第 7 条：有索引调用原位排序。）
 - index 未命中时回查 id，把新 index 绑定到已有调用；同一调用的 index 变化直接报错，不再拆成两条
   后在终态报重复 id。
 - `event: error` 直接携带错误对象（没有 `error` 包装）时也按错误帧处理，不再被“无 choice 跳过”
@@ -132,8 +133,29 @@
     报错也看得出来自 finish_reason。
 - 工具顺序：全部调用都带 index 才按 index 排序，否则保留到达顺序；混合时没有统一的 index 空间，
   第 5 条的“有 index 的排前面”会让先到的无 index 写操作被后到的有 index 读操作超车（viewer 第 2 条）。
+  （**已被取代**，现行规则见第 7 条。）
 - 未改：Responses `on_lifecycle` 的 “response identity changed from {seen} to {id}” 仍原样引用上游 id。
 - 验证：`cargo test -p kloop-provider` 全部通过（lib 72 含 `wire_value_excerpt_redacts_before_clipping`、
   openai 51 新增 z.ai 终止原因、错误帧标签脱敏、混合顺序、index 变化四组并给上游错误补
   `authentication_error`、anthropic 36、responses 57）；`cargo clippy -p kloop-provider --all-targets
   -- -D warnings`；`cargo fmt -p kloop-provider -- --check`。未跑 workspace 全量、parity、真实 API。
+
+## 7. 第四轮复审：z.ai 输入超窗、混合排序、文档覆盖面（2026-12-14）
+
+- 来源：两份审查合并，按必要性与代价取舍。
+- z.ai `model_context_window_exceeded` 无正文时（输入本身占满窗口）：第 6 条映射成
+  `OutputLimit(ModelContextWindow)`，而 core 对这种输出上限不检查正文是否为空（只有 `MaxOutputTokens`
+  检查），会插入续写提示重采样到 `TRUNCATION_RECOVERY_LIMIT`，每次只让 prompt 更长，永远走不到压缩。
+  现在收尾时既无正文也无工具调用就报 `context_overflow`，进入现有压缩路径；有正文时仍是输出上限
+  （与 Messages 轨、opencode 一致）。只有推理时 Chat 推理不可回放，sampling 同样按溢出处理。
+- 混合排序：第 6 条“全部带 index 才排序”会让一个无 index 调用打乱其他调用的 index 顺序（index 1 读、
+  index 0 写、无 index 调用依次到达 → 先读后写）。改为有索引调用在它们占的位置上按 index 原地排序，
+  无索引调用保留到达位置，两种混合情况都对。用例 `mixed_index_tool_calls_sort_indexed_calls_in_place`
+  覆盖两种排列。
+- 文档覆盖面：DESIGN 与 HANDOFF 写成“所有引用线上值的地方都已脱敏”，实际 Responses 的 response id
+  变更、item 类型/状态报错仍原样拼接。按实际覆盖范围改写措辞，不改代码：要覆盖就得把 secret 穿过 item
+  解析的各层，代价明显更高，而网关把凭据回显进 response id 或 item 类型/状态的可能性很低。第 5、6 条
+  里被取代的排序规则已标注。
+- 验证：`cargo test -p kloop-provider --test openai` 51 项（z.ai 用例补无正文溢出、混合排序用例改写为
+  两种排列）、`--lib` 72 项、`cargo clippy -p kloop-provider --all-targets -- -D warnings`、
+  `cargo fmt -p kloop-provider -- --check`。未跑 workspace 全量、parity、真实 API。
