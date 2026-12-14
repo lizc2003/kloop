@@ -640,7 +640,7 @@ fn field_signature(name: ChatReasoningField) -> String {
     ChatReasoningSignature::Field { name }.encode()
 }
 
-fn details(entries: Value) -> ChatReasoningSignature {
+fn details(entries: Value, field: Option<ChatReasoningField>) -> ChatReasoningSignature {
     ChatReasoningSignature::Details {
         details: entries
             .as_array()
@@ -648,6 +648,7 @@ fn details(entries: Value) -> ChatReasoningSignature {
             .iter()
             .map(|entry| entry.as_object().unwrap().clone())
             .collect(),
+        field,
     }
 }
 
@@ -803,7 +804,10 @@ async fn reasoning_details_replay_instead_of_the_raw_field() {
     }]);
     assert_eq!(
         streamed_reasoning(&events),
-        ("Plan.".to_string(), Some(details(merged.clone())))
+        (
+            "Plan.".to_string(),
+            Some(details(merged.clone(), Some(ChatReasoningField::Reasoning)))
+        )
     );
     assert_eq!(
         assistant,
@@ -831,7 +835,10 @@ async fn encrypted_details_alone_still_replay() {
     );
     assert_eq!(
         streamed_reasoning(&events),
-        (String::new(), Some(details(json!([encrypted.clone()]))))
+        (
+            String::new(),
+            Some(details(json!([encrypted.clone()]), None))
+        )
     );
     assert_eq!(
         assistant,
@@ -840,6 +847,115 @@ async fn encrypted_details_alone_still_replay() {
             "content": null,
             "tool_calls": read_call_wire(),
             "reasoning_details": [encrypted],
+        })
+    );
+}
+
+/// A gateway may close the stream with the whole message instead of a delta.
+/// Its `reasoning_details` are finished entries: two adjacent text entries
+/// without an index are two entries, not fragments of one. Nothing here
+/// conflicts, so only the message path keeps them apart — as deltas they would
+/// merge.
+#[tokio::test]
+async fn complete_message_details_keep_their_boundaries() {
+    let entries = json!([
+        {"type": "reasoning.text", "text": "first", "signature": "s1"},
+        {"type": "reasoning.text", "text": "second"},
+    ]);
+    let (events, assistant) = replayed_assistant(&[json!({"choices": [{
+        "index": 0,
+        "message": {"role": "assistant", "content": "ok", "reasoning_details": entries.clone()},
+        "finish_reason": "stop",
+    }]})])
+    .await;
+    assert_eq!(
+        streamed_reasoning(&events),
+        (String::new(), Some(details(entries.clone(), None)))
+    );
+    assert_eq!(
+        assistant,
+        json!({"role": "assistant", "content": "ok", "reasoning_details": entries})
+    );
+}
+
+/// Kimi's coding endpoint streams the full thinking in `reasoning_content` and,
+/// separately, a summary and an encrypted blob in its own `reasoning_details`
+/// dialect (`summary` / `encrypted`, no `reasoning.` prefix). Following
+/// opencode's Kimi cases, both go back: the text in its field, the details with
+/// only type and payload — the streaming `index` is not echoed.
+#[tokio::test]
+async fn kimi_details_replay_next_to_reasoning_content() {
+    let (events, assistant) = replayed_assistant(&[
+        json!({"choices": [{"index": 0, "delta": {"reasoning_content": "Let me"}}]}),
+        json!({"choices": [{"index": 0, "delta": {"reasoning_content": " think"}}]}),
+        json!({"choices": [{"index": 0, "delta": {"reasoning_details": [
+            {"index": 0, "type": "summary", "summary": "Plan"},
+        ]}}]}),
+        json!({"choices": [{"index": 0, "delta": {"reasoning_details": [
+            {"index": 0, "type": "summary", "summary": " tools"},
+        ]}}]}),
+        json!({"choices": [{"index": 0, "delta": {"reasoning_details": [
+            {"index": 1, "type": "encrypted", "encrypted": "opaque"},
+        ]}}]}),
+        read_call(),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+    ])
+    .await;
+    assert_eq!(
+        streamed_reasoning(&events),
+        (
+            "Let me think".to_string(),
+            Some(details(
+                json!([
+                    {"index": 0, "type": "summary", "summary": "Plan tools"},
+                    {"index": 1, "type": "encrypted", "encrypted": "opaque"},
+                ]),
+                Some(ChatReasoningField::ReasoningContent),
+            ))
+        )
+    );
+    assert_eq!(
+        assistant,
+        json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": read_call_wire(),
+            "reasoning_content": "Let me think",
+            "reasoning_details": [
+                {"type": "summary", "summary": "Plan tools"},
+                {"type": "encrypted", "encrypted": "opaque"},
+            ],
+        })
+    );
+}
+
+/// With no `reasoning_content` streamed, Kimi's summary is the reasoning: it is
+/// shown, and it goes back as `reasoning_content` next to the details.
+#[tokio::test]
+async fn kimi_summary_stands_in_for_missing_reasoning_content() {
+    let (events, assistant) = replayed_assistant(&[
+        json!({"choices": [{"index": 0, "delta": {"reasoning_details": [
+            {"index": 0, "type": "summary", "summary": "Plan"},
+        ]}}]}),
+        json!({"choices": [{"index": 0, "delta": {"reasoning_details": [
+            {"index": 0, "type": "summary", "summary": " tools"},
+            {"index": 1, "type": "encrypted", "encrypted": "opaque"},
+        ]}}]}),
+        json!({"choices": [{"index": 0, "delta": {"content": "Hello"}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+    ])
+    .await;
+    assert_eq!(streamed_reasoning(&events).0, "Plan tools");
+    assert_eq!(
+        assistant,
+        json!({
+            "role": "assistant",
+            "content": "Hello",
+            "reasoning_content": "Plan tools",
+            "reasoning_details": [
+                {"type": "summary", "summary": "Plan tools"},
+                {"type": "encrypted", "encrypted": "opaque"},
+            ],
         })
     );
 }

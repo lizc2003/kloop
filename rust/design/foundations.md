@@ -269,22 +269,33 @@ with the complete message. Public `thread/read` and event snapshots remove the
 private provenance, signatures, encrypted content, and redacted blobs; only the
 same display reasoning text already emitted by live `reasoning` items remains.
 
-Reasoning replay on OpenAI Chat (plan 324, the way pi does it) has no
-provider-level signature contract — the Chat receipt's `thinking_signature`
-stays absent. Each thinking block instead records its source in its signature,
+Reasoning replay on OpenAI Chat (plan 324, after pi; the conflict rule and the
+Kimi dialect follow opencode) has no provider-level signature contract — the
+Chat receipt's `thinking_signature` stays absent. Each thinking block instead records its source in its signature,
 as JSON tagged by `kind`: `field` names the raw field its text first came in
-(`reasoning_content`, `reasoning` or `reasoning_text`); `details` holds
-OpenRouter's `reasoning_details`, with stream deltas merged as pi merges them
-(adjacent text or summary entries on the same index join, a late signature or
-format fills in, encrypted entries and other indexes stay separate); `opaque`
-holds GitHub Copilot's last `reasoning_opaque`, with the field of its text when
-there was one. When a response carries several, details win over opaque, and
-opaque over the bare field. A response that streamed only encrypted details or
+(`reasoning_content`, `reasoning` or `reasoning_text`); `details` holds the
+`reasoning_details` entries, with the field of the text when there was one;
+`opaque` holds GitHub Copilot's last `reasoning_opaque`, with the field of its
+text when there was one. When a response carries several, details win over
+opaque, and opaque over the bare field. Details entries streamed as deltas are
+merged as pi merges them: adjacent text or summary fragments join, a late
+signature or format fills in, and encrypted entries stay separate. Two fragments
+that each carry a different id, index, format or signature are two entries and
+are not joined, which is opencode's conflict rule. Entries that arrive in a
+complete `message` are finished and are never joined. Two dialects are kept.
+OpenRouter's `reasoning.text` / `reasoning.summary` / `reasoning.encrypted`
+entries are the structured form of the same reasoning. Kimi's `summary` /
+`encrypted` entries are a separate summary and encrypted blob next to the full
+thinking in `reasoning_content`; when no raw field streamed, the Kimi summary
+becomes the thinking text. A response that streamed only encrypted details or
 an opaque value still leaves a thinking block, with empty text, because the
 signature is what the upstream needs to continue. On the same route the adapter
-writes the source back. Details go back verbatim and the raw field is then not
-written; opaque goes back next to the text in its field; otherwise the text
-goes back in its field. An assistant message left with reasoning only is not
+writes the source back. OpenRouter details go back verbatim and the raw field is
+then not written. Kimi details go back with only their type and payload, and the
+stream-only `index` is not echoed. The text goes back in its field as well,
+`reasoning_content` when none was recorded, following opencode's Kimi cases.
+Opaque goes back next to the text in its field; otherwise the text goes back in
+its field. An assistant message left with reasoning only is not
 sent, since Chat requires text or tool calls. Thinking whose signature is empty
 or does not decode is stripped by the request view, because it cannot prove its
 source: this covers sessions written before plan 324, and anything another rail
@@ -292,7 +303,12 @@ signed. If that leaves no reasoning in a message, the message's provenance is
 cleared, as on a route change. Reasoning from another rail is never sent as Chat
 reasoning, and Chat reasoning is never sent to another rail. Chat never carries
 redacted reasoning. Gemini's `extra_content` thought signatures are not
-replayed.
+replayed. The context estimate serializes the stored block, so when details
+repeat the text, that reasoning counts twice while it goes out once. Before
+replay the same text counted once and went out not at all, so the margin is
+unchanged, and the next usage report re-anchors the estimate. Correcting it
+would mean decoding provider signatures inside the estimator, which runs on
+every predictive check.
 
 ## Blocking IO and the async runtime (plan 265)
 

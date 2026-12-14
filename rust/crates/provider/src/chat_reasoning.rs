@@ -38,9 +38,15 @@ impl ChatReasoningField {
 pub enum ChatReasoningSignature {
     /// 推理文本来自这个字段，回放时写回同一字段。
     Field { name: ChatReasoningField },
-    /// OpenRouter 的 `reasoning_details`（流式 delta 已按 pi 的规则合并），原样写回，
-    /// 此时不再写原始字段。
-    Details { details: Vec<Map<String, Value>> },
+    /// 收到的 `reasoning_details` 条目（流式 delta 已按 pi 的规则合并），`field` 是推理文本
+    /// 所在的字段。OpenRouter 的条目是同一段推理的结构化形式，写回时代替原始字段；Kimi 的
+    /// 条目（`summary` / `encrypted`）是另一份摘要和加密文，完整推理仍在原始字段里，两者都要
+    /// 写回（见 [`write_replay`]）。
+    Details {
+        details: Vec<Map<String, Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<ChatReasoningField>,
+    },
     /// GitHub Copilot 的 `reasoning_opaque`：每段推理一个值，只留最后一个，与推理文本一起
     /// 写回。`field` 缺席表示只收到 opaque、没有推理文本。
     Opaque {
@@ -56,7 +62,9 @@ impl ChatReasoningSignature {
         let decoded: Self = serde_json::from_str(signature).ok()?;
         let sendable = match &decoded {
             Self::Field { .. } => true,
-            Self::Details { details } => !details.is_empty() && details.iter().all(valid_detail),
+            Self::Details { details, .. } => {
+                !details.is_empty() && details.iter().all(valid_detail)
+            }
             Self::Opaque { opaque, .. } => !opaque.is_empty(),
         };
         sendable.then_some(decoded)
@@ -86,21 +94,50 @@ impl StreamedReplay {
         self.opaque = Some(opaque.to_string());
     }
 
+    /// 流式 delta 里的条目：同一条目的相邻分片按 pi 的规则拼接。
+    pub(crate) fn note_detail_deltas(&mut self, raw: &[Value]) -> bool {
+        self.note_details(raw, append_detail)
+    }
+
+    /// 完整 message 里的条目已经是成品，保留边界，不合并。
+    pub(crate) fn note_complete_details(&mut self, raw: &[Value]) -> bool {
+        self.note_details(raw, |details, detail| details.push(detail))
+    }
+
     /// 收下合法的条目，返回是否收到了任何一条。类型不认识或字段类型不对的条目跳过
     /// （pi 同样跳过）：它只是不回放，不值得让整轮失败。
-    pub(crate) fn note_details(&mut self, raw: &[Value]) -> bool {
+    fn note_details(
+        &mut self,
+        raw: &[Value],
+        add: impl Fn(&mut Vec<Map<String, Value>>, Map<String, Value>),
+    ) -> bool {
         let mut kept = false;
         for detail in raw.iter().filter_map(parse_detail) {
-            append_detail(self.details.get_or_insert_with(Vec::new), detail);
+            add(self.details.get_or_insert_with(Vec::new), detail);
             kept = true;
         }
         kept
     }
 
+    /// 收尾，返回（推理文本, 签名）。Kimi 只发了 summary、没有原始字段时，用 summary 拼出
+    /// 推理文本：它既用来显示，也是写回 `reasoning_content` 的正文（opencode 同样处理）。
+    pub(crate) fn finish(self, mut thinking: String) -> (String, String) {
+        if thinking.is_empty()
+            && let Some(details) = &self.details
+        {
+            thinking = details
+                .iter()
+                .filter(|detail| detail_type(detail) == Some("summary"))
+                .filter_map(|detail| detail.get("summary").and_then(Value::as_str))
+                .collect();
+        }
+        (thinking, self.into_signature())
+    }
+
     /// 优先级同 pi：details，其次 opaque，最后原始字段；什么都没有时为空串。
-    pub(crate) fn into_signature(self) -> String {
+    fn into_signature(self) -> String {
         let signature = match (self.details, self.opaque, self.field) {
-            (Some(details), _, _) => ChatReasoningSignature::Details { details },
+            (Some(details), _, field) => ChatReasoningSignature::Details { details, field },
             (None, Some(opaque), field) => ChatReasoningSignature::Opaque { field, opaque },
             (None, None, Some(name)) => ChatReasoningSignature::Field { name },
             (None, None, None) => return String::new(),
@@ -111,7 +148,8 @@ impl StreamedReplay {
 
 /// 把一条 assistant 消息的推理按来源写回 Chat 消息（pi 的 `resolveReasoningReplay`）：
 /// 第一份 details 优先，其次最后一个 opaque，最后取第一个有正文的块记录的字段。正文按
-/// 块拼接，空白块不算正文。
+/// 块拼接，空白块不算正文。details 里有 Kimi 条目时按 opencode 的做法：条目只留类型和
+/// 内容（流式的 `index` 不回传），正文同时写回原始字段，没有记录字段时用 `reasoning_content`。
 pub(crate) fn write_replay(message: &mut Value, reasoning: &[(&str, ChatReasoningSignature)]) {
     let texts: Vec<&str> = reasoning
         .iter()
@@ -120,16 +158,29 @@ pub(crate) fn write_replay(message: &mut Value, reasoning: &[(&str, ChatReasonin
         .collect();
     let text = texts.join("\n");
     let details = reasoning.iter().find_map(|(_, signature)| match signature {
-        ChatReasoningSignature::Details { details } => Some(details),
+        ChatReasoningSignature::Details { details, field } => Some((details, *field)),
         ChatReasoningSignature::Field { .. } | ChatReasoningSignature::Opaque { .. } => None,
     });
-    if let Some(details) = details {
+    if let Some((details, field)) = details {
+        let kimi = details.iter().any(|detail| kimi_payload(detail).is_some());
         message["reasoning_details"] = Value::Array(
             details
                 .iter()
-                .map(|detail| Value::Object(detail.clone()))
+                .map(|detail| match kimi_payload(detail) {
+                    Some((kind, payload)) => {
+                        let mut lowered = Map::new();
+                        lowered.insert("type".into(), Value::String(kind.into()));
+                        lowered.insert(kind.into(), Value::String(payload.into()));
+                        Value::Object(lowered)
+                    }
+                    None => Value::Object(detail.clone()),
+                })
                 .collect(),
         );
+        if kimi && !text.is_empty() {
+            let field = field.unwrap_or(ChatReasoningField::ReasoningContent);
+            message[field.wire_name()] = Value::String(text);
+        }
         return;
     }
     let opaque = reasoning
@@ -169,10 +220,25 @@ fn common_fields_valid(detail: &Map<String, Value>) -> bool {
         && matches!(detail.get("index"), None | Some(Value::Number(_)))
 }
 
-/// OpenRouter 的三种条目，Kimi 经 OpenRouter 也用这三种。
+fn detail_type(detail: &Map<String, Value>) -> Option<&str> {
+    detail.get("type").and_then(Value::as_str)
+}
+
+/// Kimi 方言的条目（opencode 的 Kimi 用例）：类型名和装内容的键同名，没有 `reasoning.` 前缀。
+fn kimi_payload(detail: &Map<String, Value>) -> Option<(&'static str, &str)> {
+    let kind = match detail_type(detail)? {
+        "summary" => "summary",
+        "encrypted" => "encrypted",
+        _ => return None,
+    };
+    Some((kind, detail.get(kind)?.as_str()?))
+}
+
+/// OpenRouter 的三种 `reasoning.*` 条目，加上 Kimi 的 `summary` / `encrypted`。
 fn valid_detail(detail: &Map<String, Value>) -> bool {
     common_fields_valid(detail)
-        && match detail.get("type").and_then(Value::as_str) {
+        && match detail_type(detail) {
+            Some("summary" | "encrypted") => kimi_payload(detail).is_some(),
             Some("reasoning.summary") => detail.get("summary").is_some_and(Value::is_string),
             Some("reasoning.encrypted") => detail.get("data").is_some_and(Value::is_string),
             Some("reasoning.text") => {
@@ -194,7 +260,7 @@ fn parse_detail(raw: &Value) -> Option<Map<String, Value>> {
         return Some(detail.clone());
     }
     let signature_only = common_fields_valid(detail)
-        && detail.get("type").and_then(Value::as_str) == Some("reasoning.text")
+        && detail_type(detail) == Some("reasoning.text")
         && matches!(detail.get("text"), None | Some(Value::Null))
         && detail
             .get("signature")
@@ -218,23 +284,33 @@ fn non_empty_str<'a>(detail: &'a Map<String, Value>, key: &str) -> Option<&'a st
         .filter(|value| !value.is_empty())
 }
 
-/// OpenRouter 按 delta 流式发送条目：同一 index（任一方没有 index 也算）上相邻的 text 或
-/// summary 拼成一条，encrypted 和不同 index 的条目各自独立。
+/// 两个分片在 id、index、format 上各有不同的非空值，或者各带一个不同的签名：它们是两个
+/// 条目，不能拼接（opencode 的冲突判定；pi 只看 index）。
+fn conflicting(last: &Map<String, Value>, next: &Map<String, Value>) -> bool {
+    let differs =
+        |key| matches!((present(last, key), present(next, key)), (Some(a), Some(b)) if a != b);
+    differs("id")
+        || differs("index")
+        || differs("format")
+        || matches!(
+            (non_empty_str(last, "signature"), non_empty_str(next, "signature")),
+            (Some(a), Some(b)) if a != b
+        )
+}
+
+/// OpenRouter 和 Kimi 都按 delta 流式发送条目：相邻的同类 text 或 summary（任一方没有 index
+/// 也算同一条）拼成一条，encrypted 和互相冲突的条目各自独立。
 fn append_detail(details: &mut Vec<Map<String, Value>>, detail: Map<String, Value>) {
     if let Some(last) = details.last_mut() {
-        let same_index = match (present(last, "index"), present(&detail, "index")) {
-            (Some(previous), Some(next)) => previous == next,
-            _ => true,
-        };
-        let kind = detail.get("type").and_then(Value::as_str);
+        let kind = detail_type(&detail);
         let merged = match kind {
             Some("reasoning.text") => Some("text"),
-            Some("reasoning.summary") => Some("summary"),
+            Some("reasoning.summary" | "summary") => Some("summary"),
             _ => None,
         };
         if let Some(merged) = merged
-            && same_index
-            && last.get("type").and_then(Value::as_str) == kind
+            && detail_type(last) == kind
+            && !conflicting(last, &detail)
         {
             let piece = detail.get(merged).and_then(Value::as_str).unwrap_or("");
             if let Some(Value::String(existing)) = last.get_mut(merged) {
@@ -291,10 +367,20 @@ mod tests {
                     details: vec![object(
                         json!({"type": "reasoning.encrypted", "data": "blob", "id": "r1"}),
                     )],
+                    field: None,
                 },
                 json!({"kind": "details", "details": [
                     {"type": "reasoning.encrypted", "data": "blob", "id": "r1"},
                 ]}),
+            ),
+            (
+                ChatReasoningSignature::Details {
+                    details: vec![object(json!({"type": "encrypted", "encrypted": "blob"}))],
+                    field: Some(ChatReasoningField::ReasoningContent),
+                },
+                json!({"kind": "details", "details": [
+                    {"type": "encrypted", "encrypted": "blob"},
+                ], "field": "reasoning_content"}),
             ),
             (
                 ChatReasoningSignature::Opaque {
@@ -330,6 +416,8 @@ mod tests {
             r#"{"kind":"details","details":[]}"#,
             r#"{"kind":"details","details":[{"type":"reasoning.unknown"}]}"#,
             r#"{"kind":"details","details":[{"type":"reasoning.text","text":1}]}"#,
+            r#"{"kind":"details","details":[{"type":"encrypted","data":"x"}]}"#,
+            r#"{"kind":"details","details":[{"type":"summary","summary":7}]}"#,
             r#"{"kind":"opaque","opaque":""}"#,
             r#"{"kind":"other"}"#,
         ] {
@@ -359,11 +447,12 @@ mod tests {
             json!([{"type": "reasoning.text", "text": "", "signature": "S2", "index": 2}]),
             json!([{"type": "reasoning.text", "text": "Checking.", "index": 2}]),
         ] {
-            replay.note_details(delta.as_array().unwrap());
+            replay.note_detail_deltas(delta.as_array().unwrap());
         }
         assert_eq!(
             ChatReasoningSignature::decode(&replay.into_signature()),
             Some(ChatReasoningSignature::Details {
+                field: None,
                 details: [
                     json!({"type": "reasoning.text", "text": "The user", "signature": "sig",
                            "format": "openai-responses-v1", "index": 0}),
@@ -415,24 +504,131 @@ mod tests {
         replay = StreamedReplay::default();
         replay.note_field(ChatReasoningField::Reasoning);
         replay.note_opaque("op");
-        assert!(!replay.note_details(&[json!({"type": "reasoning.unknown"})]));
-        assert!(replay.note_details(&[json!({"type": "reasoning.encrypted", "data": "e"})]));
+        assert!(!replay.note_detail_deltas(&[json!({"type": "reasoning.unknown"})]));
+        assert!(replay.note_detail_deltas(&[json!({"type": "reasoning.encrypted", "data": "e"})]));
         assert_eq!(
             decoded(replay),
             Some(ChatReasoningSignature::Details {
                 details: vec![object(json!({"type": "reasoning.encrypted", "data": "e"}))],
+                field: Some(ChatReasoningField::Reasoning),
             })
         );
     }
 
-    /// 写回规则：details 只写 details；opaque 带上它记录的字段和正文；字段形状取第一个
-    /// 有正文的块；多块正文以换行拼接，空白块不算。
+    fn details_of(replay: StreamedReplay) -> Vec<Value> {
+        match ChatReasoningSignature::decode(&replay.into_signature()) {
+            Some(ChatReasoningSignature::Details { details, .. }) => {
+                details.into_iter().map(Value::Object).collect()
+            }
+            other => panic!("expected details, got {other:?}"),
+        }
+    }
+
+    /// 相邻的同类分片在 id、format 或签名上各有不同的值，就是两个条目（opencode 的冲突判定）：
+    /// 没有 index 时 pi 会把它们拼成一条，丢掉第二条的 id 和签名。
+    #[test]
+    fn conflicting_deltas_stay_separate() {
+        for second in [
+            json!({"type": "reasoning.text", "text": "b", "id": "r2"}),
+            json!({"type": "reasoning.text", "text": "b", "format": "g"}),
+            json!({"type": "reasoning.text", "text": "b", "signature": "s2"}),
+        ] {
+            let first = json!({"type": "reasoning.text", "text": "a", "id": "r1", "format": "f",
+                               "signature": "s1"});
+            let mut replay = StreamedReplay::default();
+            replay.note_detail_deltas(std::slice::from_ref(&first));
+            replay.note_detail_deltas(std::slice::from_ref(&second));
+            assert_eq!(details_of(replay), vec![first, second]);
+        }
+    }
+
+    /// 完整 message 里的条目已是成品：相邻、同类、都没有 index 也不拼。
+    #[test]
+    fn complete_message_details_keep_their_boundaries() {
+        let entries = [
+            json!({"type": "reasoning.text", "text": "a"}),
+            json!({"type": "reasoning.text", "text": "b"}),
+            json!({"type": "reasoning.summary", "summary": "c"}),
+            json!({"type": "reasoning.summary", "summary": "d"}),
+        ];
+        let mut replay = StreamedReplay::default();
+        assert!(replay.note_complete_details(&entries));
+        assert_eq!(details_of(replay), entries.to_vec());
+
+        let mut replay = StreamedReplay::default();
+        replay.note_detail_deltas(&entries);
+        assert_eq!(
+            details_of(replay),
+            vec![
+                json!({"type": "reasoning.text", "text": "ab"}),
+                json!({"type": "reasoning.summary", "summary": "cd"}),
+            ]
+        );
+    }
+
+    /// Kimi 的 summary 分片按 index 拼接，encrypted 独立（opencode 的 Kimi 用例）。只有
+    /// summary、没有原始字段时，summary 就是推理文本；有原始字段时推理文本照旧。
+    #[test]
+    fn kimi_details_merge_and_fill_missing_text() {
+        let deltas = [
+            json!({"index": 0, "type": "summary", "summary": "Plan"}),
+            json!({"index": 0, "type": "summary", "summary": " tools"}),
+            json!({"index": 1, "type": "encrypted", "encrypted": "opaque"}),
+        ];
+        let stored = vec![
+            json!({"index": 0, "type": "summary", "summary": "Plan tools"}),
+            json!({"index": 1, "type": "encrypted", "encrypted": "opaque"}),
+        ];
+
+        let mut replay = StreamedReplay::default();
+        for delta in &deltas {
+            replay.note_detail_deltas(std::slice::from_ref(delta));
+        }
+        let (thinking, signature) = replay.finish(String::new());
+        assert_eq!(thinking, "Plan tools");
+        assert_eq!(
+            ChatReasoningSignature::decode(&signature),
+            Some(ChatReasoningSignature::Details {
+                details: stored.iter().cloned().map(object).collect(),
+                field: None,
+            })
+        );
+
+        let mut replay = StreamedReplay::default();
+        replay.note_field(ChatReasoningField::ReasoningContent);
+        replay.note_detail_deltas(&deltas);
+        let (thinking, signature) = replay.finish("Let me think".into());
+        assert_eq!(thinking, "Let me think");
+        assert_eq!(
+            ChatReasoningSignature::decode(&signature),
+            Some(ChatReasoningSignature::Details {
+                details: stored.into_iter().map(object).collect(),
+                field: Some(ChatReasoningField::ReasoningContent),
+            })
+        );
+    }
+
+    /// 写回规则：OpenRouter 的 details 只写 details；Kimi 的 details 只留类型和内容，正文同时
+    /// 写回记录的字段（没有就用 `reasoning_content`）；opaque 带上它记录的字段和正文；字段形状
+    /// 取第一个有正文的块；多块正文以换行拼接，空白块不算。
     #[test]
     fn replay_writes_the_recorded_fields_back() {
         let field = |name| ChatReasoningSignature::Field { name };
         let details = ChatReasoningSignature::Details {
             details: vec![object(json!({"type": "reasoning.encrypted", "data": "e"}))],
+            field: Some(ChatReasoningField::Reasoning),
         };
+        let kimi = |field| ChatReasoningSignature::Details {
+            details: vec![
+                object(json!({"index": 0, "type": "summary", "summary": "s", "id": "x"})),
+                object(json!({"index": 1, "type": "encrypted", "encrypted": "e"})),
+            ],
+            field,
+        };
+        let kimi_wire = json!([
+            {"type": "summary", "summary": "s"},
+            {"type": "encrypted", "encrypted": "e"},
+        ]);
         let opaque = |field, opaque: &str| ChatReasoningSignature::Opaque {
             field,
             opaque: opaque.into(),
@@ -476,6 +672,15 @@ mod tests {
             (
                 vec![("", opaque(None, "op"))],
                 json!({"role": "assistant", "reasoning_opaque": "op"}),
+            ),
+            (
+                vec![("full", kimi(Some(ChatReasoningField::Reasoning)))],
+                json!({"role": "assistant", "reasoning": "full", "reasoning_details": kimi_wire}),
+            ),
+            (
+                vec![("s", kimi(None))],
+                json!({"role": "assistant", "reasoning_content": "s",
+                       "reasoning_details": kimi_wire}),
             ),
         ];
         for (reasoning, expected) in cases {

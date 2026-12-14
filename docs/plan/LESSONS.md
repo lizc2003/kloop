@@ -3459,3 +3459,9 @@ z.ai 无正文超窗的判定从 `is_empty()` 改成 `trim().is_empty()`。适�
 `cargo tree --workspace -e features -i serde_json` 列出了它，但来源只有 tree-sitter 的 build-dependency。resolver 2 下
 build-dependency 的 feature 不和普通依赖统一，加 `-e normal` 后一处都没有。初版据此在测试注释里写了“键序随
 编译范围变”，复核才发现理由不成立。判断运行时代码看到哪些 feature，用 `-e normal`。
+
+497. **plan 列出的线路形状，先找到出处再定写回规则，也不要在注释里写没有出处的断言。** Plan 324 要求保留
+Kimi 的 `summary` / `encrypted`，初版没有查出处，在注释里写了“Kimi 经 OpenRouter 也用这三种”，于是把它们当
+未知条目跳过。复审时审查意见建议直接放行短类型，但出处（opencode 的 Kimi 用例）表明，Kimi 的 details 不是
+同一段推理的结构化形式，完整推理仍在 `reasoning_content` 里。照搬 OpenRouter 的“details 优先、不写原字段”，
+会把 Kimi 必需的字段弄丢。同名的字段在不同方言里语义可能不同，写回规则要跟着出处走，不能跟着字段名走。

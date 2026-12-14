@@ -32,6 +32,9 @@ encrypted details 或 opaque 时，留下正文为空的块，照样回放。投
 空签名或解不开的 Chat 推理投影时剥掉；只有推理的 assistant 消息不发。`validate_reasoning_replay` 不再提前拒绝
 Chat。新模块 `provider/src/chat_reasoning.rs`，provider 加了 `serde` 依赖。验证：provider 全部测试、core lib
 1646 项、provider clippy、fmt；未跑全量、parity、真实网关。
+同日复审修订：完整 message 里的 details 不再合并；增量合并加 opencode 的冲突判定；补上 Kimi 方言
+（`summary` / `encrypted`，回放时写回 `reasoning_content`，并去掉 index）。估算重复计数没有比改动前变大，
+只记进 DESIGN。详见 plan 324「复审修订」。
 
 **Plan 319 ✅：Chat 轨按 pi 放宽字段、截断 helper 收拢（2026-12-14）**。Chat 轨删除 delta/message、
 tool call、tool function 三处未知键白名单：未知键忽略、`null` 等同缺失，已知语义字段仍做类型校验；

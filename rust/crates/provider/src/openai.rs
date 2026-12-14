@@ -432,9 +432,17 @@ fn semantic_string<'a>(
     }
 }
 
+/// 一个 choice 带的是增量还是完整消息：只有增量里的 `reasoning_details` 分片需要拼接。
+#[derive(Clone, Copy)]
+enum Payload {
+    Delta,
+    Message,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn apply_choice_payload(
     payload: &serde_json::Map<String, Value>,
+    kind: Payload,
     thinking: &mut String,
     replay: &mut StreamedReplay,
     display_text: &mut String,
@@ -481,7 +489,10 @@ async fn apply_choice_payload(
         let details = details
             .as_array()
             .ok_or_else(|| RAIL.protocol("delta reasoning_details was not an array"))?;
-        semantic |= replay.note_details(details);
+        semantic |= match kind {
+            Payload::Delta => replay.note_detail_deltas(details),
+            Payload::Message => replay.note_complete_details(details),
+        };
     }
     if let Some(piece) = semantic_string(payload, "content")?
         && !piece.is_empty()
@@ -630,9 +641,8 @@ pub(super) async fn stream(
         }
 
         let payload = match (present(choice, "delta"), present(choice, "message")) {
-            (Some(Value::Object(payload)), None) | (None, Some(Value::Object(payload))) => {
-                Some(payload)
-            }
+            (Some(Value::Object(payload)), None) => Some((payload, Payload::Delta)),
+            (None, Some(Value::Object(payload))) => Some((payload, Payload::Message)),
             // A choice that only carries `finish_reason` (or nothing) is read
             // for its terminal alone.
             (None, None) => None,
@@ -642,9 +652,10 @@ pub(super) async fn stream(
             _ => return Err(RAIL.protocol("choice delta was not an object")),
         };
         let semantic = match payload {
-            Some(payload) => {
+            Some((payload, kind)) => {
                 apply_choice_payload(
                     payload,
+                    kind,
                     &mut thinking,
                     &mut replay,
                     &mut display_text,
@@ -716,7 +727,7 @@ pub(super) async fn stream(
     let mut blocks = Vec::new();
     // 只收到 encrypted details 或 opaque 时正文为空，块仍要留下：签名是上游恢复推理
     // 连续性要的东西。
-    let signature = replay.into_signature();
+    let (thinking, signature) = replay.finish(thinking);
     if !thinking.is_empty() || !signature.is_empty() {
         blocks.push(AssistantBlock::Thinking {
             thinking,

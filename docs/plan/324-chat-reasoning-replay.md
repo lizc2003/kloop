@@ -123,3 +123,31 @@ provider、endpoint 或模型时剥掉**。不比较 revision：会话内改 eff
   `cargo fmt` 检查通过。
   没有跑 workspace 全量、parity 和真实 API；真实网关（DeepSeek/GLM 的 `reasoning_content`、OpenRouter details、
   Copilot opaque）的回放是否被接受还没有验证。
+
+## 复审修订（2026-12-14）
+
+用户转来三条审查意见，要求权衡修复的必要性和代价。
+
+1. **完整 message 里的条目被合并（P2）：修。** `choice.message` 和 `choice.delta` 原来共用同一套增量合并逻辑。
+   完整消息里两条相邻、没有 index 的 `reasoning.text` 会被拼成一条。现在按 payload 分开处理：
+   完整消息只收下条目、不合并（`note_complete_details`），增量仍走合并（`note_detail_deltas`）。
+   增量合并前另外加上 opencode 的冲突判定：两边在 id、index、format 上各有不同的非空值，或者各带一个
+   不同的签名，就不拼接。pi 只看 index，它的合并用例在新规则下照样成立。
+2. **Kimi 短类型被丢掉（P2）：修，但不按审查建议直接放行。** 本 plan 要求保留 Kimi 的 `summary` / `encrypted`，
+   初版没做，注释里“Kimi 经 OpenRouter 也用这三种”的说法也没有出处。出处是 opencode 的 Kimi 用例：
+   Kimi 的完整推理在 `reasoning_content` 里，`reasoning_details` 是另一份摘要和加密文，回放时两者都要写回，
+   并去掉流式的 `index`。如果只是放行短类型，“details 优先、不写原字段”的规则会让 `reasoning_content`
+   不再写回，比只按字段回放更糟。现在的做法：
+   - `Details` 签名加一个可选的 `field`；
+   - 合法类型加上 `summary`（`summary` 字符串）和 `encrypted`（`encrypted` 字符串），`summary` 按增量规则合并；
+   - 写回时 Kimi 条目只留类型和内容，正文同时写回记录的字段，没有记录字段时用 `reasoning_content`；
+   - 没有原始字段时，用 Kimi 的 summary 作推理文本。
+3. **估算重复计数（P3）：不改代码，只记进 DESIGN。** 估算一直对 `items` 里的整块序列化，和请求实际发什么无关。
+   回放之前 Chat 推理计 1 次、发 0 次，现在 details 形状计约 2 次、发 1 次，高估的量没有变。field 和 opaque
+   两种形状反而估准了。要修正，就得让每次预测都要走的估算去解码 provider 签名，代价不划算。下一次 usage
+   报告会重新锚定估算。
+
+验证：`cargo test -p kloop-provider` 全部通过（lib 81 项，openai 59 项，新增冲突、完整消息、两条 Kimi 往返用例）。
+完整消息用例做过变异检查：把 Message 分支改回合并路径，它会失败。`cargo clippy -p kloop-provider --all-targets
+-- -D warnings`、fmt 通过。core 的 history 与 rollout::validate 53 项通过。没有跑全量、parity，也没有用真实
+Kimi / OpenRouter 网关验证。
