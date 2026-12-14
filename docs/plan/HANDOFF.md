@@ -35,6 +35,9 @@ Chat。新模块 `provider/src/chat_reasoning.rs`，provider 加了 `serde` 依�
 同日复审修订：完整 message 里的 details 不再合并；增量合并加 opencode 的冲突判定；补上 Kimi 方言
 （`summary` / `encrypted`，回放时写回 `reasoning_content`，并去掉 index）。估算重复计数没有比改动前变大，
 只记进 DESIGN。详见 plan 324「复审修订」。
+真实网关只测了一种：经一个 OpenAI 兼容网关的 chat 路由，Claude 的 `reasoning_content` 同路由回放通过（代理确认第二次
+请求带着推理，返回 200）。DeepSeek/GLM、OpenRouter details、Copilot opaque、Kimi 都还没测，现有凭据不覆盖，
+见 plan 324「真实网关验证」。
 
 **Plan 319 ✅：Chat 轨按 pi 放宽字段、截断 helper 收拢（2026-12-14）**。Chat 轨删除 delta/message、
 tool call、tool function 三处未知键白名单：未知键忽略、`null` 等同缺失，已知语义字段仍做类型校验；

@@ -151,3 +151,16 @@ provider、endpoint 或模型时剥掉**。不比较 revision：会话内改 eff
 完整消息用例做过变异检查：把 Message 分支改回合并路径，它会失败。`cargo clippy -p kloop-provider --all-targets
 -- -D warnings`、fmt 通过。core 的 history 与 rollout::validate 53 项通过。没有跑全量、parity，也没有用真实
 Kimi / OpenRouter 网关验证。
+
+## 真实网关验证（2026-12-14）
+
+用户要求用 kloop 配置里现有的凭据测试。没有改用户的配置：先在临时 HOME 里生成一份 Chat 轨配置，用完连同会话记录一起删掉。
+
+- **通过：`reasoning_content` 同路由回放。** 测的是一个 OpenAI 兼容网关的 chat 路由，模型是 Claude haiku 和 sonnet。
+  用 `--headless` 跑“先用 `read_file` 读文件，再回答”的两轮请求，两个模型都答对了。rollout 里推理的签名都是
+  `{"kind":"field","name":"reasoning_content"}`。另外在本地加了一个转发代理，只记录键和长度。它看到第二次请求的
+  assistant 消息同时带着 `reasoning_content` 和 `tool_calls`，推理长度和存下来的一致，网关返回 200。
+- **未测：DeepSeek / GLM。** 现有凭据都走不了它们的 chat 路由：一把 key 只允许 responses 路由，另一个地址的
+  chat 路由上没有这两个模型。所以“这类模型在工具调用轮次要求回放推理”这个动机，还没在真实端点上验证。
+- **未测：OpenRouter `reasoning_details`、Copilot `reasoning_opaque`、Kimi 方言。** 配置里没有这几个网关。
+- 配置注意：Messages 轨的 base_url 不带 `/v1`，同一网关改走 chat 路由时要自己补上，否则 404。
