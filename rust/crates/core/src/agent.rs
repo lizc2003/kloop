@@ -154,18 +154,6 @@ async fn run_structured_turn_in_context(
     options: TurnOptions,
     enclosing_execution: Option<ExecutionRef>,
 ) -> TurnOutcome {
-    let schema = options
-        .structured_schema
-        .as_ref()
-        .expect("a structured turn carries its schema");
-    if let Err(error) = crate::structured_output::validate_schema(schema) {
-        return TurnOutcome {
-            reason: EndReason::Error(format!("{error:#}").into()),
-            final_text: String::new(),
-            rounds: 0,
-            structured_output: None,
-        };
-    }
     run_turn_with_options(
         cfg,
         history,
@@ -257,9 +245,9 @@ pub(crate) async fn run_turn_in_execution(
 }
 
 /// Every exit records the turn's terminal state, so a rollout always says why
-/// the turn stopped — including the two exits that never reach the loop. Front
-/// ends must not record it themselves: they would write a second line for the
-/// same turn.
+/// the turn stopped — including the exits that never reach the loop. Front ends
+/// must not record it themselves: they would write a second line for the same
+/// turn.
 async fn run_turn_with_options(
     cfg: &Arc<Config>,
     history: &mut History,
@@ -269,10 +257,27 @@ async fn run_turn_with_options(
     options: TurnOptions,
     enclosing_execution: Option<ExecutionRef>,
 ) -> TurnOutcome {
+    // A structured turn's schema is settled before anything is written: a child
+    // whose schema cannot be enforced never samples, and its prompt is already
+    // recorded by the caller, so the exit still gets a terminal.
+    if let Some(schema) = &options.structured_schema
+        && let Err(error) = crate::structured_output::validate_schema(schema)
+    {
+        let reason = EndReason::Error(format!("{error:#}").into());
+        history.record_turn_terminal(reason.terminal());
+        report_persistence_warning(history, ui.as_ref());
+        return TurnOutcome {
+            reason,
+            final_text: String::new(),
+            rounds: 0,
+            structured_output: None,
+        };
+    }
     if let Err(error) = history.ensure_initial_provider_route(&cfg.provider_route) {
         let reason =
             EndReason::Error(format!("provider route initialization failed: {error}").into());
         history.record_turn_terminal(reason.terminal());
+        report_persistence_warning(history, ui.as_ref());
         return TurnOutcome {
             reason,
             final_text: String::new(),
@@ -316,6 +321,7 @@ async fn run_turn_with_options(
             let blocked =
                 EndReason::Error(format!("turn blocked by {which} hook: {reason}").into());
             history.record_turn_terminal(blocked.terminal());
+            report_persistence_warning(history, ui.as_ref());
             return TurnOutcome {
                 reason: blocked,
                 final_text: String::new(),
@@ -368,6 +374,9 @@ async fn run_turn_with_options(
     // queued behind it must keep the message that steering answers.
     if outcome.reason == EndReason::Aborted && cfg.inbox.is_empty() {
         if input_staged && history.has_staged() {
+            // No terminal is written for this turn, but a write that failed on
+            // the way here still has to reach the front end.
+            report_persistence_warning(history, ui.as_ref());
             return outcome;
         }
         if !input_staged {
@@ -386,7 +395,19 @@ async fn run_turn_with_options(
     // hook's injected context included — is already recorded, so the terminal is
     // a true separator and not a marker some later write can slip behind.
     history.record_turn_terminal(outcome.reason.terminal());
+    report_persistence_warning(history, ui.as_ref());
     outcome
+}
+
+/// Show the one note a failed session write leaves behind. A write failure
+/// means every later turn runs in memory only, which is exactly what the user
+/// needs to hear before they close the session — and it has to arrive through
+/// the same [`Ui`] as everything else, because a direct stderr write lands in
+/// the middle of a TUI's frame.
+fn report_persistence_warning(history: &mut History, ui: &dyn Ui) {
+    if let Some(warning) = history.take_persistence_warning() {
+        ui.emit(&Event::Note(crate::event::warning_note(&warning)));
+    }
 }
 
 fn specialize_run_agent_def(
@@ -1224,6 +1245,10 @@ async fn turn_rounds(
         accepted_structured: None,
     };
     let ending = 'turn: loop {
+        // A write may have failed anywhere since the last boundary — a tool
+        // dispatch's journal, compaction, a request stub. Say so before this
+        // round asks the model anything.
+        report_persistence_warning(turn.history, ui.as_ref());
         // A No answered during the last batch ends the turn here, before the
         // model is asked for anything more: the next word is the user's. At the
         // loop head, not in `dispatch_round`, so it also catches a No that a

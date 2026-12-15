@@ -4117,6 +4117,109 @@ async fn every_exit_records_why_the_turn_stopped() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A session write can fail — the disk is full, the file's directory changed
+/// permissions — and the turn keeps going in memory. The user has to hear that
+/// once, through the same [`Ui`] as everything else: a bare stderr line would
+/// land in the middle of a repainted TUI, and later turns must not repeat it.
+#[tokio::test]
+async fn a_failed_session_write_is_reported_once_through_the_ui() {
+    let dir = crate::test_support::temp_dir("persistence-warning");
+    let session = dir.path().join("session.jsonl");
+    let provider = Provider::mock(vec![text("first answer"), text("second answer")]);
+    let cfg = compaction_cfg(provider, 200_000, "persistence-warning");
+    let notes = Arc::new(NotesUi::default());
+    let ui: Arc<dyn Ui> = notes.clone();
+    let mut history = History::new(cfg.offload_dir.clone());
+    history.attach_rollout(
+        crate::rollout::Rollout::new_with_initial_route(session, &cfg.provider_route).unwrap(),
+    );
+    history.record(Message::user_text("first question"));
+    history.inject_append_failure();
+
+    let first = run_turn(&cfg, &mut history, &ui, &CancellationToken::new(), 0).await;
+    assert_eq!(first.reason, EndReason::Completed);
+    let warnings: Vec<String> = notes
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|note| crate::event::is_warning_note(note))
+        .cloned()
+        .collect();
+    assert_eq!(warnings.len(), 1, "one failed session says so exactly once");
+    assert!(
+        warnings[0].contains("session persistence failed"),
+        "{}",
+        warnings[0]
+    );
+    assert!(
+        history.take_persistence_warning().is_none(),
+        "the turn handed the warning to the front end"
+    );
+
+    history.record(Message::user_text("second question"));
+    let second = run_turn(&cfg, &mut history, &ui, &CancellationToken::new(), 0).await;
+    assert_eq!(second.reason, EndReason::Completed);
+    assert_eq!(
+        notes
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|note| crate::event::is_warning_note(note))
+            .count(),
+        1,
+        "a later turn repeats a failure the user already saw"
+    );
+}
+
+/// A structured child whose schema cannot be enforced never samples, but the
+/// caller has already recorded its prompt: the exit still gets a terminal, as
+/// every other turn exit does.
+#[tokio::test]
+async fn an_unenforceable_structured_schema_still_records_why_the_turn_stopped() {
+    let dir = crate::test_support::temp_dir("structured-schema-terminal");
+    let session = dir.path().join("session.jsonl");
+    let cfg = compaction_cfg(Provider::mock(Vec::new()), 200_000, "schema-terminal");
+    let ui: Arc<dyn Ui> = Arc::new(NullUi);
+    let mut history = History::new(cfg.offload_dir.clone());
+    history.attach_rollout(
+        crate::rollout::Rollout::new_with_initial_route(session.clone(), &cfg.provider_route)
+            .unwrap(),
+    );
+    history.record(Message::user_text("produce structured output"));
+
+    let outcome = run_structured_turn(
+        &cfg,
+        &mut history,
+        &ui,
+        &CancellationToken::new(),
+        1,
+        json!({"$ref": "https://example.test/schema"}),
+    )
+    .await;
+    assert_eq!(outcome.rounds, 0);
+    assert!(
+        matches!(&outcome.reason, EndReason::Error(error) if error.to_string().contains("$ref")),
+        "{:?}",
+        outcome.reason
+    );
+
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&session)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.last().unwrap()["type"], "turn_terminal");
+    assert_eq!(lines.last().unwrap()["status"], "error");
+    assert!(
+        lines.last().unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("$ref")
+    );
+}
+
 /// Allowing hooks' stdout lands in history as user-message context, in
 /// its documented shape: pre_turn before sampling, post_tool right after
 /// the round's tool results.

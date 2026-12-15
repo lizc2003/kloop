@@ -147,7 +147,13 @@ whose **first** line is not intact is still refused instead of reading as an
 empty session, so recovery can never truncate a transcript it could not begin
 to read. A failed append poisons its writer for the rest of its life: the
 partial `writeln!` may have left a fragment the next line would glue itself
-to, and no reader can recover past that. A `provider_usage` line preserves
+to, and no reader can recover past that. Persistence never takes the live
+session down with it: the writer is dropped and the conversation continues in
+memory only, while the agent loop hands the front end one warning note at the
+next round or turn boundary — through the same `Ui` event stream as every other
+note, because a bare stderr line would land in the middle of a repainted TUI.
+One failed session says so once, not once per later write. A `provider_usage`
+line preserves
 the actual model, operation (`sampling` or `compaction`), and all four canonical
 provider-reported categories (input, output, cache-read input, cache-creation
 input). It is historical transcript data, separate from the resettable context
@@ -159,9 +165,10 @@ The same append-only chain also carries recovery-only `session`
 records (the canonical cwd and resolved model) and display `turn_terminal`
 records (completed/max_rounds/aborted/stopped/error, positioned after a message index).
 Every turn that happened writes exactly one, from the agent loop's own exits
-rather than from a front end — including the two that end a turn before its
-first sampling request — so a transcript always says why the turn stopped; a
-slash-command line is not a model turn and records none. Neither does a turn
+rather than from a front end — including the exits that end a turn before its
+first sampling request (a failed route initialization, a blocking pre-turn
+hook, an unenforceable structured schema) — so a transcript always says why the
+turn stopped; a slash-command line is not a model turn and records none. Neither does a turn
 interrupted before the model produced anything: it writes no line at all, not
 even `aborted` (see **A turn that never happened** below). Error terminals add an internal typed
 provider outcome/failure while preserving the protocol 1.0 status/error

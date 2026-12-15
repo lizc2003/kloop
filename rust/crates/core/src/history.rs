@@ -101,6 +101,10 @@ pub struct History {
     reduction: ReductionState,
     background_wait_reminder: Option<String>,
     approval_backlog: ApprovalBacklog,
+    /// The one failure a write to the session file has produced since the agent
+    /// loop last asked. Taken and shown at the next turn or round boundary;
+    /// writing it straight to stderr would land in the middle of a TUI.
+    persistence_warning: Option<String>,
 }
 
 impl History {
@@ -120,6 +124,7 @@ impl History {
             reduction: ReductionState::default(),
             background_wait_reminder: None,
             approval_backlog: ApprovalBacklog::default(),
+            persistence_warning: None,
         }
     }
 
@@ -154,6 +159,7 @@ impl History {
             reduction: ReductionState::resumed(quiet_since, resumed.request_stubs),
             background_wait_reminder: None,
             approval_backlog: ApprovalBacklog::default(),
+            persistence_warning: None,
         }
     }
 
@@ -277,14 +283,8 @@ impl History {
             }
         }
         self.enforce_round_budget(&mut msg);
-        let boundary = self
-            .rollout
-            .as_ref()
-            .map(Rollout::next_boundary)
-            .unwrap_or(self.next_memory_boundary);
-        self.persist(|rollout| rollout.append_message(&msg));
-        self.items.push(msg);
-        self.next_memory_boundary = boundary.saturating_add(1);
+        let boundary = self.next_boundary();
+        self.push_persisted(msg, boundary);
     }
 
     pub fn record_provider_assistant(
@@ -293,15 +293,27 @@ impl History {
         attempt: &FrozenProviderAttempt,
     ) {
         self.commit_staged();
-        let route_boundary = self
-            .rollout
+        let route_boundary = self.next_boundary();
+        let message = Message::assistant_from_provider(blocks, attempt.provenance(route_boundary));
+        self.push_persisted(message, route_boundary);
+    }
+
+    /// The line number the next write would take. A history with a session file
+    /// asks the writer; an in-memory one keeps its own count, which is what a
+    /// write that failed has to fall back on.
+    fn next_boundary(&self) -> u64 {
+        self.rollout
             .as_ref()
             .map(Rollout::next_boundary)
-            .unwrap_or(self.next_memory_boundary);
-        let message = Message::assistant_from_provider(blocks, attempt.provenance(route_boundary));
+            .unwrap_or(self.next_memory_boundary)
+    }
+
+    /// Persist one message and make it the conversation's newest item, at the
+    /// boundary the caller read from [`Self::next_boundary`] before writing.
+    fn push_persisted(&mut self, message: Message, boundary: u64) {
         self.persist(|rollout| rollout.append_message(&message));
         self.items.push(message);
-        self.next_memory_boundary = route_boundary.saturating_add(1);
+        self.next_memory_boundary = boundary.saturating_add(1);
     }
 
     /// Whether this session's route timeline has been opened yet. A revision can
@@ -424,6 +436,7 @@ impl History {
             let mut store = SessionStubStore {
                 offload_dir: &self.offload_dir,
                 rollout: &mut self.rollout,
+                warning: &mut self.persistence_warning,
             };
             crate::request_reduction::reduce(&mut view, &mut self.reduction, request, &mut store);
         }
@@ -466,11 +479,7 @@ impl History {
         next: &FrozenProviderRoute,
         source: ProviderRouteSource,
     ) -> Result<ReasoningContinuity, kloop_provider::ProviderFailure> {
-        let boundary = self
-            .rollout
-            .as_ref()
-            .map(Rollout::next_boundary)
-            .unwrap_or(self.next_memory_boundary);
+        let boundary = self.next_boundary();
         let mut hypothetical_routes = self.provider_routes.clone();
         hypothetical_routes.push(next.receipt(boundary, source, ReasoningContinuity::Preserved));
         let projected =
@@ -628,8 +637,9 @@ impl History {
     /// does not use this helper. Oversized content lands in the same offload store
     /// as tool results and returns a preview plus the file's path.
     pub(crate) fn offload_text(&mut self, content: String) -> String {
-        if content.chars().count() > self.cap {
-            self.spill(&content)
+        let chars = content.chars().count();
+        if chars > self.cap {
+            self.spill(&content, chars)
         } else {
             content
         }
@@ -684,16 +694,26 @@ impl History {
     /// written now.
     fn persist(&mut self, write: impl FnOnce(&mut Rollout) -> std::io::Result<()>) {
         self.flush_approval_backlog();
-        persist_into(&mut self.rollout, write);
+        persist_into(&mut self.rollout, &mut self.persistence_warning, write);
     }
 
     pub(crate) fn flush_approval_backlog(&mut self) {
         let backlog = std::mem::take(&mut *self.approval_backlog.lock().unwrap());
         for (tool_use_id, record) in backlog {
-            persist_into(&mut self.rollout, |rollout| {
-                rollout.append_approval(&tool_use_id, &record)
-            });
+            persist_into(
+                &mut self.rollout,
+                &mut self.persistence_warning,
+                |rollout| rollout.append_approval(&tool_use_id, &record),
+            );
         }
+    }
+
+    /// Hand back the one warning a failed session write produced since the last
+    /// call. The notice travels through the front end like every other note, so
+    /// it cannot land in the middle of a repainted TUI; `None` means there is
+    /// nothing new to say.
+    pub(crate) fn take_persistence_warning(&mut self) -> Option<String> {
+        self.persistence_warning.take()
     }
 
     pub fn messages(&self) -> &[Message] {
@@ -862,7 +882,7 @@ impl History {
                 continue;
             };
             let content = std::mem::take(text);
-            match self.spill_to_disk(&content) {
+            match self.spill_to_disk(&content, chars) {
                 Ok((pointer, _)) if pointer.chars().count() < chars => {
                     total = total - chars + pointer.chars().count();
                     *text = pointer;
@@ -884,15 +904,15 @@ impl History {
         }
     }
 
-    fn spill(&mut self, content: &str) -> String {
-        match self.spill_to_disk(content) {
+    fn spill(&mut self, content: &str, chars: usize) -> String {
+        match self.spill_to_disk(content, chars) {
             Ok((pointer, _)) => pointer,
             // Unlike a round-budget spill this one has no inline fallback: the
             // result is over the per-result cap, which is the size no single
             // result may enter the history at. Truncation is what is left.
             Err(e) => format!(
                 "{preview}\n[offload to disk failed ({e}); output truncated]",
-                preview = preview(content)
+                preview = preview(content, chars)
             ),
         }
     }
@@ -903,7 +923,7 @@ impl History {
     /// path, so a caller that decides against the trade can take the file back
     /// out. `Err` means nothing was written and the caller still holds the only
     /// copy.
-    fn spill_to_disk(&self, content: &str) -> std::io::Result<(String, PathBuf)> {
+    fn spill_to_disk(&self, content: &str, chars: usize) -> std::io::Result<(String, PathBuf)> {
         let path = write_offload_file(&self.offload_dir, content)?;
         // cc's shape: hand over a path and let the general tools work on it, rather
         // than mint an opaque id for a reader that exists only to dereference it.
@@ -920,13 +940,13 @@ impl History {
             "[output truncated: {chars} chars, {lines} lines; full output saved to {path}]\n\
              {shape}{preview}\n[Query it in place instead of reading it back: bash with \
              `python3 -c '...'` over that path, printing only the fields you need, {POINTER_END}",
-            chars = content.chars().count(),
+            chars = chars,
             lines = content.lines().count(),
             path = path.display(),
             shape = shape_hint(content)
                 .map(|hint| format!("[{hint}]\n"))
                 .unwrap_or_default(),
-            preview = preview(content),
+            preview = preview(content, chars),
         );
         Ok((pointer, path))
     }
@@ -951,10 +971,12 @@ pub(crate) fn write_offload_file(dir: &Path, content: &str) -> std::io::Result<P
 }
 
 /// Write through the session file; on failure stop persisting for the rest of
-/// the session and say so once. Returns whether the line reached the file —
-/// `true` too for a history that has no file, where nothing is ever lost.
+/// the session and leave the one warning the front end will show. Returns
+/// whether the line reached the file — `true` too for a history that has no
+/// file, where nothing is ever lost.
 fn persist_into(
     rollout: &mut Option<Rollout>,
+    warning: &mut Option<String>,
     write: impl FnOnce(&mut Rollout) -> std::io::Result<()>,
 ) -> bool {
     let Some(file) = rollout else {
@@ -963,7 +985,9 @@ fn persist_into(
     match write(file) {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("[session persistence failed ({e}); continuing without it]");
+            *warning = Some(format!(
+                "session persistence failed ({e}); continuing without it"
+            ));
             *rollout = None;
             false
         }
@@ -973,6 +997,7 @@ fn persist_into(
 struct SessionStubStore<'a> {
     offload_dir: &'a Path,
     rollout: &'a mut Option<Rollout>,
+    warning: &'a mut Option<String>,
 }
 
 impl StubStore for SessionStubStore<'_> {
@@ -981,7 +1006,9 @@ impl StubStore for SessionStubStore<'_> {
     }
 
     fn record(&mut self, stub: &FrozenStub) -> bool {
-        persist_into(self.rollout, |rollout| rollout.append_request_stub(stub))
+        persist_into(self.rollout, self.warning, |rollout| {
+            rollout.append_request_stub(stub)
+        })
     }
 }
 
@@ -989,14 +1016,23 @@ impl StubStore for SessionStubStore<'_> {
 /// marked as dropped and *how much* was dropped, so a reader can judge whether
 /// the file is worth querying. Shared by both spill outcomes so a failed
 /// offload reads the same as a successful one up to the pointer.
-fn preview(content: &str) -> String {
-    let head: String = content.chars().take(HEAD_CHARS).collect();
-    let tail_rev: Vec<char> = content.chars().rev().take(TAIL_CHARS).collect();
-    let tail: String = tail_rev.into_iter().rev().collect();
-    let omitted = content
-        .chars()
-        .count()
-        .saturating_sub(head.chars().count() + tail.chars().count());
+/// Written by both spill outcomes, from the char count the caller already
+/// measured. `char_indices` finds the two slice ends without building the head
+/// and tail as separate `String`s of chars first.
+fn preview(content: &str, chars: usize) -> String {
+    let head_end = content
+        .char_indices()
+        .nth(HEAD_CHARS)
+        .map_or(content.len(), |(index, _)| index);
+    let tail_start = content
+        .char_indices()
+        .nth(chars.saturating_sub(TAIL_CHARS))
+        .map_or(content.len(), |(index, _)| index);
+    let head = &content[..head_end];
+    let tail = &content[tail_start..];
+    // Both sections may overlap on short input, which is what keeps this
+    // function's output independent of how much content there was.
+    let omitted = chars.saturating_sub(HEAD_CHARS.min(chars) + TAIL_CHARS.min(chars));
     format!("{head}\n…[{omitted} chars truncated]…\n{tail}")
 }
 
@@ -1681,6 +1717,39 @@ mod tests {
     fn pointer_id(pointer: &str) -> String {
         let start = pointer.find("off-").expect("pointer names the file");
         pointer[start..].split_once(".txt").unwrap().0.to_string()
+    }
+
+    /// Slicing the preview by byte offsets found through `char_indices` must
+    /// not change one byte of what the char-collecting shape produced, including
+    /// the overlap short inputs keep.
+    #[test]
+    fn the_preview_matches_the_char_collecting_shape() {
+        fn reference(content: &str) -> String {
+            let head: String = content.chars().take(HEAD_CHARS).collect();
+            let tail_rev: Vec<char> = content.chars().rev().take(TAIL_CHARS).collect();
+            let tail: String = tail_rev.into_iter().rev().collect();
+            let omitted = content
+                .chars()
+                .count()
+                .saturating_sub(head.chars().count() + tail.chars().count());
+            format!("{head}\n…[{omitted} chars truncated]…\n{tail}")
+        }
+        let inputs = [
+            String::new(),
+            "a".into(),
+            "x".repeat(HEAD_CHARS),
+            "x".repeat(HEAD_CHARS + 1),
+            "y".repeat(HEAD_CHARS + TAIL_CHARS),
+            "z".repeat(HEAD_CHARS + TAIL_CHARS + 1),
+            "中".repeat(OFFLOAD_CAP_CHARS + 1),
+            "line\n".repeat(400),
+        ];
+        for content in inputs {
+            assert_eq!(
+                preview(&content, content.chars().count()),
+                reference(&content)
+            );
+        }
     }
 
     #[test]

@@ -24,6 +24,15 @@
 
 ## 最近完成
 
+**Plan 320 ✅：会话落盘失败经 Ui 提示；回合终止行与 history 小整理（2026-12-15）**。
+`persist_into` 失败不再直接写 stderr，只在 `History` 里置一个待发警告；agent 循环在每轮边界和回合结束
+（含结构化 schema 无效、路由初始化失败、hook 阻止、静默中止这几个出口）取出，经 `Ui` 发
+`warning_note`，server/headless 走既有 `Event::Note` 投影，每个会话只提示一次。复核确认 workflow
+子回合的 prompt 已在 `child_history` 落盘，因此 schema 校验挪进 `run_turn_with_options` 前置检查，
+该出口照常写 `turn_terminal`。history 抽出 `next_boundary()`/`push_persisted()`；落盘字符数只数一次，
+`preview` 改用 `char_indices` 切片，等价性测试钉住逐字节不变。验证：core lib 1649 项、core clippy
+（仅既有告警）、fmt、`git diff --check`；未跑 workspace 全量、parity、真实 API。
+
 **Plan 324 ✅：Chat 轨推理回放（2026-12-14）**。按 pi 的做法，Chat 推理从只进 transcript 改成同路由回放。
 来源记在 Thinking 块的 signature 里，是带 `kind` tag 的 JSON，三种形状：原始字段名、OpenRouter 的
 `reasoning_details`（流式 delta 照 pi 合并）、Copilot 的 `reasoning_opaque`（用户定纳入，取最后一个值）。
@@ -238,7 +247,7 @@ sub-agent 只读；索引按 mtime 倒序、超预算整条丢最旧，`list` �
 | **317** ✅ MCP | OAuth 回调被杂散连接打断；错误体无界未脱敏；HTTP 丢通知；双 Authorization；SSE 分帧器共享 | 中大 | 已复核；HTTP 保持不支持服务器通知 |
 | **318** ✅ codemode | `performance.now()` 漏拦；根级调用被全局计数器误拒；meta 转义 | 小 | 四条都已实现；时钟由运行时禁用，根级拒绝为有意限制；复审修旧 run 失效与代理对 |
 | **319** ✅ provider | Chat 轨按 pi 放宽（未知键、null、帧/choice/tool call 结构、finish_reason）；截断 helper；删 `thinking_signature` 旧 receipt 分支 | 小 | 已复核；推理回放拆到 324 |
-| **320** 落盘失败提示 | `persist_into` 直接 `eprintln!` 打乱 TUI，改经 Ui；结构化回合终止行；spill 多次遍历 | 小中 | 已复核（终止行待复核） |
+| **320** ✅ 落盘失败提示 | `persist_into` 直接 `eprintln!` 打乱 TUI，改经 Ui；结构化回合终止行；spill 多次遍历 | 小中 | 已复核；已实现 |
 | **321** core 死代码与 helper | 零调用 / 仅测试用的公开函数（含 `run_compaction` 兼容包装）；私有目录、文案、plural、有界读取、后台收尾等重复 | 中 | 调用点已脚本 + grep 核对 |
 | **322** memory 收尾与过期注释 | 正文 `\r\r` 丢空行；工具阻塞 worker；重复检查与格式；七处过期注释 | 小 | 已复核 |
 | **323** 补扫未覆盖模块（只读） | shell/sandbox/bash 后台/子代理/codemode、CLI 与 TUI 主体等未逐行读的部分 | 大，分批 | — |

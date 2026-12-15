@@ -773,7 +773,10 @@ returned object/array/scalar again. This is the only `agent()` form that accepts
 `max_rounds`, and the value may only tighten the fixed 200-round cap. Invalid
 values receive a paired error result
 and bounded retry; a missing call receives a nudge; exhaustion rejects the
-Workflow promise rather than falling back to unvalidated text. A valid value
+Workflow promise rather than falling back to unvalidated text. A schema that
+fails validation is refused before the child samples, and that exit still
+records a `turn_terminal` for the child — its prompt is already in the child's
+transcript, so the file has to say why no answer followed. A valid value
 ends the child turn and reaches JavaScript as its native JSON type. A value
 accepted just before late work pulls the child into another round is kept with
 the turn: if the model then ends without calling the tool again, that value is
