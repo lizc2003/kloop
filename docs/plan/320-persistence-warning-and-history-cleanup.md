@@ -68,10 +68,16 @@
   于是回退在路由采纳失败并回落到分支旧路由时，仍会在 notes 里带“branch file could not be updated
   … this session is running in memory only”，而不是等下一次写入。
 - 回退在切换前的错误出口（例如摘要已写入旧会话的诊断后，`replace_session` 的调度器存储读失败）
-  现在经 `Ui` 报出旧会话已停止落盘，因为用户仍留在旧会话；`/compact` 的路由初始化失败出口同样
-  带出这条警告。
+  现在经 `Ui` 报出旧会话已停止落盘，因为用户仍留在旧会话；取消的回退也走同一出口。`/compact`
+  的路由初始化失败出口同样带出这条警告。
+- 丢弃 writer 时把 `next_memory_boundary` 接续到文件已到的 `next_seq`（`persist_into` 返回它，
+  `persist`/审批积压/请求占位与 `persist_direct` 都采用），`push_persisted` 只增不减：否则内存
+  里的推理消息会拿到早于最后一条路由记录的 boundary，下一次请求会按 provenance 区间拒掉整段历史。
+- `/provider`、`/model`、`/effort` 的切换错误与 server 的同步切换回包现在都带出待发失败，不依赖
+  下一回合；同时修掉新测试里在断言失败路径上二次锁同一把 mutex 的写法。
 
-验证：`cargo test -p kloop-core --lib` 1653 项通过（含新增的落盘警告、schema 终止行、预览等价性、
-/compact、/rewind 两个文件写失败、直接写失败与回退错误出口用例），
-`cargo clippy -p kloop-core --lib`（仅既有告警）、`cargo fmt -p kloop-core -- --check`、
-`git diff --check` 通过；未跑 workspace 全量、parity、真实 API。
+验证：`cargo test -p kloop-core --lib` 1655 项通过（含新增的落盘警告、schema 终止行、预览等价性、
+/compact、/rewind 两个文件写失败、直接写失败、回退错误/取消出口、路由命令写失败与内存 boundary
+回归用例），`cargo clippy -p kloop-core --lib`（仅既有告警）、`cargo fmt -p kloop-core
+-- --check`、`cargo check -p kloop-server`、`git diff --check` 通过；未跑 workspace 全量、
+parity、server 测试、真实 API。

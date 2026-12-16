@@ -139,14 +139,25 @@ pub(super) fn apply(
     // `ensure`'s own idempotence: once the timeline has moved past `cfg`'s frozen
     // revision, `ensure` reads that as a mismatch and refuses.
     if !history.has_provider_route() {
-        history
-            .ensure_initial_provider_route(&cfg.provider_route)
-            .map_err(|error| error.to_string())?;
+        let opened = history.ensure_initial_provider_route(&cfg.provider_route);
+        opened.map_err(|error| with_persistence_failure(history, error.to_string()))?;
     }
     let expected_revision = state.active_route().revision;
-    history
-        .switch_provider(state, expected_revision, provider_id, model, effort)
-        .map_err(|error| error.to_string())
+    let switched = history.switch_provider(state, expected_revision, provider_id, model, effort);
+    switched.map_err(|error| with_persistence_failure(history, error.to_string()))
+}
+
+/// The switch error, plus the fact that the session has stopped saving when
+/// the failed route line poisoned its writer. These three commands return only
+/// their output text, and the user may quit right after: nothing else would
+/// say the session is now memory-only before the next turn boundary.
+fn with_persistence_failure(history: &mut History, reason: String) -> String {
+    match history.take_persistence_failure() {
+        Some(failure) => {
+            format!("{reason}; session persistence failed ({failure}); continuing without it")
+        }
+        None => reason,
+    }
 }
 
 fn api_family_label(family: kloop_protocol::ProviderApiFamily) -> &'static str {

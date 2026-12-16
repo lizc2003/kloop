@@ -210,6 +210,14 @@ impl SessionDriver {
         &self.history
     }
 
+    /// Hand the front end a write failure the driver is still carrying. An idle
+    /// transaction answers a front-end request with its own error and returns,
+    /// so without this the fact that the session stopped saving would wait for
+    /// a turn boundary the user may never reach.
+    pub fn report_persistence_warning(&mut self, ui: &dyn Ui) {
+        crate::agent::report_persistence_warning(&mut self.history, ui);
+    }
+
     pub fn provider_state(&self) -> &Arc<SessionProviderState> {
         &self.provider
     }

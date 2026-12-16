@@ -314,7 +314,10 @@ impl History {
     fn push_persisted(&mut self, message: Message, boundary: u64) {
         self.persist(|rollout| rollout.append_message(&message));
         self.items.push(message);
-        self.next_memory_boundary = boundary.saturating_add(1);
+        // Never move the fallback backwards: `persist` may have dropped the
+        // writer after lines the approval backlog or a failed append left
+        // further along than the boundary read before it.
+        self.next_memory_boundary = self.next_memory_boundary.max(boundary.saturating_add(1));
     }
 
     /// Whether this session's route timeline has been opened yet. A revision can
@@ -440,6 +443,7 @@ impl History {
                 offload_dir: &self.offload_dir,
                 rollout: &mut self.rollout,
                 failure: &mut self.persistence_failure,
+                memory_boundary: &mut self.next_memory_boundary,
             };
             crate::request_reduction::reduce(&mut view, &mut self.reduction, request, &mut store);
         }
@@ -695,7 +699,18 @@ impl History {
     /// written now.
     fn persist(&mut self, write: impl FnOnce(&mut Rollout) -> std::io::Result<()>) {
         self.flush_approval_backlog();
-        persist_into(&mut self.rollout, &mut self.persistence_failure, write);
+        let dropped = persist_into(&mut self.rollout, &mut self.persistence_failure, write);
+        self.continue_after_dropped_writer(dropped);
+    }
+
+    /// A dropped writer leaves the conversation in memory. Its next line has to
+    /// follow every line that did land — including route receipts, which decide
+    /// which interval a message's provenance may name — or replay refuses the
+    /// history it was handed.
+    fn continue_after_dropped_writer(&mut self, dropped: Option<u64>) {
+        if let Some(boundary) = dropped {
+            self.next_memory_boundary = self.next_memory_boundary.max(boundary);
+        }
     }
 
     /// Write through the session file when the caller has a value to return —
@@ -716,8 +731,10 @@ impl History {
             Ok(value) => Ok(value),
             Err(error) => {
                 if rollout.is_poisoned() {
+                    let boundary = rollout.next_boundary();
                     self.persistence_failure = Some(error.to_string());
                     self.rollout = None;
+                    self.continue_after_dropped_writer(Some(boundary));
                 }
                 Err(error)
             }
@@ -727,11 +744,12 @@ impl History {
     pub(crate) fn flush_approval_backlog(&mut self) {
         let backlog = std::mem::take(&mut *self.approval_backlog.lock().unwrap());
         for (tool_use_id, record) in backlog {
-            persist_into(
+            let dropped = persist_into(
                 &mut self.rollout,
                 &mut self.persistence_failure,
                 |rollout| rollout.append_approval(&tool_use_id, &record),
             );
+            self.continue_after_dropped_writer(dropped);
         }
     }
 
@@ -999,23 +1017,25 @@ pub(crate) fn write_offload_file(dir: &Path, content: &str) -> std::io::Result<P
 }
 
 /// Write through the session file; on failure stop persisting for the rest of
-/// the session and leave the one error the front end will report. Returns
-/// whether the line reached the file — `true` too for a history that has no
-/// file, where nothing is ever lost.
+/// the session and leave the one error the front end will report. `None` means
+/// the line reached the file — true too for a history that has no file, where
+/// nothing is ever lost — and `Some` is the sequence the file had reached when
+/// its writer was dropped, which the in-memory conversation continues from.
 fn persist_into(
     rollout: &mut Option<Rollout>,
     failure: &mut Option<String>,
     write: impl FnOnce(&mut Rollout) -> std::io::Result<()>,
-) -> bool {
+) -> Option<u64> {
     let Some(file) = rollout else {
-        return true;
+        return None;
     };
     match write(file) {
-        Ok(()) => true,
+        Ok(()) => None,
         Err(e) => {
             *failure = Some(e.to_string());
+            let boundary = file.next_boundary();
             *rollout = None;
-            false
+            Some(boundary)
         }
     }
 }
@@ -1024,6 +1044,7 @@ struct SessionStubStore<'a> {
     offload_dir: &'a Path,
     rollout: &'a mut Option<Rollout>,
     failure: &'a mut Option<String>,
+    memory_boundary: &'a mut u64,
 }
 
 impl StubStore for SessionStubStore<'_> {
@@ -1032,9 +1053,13 @@ impl StubStore for SessionStubStore<'_> {
     }
 
     fn record(&mut self, stub: &FrozenStub) -> bool {
-        persist_into(self.rollout, self.failure, |rollout| {
+        let dropped = persist_into(self.rollout, self.failure, |rollout| {
             rollout.append_request_stub(stub)
-        })
+        });
+        if let Some(boundary) = dropped {
+            *self.memory_boundary = (*self.memory_boundary).max(boundary);
+        }
+        dropped.is_none()
     }
 }
 
@@ -3287,6 +3312,76 @@ mod tests {
         assert!(history.take_persistence_failure().is_some());
         assert!(history.rollout_path().is_none());
         let _ = std::fs::remove_dir_all(root.path());
+    }
+
+    /// A failed direct write drops the writer and leaves the conversation in
+    /// memory. Its next line has to follow every line that did land: a
+    /// reasoning message stamped inside the previous route's interval is
+    /// rejected on the next request, which would strand the memory-only
+    /// session too.
+    #[test]
+    fn a_dropped_writer_keeps_later_messages_inside_the_current_route() {
+        use kloop_provider::ThinkingSignaturePolicy::Optional;
+
+        let (_, route) = signature_route(Optional);
+        let dir = temp_dir("dropped-writer-boundary");
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let mut history = History::new(dir.path().to_path_buf());
+        history.attach_rollout(
+            Rollout::new_with_initial_route(dir.path().join("session.jsonl"), &route).unwrap(),
+        );
+        history.record(Message::user_text("first"));
+        for revision in [2, 3] {
+            history
+                .append_provider_route_changed(
+                    &route.at_revision(revision).unwrap(),
+                    ProviderRouteSource::ExplicitSwitch,
+                    ReasoningContinuity::Preserved,
+                )
+                .unwrap();
+        }
+        history.inject_append_failure();
+        assert!(
+            history
+                .append_provider_route_changed(
+                    &route.at_revision(4).unwrap(),
+                    ProviderRouteSource::ExplicitSwitch,
+                    ReasoningContinuity::Preserved,
+                )
+                .is_err()
+        );
+        assert!(
+            history.rollout_path().is_none(),
+            "the failed route line dropped the writer"
+        );
+
+        let current = route.at_revision(3).unwrap();
+        history.record_provider_assistant(
+            vec![ContentBlock::Thinking {
+                thinking: "answer".into(),
+                signature: String::new(),
+            }],
+            &current.primary_attempt(),
+        );
+        let last = history.provider_routes().last().unwrap();
+        let provenance = history
+            .messages()
+            .last()
+            .unwrap()
+            .provider_provenance
+            .as_ref()
+            .unwrap();
+        assert!(
+            provenance.route_boundary > last.route_boundary,
+            "provenance boundary {} is not past the route's {}",
+            provenance.route_boundary,
+            last.route_boundary
+        );
+        assert!(
+            history
+                .provider_request_view(&current.primary_attempt())
+                .is_ok()
+        );
     }
 
     /// The dogfood failure of plan 132, and the rule it settled on: a session

@@ -1462,6 +1462,47 @@ mod tests {
         );
     }
 
+    /// A route command whose write fails reports the switch *and* the fact
+    /// that the session is now memory-only. It runs outside the turn loop, so
+    /// no boundary is guaranteed to say it later.
+    #[tokio::test]
+    async fn a_failed_route_write_says_the_session_stopped_saving() {
+        let state =
+            crate::provider_route::SessionProviderState::new(route_catalog(), "a", None).unwrap();
+        let cfg = route_cfg(&state);
+        let dir = crate::test_support::temp_dir("provider-write-failure");
+        let mut history = History::new(cfg.offload_dir.clone());
+        history.attach_rollout(
+            crate::rollout::Rollout::new_with_initial_route(
+                dir.path().join("session.jsonl"),
+                &cfg.provider_route,
+            )
+            .unwrap(),
+        );
+        history.record(Message::user_text("before"));
+        history.inject_append_failure();
+
+        let result = run_with_provider_state(
+            "/provider b b2 high",
+            &mut history,
+            &cfg,
+            &state,
+            &SilentUi,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            result.output.contains("provider switch failed"),
+            "{}",
+            result.output
+        );
+        assert!(
+            result.output.contains("session persistence failed"),
+            "{}",
+            result.output
+        );
+    }
+
     /// Two providers, `b2` declaring a narrow effort list, for the entry points
     /// that have to cross between them.
     fn route_catalog() -> Arc<crate::provider_route::ProviderCatalog> {

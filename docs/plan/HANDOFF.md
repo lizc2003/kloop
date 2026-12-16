@@ -30,12 +30,13 @@
 `warning_note`，server/headless 走既有 `Event::Note` 投影，每个会话只提示一次；`/compact` 与
 `/rewind` 这两个绕过回合循环的入口自己取出警告（前者写进命令文案，后者把旧会话与新分支两条失败
 分别措辞后写进回退 notes）。直接写 Rollout 的路由/运行时写入失败也会 poison writer，现在统一经
-`persist_direct` 丢弃 writer 并记下错误；回退的错误出口同样经 Ui 报出旧会话已停止落盘。
+`persist_direct` 丢弃 writer 并记下错误；丢弃时把内存 boundary 接续到文件已到的序号，避免推理
+消息落进旧路由区间。路由命令与 server 切换失败、失败/取消的回退出口都会把“已停止落盘”带给用户。
 workflow 的真实入口在 `structured_agent_admitted` 就拒绝无法执行的 schema，早于创建子代理；agent
 循环里的校验只作兜底，这类已写入 prompt 的回合出口照常写 `turn_terminal`。history 抽出
 `next_boundary()`/`push_persisted()`；落盘字符数只数一次，`preview` 用 `char_indices` 切片（尾部
-从末尾数），等价性测试钉住逐字节不变。验证：core lib 1653 项、core clippy（仅既有告警）、fmt、
-`git diff --check`；未跑 workspace 全量、parity、真实 API。
+从末尾数），等价性测试钉住逐字节不变。验证：core lib 1655 项、core clippy（仅既有告警）、fmt、
+`cargo check -p kloop-server`、`git diff --check`；未跑 workspace 全量、parity、server 测试、真实 API。
 
 **Plan 324 ✅：Chat 轨推理回放（2026-12-14）**。按 pi 的做法，Chat 推理从只进 transcript 改成同路由回放。
 来源记在 Thinking 块的 signature 里，是带 `kind` tag 的 JSON，三种形状：原始字段名、OpenRouter 的

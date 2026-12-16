@@ -161,12 +161,17 @@ pub(super) async fn thread_worker(
                             }),
                         }
                     }
-                    Err(error) => Outgoing::Error {
-                        id: Some(request_id),
-                        code: wire::SERVER_ERROR,
-                        message: error.to_string(),
-                        data: Some(json!({"kind": switch_error_kind(&error)})),
-                    },
+                    Err(error) => {
+                        // The switch reports its own failure and returns; the
+                        // session it leaves behind may have lost its writer.
+                        driver.report_persistence_warning(ui.as_ref());
+                        Outgoing::Error {
+                            id: Some(request_id),
+                            code: wire::SERVER_ERROR,
+                            message: error.to_string(),
+                            data: Some(json!({"kind": switch_error_kind(&error)})),
+                        }
+                    }
                 };
                 running.store(false, Ordering::SeqCst);
                 let _ = ui.out.send(outgoing.into_bytes());

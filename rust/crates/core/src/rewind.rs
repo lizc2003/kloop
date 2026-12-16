@@ -65,8 +65,9 @@ pub async fn rewind(
     cancel: &CancellationToken,
 ) -> anyhow::Result<RewindOutcome> {
     let outcome = rewind_inner(cfg, history, seq, abandoned, ui, cancel).await;
-    if outcome.is_err() {
-        // The user stays on the old session and may quit before any turn runs.
+    // A failed rewind or a cancelled summary leaves the user on the old
+    // session, where they may quit before any turn runs.
+    if !matches!(&outcome, Ok(RewindOutcome::Rewound(_))) {
         crate::agent::report_persistence_warning(history, ui.as_ref());
     }
     outcome
@@ -727,7 +728,8 @@ mod tests {
         let live_path = history.rollout_path().unwrap().to_path_buf();
         let files = session_files(dir.path());
         let cancel = CancellationToken::new();
-        let ui = ui();
+        let notes = Arc::new(NoteUi::default());
+        let ui: Arc<dyn Ui> = notes.clone();
 
         let (outcome, ()) = tokio::join!(
             rewind(
@@ -749,6 +751,12 @@ mod tests {
         assert_eq!(history.rollout_path(), Some(live_path.as_path()));
         assert_eq!(session_files(dir.path()), files);
         assert!(cfg.scheduler.list().is_ok(), "the live session still runs");
+        let captured = notes.0.lock().unwrap();
+        assert!(
+            captured.is_empty(),
+            "nothing failed to write, so there is nothing to warn about: {captured:?}"
+        );
+        drop(captured);
         let _ = std::fs::remove_dir_all(dir.path());
     }
 
@@ -828,12 +836,10 @@ mod tests {
         };
         // The session is no longer being saved, so there is nothing to rewind.
         assert!(error.to_string().contains("not being saved"), "{error}");
-        assert_eq!(notes.0.lock().unwrap().len(), 1, "{:?}", notes.0.lock());
-        assert!(
-            notes.0.lock().unwrap()[0].contains("session persistence failed"),
-            "{:?}",
-            notes.0.lock()
-        );
+        let notes = notes.0.lock().unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("session persistence failed"), "{notes:?}");
+        drop(notes);
         assert!(history.take_persistence_failure().is_none());
         let _ = std::fs::remove_dir_all(dir.path());
     }
