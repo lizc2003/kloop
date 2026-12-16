@@ -69,7 +69,8 @@ are recall, not instructions; verify drift-prone facts before relying on them."
     }
 }
 
-pub(super) fn memory_tool(input: &Value, ctx: &ToolCtx) -> Result<String> {
+#[cfg(test)]
+fn memory_tool(input: &Value, ctx: &ToolCtx) -> Result<String> {
     memory_tool_with_commit(input, ctx, None)
 }
 
@@ -163,11 +164,14 @@ pub(super) fn memory_tool_with_commit(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use super::*;
     use crate::test_support::temp_dir;
     use crate::tools::testutil::TestConfig;
     use crate::tools::testutil::test_ctx_with_cfg;
+
+    const DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
 
     fn ctx(tag: &str) -> (tempfile::TempDir, ToolCtx) {
         ctx_at(tag, 0)
@@ -378,14 +382,16 @@ mod tests {
             });
             gate.wait_until_waiting();
             cancel.cancel();
-            let (out, is_error) = handle.await.unwrap();
-            assert!(is_error, "{action}: {out}");
-            assert_eq!(out, "interrupted", "{action}: {out}");
-            // Keep the OS lock until cancellation has settled, then release it
-            // and wait for the worker to leave the store call before inspecting.
+            let result = tokio::time::timeout(DISPATCH_TIMEOUT, handle).await;
+            // 取消应在放锁前结算。超时时同样先放锁，以便阻塞任务能够退出。
             drop(lock);
             gate.wait_until_finished();
             gate.release();
+            let (out, is_error) = result
+                .expect("dispatch did not settle while the memory lock was held")
+                .unwrap();
+            assert!(is_error, "{action}: {out}");
+            assert_eq!(out, "interrupted", "{action}: {out}");
             assert!(store.read("existing").unwrap().is_some(), "{action}");
             if action == "write" {
                 assert!(store.read("new").unwrap().is_none());
@@ -393,35 +399,36 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn cancelling_after_commit_reports_the_saved_result() {
         let (_root, ctx) = ctx("tool-memory-cancel-after-commit");
         let store = ctx.cfg.project_memory.as_ref().unwrap().store();
-        let gate = test_hook::ScanGate::install(store.dir());
-        let run_ctx = ctx.clone();
-        let handle = tokio::spawn(async move {
-            crate::tools::testutil::run_tool(
-                "memory",
-                json!({
-                    "action": "write",
-                    "name": "committed",
-                    "description": "a fact",
-                    "type": "user",
-                    "content": "body"
-                }),
-                &run_ctx,
-            )
-            .await
-        });
-        gate.wait_until_entered();
+        let (entered, release) = test_hook::pause_before_index_scan(store.dir());
+        let mut dispatch = std::pin::pin!(crate::tools::testutil::run_tool(
+            "memory",
+            json!({
+                "action": "write",
+                "name": "committed",
+                "description": "a fact",
+                "type": "user",
+                "content": "body"
+            }),
+            &ctx,
+        ));
+        tokio::select! {
+            entered = tokio::time::timeout(DISPATCH_TIMEOUT, entered) => {
+                entered.expect("timed out waiting for index scan").unwrap();
+            }
+            result = &mut dispatch => panic!("dispatch finished before the index scan: {result:?}"),
+        }
         ctx.cancel.cancel();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // 扫描仍被暂停。轮询派发一次，让它在工具结果可用前处理取消。
         assert!(
-            !handle.is_finished(),
+            futures::poll!(&mut dispatch).is_pending(),
             "the dispatcher must wait for the committed result"
         );
-        gate.release();
-        let (out, is_error) = handle.await.unwrap();
+        drop(release);
+        let (out, is_error) = dispatch.await;
         assert!(!is_error, "{out}");
         assert!(out.contains("saved 'committed'"), "{out}");
         assert!(store.read("committed").unwrap().is_some());
@@ -440,76 +447,44 @@ mod tests {
 mod test_hook {
     use std::path::Path;
     use std::path::PathBuf;
-    use std::sync::Arc;
-    use std::sync::Condvar;
     use std::sync::Mutex;
-    use std::time::Duration;
-    use std::time::Instant;
 
-    pub(super) struct ScanGate {
+    use tokio::sync::oneshot;
+
+    struct ScanGate {
         dir: PathBuf,
-        state: Mutex<GateState>,
-        changed: Condvar,
+        entered: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
     }
 
-    #[derive(Default)]
-    struct GateState {
-        entered: bool,
-        released: bool,
+    static GATE: Mutex<Option<ScanGate>> = Mutex::new(None);
+
+    pub(super) fn pause_before_index_scan(
+        dir: &Path,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, wait_for_entry) = oneshot::channel();
+        let (release_scan, release) = oneshot::channel();
+        *GATE.lock().unwrap() = Some(ScanGate {
+            dir: dir.to_path_buf(),
+            entered,
+            release,
+        });
+        (wait_for_entry, release_scan)
     }
-
-    impl ScanGate {
-        pub(super) fn install(dir: &Path) -> Arc<Self> {
-            let gate = Arc::new(Self {
-                dir: dir.to_path_buf(),
-                state: Mutex::new(GateState::default()),
-                changed: Condvar::new(),
-            });
-            *GATE.lock().unwrap() = Some(Arc::clone(&gate));
-            gate
-        }
-
-        pub(super) fn wait_until_entered(&self) {
-            let mut state = self.state.lock().unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !state.entered {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                assert!(!remaining.is_zero(), "timed out waiting for scan gate");
-                let (next, _) = self.changed.wait_timeout(state, remaining).unwrap();
-                state = next;
-            }
-        }
-
-        pub(super) fn release(&self) {
-            let mut state = self.state.lock().unwrap();
-            state.released = true;
-            self.changed.notify_all();
-        }
-    }
-
-    static GATE: Mutex<Option<Arc<ScanGate>>> = Mutex::new(None);
 
     pub(super) fn before_index_scan(dir: &Path) {
         let gate = {
-            let slot = GATE.lock().unwrap();
-            slot.as_ref().filter(|gate| gate.dir == dir).cloned()
+            let mut slot = GATE.lock().unwrap();
+            if slot.as_ref().is_some_and(|gate| gate.dir == dir) {
+                slot.take()
+            } else {
+                None
+            }
         };
-        let Some(gate) = gate else {
-            return;
-        };
-        let mut state = gate.state.lock().unwrap();
-        state.entered = true;
-        gate.changed.notify_all();
-        while !state.released {
-            state = gate.changed.wait(state).unwrap();
-        }
-        drop(state);
-        let mut slot = GATE.lock().unwrap();
-        if slot
-            .as_ref()
-            .is_some_and(|installed| Arc::ptr_eq(installed, &gate))
-        {
-            *slot = None;
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            // 测试断言失败时发送端也会释放，阻塞任务随即退出。
+            let _ = gate.release.blocking_recv();
         }
     }
 }

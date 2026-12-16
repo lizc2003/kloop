@@ -59,3 +59,8 @@
 - 取消与提交竞争：新增 `CommitGate` 原子状态（`Pending / Cancelled / Started`），派发取消与 `write`/`delete` 提交前检查二选一胜出；提交已开始时派发器继续等待并回报真实结果（含写后索引扫描），取消胜出时磁盘不变。状态经 `PreparedExecution` 传入 `memory` 阻塞任务。
 - 确定性测试：等锁取消测试改用 `LockGate` 探针同步“进入取锁路径”和“离开 store 调用”，取消后先释放 OS 锁、等任务退出再检查磁盘；新增 `ScanGate` 在写后索引扫描前暂停，覆盖提交已开始后取消仍返回 saved 的路径。
 - 验证：`cargo fmt -p kloop-core`；`cargo test -p kloop-core --lib memory::` 29 项通过；`cargo test -p kloop-core --lib cancellation_` 8 项通过；`git diff --check`。未跑 workspace 全量、clippy、parity、真实 API。
+
+## 复审追加修复三
+
+- 写后暂停测试收到扫描到位信号后，在放行前直接轮询派发。测试持有的放行通道在断言失败时也会关闭。等锁取消测试有界等待派发结果，超时也先释放文件锁。
+- `memory_tool` 包装只在测试构建中编译。`cargo test --locked -p kloop-core --lib memory::` 29 项通过，`cargo check --locked -p kloop-core --lib` 通过。
