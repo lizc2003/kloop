@@ -375,6 +375,13 @@ impl Rollout {
         self.next_seq
     }
 
+    /// Whether a failed append has retired this writer. Not every append error
+    /// means this — a validation refusal leaves the file untouched — and only
+    /// the former has to drop the writer and be reported.
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
     /// The session file this rollout writes to — surfaced in the subagent_stop
     /// hook so an audit hook can point at the sub-agent's transcript.
     pub fn path(&self) -> &Path {

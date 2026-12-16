@@ -152,12 +152,19 @@ session down with it: the writer is dropped and the conversation continues in
 memory only, while the agent loop hands the front end one warning note at the
 next round or turn boundary — through the same `Ui` event stream as every other
 note, because a bare stderr line would land in the middle of a repainted TUI.
-A command that rewrites the session outside the loop takes the warning itself,
-since no boundary is guaranteed to follow: `/compact` folds it into its result,
-and `/rewind` reports both files among that rewind's notes — the old session
-being left and the branch becoming live — each worded for the file that failed,
-because one file failing says nothing about the other. One failed session says
-so once, not once per later write. A
+The writes that return a value rather than a conversation line — route
+receipts, runtime pins, request stubs — go through the same rule: a failed
+append poisons the writer, so it is dropped and the error kept even when the
+caller carries on (a rewind falling back to the branch's last recorded route, a
+`/provider` switch that reports and returns). A refusal that touched nothing
+(a route revision out of order) leaves the writer alone. A command that rewrites
+the session outside the loop takes the warning itself, since no boundary is
+guaranteed to follow: `/compact` folds it into its result, and `/rewind` reports
+both files among that rewind's notes — the old session being left and the branch
+becoming live — each worded for the file that failed, because one file failing
+says nothing about the other. A rewind that fails after the old session already
+lost a write emits it through the `Ui` before returning: the user stays on that
+session. One failed session says so once, not once per later write. A
 `provider_usage` line preserves
 the actual model, operation (`sampling` or `compaction`), and all four canonical
 provider-reported categories (input, output, cache-read input, cache-creation

@@ -342,8 +342,8 @@ impl History {
             }
             return Ok(());
         }
-        let receipt = if let Some(rollout) = self.rollout.as_mut() {
-            rollout.append_initial_route(route)?
+        let receipt = if self.rollout.is_some() {
+            self.persist_direct(|rollout| rollout.append_initial_route(route))?
         } else {
             route.receipt(
                 0,
@@ -373,8 +373,10 @@ impl History {
                 "provider route revision must advance by exactly one",
             ));
         }
-        let receipt = if let Some(rollout) = self.rollout.as_mut() {
-            rollout.append_provider_route_changed(route, source, continuity)?
+        let receipt = if self.rollout.is_some() {
+            self.persist_direct(|rollout| {
+                rollout.append_provider_route_changed(route, source, continuity)
+            })?
         } else {
             let receipt = route.receipt(self.next_memory_boundary, source, continuity);
             self.next_memory_boundary = self.next_memory_boundary.saturating_add(1);
@@ -648,12 +650,10 @@ impl History {
 
     /// Pin a server thread's effective runtime after its Config has resolved
     /// defaults. Unlike normal message persistence this is recovery-critical:
-    /// failure is returned to the caller instead of silently dropping rollout.
+    /// failure is returned to the caller — while a poisoned writer is still
+    /// dropped and recorded, so the session carries on in memory.
     pub fn append_runtime(&mut self, runtime: SessionRuntime) -> std::io::Result<()> {
-        self.rollout
-            .as_mut()
-            .ok_or_else(|| std::io::Error::other("history has no rollout"))?
-            .append_runtime(&runtime)
+        self.persist_direct(|rollout| rollout.append_runtime(&runtime))
     }
 
     /// Persist a model turn's display-only terminal state. It never enters
@@ -696,6 +696,32 @@ impl History {
     fn persist(&mut self, write: impl FnOnce(&mut Rollout) -> std::io::Result<()>) {
         self.flush_approval_backlog();
         persist_into(&mut self.rollout, &mut self.persistence_failure, write);
+    }
+
+    /// Write through the session file when the caller has a value to return —
+    /// a route receipt, a runtime pin — rather than a conversation line. A
+    /// failed append poisons the writer, so it is dropped and recorded here:
+    /// otherwise a caller that carries on (a rewind falling back to the
+    /// branch's last route, a `/provider` switch that reports and returns)
+    /// leaves a session that fails every later write without saying why. A
+    /// validation refusal leaves the writer untouched and records nothing.
+    fn persist_direct<T>(
+        &mut self,
+        write: impl FnOnce(&mut Rollout) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let Some(rollout) = self.rollout.as_mut() else {
+            return Err(std::io::Error::other("history has no rollout"));
+        };
+        match write(rollout) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                if rollout.is_poisoned() {
+                    self.persistence_failure = Some(error.to_string());
+                    self.rollout = None;
+                }
+                Err(error)
+            }
+        }
     }
 
     pub(crate) fn flush_approval_backlog(&mut self) {
@@ -3255,6 +3281,11 @@ mod tests {
         assert_eq!(state.active_route().provider_id, "a");
         assert_eq!(state.remembered_models().get("b"), None);
         assert_eq!(history.provider_routes().len(), 1);
+        // The failed route line poisoned the writer: it is dropped and the
+        // failure kept, so the session carries on in memory and the front end
+        // can say it rather than waiting for the next write to fail.
+        assert!(history.take_persistence_failure().is_some());
+        assert!(history.rollout_path().is_none());
         let _ = std::fs::remove_dir_all(root.path());
     }
 

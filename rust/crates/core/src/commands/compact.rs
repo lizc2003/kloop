@@ -49,9 +49,14 @@ pub async fn run(
         None => ("", ""),
     };
     if let Err(error) = history.ensure_initial_provider_route(&cfg.provider_route) {
-        return SlashResult::message(format!(
-            "compaction failed: provider route initialization failed: {error}"
-        ));
+        let mut output =
+            format!("compaction failed: provider route initialization failed: {error}");
+        if let Some(failure) = history.take_persistence_failure() {
+            output.push_str(&format!(
+                "; session persistence failed ({failure}); continuing without it"
+            ));
+        }
+        return SlashResult::message(output);
     }
     // A full round-trip (the whole conversation out, a summary back) whose
     // `SlashResult` exists only once it is over: without a line on the live

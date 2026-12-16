@@ -54,8 +54,25 @@ pub enum RewindOutcome {
 }
 
 /// Rewind onto the fork cut at `seq`. An error leaves History and the session
-/// untouched.
+/// untouched — except for a write it already lost, which the old History keeps
+/// running with and which only the turn loop would otherwise report.
 pub async fn rewind(
+    cfg: &Config,
+    history: &mut History,
+    seq: u64,
+    abandoned: AbandonedBranch,
+    ui: &Arc<dyn Ui>,
+    cancel: &CancellationToken,
+) -> anyhow::Result<RewindOutcome> {
+    let outcome = rewind_inner(cfg, history, seq, abandoned, ui, cancel).await;
+    if outcome.is_err() {
+        // The user stays on the old session and may quit before any turn runs.
+        crate::agent::report_persistence_warning(history, ui.as_ref());
+    }
+    outcome
+}
+
+async fn rewind_inner(
     cfg: &Config,
     history: &mut History,
     seq: u64,
@@ -245,6 +262,7 @@ mod tests {
 
     use super::*;
     use crate::compact::BRANCH_SUMMARY_PREFIX;
+    use crate::event::Event;
     use crate::rollout::Rollout;
     use crate::rollout::fork_points;
     use crate::rollout::session_path;
@@ -303,6 +321,17 @@ mod tests {
 
     fn ui() -> Arc<dyn Ui> {
         Arc::new(SilentUi)
+    }
+
+    #[derive(Default)]
+    struct NoteUi(std::sync::Mutex<Vec<String>>);
+
+    impl Ui for NoteUi {
+        fn emit(&self, ev: &Event) {
+            if let Event::Note(note) = ev {
+                self.0.lock().unwrap().push(note.clone());
+            }
+        }
     }
 
     #[tokio::test]
@@ -483,6 +512,10 @@ mod tests {
 
         assert_eq!(adopted.model(), "mock");
         assert_eq!(adopted.revision(), 1);
+        // The failed route line poisoned the branch's writer: the rewind still
+        // succeeds on the restored route, so this failure must be recorded for
+        // the notes rather than discovered by a later write.
+        assert!(history.take_persistence_failure().is_some());
         assert!(
             notes
                 .iter()
@@ -763,6 +796,45 @@ mod tests {
         .await;
         assert!(outcome.is_err(), "the successor scheduler cannot bind");
         assert_eq!(session_files(dir.path()), before, "the fork file is gone");
+        let _ = std::fs::remove_dir_all(dir.path());
+    }
+
+    /// A failed rewind leaves the user on the old session, so a write that
+    /// session already lost has to be said now: the turn loop would only say it
+    /// at the next boundary, which the user may never reach.
+    #[tokio::test]
+    async fn a_failed_rewind_reports_a_lost_old_session_write() {
+        let dir = temp_dir("rewind-failed-warning");
+        let (cfg, mut history, cut, _) =
+            live_session("rewind-failed-warning", dir.path(), Vec::new());
+        history.inject_append_failure();
+        history.record(Message::user_text("this write is lost"));
+        assert!(history.rollout_path().is_none());
+        let notes = Arc::new(NoteUi::default());
+        let ui: Arc<dyn Ui> = notes.clone();
+
+        let error = match rewind(
+            &cfg,
+            &mut history,
+            cut,
+            AbandonedBranch::Drop,
+            &ui,
+            &CancellationToken::new(),
+        )
+        .await
+        {
+            Ok(_) => panic!("expected the rewind to refuse"),
+            Err(error) => error,
+        };
+        // The session is no longer being saved, so there is nothing to rewind.
+        assert!(error.to_string().contains("not being saved"), "{error}");
+        assert_eq!(notes.0.lock().unwrap().len(), 1, "{:?}", notes.0.lock());
+        assert!(
+            notes.0.lock().unwrap()[0].contains("session persistence failed"),
+            "{:?}",
+            notes.0.lock()
+        );
+        assert!(history.take_persistence_failure().is_none());
         let _ = std::fs::remove_dir_all(dir.path());
     }
 

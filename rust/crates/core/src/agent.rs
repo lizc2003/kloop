@@ -405,7 +405,7 @@ async fn run_turn_with_options(
 /// needs to hear before they close the session — and it has to arrive through
 /// the same [`Ui`] as everything else, because a direct stderr write lands in
 /// the middle of a TUI's frame.
-fn report_persistence_warning(history: &mut History, ui: &dyn Ui) {
+pub(crate) fn report_persistence_warning(history: &mut History, ui: &dyn Ui) {
     if let Some(failure) = history.take_persistence_failure() {
         ui.emit(&Event::Note(crate::event::warning_note(&format!(
             "session persistence failed ({failure}); continuing without it"

@@ -62,7 +62,16 @@
   History 里，而 TUI 切到分支后用户可能直接退出。现在回退返回前一并取出，写入 notes。
 - 待发警告只存原始错误，由各调用方按文件措辞：旧会话那条说“previous session file could not be
   updated; the new branch is a different file”，不会让用户误以为新分支也停了落盘。
+- 直接写 `Rollout` 而带返回值的路径（`append_initial_route`、`append_provider_route_changed`、
+  `append_runtime`）原先失败时只返回错误，poisoned writer 仍挂在 History 上、也不记待发状态。
+  现在统一走 `persist_direct`：确认 writer 被 poison 才丢弃并记下原始错误，纯校验拒绝不动 writer。
+  于是回退在路由采纳失败并回落到分支旧路由时，仍会在 notes 里带“branch file could not be updated
+  … this session is running in memory only”，而不是等下一次写入。
+- 回退在切换前的错误出口（例如摘要已写入旧会话的诊断后，`replace_session` 的调度器存储读失败）
+  现在经 `Ui` 报出旧会话已停止落盘，因为用户仍留在旧会话；`/compact` 的路由初始化失败出口同样
+  带出这条警告。
 
-验证：`cargo test -p kloop-core --lib` 1652 项通过（含新增的落盘警告、schema 终止行、预览等价性、
-/compact 与 /rewind 两个文件写失败用例），`cargo clippy -p kloop-core --lib`（仅既有告警）、
-`cargo fmt -p kloop-core -- --check`、`git diff --check` 通过；未跑 workspace 全量、parity、真实 API。
+验证：`cargo test -p kloop-core --lib` 1653 项通过（含新增的落盘警告、schema 终止行、预览等价性、
+/compact、/rewind 两个文件写失败、直接写失败与回退错误出口用例），
+`cargo clippy -p kloop-core --lib`（仅既有告警）、`cargo fmt -p kloop-core -- --check`、
+`git diff --check` 通过；未跑 workspace 全量、parity、真实 API。
