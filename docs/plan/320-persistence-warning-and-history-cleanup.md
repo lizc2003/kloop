@@ -81,3 +81,11 @@
 回归用例），`cargo clippy -p kloop-core --lib`（仅既有告警）、`cargo fmt -p kloop-core
 -- --check`、`cargo check -p kloop-server`、`git diff --check` 通过；未跑 workspace 全量、
 parity、server 测试、真实 API。
+
+### 审批积压与消息序号（2026-12-16）
+
+写消息时先刷一次审批积压，再取实际落盘序号并构造消息。助手消息用这个序号填写来源，写入时直接追加。
+新到的审批记录下次写入时再刷。回归用例预置一条审批记录，验证它先于助手消息落盘，随后重新打开会话并比较消息。
+
+验证：回归用例在旧实现上复现来源序号校验失败，修复后 `kloop-core` 的 `history::` 44 项和 `rewind::`
+13 项通过，core fmt 与差异检查通过。未跑 workspace 全量、parity、真实 API。

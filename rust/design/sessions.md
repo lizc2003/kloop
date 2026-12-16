@@ -243,6 +243,9 @@ ignored test that replays the local corpus through the real gate). Prompts
 withdrawn by a stop or cancel leave no line, and harness commands (`!cmd`, a
 scheduled check) have no session channel and record nothing.
 
+写消息时，History 先刷一次审批积压，再读取下一行序号。助手消息的来源序号与落盘行号因此一致。
+在这次刷盘取走队列之后到达的审批记录留到下次写入。
+
 Every line carries an envelope — `id` (`{session}#{seq}`, no rand
 dependency), `parent` (previous line's id, linked across resumed runs), `ts`
 (unix ms). Within one file the chain is purely sequential; a forked file's

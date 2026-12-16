@@ -32,6 +32,7 @@
 分别措辞后写进回退 notes）。直接写 Rollout 的路由/运行时写入失败也会 poison writer，现在统一经
 `persist_direct` 丢弃 writer 并记下错误；丢弃时把内存 boundary 接续到文件已到的序号，避免推理
 消息落进旧路由区间。路由命令与 server 切换失败、失败/取消的回退出口都会把“已停止落盘”带给用户。
+写消息统一在刷一次审批积压后取序号，助手消息的来源序号因此与实际行号一致。回归用例通过重新打开会话验收。
 workflow 的真实入口在 `structured_agent_admitted` 就拒绝无法执行的 schema，早于创建子代理；agent
 循环里的校验只作兜底，这类已写入 prompt 的回合出口照常写 `turn_terminal`。history 抽出
 `next_boundary()`/`push_persisted()`；落盘字符数只数一次，`preview` 用 `char_indices` 切片（尾部

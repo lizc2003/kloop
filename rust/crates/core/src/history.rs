@@ -284,8 +284,7 @@ impl History {
             }
         }
         self.enforce_round_budget(&mut msg);
-        let boundary = self.next_boundary();
-        self.push_persisted(msg, boundary);
+        self.push_persisted(|_| msg);
     }
 
     pub fn record_provider_assistant(
@@ -294,9 +293,9 @@ impl History {
         attempt: &FrozenProviderAttempt,
     ) {
         self.commit_staged();
-        let route_boundary = self.next_boundary();
-        let message = Message::assistant_from_provider(blocks, attempt.provenance(route_boundary));
-        self.push_persisted(message, route_boundary);
+        self.push_persisted(|boundary| {
+            Message::assistant_from_provider(blocks, attempt.provenance(boundary))
+        });
     }
 
     /// The line number the next write would take. A history with a session file
@@ -309,14 +308,14 @@ impl History {
             .unwrap_or(self.next_memory_boundary)
     }
 
-    /// Persist one message and make it the conversation's newest item, at the
-    /// boundary the caller read from [`Self::next_boundary`] before writing.
-    fn push_persisted(&mut self, message: Message, boundary: u64) {
-        self.persist(|rollout| rollout.append_message(&message));
+    /// 先刷审批积压，再用实际行号构造消息。取号后到达的审批留到下次写入，
+    /// 避免它们占用助手消息已写入来源信息的序号。
+    fn push_persisted(&mut self, make_message: impl FnOnce(u64) -> Message) {
+        self.flush_approval_backlog();
+        let boundary = self.next_boundary();
+        let message = make_message(boundary);
+        self.persist_line(|rollout| rollout.append_message(&message));
         self.items.push(message);
-        // Never move the fallback backwards: `persist` may have dropped the
-        // writer after lines the approval backlog or a failed append left
-        // further along than the boundary read before it.
         self.next_memory_boundary = self.next_memory_boundary.max(boundary.saturating_add(1));
     }
 
@@ -699,6 +698,10 @@ impl History {
     /// written now.
     fn persist(&mut self, write: impl FnOnce(&mut Rollout) -> std::io::Result<()>) {
         self.flush_approval_backlog();
+        self.persist_line(write);
+    }
+
+    fn persist_line(&mut self, write: impl FnOnce(&mut Rollout) -> std::io::Result<()>) {
         let dropped = persist_into(&mut self.rollout, &mut self.persistence_failure, write);
         self.continue_after_dropped_writer(dropped);
     }
@@ -2433,6 +2436,51 @@ mod tests {
             h.messages()
         );
         let _ = std::fs::remove_dir_all(dir.path());
+    }
+
+    #[test]
+    fn provider_message_after_queued_approval_can_be_resumed() {
+        use crate::permissions::{ApprovalAnswer, ApprovalDoor, ApprovalRecord, AskReason};
+        use kloop_provider::ThinkingSignaturePolicy::Optional;
+
+        let (_, route) = signature_route(Optional);
+        let dir = temp_dir("provider-message-after-approval");
+        let session = dir.path().join("session.jsonl");
+        let mut history = History::new(dir.path().to_path_buf());
+        history.attach_rollout(Rollout::new_with_initial_route(session.clone(), &route).unwrap());
+        history.record(Message::user_text("question"));
+        history.approval_backlog().lock().unwrap().push((
+            "background-tool".into(),
+            ApprovalRecord {
+                door: ApprovalDoor::Gate,
+                tool: "bash".into(),
+                reason: AskReason::Uncontained,
+                detail: "make install".into(),
+                keys: Vec::new(),
+                rules: Vec::new(),
+                offered: Vec::new(),
+                answer: ApprovalAnswer::Denied,
+            },
+        ));
+        history.record_provider_assistant(
+            vec![ContentBlock::Text {
+                text: "answer".into(),
+            }],
+            &route.primary_attempt(),
+        );
+        let expected = history.messages().to_vec();
+        drop(history);
+
+        let resumed = crate::rollout::resume_session(&session).unwrap();
+        assert_eq!(resumed.messages(), expected);
+        let raw = std::fs::read_to_string(&session).unwrap();
+        let lines: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[2]["type"], "approval");
+        assert_eq!(lines[2]["tool_use_id"], "background-tool");
+        assert_eq!(lines[3]["type"], "message");
     }
 
     #[test]
