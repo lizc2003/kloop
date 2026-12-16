@@ -47,3 +47,9 @@
 
 - `cargo fmt -p kloop-core`；`cargo test -p kloop-core --lib memory::` 24 项通过（含 memory、`/memory`、memory 工具四动作与截断、`\r\r` 回归）；`cargo test -p kloop-core --lib project_memory` 3 项通过。
 - `git diff --check` 通过；未跑 workspace 全量、clippy、parity、真实 API。
+
+## 复审追加修复（2026-12-16）
+
+- 索引读取：`read_frontmatter` 读取套回 `MAX_FILE_BYTES` 上限；frontmatter 闭合后校验剩余正文是合法 UTF-8（不保留内容），正文损坏的条目与 `list` 一样从索引跳过。
+- 取消与写删：`write_cancellable` / `delete_cancellable` 在拿到 `memory.lock` 后检查取消 token，工具传入 `ctx.cancel`；派发层在等锁期间取消时不再修改磁盘。补取锁后取消检查与派发层 write / delete 取消回归测试。
+- 验证：`cargo fmt -p kloop-core`；`cargo test -p kloop-core --lib memory::` 27 项通过；`git diff --check`。未跑 workspace 全量、clippy、parity、真实 API。

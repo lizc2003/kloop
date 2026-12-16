@@ -19,6 +19,7 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::Result;
 use anyhow::bail;
+use tokio_util::sync::CancellationToken;
 
 pub const MAX_NAME_BYTES: usize = 64;
 pub const MAX_DESCRIPTION_CHARS: usize = 200;
@@ -243,11 +244,25 @@ impl MemoryStore {
         kind: MemoryType,
         content: &str,
     ) -> Result<bool> {
+        self.write_cancellable(name, description, kind, content, None)
+    }
+
+    /// [`Self::write`] with an optional token checked once the lock is held, so
+    /// a call cancelled while waiting for another writer changes nothing.
+    pub(crate) fn write_cancellable(
+        &self,
+        name: &str,
+        description: &str,
+        kind: MemoryType,
+        content: &str,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<bool> {
         validate_name(name)?;
         let description = sanitize_description(description)?;
         let content = sanitize_content(content)?;
         self.ensure_dir()?;
         let _lock = crate::state_lock::StateLock::acquire(&self.dir.join(LOCK_FILE))?;
+        check_cancelled(cancel)?;
         let path = self.path(name);
         if let Ok(metadata) = std::fs::symlink_metadata(&path) {
             if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -270,12 +285,22 @@ impl MemoryStore {
     }
 
     pub fn delete(&self, name: &str) -> Result<bool> {
+        self.delete_cancellable(name, None)
+    }
+
+    /// [`Self::delete`] with the same locked cancellation check as [`Self::write_cancellable`].
+    pub(crate) fn delete_cancellable(
+        &self,
+        name: &str,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<bool> {
         validate_name(name)?;
         self.check_parent()?;
         if !Self::check_directory(&self.dir, "memory path is not a directory")? {
             return Ok(false);
         }
         let _lock = crate::state_lock::StateLock::acquire(&self.dir.join(LOCK_FILE))?;
+        check_cancelled(cancel)?;
         let path = self.path(name);
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(true),
@@ -560,18 +585,21 @@ fn read_bounded(path: &Path) -> Result<Option<(String, SystemTime)>> {
     Ok(Some((raw, modified)))
 }
 
-/// Read only through the closing frontmatter line, leaving the body on disk.
+/// Read only through the closing frontmatter line, then validate the rest as
+/// UTF-8 without keeping it: the index needs the header, but a file with a
+/// damaged body must still be skipped like [`read_bounded`] skips it.
 fn read_frontmatter(path: &Path) -> Result<Option<(String, SystemTime)>> {
     let Some((file, modified)) = open_regular(path)? else {
         return Ok(None);
     };
-    let mut reader = std::io::BufReader::new(file);
+    let mut reader = std::io::BufReader::new(file.take(MAX_FILE_BYTES as u64 + 1));
     let mut raw = String::new();
     let mut line = String::new();
     if reader.read_line(&mut line)? == 0 {
         return Ok(Some((raw, modified)));
     }
     raw.push_str(&line);
+    let mut closed = false;
     if line == "---\n" {
         loop {
             line.clear();
@@ -580,11 +608,30 @@ fn read_frontmatter(path: &Path) -> Result<Option<(String, SystemTime)>> {
             }
             raw.push_str(&line);
             if line == "---\n" {
+                closed = true;
                 break;
             }
         }
     }
+    if raw.len() > MAX_FILE_BYTES {
+        bail!("memory entry is larger than {MAX_FILE_BYTES} bytes");
+    }
+    if closed {
+        let mut body = Vec::new();
+        reader.read_to_end(&mut body)?;
+        if raw.len() + body.len() > MAX_FILE_BYTES {
+            bail!("memory entry is larger than {MAX_FILE_BYTES} bytes");
+        }
+        std::str::from_utf8(&body)?;
+    }
     Ok(Some((raw, modified)))
+}
+
+fn check_cancelled(cancel: Option<&CancellationToken>) -> Result<()> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        bail!("memory: interrupted");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -908,6 +955,61 @@ mod tests {
             .collect();
         assert_eq!(names, ["good"]);
         assert!(store.read("mismatch").is_err());
+    }
+
+    #[test]
+    fn corrupt_body_utf8_is_skipped_by_list_and_index() {
+        let (_root, store) = store("memory-bad-utf8-body");
+        store
+            .write("good", "a good fact", MemoryType::User, "body")
+            .unwrap();
+        let mut bytes = b"---\nname: bad\ndescription: broken body\ntype: user\n---\n".to_vec();
+        bytes.extend_from_slice(&[0xff, 0xfe]);
+        std::fs::write(store.dir().join("bad.md"), bytes).unwrap();
+
+        let names: Vec<String> = store
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(names, ["good"]);
+        let index = store.index().unwrap().unwrap();
+        assert!(!index.contains("bad"), "{index}");
+        assert!(store.read("bad").is_err());
+    }
+
+    #[test]
+    fn a_cancelled_commit_changes_nothing_after_the_lock() {
+        let (_root, store) = store("memory-cancel-commit");
+        store
+            .write("existing", "a fact", MemoryType::User, "body")
+            .unwrap();
+        let lock = crate::state_lock::StateLock::acquire(&store.dir().join(LOCK_FILE)).unwrap();
+        let write_token = CancellationToken::new();
+        write_token.cancel();
+        let write_store = store.clone();
+        let write_token = write_token.clone();
+        let writer = std::thread::spawn(move || {
+            write_store.write_cancellable(
+                "new",
+                "a fact",
+                MemoryType::User,
+                "body",
+                Some(&write_token),
+            )
+        });
+        let delete_token = CancellationToken::new();
+        delete_token.cancel();
+        drop(lock);
+        assert!(writer.join().unwrap().is_err());
+        assert!(store.read("new").unwrap().is_none());
+        assert!(
+            store
+                .delete_cancellable("existing", Some(&delete_token))
+                .is_err()
+        );
+        assert!(store.read("existing").unwrap().is_some());
     }
 
     #[test]

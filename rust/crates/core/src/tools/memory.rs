@@ -111,7 +111,8 @@ pub(super) fn memory_tool(input: &Value, ctx: &ToolCtx) -> Result<String> {
                     MemoryType::names().join(", ")
                 );
             };
-            let created = store.write(name, description, kind, content)?;
+            let created =
+                store.write_cancellable(name, description, kind, content, Some(&ctx.cancel))?;
             let mut message = format!(
                 "memory: saved '{name}' ({}). This session's memory index stays frozen; a new \
                  session sees it. The user can review or delete it with /memory.",
@@ -130,7 +131,7 @@ pub(super) fn memory_tool(input: &Value, ctx: &ToolCtx) -> Result<String> {
         }
         "delete" => {
             let name = args::required_str(input, "name", "memory")?;
-            if store.delete(name)? {
+            if store.delete_cancellable(name, Some(&ctx.cancel))? {
                 Ok(format!(
                     "memory: deleted '{name}'. This session's memory index stays frozen; a new \
                      session sees the removal."
@@ -326,6 +327,48 @@ mod tests {
             listed.contains("entry-79"),
             "list must be complete: {listed}"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelling_while_waiting_for_the_lock_does_not_write_or_delete() {
+        for action in ["write", "delete"] {
+            let (_root, ctx) = ctx(&format!("tool-memory-cancel-{action}"));
+            let store = ctx.cfg.project_memory.as_ref().unwrap().store();
+            store
+                .write(
+                    "existing",
+                    "a fact",
+                    crate::memory::MemoryType::User,
+                    "body",
+                )
+                .unwrap();
+            let lock =
+                crate::state_lock::StateLock::acquire(&store.dir().join("memory.lock")).unwrap();
+            let cancel = ctx.cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                cancel.cancel();
+            });
+            let input = match action {
+                "write" => json!({
+                    "action": "write",
+                    "name": "new",
+                    "description": "a fact",
+                    "type": "user",
+                    "content": "body"
+                }),
+                _ => json!({"action": "delete", "name": "existing"}),
+            };
+            let (out, is_error) = crate::tools::testutil::run_tool("memory", input, &ctx).await;
+            assert!(is_error, "{action}: {out}");
+            assert_eq!(out, "interrupted", "{action}: {out}");
+            drop(lock);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(store.read("existing").unwrap().is_some(), "{action}");
+            if action == "write" {
+                assert!(store.read("new").unwrap().is_none());
+            }
+        }
     }
 
     #[test]
