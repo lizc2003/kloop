@@ -257,9 +257,10 @@ async fn run_turn_with_options(
     options: TurnOptions,
     enclosing_execution: Option<ExecutionRef>,
 ) -> TurnOutcome {
-    // A structured turn's schema is settled before anything is written: a child
-    // whose schema cannot be enforced never samples, and its prompt is already
-    // recorded by the caller, so the exit still gets a terminal.
+    // Workflow admission validates a schema before it creates a child, so this
+    // guard covers a structured turn that reached the loop another way. Such a
+    // turn may already have its prompt recorded, and leaving that prompt
+    // unanswered with no terminal would make the file lie about why.
     if let Some(schema) = &options.structured_schema
         && let Err(error) = crate::structured_output::validate_schema(schema)
     {

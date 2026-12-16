@@ -4173,9 +4173,10 @@ async fn a_failed_session_write_is_reported_once_through_the_ui() {
     );
 }
 
-/// A structured child whose schema cannot be enforced never samples, but the
-/// caller has already recorded its prompt: the exit still gets a terminal, as
-/// every other turn exit does.
+/// Workflow admission rejects an unenforceable schema before a child exists,
+/// so this drives the agent loop directly: a structured turn that already has
+/// its prompt recorded must still leave a terminal rather than an unanswered
+/// prompt with no reason in the file.
 #[tokio::test]
 async fn an_unenforceable_structured_schema_still_records_why_the_turn_stopped() {
     let dir = crate::test_support::temp_dir("structured-schema-terminal");

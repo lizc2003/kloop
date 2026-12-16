@@ -27,11 +27,13 @@
 **Plan 320 ✅：会话落盘失败经 Ui 提示；回合终止行与 history 小整理（2026-12-15）**。
 `persist_into` 失败不再直接写 stderr，只在 `History` 里置一个待发警告；agent 循环在每轮边界和回合结束
 （含结构化 schema 无效、路由初始化失败、hook 阻止、静默中止这几个出口）取出，经 `Ui` 发
-`warning_note`，server/headless 走既有 `Event::Note` 投影，每个会话只提示一次。复核确认 workflow
-子回合的 prompt 已在 `child_history` 落盘，因此 schema 校验挪进 `run_turn_with_options` 前置检查，
-该出口照常写 `turn_terminal`。history 抽出 `next_boundary()`/`push_persisted()`；落盘字符数只数一次，
-`preview` 改用 `char_indices` 切片，等价性测试钉住逐字节不变。验证：core lib 1649 项、core clippy
-（仅既有告警）、fmt、`git diff --check`；未跑 workspace 全量、parity、真实 API。
+`warning_note`，server/headless 走既有 `Event::Note` 投影，每个会话只提示一次；`/compact` 与
+`/rewind` 这两个绕过回合循环的入口自己取出警告（前者写进命令文案，后者写进回退 notes）。
+workflow 的真实入口在 `structured_agent_admitted` 就拒绝无法执行的 schema，早于创建子代理；agent
+循环里的校验只作兜底，这类已写入 prompt 的回合出口照常写 `turn_terminal`。history 抽出
+`next_boundary()`/`push_persisted()`；落盘字符数只数一次，`preview` 用 `char_indices` 切片（尾部
+从末尾数），等价性测试钉住逐字节不变。验证：core lib 1651 项、core clippy（仅既有告警）、fmt、
+`git diff --check`；未跑 workspace 全量、parity、真实 API。
 
 **Plan 324 ✅：Chat 轨推理回放（2026-12-14）**。按 pi 的做法，Chat 推理从只进 transcript 改成同路由回放。
 来源记在 Thinking 块的 signature 里，是带 `kind` tag 的 JSON，三种形状：原始字段名、OpenRouter 的

@@ -1026,8 +1026,9 @@ fn preview(content: &str, chars: usize) -> String {
         .map_or(content.len(), |(index, _)| index);
     let tail_start = content
         .char_indices()
-        .nth(chars.saturating_sub(TAIL_CHARS))
-        .map_or(content.len(), |(index, _)| index);
+        .rev()
+        .nth(TAIL_CHARS - 1)
+        .map_or(0, |(index, _)| index);
     let head = &content[..head_end];
     let tail = &content[tail_start..];
     // Both sections may overlap on short input, which is what keeps this

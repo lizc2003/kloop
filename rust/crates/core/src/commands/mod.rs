@@ -622,6 +622,52 @@ mod tests {
         assert_eq!(ui.notes(), ["compacting history"]);
     }
 
+    /// `/compact` runs outside the turn loop, so a failed write has no later
+    /// boundary to surface it: the result itself has to say the session file
+    /// was not updated, before the user can quit believing it was.
+    #[tokio::test]
+    async fn compact_says_when_the_session_file_could_not_be_written() {
+        let provider =
+            kloop_provider::Provider::mock(vec![vec![kloop_protocol::AssistantBlock::Text {
+                text: "what happened so far".into(),
+            }]]);
+        let cfg = test_cfg(provider, Some(200_000));
+        let dir = crate::test_support::temp_dir("compact-no-write");
+        let mut history = History::new(cfg.offload_dir.clone());
+        history.attach_rollout(
+            crate::rollout::Rollout::new_with_initial_route(
+                dir.path().join("session.jsonl"),
+                &cfg.provider_route,
+            )
+            .unwrap(),
+        );
+        history.record(Message::user_text("old request"));
+        history.record(Message::assistant(vec![ContentBlock::Text {
+            text: "old work ".repeat(crate::compact::keep_recent_tokens() as usize),
+        }]));
+        history.record(Message::user_text("current request"));
+        history.inject_append_failure();
+
+        let result = run(
+            "/compact",
+            &mut history,
+            &cfg,
+            &SilentUi,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            result.output.starts_with("history compacted:"),
+            "{}",
+            result.output
+        );
+        assert!(
+            result.output.contains("session persistence failed"),
+            "{}",
+            result.output
+        );
+    }
+
     #[tokio::test]
     async fn compact_reports_noop_without_sampling() {
         let (provider, seen) = kloop_provider::Provider::mock_recording(Vec::new());

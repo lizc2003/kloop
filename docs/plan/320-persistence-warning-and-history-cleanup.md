@@ -42,13 +42,23 @@
    `report_persistence_warning` 在每轮边界、`run_turn_with_options` 的各个出口（含结构化作废、
    路由初始化失败、hook 阻止、静默中止）取出并经 `Ui` 发 `warning_note`；server/headless 由既有
    `Event::Note` 投影拿到，每个会话只提示一次。core 生产代码已无直接写 stderr 的路径。
-2. 复核结果：workflow 子回合在 `child_history` 里先 `record` 了 prompt，所以 schema 无效不是
-   “没发生过的回合”。校验挪进 `run_turn_with_options` 前置检查，该出口经同一个
-   `record_turn_terminal` 写终止行；`run_structured_turn_in_context` 只剩转发。
+2. 复核结果：workflow 的真实入口在 `structured_agent_admitted` 就校验 schema，早于创建子代理、
+   写 prompt，所以那条路径根本不会产生子会话，也不需要终止行（错误作为被拒的 `agent()` 调用回到
+   workflow）。`run_structured_turn_in_context` 里原来的校验挪进 `run_turn_with_options` 前置检查，
+   保留为绕过准入的调用方的兜底：这类回合可能已经有落盘的 prompt，因此出口仍写 `turn_terminal`；
+   测试直接驱动这一层，文档不把它说成 workflow 的实际行为。
 3. `next_boundary()` / `push_persisted()` 收拢三处重复；`offload_text` 只数一次字符数并传给
    `spill`/`spill_to_disk`/`preview`，`preview` 改用 `char_indices` 定位头尾切片（不再收集
-   `Vec<char>`、不再重复计数）。新增等价性测试钉住预览逐字节不变。
+   `Vec<char>`、不再重复计数；尾部起点按 `rev().nth` 从末尾数，工作量与输出长度无关）。
+   新增等价性测试钉住预览逐字节不变。
 
-验证：`cargo test -p kloop-core --lib` 1649 项通过（含新增的落盘警告、schema 终止行与预览等价性用例），
-`cargo clippy -p kloop-core --lib`（仅既有告警）、`cargo fmt -p kloop-core -- --check`、
-`git diff --check` 通过；未跑 workspace 全量、parity、真实 API。
+### 复核补修（2026-12-15）
+
+- `/compact` 在回合循环之外改 History，原先写盘失败只留下警告，成功文案照旧。现在命令自己取出
+  警告并附在 `SlashResult` 文案后（“继续不落盘”），不依赖后续回合补发。
+- `/rewind` 在 `history.flush_approval_backlog()` 之后就把旧 History 换成分支，失败的警告会永久
+  丢掉。现在该失败进 `Rewound.notes`，与这次回退的其它说明一起给用户。
+
+验证：`cargo test -p kloop-core --lib` 1651 项通过（含新增的落盘警告、schema 终止行、预览等价性、
+/compact 与 /rewind 写失败用例），`cargo clippy -p kloop-core --lib`（仅既有告警）、
+`cargo fmt -p kloop-core -- --check`、`git diff --check` 通过；未跑 workspace 全量、parity、真实 API。

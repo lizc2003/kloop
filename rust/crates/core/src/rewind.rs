@@ -107,8 +107,13 @@ pub async fn rewind(
     let provider = crate::driver::provider_state_for(cfg, &branch)?;
     let (fresh, report) = crate::commands::replace_session(cfg, session_id, ui).await?;
     // Background calls can still report approvals as they stop. Flush to the
-    // old file while its History still owns the writer.
+    // old file while its History still owns the writer — and say so here when
+    // it fails, because the branch is about to replace this History and no
+    // later turn boundary can surface the warning.
     history.flush_approval_backlog();
+    if let Some(warning) = history.take_persistence_warning() {
+        notes.push(format!("rewind: {warning}"));
+    }
     let cfg = fresh.clone_with_provider_route(route);
     if let Some(summary) = summary {
         summary.record(&mut branch);
@@ -319,6 +324,54 @@ mod tests {
         assert!(read(&history).contains("pending-before-rewind"));
         assert!(!read(&branch.history).contains("pending-before-rewind"));
         drop((branch, history));
+        let _ = std::fs::remove_dir_all(dir.path());
+    }
+
+    /// The branch replaces the live History right after the old file's last
+    /// write, so a failure there has to be said in this rewind's notes: no
+    /// later turn boundary can reach the History that owns the warning.
+    #[tokio::test]
+    async fn rewind_reports_a_failed_flush_to_the_old_rollout() {
+        use crate::permissions::{ApprovalAnswer, ApprovalDoor, ApprovalRecord, AskReason};
+
+        let dir = temp_dir("pending-approvals-fail");
+        let (cfg, mut history, cut, _) =
+            live_session("pending-approvals-fail", dir.path(), Vec::new());
+        history.approval_backlog().lock().unwrap().push((
+            "pending-before-rewind".into(),
+            ApprovalRecord {
+                door: ApprovalDoor::Gate,
+                tool: "bash".into(),
+                reason: AskReason::Uncontained,
+                detail: "make install".into(),
+                keys: Vec::new(),
+                rules: Vec::new(),
+                offered: Vec::new(),
+                answer: ApprovalAnswer::Denied,
+            },
+        ));
+        history.inject_append_failure();
+        let RewindOutcome::Rewound(branch) = rewind(
+            &cfg,
+            &mut history,
+            cut,
+            AbandonedBranch::Drop,
+            &ui(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected a rewind")
+        };
+        assert!(
+            branch
+                .notes
+                .iter()
+                .any(|note| note.contains("session persistence failed")),
+            "{:?}",
+            branch.notes
+        );
+        drop(branch);
         let _ = std::fs::remove_dir_all(dir.path());
     }
 
