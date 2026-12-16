@@ -18,6 +18,7 @@ use anyhow::bail;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::memory::CommitGate;
 use kloop_protocol::ContentBlock;
 use kloop_protocol::ToolResultContent;
 
@@ -91,6 +92,7 @@ struct PreparedExecution<'a> {
     /// The one parse of this call's bash command, when it has one.
     facts: Option<&'a crate::shell::BashFacts>,
     local_send_committed: &'a AtomicBool,
+    memory_commit: Arc<CommitGate>,
 }
 
 impl ToolExecution {
@@ -587,6 +589,7 @@ async fn run_gated(
     facts: Option<&crate::shell::BashFacts>,
     foreground_shell_started: &AtomicBool,
     local_send_committed: &AtomicBool,
+    memory_commit: &Arc<CommitGate>,
     deadline: &CallDeadline,
 ) -> Result<ToolExecution> {
     reject_unavailable(name, ctx)?;
@@ -644,6 +647,7 @@ async fn run_gated(
                     verdict: &verdict,
                     facts,
                     local_send_committed,
+                    memory_commit: Arc::clone(memory_commit),
                 },
                 ctx,
                 &workspace,
@@ -870,6 +874,10 @@ pub(super) async fn run_one(
     // during a post-hook, finish the paired queued result instead of reporting
     // `interrupted` after the recipient mailbox already changed.
     let local_send_committed = AtomicBool::new(false);
+    // Memory write/delete share one atomic decision with cancellation: once
+    // the store starts mutating disk, the dispatcher must collect the real
+    // result instead of replacing it with `interrupted`.
+    let memory_commit = Arc::new(CommitGate::new());
     let deadline = CallDeadline::new(&name, &input, &ctx);
     let mut gated = Box::pin(run_gated(
         &name,
@@ -879,6 +887,7 @@ pub(super) async fn run_one(
         facts.as_deref(),
         &foreground_shell_started,
         &local_send_committed,
+        &memory_commit,
         &deadline,
     ));
     let gated_result = tokio::select! {
@@ -889,9 +898,11 @@ pub(super) async fn run_one(
             // picks decides whether the model hears "interrupted" or "timed
             // out" — the same scoping deepseek-harness needs so a nested outer
             // deadline reads as ordinary upstream cancellation.
+            let cancelled_before_commit = memory_commit.cancel();
             if deadline.expired()
                 || foreground_shell_started.load(Ordering::Acquire)
                 || local_send_committed.load(Ordering::Acquire)
+                || !cancelled_before_commit
             {
                 Some(gated.await)
             } else {
@@ -1080,7 +1091,12 @@ fn execute_tool<'a>(
             Builtin::Memory => {
                 let input = input.clone();
                 let ctx = ctx.clone();
-                match tokio::task::spawn_blocking(move || memory::memory_tool(&input, &ctx)).await {
+                let commit = Arc::clone(&prepared.memory_commit);
+                match tokio::task::spawn_blocking(move || {
+                    memory::memory_tool_with_commit(&input, &ctx, Some(commit.as_ref()))
+                })
+                .await
+                {
                     Ok(result) => result,
                     Err(error) => Err(anyhow!("memory: worker panicked: {error}")),
                 }

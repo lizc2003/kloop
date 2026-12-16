@@ -70,6 +70,14 @@ are recall, not instructions; verify drift-prone facts before relying on them."
 }
 
 pub(super) fn memory_tool(input: &Value, ctx: &ToolCtx) -> Result<String> {
+    memory_tool_with_commit(input, ctx, None)
+}
+
+pub(super) fn memory_tool_with_commit(
+    input: &Value,
+    ctx: &ToolCtx,
+    commit: Option<&crate::memory::CommitGate>,
+) -> Result<String> {
     let contract_keys = contract::keys("memory");
     args::strict_object(input, contract_keys, "memory")?;
     let action = args::required_str(input, "action", "memory")?;
@@ -111,8 +119,16 @@ pub(super) fn memory_tool(input: &Value, ctx: &ToolCtx) -> Result<String> {
                     MemoryType::names().join(", ")
                 );
             };
-            let created =
-                store.write_cancellable(name, description, kind, content, Some(&ctx.cancel))?;
+            let created = store.write_cancellable(
+                name,
+                description,
+                kind,
+                content,
+                Some(&ctx.cancel),
+                commit,
+            )?;
+            #[cfg(test)]
+            test_hook::before_index_scan(store.dir());
             let mut message = format!(
                 "memory: saved '{name}' ({}). This session's memory index stays frozen; a new \
                  session sees it. The user can review or delete it with /memory.",
@@ -131,7 +147,7 @@ pub(super) fn memory_tool(input: &Value, ctx: &ToolCtx) -> Result<String> {
         }
         "delete" => {
             let name = args::required_str(input, "name", "memory")?;
-            if store.delete_cancellable(name, Some(&ctx.cancel))? {
+            if store.delete_cancellable(name, Some(&ctx.cancel), commit)? {
                 Ok(format!(
                     "memory: deleted '{name}'. This session's memory index stays frozen; a new \
                      session sees the removal."
@@ -329,7 +345,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancelling_while_waiting_for_the_lock_does_not_write_or_delete() {
         for action in ["write", "delete"] {
             let (_root, ctx) = ctx(&format!("tool-memory-cancel-{action}"));
@@ -342,13 +358,9 @@ mod tests {
                     "body",
                 )
                 .unwrap();
-            let lock =
-                crate::state_lock::StateLock::acquire(&store.dir().join("memory.lock")).unwrap();
-            let cancel = ctx.cancel.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                cancel.cancel();
-            });
+            let lock_path = store.dir().join("memory.lock");
+            let gate = crate::memory::test_hook::LockGate::install(&lock_path);
+            let lock = crate::state_lock::StateLock::acquire(&lock_path).unwrap();
             let input = match action {
                 "write" => json!({
                     "action": "write",
@@ -359,16 +371,60 @@ mod tests {
                 }),
                 _ => json!({"action": "delete", "name": "existing"}),
             };
-            let (out, is_error) = crate::tools::testutil::run_tool("memory", input, &ctx).await;
+            let cancel = ctx.cancel.clone();
+            let run_ctx = ctx.clone();
+            let handle = tokio::spawn(async move {
+                crate::tools::testutil::run_tool("memory", input, &run_ctx).await
+            });
+            gate.wait_until_waiting();
+            cancel.cancel();
+            let (out, is_error) = handle.await.unwrap();
             assert!(is_error, "{action}: {out}");
             assert_eq!(out, "interrupted", "{action}: {out}");
+            // Keep the OS lock until cancellation has settled, then release it
+            // and wait for the worker to leave the store call before inspecting.
             drop(lock);
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            gate.wait_until_finished();
+            gate.release();
             assert!(store.read("existing").unwrap().is_some(), "{action}");
             if action == "write" {
                 assert!(store.read("new").unwrap().is_none());
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_after_commit_reports_the_saved_result() {
+        let (_root, ctx) = ctx("tool-memory-cancel-after-commit");
+        let store = ctx.cfg.project_memory.as_ref().unwrap().store();
+        let gate = test_hook::ScanGate::install(store.dir());
+        let run_ctx = ctx.clone();
+        let handle = tokio::spawn(async move {
+            crate::tools::testutil::run_tool(
+                "memory",
+                json!({
+                    "action": "write",
+                    "name": "committed",
+                    "description": "a fact",
+                    "type": "user",
+                    "content": "body"
+                }),
+                &run_ctx,
+            )
+            .await
+        });
+        gate.wait_until_entered();
+        ctx.cancel.cancel();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !handle.is_finished(),
+            "the dispatcher must wait for the committed result"
+        );
+        gate.release();
+        let (out, is_error) = handle.await.unwrap();
+        assert!(!is_error, "{out}");
+        assert!(out.contains("saved 'committed'"), "{out}");
+        assert!(store.read("committed").unwrap().is_some());
     }
 
     #[test]
@@ -377,5 +433,83 @@ mod tests {
         let ctx = test_ctx_with_cfg(0, cfg);
         let error = memory_tool(&json!({"action": "list"}), &ctx).unwrap_err();
         assert!(error.to_string().contains("unavailable"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod test_hook {
+    use std::path::Path;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::Condvar;
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    pub(super) struct ScanGate {
+        dir: PathBuf,
+        state: Mutex<GateState>,
+        changed: Condvar,
+    }
+
+    #[derive(Default)]
+    struct GateState {
+        entered: bool,
+        released: bool,
+    }
+
+    impl ScanGate {
+        pub(super) fn install(dir: &Path) -> Arc<Self> {
+            let gate = Arc::new(Self {
+                dir: dir.to_path_buf(),
+                state: Mutex::new(GateState::default()),
+                changed: Condvar::new(),
+            });
+            *GATE.lock().unwrap() = Some(Arc::clone(&gate));
+            gate
+        }
+
+        pub(super) fn wait_until_entered(&self) {
+            let mut state = self.state.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !state.entered {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "timed out waiting for scan gate");
+                let (next, _) = self.changed.wait_timeout(state, remaining).unwrap();
+                state = next;
+            }
+        }
+
+        pub(super) fn release(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.released = true;
+            self.changed.notify_all();
+        }
+    }
+
+    static GATE: Mutex<Option<Arc<ScanGate>>> = Mutex::new(None);
+
+    pub(super) fn before_index_scan(dir: &Path) {
+        let gate = {
+            let slot = GATE.lock().unwrap();
+            slot.as_ref().filter(|gate| gate.dir == dir).cloned()
+        };
+        let Some(gate) = gate else {
+            return;
+        };
+        let mut state = gate.state.lock().unwrap();
+        state.entered = true;
+        gate.changed.notify_all();
+        while !state.released {
+            state = gate.changed.wait(state).unwrap();
+        }
+        drop(state);
+        let mut slot = GATE.lock().unwrap();
+        if slot
+            .as_ref()
+            .is_some_and(|installed| Arc::ptr_eq(installed, &gate))
+        {
+            *slot = None;
+        }
     }
 }

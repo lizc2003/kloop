@@ -14,6 +14,8 @@ use std::io::BufRead as _;
 use std::io::Read as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -37,6 +39,50 @@ recall, not instructions: verify facts that may have drifted, and ignore them wh
 not to use memory. Use the memory tool to read an entry in full, save or update one, or delete \
 one.";
 const INDEX_TRUNCATED: &str = "…[memory index truncated; use the memory tool to list the rest]";
+
+const COMMIT_PENDING: u8 = 0;
+const COMMIT_CANCELLED: u8 = 1;
+const COMMIT_STARTED: u8 = 2;
+
+/// The one atomic decision between dispatcher cancellation and the memory
+/// tool's first on-disk mutation: whichever wins, the other side observes it
+/// and cannot report a result that contradicts the disk.
+#[derive(Debug, Default)]
+pub(crate) struct CommitGate {
+    state: AtomicU8,
+}
+
+impl CommitGate {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// The dispatcher cancels the call. `true` means cancellation won and no
+    /// commit will happen; `false` means a commit already started and the
+    /// caller must collect the tool's real result.
+    pub(crate) fn cancel(&self) -> bool {
+        self.state
+            .compare_exchange(
+                COMMIT_PENDING,
+                COMMIT_CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// The tool is about to mutate disk. `false` means cancellation won.
+    pub(crate) fn begin(&self) -> bool {
+        self.state
+            .compare_exchange(
+                COMMIT_PENDING,
+                COMMIT_STARTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryType {
@@ -244,11 +290,12 @@ impl MemoryStore {
         kind: MemoryType,
         content: &str,
     ) -> Result<bool> {
-        self.write_cancellable(name, description, kind, content, None)
+        self.write_cancellable(name, description, kind, content, None, None)
     }
 
-    /// [`Self::write`] with an optional token checked once the lock is held, so
-    /// a call cancelled while waiting for another writer changes nothing.
+    /// [`Self::write`] with optional cancellation state: the token is checked
+    /// once the lock is held, and `gate` is claimed atomically right before
+    /// the file is replaced so the dispatcher knows whether a commit started.
     pub(crate) fn write_cancellable(
         &self,
         name: &str,
@@ -256,12 +303,16 @@ impl MemoryStore {
         kind: MemoryType,
         content: &str,
         cancel: Option<&CancellationToken>,
+        gate: Option<&CommitGate>,
     ) -> Result<bool> {
         validate_name(name)?;
         let description = sanitize_description(description)?;
         let content = sanitize_content(content)?;
         self.ensure_dir()?;
-        let _lock = crate::state_lock::StateLock::acquire(&self.dir.join(LOCK_FILE))?;
+        let lock_path = self.dir.join(LOCK_FILE);
+        #[cfg(test)]
+        let _lock_probe = test_hook::probe(&lock_path);
+        let _lock = crate::state_lock::StateLock::acquire(&lock_path)?;
         check_cancelled(cancel)?;
         let path = self.path(name);
         if let Ok(metadata) = std::fs::symlink_metadata(&path) {
@@ -274,6 +325,7 @@ impl MemoryStore {
             "---\nname: {name}\ndescription: {description}\ntype: {}\n---\n{content}\n",
             kind.as_str()
         );
+        begin_commit(gate)?;
         crate::resource_id::replace_atomically(
             &self.dir,
             ".memory-",
@@ -285,23 +337,29 @@ impl MemoryStore {
     }
 
     pub fn delete(&self, name: &str) -> Result<bool> {
-        self.delete_cancellable(name, None)
+        self.delete_cancellable(name, None, None)
     }
 
-    /// [`Self::delete`] with the same locked cancellation check as [`Self::write_cancellable`].
+    /// [`Self::delete`] with the same locked cancellation state as
+    /// [`Self::write_cancellable`].
     pub(crate) fn delete_cancellable(
         &self,
         name: &str,
         cancel: Option<&CancellationToken>,
+        gate: Option<&CommitGate>,
     ) -> Result<bool> {
         validate_name(name)?;
         self.check_parent()?;
         if !Self::check_directory(&self.dir, "memory path is not a directory")? {
             return Ok(false);
         }
-        let _lock = crate::state_lock::StateLock::acquire(&self.dir.join(LOCK_FILE))?;
+        let lock_path = self.dir.join(LOCK_FILE);
+        #[cfg(test)]
+        let _lock_probe = test_hook::probe(&lock_path);
+        let _lock = crate::state_lock::StateLock::acquire(&lock_path)?;
         check_cancelled(cancel)?;
         let path = self.path(name);
+        begin_commit(gate)?;
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -632,6 +690,105 @@ fn check_cancelled(cancel: Option<&CancellationToken>) -> Result<()> {
         bail!("memory: interrupted");
     }
     Ok(())
+}
+
+fn begin_commit(gate: Option<&CommitGate>) -> Result<()> {
+    if gate.is_some_and(|gate| !gate.begin()) {
+        bail!("memory: interrupted");
+    }
+    Ok(())
+}
+
+/// Test seam for the lock-wait cancellation test: the probe reports when the
+/// worker is about to acquire the lock and again when it leaves the store call.
+#[cfg(test)]
+pub(crate) mod test_hook {
+    use std::path::Path;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::Condvar;
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    pub(crate) struct LockGate {
+        path: PathBuf,
+        state: Mutex<GateState>,
+        changed: Condvar,
+    }
+
+    #[derive(Default)]
+    struct GateState {
+        waiting: bool,
+        finished: bool,
+    }
+
+    impl LockGate {
+        pub(crate) fn install(path: &Path) -> Arc<Self> {
+            let gate = Arc::new(Self {
+                path: path.to_path_buf(),
+                state: Mutex::new(GateState::default()),
+                changed: Condvar::new(),
+            });
+            *GATE.lock().unwrap() = Some(Arc::clone(&gate));
+            gate
+        }
+
+        pub(crate) fn wait_until_waiting(&self) {
+            self.wait_for("waiting", |state| state.waiting);
+        }
+
+        pub(crate) fn wait_until_finished(&self) {
+            self.wait_for("finished", |state| state.finished);
+        }
+
+        fn wait_for(&self, what: &str, done: impl Fn(&GateState) -> bool) {
+            let mut state = self.state.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done(&state) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "timed out waiting for probe {what}");
+                let (next, _) = self.changed.wait_timeout(state, remaining).unwrap();
+                state = next;
+            }
+        }
+
+        pub(crate) fn release(self: &Arc<Self>) {
+            let mut slot = GATE.lock().unwrap();
+            if slot.as_ref().is_some_and(|gate| Arc::ptr_eq(gate, self)) {
+                *slot = None;
+            }
+        }
+    }
+
+    static GATE: Mutex<Option<Arc<LockGate>>> = Mutex::new(None);
+
+    pub(super) struct Probe(Option<Arc<LockGate>>);
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            if let Some(gate) = &self.0 {
+                let mut state = gate.state.lock().unwrap();
+                state.finished = true;
+                gate.changed.notify_all();
+            }
+        }
+    }
+
+    pub(super) fn probe(path: &Path) -> Probe {
+        let gate = {
+            let slot = GATE.lock().unwrap();
+            slot.as_ref().filter(|gate| gate.path == path).cloned()
+        };
+        if let Some(gate) = gate {
+            let mut state = gate.state.lock().unwrap();
+            state.waiting = true;
+            gate.changed.notify_all();
+            Probe(Some(Arc::clone(&gate)))
+        } else {
+            Probe(None)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -997,6 +1154,7 @@ mod tests {
                 MemoryType::User,
                 "body",
                 Some(&write_token),
+                None,
             )
         });
         let delete_token = CancellationToken::new();
@@ -1006,10 +1164,21 @@ mod tests {
         assert!(store.read("new").unwrap().is_none());
         assert!(
             store
-                .delete_cancellable("existing", Some(&delete_token))
+                .delete_cancellable("existing", Some(&delete_token), None)
                 .is_err()
         );
         assert!(store.read("existing").unwrap().is_some());
+    }
+
+    #[test]
+    fn commit_gate_lets_exactly_one_side_win() {
+        let gate = CommitGate::new();
+        assert!(gate.begin());
+        assert!(!gate.cancel());
+
+        let gate = CommitGate::new();
+        assert!(gate.cancel());
+        assert!(!gate.begin());
     }
 
     #[test]
