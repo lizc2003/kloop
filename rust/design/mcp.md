@@ -402,10 +402,14 @@ the synthetic context message lists the deferred names:
   generation that supplied that schema.
 - **call_tool** `{tool_name, params}` — the standard deferred execution path for
   providers that refuse to emit calls to names absent from the original tool
-  array (some OpenAI-compat models). Dispatch unwraps the envelope up front, so
-  permissions, hooks, concurrency and the UI all judge the real tool name;
-  direct calls remain a compatibility optimization for providers that permit
-  undeclared names.
+  array (some OpenAI-compat models). A round unwraps the envelope exactly once
+  before dispatch and hands that shape to both the executor and subdirectory
+  instruction discovery; ordinary and structured turns share this rule. A
+  `call_tool` whose inner call is another `call_tool` therefore stays an
+  envelope and fails with `envelope reached execution without being unwrapped`
+  instead of running the twice-wrapped tool. Permissions, hooks, concurrency and
+  the UI all judge the real inner name; direct calls remain a compatibility
+  optimization for providers that permit undeclared names.
 
 The per-call gate answers by name. A built-in is recognized from the catalog
 table without building schemas; a source tool is looked up in the merged names

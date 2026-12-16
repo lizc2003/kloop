@@ -2711,6 +2711,81 @@ mod tests {
         assert!(!content.contains("ran srv__web_search"), "{content}");
     }
 
+    /// The structured path normalizes the round once too: its ordinary
+    /// calls must not be unwrapped again after `structured_output` is sieved
+    /// out. Before the shared entry, a nested envelope here ran the inner tool.
+    #[tokio::test]
+    async fn a_structured_turn_also_unwraps_call_tool_once() {
+        let ctx = deferred_ctx("structured-double-call-tool");
+        let (out, is_error) = run_tool(
+            "tool_search",
+            json!({"query": "select:srv__web_search"}),
+            &ctx,
+        )
+        .await;
+        assert!(!is_error, "{out}");
+
+        let provider = Provider::mock(vec![
+            vec![AssistantBlock::ToolUse {
+                id: "t1".into(),
+                name: "call_tool".into(),
+                input: json!({
+                    "tool_name": "call_tool",
+                    "params": {"tool_name": "srv__web_search", "params": {"q": "x"}}
+                }),
+            }],
+            vec![AssistantBlock::ToolUse {
+                id: "s1".into(),
+                name: "structured_output".into(),
+                input: json!({"ok": true}),
+            }],
+        ]);
+        let mut cfg = ctx.cfg.test_clone();
+        cfg.set_test_provider(provider);
+        cfg.max_rounds = Some(10);
+        let cfg = Arc::new(cfg);
+        let schema = json!({
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": false
+        });
+        let mut history = History::new(cfg.offload_dir.clone());
+        history.record(Message::user_text("call it twice"));
+        let ui: Arc<dyn crate::agent::Ui> = Arc::new(crate::tools::testutil::SilentUi);
+        let outcome = crate::agent::run_structured_turn(
+            &cfg,
+            &mut history,
+            &ui,
+            &CancellationToken::new(),
+            0,
+            schema,
+        )
+        .await;
+        assert_eq!(outcome.reason, crate::agent::EndReason::Completed);
+        assert_eq!(outcome.structured_output, Some(json!({"ok": true})));
+
+        let (content, is_error) = history
+            .messages()
+            .iter()
+            .find_map(|message| match message.content.first() {
+                Some(ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                    ..
+                }) if tool_use_id == "t1" => Some((content.as_text(), *is_error)),
+                _ => None,
+            })
+            .expect("the double-wrapped call must get a result");
+        assert!(is_error, "{content}");
+        assert!(
+            content.contains("envelope reached execution without being unwrapped"),
+            "{content}"
+        );
+        assert!(!content.contains("ran srv__web_search"), "{content}");
+    }
+
     /// An envelope field the schema does not declare is refused before the
     /// inner call runs; it used to be dropped silently by the unwrap step.
     #[tokio::test]

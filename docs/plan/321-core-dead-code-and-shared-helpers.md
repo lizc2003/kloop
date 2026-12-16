@@ -78,10 +78,11 @@
 - `dispatch_round` 归一化一次后仍把结果交给会再次归一化的 `dispatch_tools`，双层 `call_tool` 因此被
   解开两层并执行内层工具；子目录指令发现只看一层，执行与 `AGENTS.md` 加载也随之分叉。拆出
   `dispatch_normalized_tools`：普通与结构化回合把已归一化的调用直接交给它，`dispatch_tools` 只作为
-  “先归一化再执行”的外部入口。新增回合级回归用例：双层包裹的 `call_tool` 必须报
-  `envelope reached execution without being unwrapped`，且不能返回内层工具的结果。
-- 验证：`cargo test -p kloop-core --lib` 1657 项通过（2 ignored）；故意换回旧入口确认新用例变红；
-  `cargo fmt --all -- --check`、`git diff --check` 通过。
+  “先归一化再执行”的外部入口。普通与结构化回合各补一条回合级回归用例：双层包裹的 `call_tool` 必须报
+  `envelope reached execution without being unwrapped`，且不能返回内层工具的结果。两条用例都曾在临时换回
+  旧入口时变红。`rust/design/mcp.md` 写明每轮只解一层、嵌套信封停在执行入口。
+- 验证：`cargo test -p kloop-core --lib` 1658 项通过（2 ignored）；`cargo fmt --all -- --check`、
+  `git diff --check` 通过。
 
 ## 验收
 
