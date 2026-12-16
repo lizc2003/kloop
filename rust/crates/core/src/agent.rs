@@ -17,7 +17,6 @@ use crate::tools::JournalNote;
 use crate::tools::ToolCtx;
 use crate::tools::ToolJournal;
 use crate::tools::ToolJournalReceiver;
-use crate::tools::dispatch_tools;
 use crate::usage::{ProviderUsageRecord, UsageOperation};
 use kloop_protocol::AssistantOutcome;
 use kloop_protocol::ContentBlock;
@@ -1107,7 +1106,10 @@ impl Turn<'_> {
         let dispatch = async {
             match schema {
                 Some(schema) => dispatch_structured_tools(dispatch_uses, &ctx, schema).await,
-                None => (dispatch_tools(dispatch_uses, &ctx).await, None),
+                None => (
+                    crate::tools::dispatch_normalized_tools(dispatch_uses, &ctx).await,
+                    None,
+                ),
             }
         };
         let (results, structured_output) =
@@ -1460,7 +1462,9 @@ async fn dispatch_structured_tools(
         }
     }
 
-    let ordinary_results = dispatch_tools(ordinary_calls, ctx).await;
+    // `tool_uses` reached dispatch_round normalized, so execution must not
+    // unwrap another call_tool layer here.
+    let ordinary_results = crate::tools::dispatch_normalized_tools(ordinary_calls, ctx).await;
     for (position, result) in ordinary_positions.into_iter().zip(ordinary_results) {
         results[position] = Some(result);
     }

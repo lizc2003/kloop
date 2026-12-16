@@ -31,6 +31,7 @@ impl CappedPrefix {
         self.capped = true;
     }
 
+    #[cfg(test)]
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes
     }

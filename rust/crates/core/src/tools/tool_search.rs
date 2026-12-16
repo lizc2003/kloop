@@ -2652,6 +2652,65 @@ mod tests {
         );
     }
 
+    /// A turn normalizes a round once, and execution must not unwrap the
+    /// result a second time. A double-wrapped envelope stays `call_tool` and
+    /// reports the unwrapped-envelope error instead of running the inner tool
+    /// that the single unwrap exposed.
+    #[tokio::test]
+    async fn a_double_wrapped_call_tool_is_not_unwrapped_twice() {
+        let ctx = deferred_ctx("double-call-tool");
+        let (out, is_error) = run_tool(
+            "tool_search",
+            json!({"query": "select:srv__web_search"}),
+            &ctx,
+        )
+        .await;
+        assert!(!is_error, "{out}");
+
+        let provider = Provider::mock(vec![
+            vec![AssistantBlock::ToolUse {
+                id: "t1".into(),
+                name: "call_tool".into(),
+                input: json!({
+                    "tool_name": "call_tool",
+                    "params": {"tool_name": "srv__web_search", "params": {"q": "x"}}
+                }),
+            }],
+            vec![AssistantBlock::Text {
+                text: "done".into(),
+            }],
+        ]);
+        let mut cfg = ctx.cfg.test_clone();
+        cfg.set_test_provider(provider);
+        let cfg = Arc::new(cfg);
+        let mut history = History::new(cfg.offload_dir.clone());
+        history.record(Message::user_text("call it twice"));
+        let ui: Arc<dyn crate::agent::Ui> = Arc::new(crate::tools::testutil::SilentUi);
+        let outcome =
+            crate::agent::run_turn(&cfg, &mut history, &ui, &CancellationToken::new(), 0).await;
+        assert_eq!(outcome.reason, crate::agent::EndReason::Completed);
+
+        let (content, is_error) = history
+            .messages()
+            .iter()
+            .find_map(|message| match message.content.first() {
+                Some(ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                    ..
+                }) if tool_use_id == "t1" => Some((content.as_text(), *is_error)),
+                _ => None,
+            })
+            .expect("the double-wrapped call must get a result");
+        assert!(is_error, "{content}");
+        assert!(
+            content.contains("envelope reached execution without being unwrapped"),
+            "{content}"
+        );
+        assert!(!content.contains("ran srv__web_search"), "{content}");
+    }
+
     /// An envelope field the schema does not declare is refused before the
     /// inner call runs; it used to be dropped silently by the unwrap step.
     #[tokio::test]

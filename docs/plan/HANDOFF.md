@@ -30,7 +30,9 @@
 server/cli 测试跨 crate 使用的 `Rollout::new_with_runtime*`、`seatbelt_profile`、`Scheduler::with_clock`
 保留公开。私有目录创建、链接提示文案、单复数、`worktree` 丢弃文案、有界前缀、三种后台执行收尾、
 `TurnOutcome` 未开始字面量、sampling 收尾和 UTC 时间格式各收成一份；`dispatch_round` 每轮只归一化一次
-tool_use，`as_note` 穷尽列举，`fs` 独立文本读取上限。可选条目 `tree_writes` 未做。验证见 plan 321。
+tool_use，`as_note` 穷尽列举，`fs` 独立文本读取上限。可选条目 `tree_writes` 未做。复审修掉普通回合
+把已归一化的调用又交给会二次归一化的入口、导致双层 `call_tool` 执行内层工具的问题，并补了回合级回归
+用例。验证见 plan 321。
 
 **Plan 320 ✅：会话落盘失败经 Ui 提示；回合终止行与 history 小整理（2026-12-15）**。
 `persist_into` 失败不再直接写 stderr，只在 `History` 里置一个待发警告；agent 循环在每轮边界和回合结束

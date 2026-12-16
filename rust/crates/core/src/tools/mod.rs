@@ -73,6 +73,7 @@ pub use catalog::tool_defs;
 pub use catalog::tool_merge_warnings;
 pub(crate) use codemode::ProgramToolManifest;
 pub(crate) use codemode::capture_program_tool_manifest;
+pub(crate) use dispatch::dispatch_normalized_tools;
 pub use dispatch::dispatch_tools;
 pub(crate) use fs::displayed_range;
 pub(crate) use fs::open_bound_read_target;

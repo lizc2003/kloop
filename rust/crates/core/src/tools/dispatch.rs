@@ -116,7 +116,17 @@ pub async fn dispatch_tools(
     // call_tool envelopes are unwrapped before anything else looks at the
     // calls: concurrency batching, hooks, permissions and the UI must all
     // judge the inner tool, never the wrapper.
-    let tool_uses = normalize_tool_uses(tool_uses);
+    dispatch_normalized_tools(normalize_tool_uses(tool_uses), ctx).await
+}
+
+/// Execute calls that already went through [`normalize_tool_uses`]. The turn
+/// loop normalizes a round once so dispatch and instruction discovery see the
+/// same shape; handing that shape here keeps a nested `call_tool` from being
+/// unwrapped a second time.
+pub(crate) async fn dispatch_normalized_tools(
+    tool_uses: Vec<(String, String, Value)>,
+    ctx: &ToolCtx,
+) -> Vec<ContentBlock> {
     let sources = &ctx.cfg.tool_sources;
     let expected_program_source = |name: &str| {
         ctx.from_program
