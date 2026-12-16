@@ -57,8 +57,12 @@
 - `/compact` 在回合循环之外改 History，原先写盘失败只留下警告，成功文案照旧。现在命令自己取出
   警告并附在 `SlashResult` 文案后（“继续不落盘”），不依赖后续回合补发。
 - `/rewind` 在 `history.flush_approval_backlog()` 之后就把旧 History 换成分支，失败的警告会永久
-  丢掉。现在该失败进 `Rewound.notes`，与这次回退的其它说明一起给用户。
+  丢掉。现在旧会话的失败进 `Rewound.notes`。
+- 同一处也补上了新分支自己的失败：复制缓存占位记录、采纳路由或写回退摘要失败都会留在分支的
+  History 里，而 TUI 切到分支后用户可能直接退出。现在回退返回前一并取出，写入 notes。
+- 待发警告只存原始错误，由各调用方按文件措辞：旧会话那条说“previous session file could not be
+  updated; the new branch is a different file”，不会让用户误以为新分支也停了落盘。
 
-验证：`cargo test -p kloop-core --lib` 1651 项通过（含新增的落盘警告、schema 终止行、预览等价性、
-/compact 与 /rewind 写失败用例），`cargo clippy -p kloop-core --lib`（仅既有告警）、
+验证：`cargo test -p kloop-core --lib` 1652 项通过（含新增的落盘警告、schema 终止行、预览等价性、
+/compact 与 /rewind 两个文件写失败用例），`cargo clippy -p kloop-core --lib`（仅既有告警）、
 `cargo fmt -p kloop-core -- --check`、`git diff --check` 通过；未跑 workspace 全量、parity、真实 API。

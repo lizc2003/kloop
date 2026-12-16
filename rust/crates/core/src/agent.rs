@@ -406,8 +406,10 @@ async fn run_turn_with_options(
 /// the same [`Ui`] as everything else, because a direct stderr write lands in
 /// the middle of a TUI's frame.
 fn report_persistence_warning(history: &mut History, ui: &dyn Ui) {
-    if let Some(warning) = history.take_persistence_warning() {
-        ui.emit(&Event::Note(crate::event::warning_note(&warning)));
+    if let Some(failure) = history.take_persistence_failure() {
+        ui.emit(&Event::Note(crate::event::warning_note(&format!(
+            "session persistence failed ({failure}); continuing without it"
+        ))));
     }
 }
 

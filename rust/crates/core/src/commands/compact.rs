@@ -86,8 +86,10 @@ pub async fn run(
     // This command rewrites History outside the turn loop, so no later round
     // boundary will surface a failed write: say it here, with the compaction
     // result, before the user can quit believing the session was saved.
-    if let Some(warning) = history.take_persistence_warning() {
-        output.push_str(&format!("; {warning}"));
+    if let Some(failure) = history.take_persistence_failure() {
+        output.push_str(&format!(
+            "; session persistence failed ({failure}); continuing without it"
+        ));
     }
     SlashResult::message(output)
 }

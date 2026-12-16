@@ -109,15 +109,19 @@ pub async fn rewind(
     // Background calls can still report approvals as they stop. Flush to the
     // old file while its History still owns the writer — and say so here when
     // it fails, because the branch is about to replace this History and no
-    // later turn boundary can surface the warning.
+    // later turn boundary can surface the failure.
     history.flush_approval_backlog();
-    if let Some(warning) = history.take_persistence_warning() {
-        notes.push(format!("rewind: {warning}"));
+    if let Some(failure) = history.take_persistence_failure() {
+        notes.push(format!(
+            "rewind: the previous session file could not be updated ({failure}); \
+             the new branch is a different file"
+        ));
     }
     let cfg = fresh.clone_with_provider_route(route);
     if let Some(summary) = summary {
         summary.record(&mut branch);
     }
+    note_branch_persistence(&mut branch, &mut notes);
     // The branch is the live session now: the guard must not remove it.
     fork_guard.disarm();
     Ok(RewindOutcome::Rewound(Box::new(Rewound {
@@ -127,6 +131,19 @@ pub async fn rewind(
         report,
         notes,
     })))
+}
+
+/// The branch becomes the live session here, so a write it already lost has to
+/// be said now: the turn loop would only say it at the next boundary, which the
+/// user is free never to reach. The wording names the branch's own file — the
+/// session being left was a different file that failed for its own reason.
+fn note_branch_persistence(branch: &mut History, notes: &mut Vec<String>) {
+    if let Some(failure) = branch.take_persistence_failure() {
+        notes.push(format!(
+            "rewind: the branch file could not be updated ({failure}); \
+             this session is running in memory only"
+        ));
+    }
 }
 
 /// Fork the live session at `seq` and load the branch: the new id, its messages,
@@ -367,12 +384,54 @@ mod tests {
             branch
                 .notes
                 .iter()
-                .any(|note| note.contains("session persistence failed")),
+                .any(|note| note.contains("the previous session file could not be updated")),
+            "{:?}",
+            branch.notes
+        );
+        assert!(
+            !branch
+                .notes
+                .iter()
+                .any(|note| note.contains("branch file could not be updated")),
             "{:?}",
             branch.notes
         );
         drop(branch);
         let _ = std::fs::remove_dir_all(dir.path());
+    }
+
+    /// A write the branch itself lost is reported with the rewind too, and
+    /// names the branch: the session is becoming the live one, so leaving the
+    /// warning inside it would wait for a turn boundary the user may never
+    /// reach.
+    #[test]
+    fn a_failed_branch_write_is_reported_with_the_rewind() {
+        let dir = temp_dir("branch-write-failure");
+        let cfg = TestConfig::new("branch-write-failure")
+            .dirs(dir.path())
+            .build()
+            .test_clone();
+        let mut branch = History::new(dir.path().to_path_buf());
+        branch.attach_rollout(
+            Rollout::new_with_initial_route(
+                session_path(dir.path(), "20260101-000001"),
+                &cfg.provider_route,
+            )
+            .unwrap(),
+        );
+        branch.record(Message::user_text("recorded"));
+        branch.inject_append_failure();
+        branch.record(Message::user_text("lost"));
+
+        let mut notes = Vec::new();
+        note_branch_persistence(&mut branch, &mut notes);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("branch file could not be updated"),
+            "{notes:?}"
+        );
+        assert!(notes[0].contains("running in memory only"), "{notes:?}");
+        assert!(branch.take_persistence_failure().is_none());
     }
 
     /// A rewind carries the live route onto the branch by appending a route

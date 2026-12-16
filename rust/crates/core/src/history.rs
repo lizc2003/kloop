@@ -101,10 +101,11 @@ pub struct History {
     reduction: ReductionState,
     background_wait_reminder: Option<String>,
     approval_backlog: ApprovalBacklog,
-    /// The one failure a write to the session file has produced since the agent
+    /// The error from the one failed write to the session file since the agent
     /// loop last asked. Taken and shown at the next turn or round boundary;
-    /// writing it straight to stderr would land in the middle of a TUI.
-    persistence_warning: Option<String>,
+    /// writing it straight to stderr would land in the middle of a TUI, and the
+    /// caller words it for which file stopped being written.
+    persistence_failure: Option<String>,
 }
 
 impl History {
@@ -124,7 +125,7 @@ impl History {
             reduction: ReductionState::default(),
             background_wait_reminder: None,
             approval_backlog: ApprovalBacklog::default(),
-            persistence_warning: None,
+            persistence_failure: None,
         }
     }
 
@@ -159,7 +160,7 @@ impl History {
             reduction: ReductionState::resumed(quiet_since, resumed.request_stubs),
             background_wait_reminder: None,
             approval_backlog: ApprovalBacklog::default(),
-            persistence_warning: None,
+            persistence_failure: None,
         }
     }
 
@@ -436,7 +437,7 @@ impl History {
             let mut store = SessionStubStore {
                 offload_dir: &self.offload_dir,
                 rollout: &mut self.rollout,
-                warning: &mut self.persistence_warning,
+                failure: &mut self.persistence_failure,
             };
             crate::request_reduction::reduce(&mut view, &mut self.reduction, request, &mut store);
         }
@@ -694,7 +695,7 @@ impl History {
     /// written now.
     fn persist(&mut self, write: impl FnOnce(&mut Rollout) -> std::io::Result<()>) {
         self.flush_approval_backlog();
-        persist_into(&mut self.rollout, &mut self.persistence_warning, write);
+        persist_into(&mut self.rollout, &mut self.persistence_failure, write);
     }
 
     pub(crate) fn flush_approval_backlog(&mut self) {
@@ -702,18 +703,19 @@ impl History {
         for (tool_use_id, record) in backlog {
             persist_into(
                 &mut self.rollout,
-                &mut self.persistence_warning,
+                &mut self.persistence_failure,
                 |rollout| rollout.append_approval(&tool_use_id, &record),
             );
         }
     }
 
-    /// Hand back the one warning a failed session write produced since the last
-    /// call. The notice travels through the front end like every other note, so
-    /// it cannot land in the middle of a repainted TUI; `None` means there is
-    /// nothing new to say.
-    pub(crate) fn take_persistence_warning(&mut self) -> Option<String> {
-        self.persistence_warning.take()
+    /// Hand back the error from the one failed session write since the last
+    /// call. The caller words the notice for its own situation — one file
+    /// failing does not mean a session that just moved to another is affected —
+    /// and it travels through the front end like every other note, so it cannot
+    /// land in the middle of a repainted TUI.
+    pub(crate) fn take_persistence_failure(&mut self) -> Option<String> {
+        self.persistence_failure.take()
     }
 
     pub fn messages(&self) -> &[Message] {
@@ -971,12 +973,12 @@ pub(crate) fn write_offload_file(dir: &Path, content: &str) -> std::io::Result<P
 }
 
 /// Write through the session file; on failure stop persisting for the rest of
-/// the session and leave the one warning the front end will show. Returns
+/// the session and leave the one error the front end will report. Returns
 /// whether the line reached the file — `true` too for a history that has no
 /// file, where nothing is ever lost.
 fn persist_into(
     rollout: &mut Option<Rollout>,
-    warning: &mut Option<String>,
+    failure: &mut Option<String>,
     write: impl FnOnce(&mut Rollout) -> std::io::Result<()>,
 ) -> bool {
     let Some(file) = rollout else {
@@ -985,9 +987,7 @@ fn persist_into(
     match write(file) {
         Ok(()) => true,
         Err(e) => {
-            *warning = Some(format!(
-                "session persistence failed ({e}); continuing without it"
-            ));
+            *failure = Some(e.to_string());
             *rollout = None;
             false
         }
@@ -997,7 +997,7 @@ fn persist_into(
 struct SessionStubStore<'a> {
     offload_dir: &'a Path,
     rollout: &'a mut Option<Rollout>,
-    warning: &'a mut Option<String>,
+    failure: &'a mut Option<String>,
 }
 
 impl StubStore for SessionStubStore<'_> {
@@ -1006,7 +1006,7 @@ impl StubStore for SessionStubStore<'_> {
     }
 
     fn record(&mut self, stub: &FrozenStub) -> bool {
-        persist_into(self.rollout, self.warning, |rollout| {
+        persist_into(self.rollout, self.failure, |rollout| {
             rollout.append_request_stub(stub)
         })
     }

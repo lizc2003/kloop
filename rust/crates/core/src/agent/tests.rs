@@ -4153,7 +4153,7 @@ async fn a_failed_session_write_is_reported_once_through_the_ui() {
         warnings[0]
     );
     assert!(
-        history.take_persistence_warning().is_none(),
+        history.take_persistence_failure().is_none(),
         "the turn handed the warning to the front end"
     );
 
