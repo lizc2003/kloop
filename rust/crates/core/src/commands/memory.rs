@@ -25,13 +25,7 @@ pub fn run(args: &str, cfg: &Config) -> SlashResult {
         (None, _, _) | (Some("list"), None, None) => list(store),
         (Some("show"), Some(name), None) | (Some("read"), Some(name), None) => {
             match store.read(name) {
-                Ok(Some(entry)) => SlashResult::message(format!(
-                    "{} ({})\n{}\n\n{}",
-                    entry.name,
-                    entry.kind.as_str(),
-                    entry.description,
-                    entry.content
-                )),
+                Ok(Some(entry)) => SlashResult::message(entry.render_full()),
                 Ok(None) => SlashResult::message(format!("no memory named '{name}'")),
                 Err(error) => SlashResult::message(format!("cannot read memory: {error:#}")),
             }

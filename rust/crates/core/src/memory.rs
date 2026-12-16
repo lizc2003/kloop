@@ -10,6 +10,7 @@
 //! private state root is denied to them, and the only way in is the `memory`
 //! tool and `/memory`.
 
+use std::io::BufRead as _;
 use std::io::Read as _;
 use std::path::Path;
 use std::path::PathBuf;
@@ -59,6 +60,10 @@ impl MemoryType {
             Self::Reference => "reference",
         }
     }
+
+    pub fn names() -> Vec<&'static str> {
+        Self::ALL.into_iter().map(Self::as_str).collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +74,27 @@ pub struct MemoryEntry {
     pub content: String,
     /// When the file was last written, used to order the index newest first.
     pub modified: SystemTime,
+}
+
+impl MemoryEntry {
+    pub fn index_line(&self) -> String {
+        format!(
+            "- {} — {} ({})\n",
+            self.name,
+            self.description,
+            self.kind.as_str()
+        )
+    }
+
+    pub fn render_full(&self) -> String {
+        format!(
+            "{} ({})\n{}\n\n{}",
+            self.name,
+            self.kind.as_str(),
+            self.description,
+            self.content
+        )
+    }
 }
 
 /// The memory directory of one project. Cheap to clone; all state is the path.
@@ -133,6 +159,19 @@ impl MemoryStore {
     /// Every readable memory, newest first, ties by name. A file that cannot
     /// be parsed or read is skipped: one damaged entry must not hide the rest.
     pub fn list(&self) -> Result<Vec<MemoryEntry>> {
+        self.list_by(Self::read_entry)
+    }
+
+    /// Header-only listing for the injected index: its lines never show the
+    /// body, so there is no reason to read it.
+    fn list_index(&self) -> Result<Vec<MemoryEntry>> {
+        self.list_by(Self::read_header)
+    }
+
+    fn list_by(
+        &self,
+        read: fn(&Self, &str) -> Result<Option<MemoryEntry>>,
+    ) -> Result<Vec<MemoryEntry>> {
         self.check_dir()?;
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(entries) => entries,
@@ -162,7 +201,7 @@ impl MemoryStore {
             if validate_name(name).is_err() {
                 continue;
             }
-            if let Ok(Some(memory)) = self.read(name) {
+            if let Ok(Some(memory)) = read(self, name) {
                 memories.push(memory);
             }
         }
@@ -178,7 +217,19 @@ impl MemoryStore {
     pub fn read(&self, name: &str) -> Result<Option<MemoryEntry>> {
         validate_name(name)?;
         self.check_dir()?;
+        self.read_entry(name)
+    }
+
+    /// Read one entry under a directory check the caller already did.
+    fn read_entry(&self, name: &str) -> Result<Option<MemoryEntry>> {
         let Some((raw, modified)) = read_bounded(&self.path(name))? else {
+            return Ok(None);
+        };
+        parse_entry(name, &raw, modified).map(Some)
+    }
+
+    fn read_header(&self, name: &str) -> Result<Option<MemoryEntry>> {
+        let Some((raw, modified)) = read_frontmatter(&self.path(name))? else {
             return Ok(None);
         };
         parse_entry(name, &raw, modified).map(Some)
@@ -220,12 +271,10 @@ impl MemoryStore {
 
     pub fn delete(&self, name: &str) -> Result<bool> {
         validate_name(name)?;
-        match std::fs::symlink_metadata(&self.dir) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
-            Ok(_) => {}
+        self.check_parent()?;
+        if !Self::check_directory(&self.dir, "memory path is not a directory")? {
+            return Ok(false);
         }
-        self.ensure_dir()?;
         let _lock = crate::state_lock::StateLock::acquire(&self.dir.join(LOCK_FILE))?;
         let path = self.path(name);
         match std::fs::remove_file(&path) {
@@ -246,7 +295,7 @@ impl MemoryStore {
     /// [`Self::index`] plus how many entries did not fit. A caller that just
     /// wrote an entry uses the count to say what a new session will not see.
     pub fn index_report(&self) -> Result<Option<(String, usize)>> {
-        let entries = self.list()?;
+        let entries = self.list_index()?;
         if entries.is_empty() {
             return Ok(None);
         }
@@ -264,12 +313,7 @@ impl MemoryStore {
         let noun = kloop_protocol::plural_noun(entries.len(), "entry", "entries");
         let mut output = format!("memory: {} {noun}\n", entries.len());
         for entry in &entries {
-            output.push_str(&format!(
-                "- {} — {} ({})\n",
-                entry.name,
-                entry.description,
-                entry.kind.as_str()
-            ));
+            output.push_str(&entry.index_line());
         }
         Ok(output)
     }
@@ -283,15 +327,8 @@ impl MemoryStore {
     /// callers treat it as empty.
     fn check_dir(&self) -> Result<()> {
         self.check_parent()?;
-        match std::fs::symlink_metadata(&self.dir) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                Err(crate::session_store::linked_private_dir(&self.dir).into())
-            }
-            Ok(metadata) if !metadata.is_dir() => bail!("memory path is not a directory"),
-            Ok(_) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+        Self::check_directory(&self.dir, "memory path is not a directory")?;
+        Ok(())
     }
 
     /// The project partition is created by kloop; a symlink there would make
@@ -301,31 +338,29 @@ impl MemoryStore {
         let Some(parent) = self.dir.parent() else {
             return Ok(());
         };
-        match std::fs::symlink_metadata(parent) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                Err(crate::session_store::linked_private_dir(parent))
-            }
-            Ok(metadata) if !metadata.is_dir() => Err(std::io::Error::other(
-                "memory project path is not a directory",
-            )),
-            Ok(_) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
+        Self::check_directory(parent, "memory project path is not a directory")?;
+        Ok(())
     }
 
     fn ensure_dir(&self) -> std::io::Result<()> {
         self.check_parent()?;
-        match std::fs::symlink_metadata(&self.dir) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                Err(crate::session_store::linked_private_dir(&self.dir))
-            }
-            Ok(metadata) if metadata.is_dir() => Ok(()),
-            Ok(_) => Err(std::io::Error::other("memory path is not a directory")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                crate::session_store::create_private_dir_all(&self.dir)
-            }
+        if !Self::check_directory(&self.dir, "memory path is not a directory")? {
+            crate::session_store::create_private_dir_all(&self.dir)?;
+        }
+        Ok(())
+    }
+
+    /// `Ok(false)` when the path is missing, `Err` for a symlink, a
+    /// non-directory, or an OS error.
+    fn check_directory(path: &Path, not_dir: &'static str) -> std::io::Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                Err(crate::session_store::linked_private_dir(path))
+            }
+            Ok(metadata) if !metadata.is_dir() => Err(std::io::Error::other(not_dir)),
+            Ok(_) => Ok(true),
         }
     }
 }
@@ -349,12 +384,7 @@ fn render_index(entries: &[MemoryEntry], reserve: usize) -> (String, usize) {
     text.push_str("\n\n");
     let mut omitted = 0;
     for (index, entry) in entries.iter().enumerate() {
-        let line = format!(
-            "- {} — {} ({})\n",
-            entry.name,
-            entry.description,
-            entry.kind.as_str()
-        );
+        let line = entry.index_line();
         if text.len() + line.len() + reserve > MAX_INDEX_BYTES {
             omitted = entries.len() - index;
             break;
@@ -423,20 +453,15 @@ fn contains_index_boundary(text: &str) -> bool {
 }
 
 fn sanitize_content(raw: &str) -> Result<String> {
-    let normalized = raw.replace("\r\n", "\n");
-    let mut content = String::with_capacity(normalized.len());
-    for ch in normalized.chars() {
-        match ch {
-            '\r' => {
-                if !content.ends_with('\n') {
-                    content.push('\n');
-                }
-            }
-            '\n' | '\t' => content.push(ch),
-            ch if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') => content.push(' '),
-            ch => content.push(ch),
-        }
-    }
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let content: String = normalized
+        .chars()
+        .map(|ch| match ch {
+            '\n' | '\t' => ch,
+            ch if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') => ' ',
+            ch => ch,
+        })
+        .collect();
     let content = content.trim().to_string();
     if content.is_empty() {
         bail!("memory content must not be empty");
@@ -493,7 +518,7 @@ fn parse_entry(name: &str, raw: &str, modified: SystemTime) -> Result<MemoryEntr
     })
 }
 
-fn read_bounded(path: &Path) -> Result<Option<(String, SystemTime)>> {
+fn open_regular(path: &Path) -> Result<Option<(std::fs::File, SystemTime)>> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -519,11 +544,45 @@ fn read_bounded(path: &Path) -> Result<Option<(String, SystemTime)>> {
         return Ok(None);
     }
     let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
+    Ok(Some((file, modified)))
+}
+
+fn read_bounded(path: &Path) -> Result<Option<(String, SystemTime)>> {
+    let Some((file, modified)) = open_regular(path)? else {
+        return Ok(None);
+    };
     let mut raw = String::new();
     file.take(MAX_FILE_BYTES as u64 + 1)
         .read_to_string(&mut raw)?;
     if raw.len() > MAX_FILE_BYTES {
         bail!("memory entry is larger than {MAX_FILE_BYTES} bytes");
+    }
+    Ok(Some((raw, modified)))
+}
+
+/// Read only through the closing frontmatter line, leaving the body on disk.
+fn read_frontmatter(path: &Path) -> Result<Option<(String, SystemTime)>> {
+    let Some((file, modified)) = open_regular(path)? else {
+        return Ok(None);
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut raw = String::new();
+    let mut line = String::new();
+    if reader.read_line(&mut line)? == 0 {
+        return Ok(Some((raw, modified)));
+    }
+    raw.push_str(&line);
+    if line == "---\n" {
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            raw.push_str(&line);
+            if line == "---\n" {
+                break;
+            }
+        }
     }
     Ok(Some((raw, modified)))
 }
@@ -711,6 +770,16 @@ mod tests {
         let entry = store.read("line").unwrap().unwrap();
         assert_eq!(entry.description, "first second third");
         assert_eq!(entry.content, "one\ntwo\nthree four five");
+    }
+
+    #[test]
+    fn bare_carriage_returns_preserve_blank_lines() {
+        let (_root, store) = store("memory-crlf-gaps");
+        store
+            .write("gaps", "description", MemoryType::User, "a\r\rb\nc\r\rd")
+            .unwrap();
+        let entry = store.read("gaps").unwrap().unwrap();
+        assert_eq!(entry.content, "a\n\nb\nc\n\nd");
     }
 
     #[cfg(unix)]
@@ -926,6 +995,7 @@ mod tests {
         assert!(omitted > 0);
         assert!(index.len() <= MAX_INDEX_BYTES, "{}", index.len());
         assert!(index.contains(INDEX_TRUNCATED));
+        assert!(index.ends_with(INDEX_CLOSE));
         assert!(index.contains("entry-79"), "{index}");
         assert!(!index.contains("entry-00"), "{index}");
 
@@ -936,21 +1006,21 @@ mod tests {
     }
 
     #[test]
-    fn index_truncates_to_the_byte_budget_and_stays_closed() {
-        let (_root, store) = store("memory-index-cap");
-        for index in 0..80 {
-            store
-                .write(
+    fn index_for_truncates_in_memory_entries_from_the_oldest() {
+        let entries: Vec<_> = (0..80)
+            .map(|index| {
+                memory_entry(
                     &format!("entry-{index:02}"),
                     &"d".repeat(MAX_DESCRIPTION_CHARS),
-                    MemoryType::Project,
-                    "body",
                 )
-                .unwrap();
-        }
-        let index = store.index().unwrap().unwrap();
+            })
+            .collect();
+        let (index, omitted) = index_for(&entries);
+        assert!(omitted > 0);
         assert!(index.len() <= MAX_INDEX_BYTES, "{}", index.len());
         assert!(index.contains(INDEX_TRUNCATED));
         assert!(index.ends_with(INDEX_CLOSE));
+        assert!(index.contains("entry-00"), "{index}");
+        assert!(!index.contains("entry-79"), "{index}");
     }
 }

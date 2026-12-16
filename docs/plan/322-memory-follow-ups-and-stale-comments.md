@@ -1,6 +1,6 @@
-# Plan 322 — memory 模块收尾与过期注释
+# Plan 322 — memory 模块收尾与过期注释 ✅
 
-> 2026-12-08 立；待实现。来源：2026-12-08 代码扫描（HANDOFF 〇⁷）。读代码确认，未运行。
+> 2026-12-08 立；2026-12-16 实现。来源：2026-12-08 代码扫描（HANDOFF 〇⁷）。读代码确认，未运行。
 
 ## 1. memory（plan 307 的后续）
 
@@ -42,3 +42,8 @@
 - memory 单测：`\r\r` 保留空行；合并后的截断测试仍覆盖"最旧的被丢、list 完整、索引不超过 8 KiB、以闭合标签结尾"。
 - 工具测试：write / delete 走 spawn_blocking 后，四个动作的现有测试通过。
 - 注释类改动按"不改代码"的规则核对差异。
+
+## 验证（2026-12-16）
+
+- `cargo fmt -p kloop-core`；`cargo test -p kloop-core --lib memory::` 24 项通过（含 memory、`/memory`、memory 工具四动作与截断、`\r\r` 回归）；`cargo test -p kloop-core --lib project_memory` 3 项通过。
+- `git diff --check` 通过；未跑 workspace 全量、clippy、parity、真实 API。

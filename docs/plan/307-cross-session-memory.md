@@ -86,7 +86,8 @@
 - **只有主 agent 能写**：工具仍在所有深度注册（sub-agent 也注入了索引，需要能 `read`），但
   `ctx.depth > 0` 时 `write`/`delete` 直接报错，提示把要记的内容交回主 agent。原因：sub-agent
   的工具调用在 TUI 里折进 Agent 行（只留会被覆盖的 `last_tool` 预览），满足不了「每次写入都有
-  一行」。主 agent 的 `run_program` 内层调用是独立行，不受影响。
+  一行」。主 agent 的 `run_program` 内层调用是独立行，不受影响。（2026-12-08 落地结果
+  已取代此句：`from_program` 的 `run_program` 内层调用同样拒绝写删，见下方「落地结果」。）
 
 ### R2. 索引边界不可伪造
 

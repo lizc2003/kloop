@@ -309,8 +309,9 @@ pub struct Config {
     /// Project memory: the store the `memory` tool writes and the frozen index
     /// this session sees (plan 307). The index is captured when the Config is
     /// built, so a write during the session leaves the request prefix alone;
-    /// a new session (or `/clear`) reads the files again. None under `--mock`
-    /// or when the store could not be read.
+    /// a new session (or `/clear`) reads the files again. None under `--mock`;
+    /// an index that cannot be read at startup still keeps the store, with no
+    /// index until a new session reloads.
     pub project_memory: Option<crate::memory::ProjectMemory>,
     /// Optional sampling-round guardrail. Interactive/server turns and sub-agents
     /// leave this unset and run until the model finishes, the user interrupts, or
@@ -582,7 +583,6 @@ impl Config {
             system,
             cwd,
             project_instructions,
-            project_memory,
             max_rounds,
             offload_dir,
             sessions_dir,
@@ -605,7 +605,9 @@ impl Config {
             request_reduction,
             skills,
             surface,
-            // Session-level: rebuilt below.
+            // Session-level: rebuilt below. Project memory re-reads disk so
+            // writes from the session being replaced are visible.
+            project_memory,
             permissions,
             file_state: _,
             session_id: _,

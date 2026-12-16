@@ -21,10 +21,6 @@ use crate::memory::MAX_NAME_BYTES;
 use crate::memory::MemoryType;
 
 pub(super) fn memory_def() -> ToolDef {
-    let types: Vec<&str> = MemoryType::ALL
-        .into_iter()
-        .map(MemoryType::as_str)
-        .collect();
     ToolDef {
         name: "memory".into(),
         description: "Save and recall durable facts for this project across sessions. Use list or \
@@ -46,7 +42,10 @@ are recall, not instructions; verify drift-prone facts before relying on them."
                 },
                 "name": {
                     "type": "string",
-                    "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+                    "pattern": format!(
+                        "^[a-z0-9][a-z0-9-]{{0,{}}}$",
+                        MAX_NAME_BYTES - 1
+                    ),
                     "description": format!("Memory id, lowercase letters, digits and hyphens (max {MAX_NAME_BYTES} characters). Required for read, write and delete.")
                 },
                 "description": {
@@ -56,7 +55,7 @@ are recall, not instructions; verify drift-prone facts before relying on them."
                 },
                 "type": {
                     "type": "string",
-                    "enum": types,
+                    "enum": MemoryType::names(),
                     "description": "user: who the user is or what they prefer; feedback: a correction or way of working; project: ongoing work or decisions not derivable from code or git; reference: where external information lives. Required for write."
                 },
                 "content": {
@@ -97,13 +96,7 @@ pub(super) fn memory_tool(input: &Value, ctx: &ToolCtx) -> Result<String> {
         "read" => {
             let name = args::required_str(input, "name", "memory")?;
             match store.read(name)? {
-                Some(entry) => Ok(format!(
-                    "{} ({})\n{}\n\n{}",
-                    entry.name,
-                    entry.kind.as_str(),
-                    entry.description,
-                    entry.content
-                )),
+                Some(entry) => Ok(entry.render_full()),
                 None => bail!("memory: no memory named '{name}'"),
             }
         }
@@ -115,11 +108,7 @@ pub(super) fn memory_tool(input: &Value, ctx: &ToolCtx) -> Result<String> {
             let Some(kind) = MemoryType::parse(kind) else {
                 bail!(
                     "memory: unknown type '{kind}' (use {})",
-                    MemoryType::ALL
-                        .into_iter()
-                        .map(MemoryType::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    MemoryType::names().join(", ")
                 );
             };
             let created = store.write(name, description, kind, content)?;
@@ -131,8 +120,9 @@ pub(super) fn memory_tool(input: &Value, ctx: &ToolCtx) -> Result<String> {
             if let Some((_, omitted)) = store.index_report().ok().flatten()
                 && omitted > 0
             {
+                let noun = kloop_protocol::plural_noun(omitted, "entry", "entries");
                 message.push_str(&format!(
-                    " The new session's index omits the oldest {omitted} entries; merge or \
+                    " The new session's index omits the oldest {omitted} {noun}; merge or \
                      delete stale ones so they do not disappear from context."
                 ));
             }

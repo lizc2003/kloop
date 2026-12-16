@@ -1360,9 +1360,6 @@ async fn turn_rounds(
     }
 }
 
-/// Put the failed results for unreadable calls back where their calls were.
-/// Pairing is by id, but order is what a person reads in the transcript, so a
-/// result sits next to the call it answers.
 /// Run a round's dispatch while writing each note its calls send ("about to
 /// run", a permission question) into the session file, acknowledging only once
 /// the line is written. The dispatch holds a sender for as long as it runs, so
@@ -1391,6 +1388,9 @@ async fn journal_tool_calls<T>(
     }
 }
 
+/// Put the failed results for unreadable calls back where their calls were.
+/// Pairing is by id, but order is what a person reads in the transcript, so a
+/// result sits next to the call it answers.
 fn merge_invalid_results(
     blocks: &[ContentBlock],
     invalid: &[(String, String)],

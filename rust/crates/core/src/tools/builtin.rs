@@ -333,9 +333,10 @@ impl Builtin {
             // background-agent surface is root-only.
             Self::RunAgent | Self::WaitForActivity | Self::StopAgent => Gate::Depth0,
             Self::ToolSearch | Self::CallTool | Self::Skill => Gate::Elsewhere,
-            // Project memory lives in the private state root and is writable
-            // through its own tool at every depth; `--mock` has no store and
-            // the tool answers unavailable.
+            // Project memory lives in the private state root. The tool is
+            // offered at every depth so sub-agents can read it, but depth > 0
+            // and run_program inner calls refuse write/delete; `--mock` has no
+            // store and the tool answers unavailable.
             Self::Memory => Gate::Always,
             // stop_program rides run_program's flag: without that tool there is
             // no program-* to stop.

@@ -1077,7 +1077,14 @@ fn execute_tool<'a>(
             }
             Builtin::TodoWrite => todo::todo_write_tool(input, ctx),
             Builtin::Skill => skill::skill_tool(input, ctx, workspace).await,
-            Builtin::Memory => memory::memory_tool(input, ctx),
+            Builtin::Memory => {
+                let input = input.clone();
+                let ctx = ctx.clone();
+                match tokio::task::spawn_blocking(move || memory::memory_tool(&input, &ctx)).await {
+                    Ok(result) => result,
+                    Err(error) => Err(anyhow!("memory: worker panicked: {error}")),
+                }
+            }
             Builtin::ToolSearch => tool_search::tool_search_tool(input, ctx, workspace).await,
             // Only malformed envelopes reach this arm — well-formed ones were
             // rewritten to the inner call at dispatch entry. Re-run the shared

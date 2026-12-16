@@ -111,9 +111,9 @@ pub(super) async fn sample_with_retry(
     // synthetic first message can be inserted with a pointer move instead of
     // copying the whole history a second time.
     //
-    // Project instructions, the (depth-0) skills catalog, and the deferred-tools
-    // notice ride every request as a synthetic first user message. Never
-    // recorded: resume rereads fresh files, and compaction cannot swallow it.
+    // The synthetic first user message is assembled by
+    // `agent::injected_segments`. Never recorded: resume rereads fresh files,
+    // and compaction cannot swallow it.
     if let Some(context) = injected {
         projected.insert(0, Message::user_text(context));
     }

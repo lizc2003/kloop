@@ -24,6 +24,8 @@
 
 ## 最近完成
 
+**Plan 322 ✅：memory 模块收尾与过期注释（2026-12-16）**。`sanitize_content` 先把 `\r\n` 归一为 `\n` 再单独替换 `\r`，`\r\r` 不再丢空行；`memory` 工具调用改走 `spawn_blocking`，避免持锁写删阻塞 runtime worker；列表与索引共用的读取不再重复校验，索引只读 frontmatter；目录存在/缺失/错误检查收拢成一处，`delete` 不再重复 `symlink_metadata`。条目索引行、完整渲染和类型名列表各收成一份，write 省略提示按单复数措辞，schema 的 name pattern 从 `MAX_NAME_BYTES` 派生；两个各写 80 份带 fsync 文件的截断测试合并，截断边界改用 `index_for` 在内存条目上测。修正七处过期注释与 plan 307 的 R1 注记。验证：core lib 过滤 `memory::` 24 项通过、`cargo fmt -p kloop-core`、`git diff --check`；未跑 workspace 全量、clippy、parity、真实 API。
+
 **Plan 321 ✅：core 死代码与共用 helper（2026-12-16）**。删掉零调用的 `Config::effective_permissions` /
 `effective_sandbox`、protocol 的两个 replay 判定，以及 `compact::run_compaction` 的生产形态（只留
 `#[cfg(test)]` route 包装，`CompactionStats` 删除）；十项只被测试调用的公开函数改 `#[cfg(test)]`，被
@@ -265,7 +267,7 @@ sub-agent 只读；索引按 mtime 倒序、超预算整条丢最旧，`list` �
 | **319** ✅ provider | Chat 轨按 pi 放宽（未知键、null、帧/choice/tool call 结构、finish_reason）；截断 helper；删 `thinking_signature` 旧 receipt 分支 | 小 | 已复核；推理回放拆到 324 |
 | **320** ✅ 落盘失败提示 | `persist_into` 直接 `eprintln!` 打乱 TUI，改经 Ui；结构化回合终止行；spill 多次遍历 | 小中 | 已复核；已实现 |
 | **321** ✅ core 死代码与 helper | 零调用 / 仅测试用的公开函数（含 `run_compaction` 兼容包装）；私有目录、文案、plural、有界读取、后台收尾等重复 | 中 | 调用点已脚本 + grep 核对 |
-| **322** memory 收尾与过期注释 | 正文 `\r\r` 丢空行；工具阻塞 worker；重复检查与格式；七处过期注释 | 小 | 已复核 |
+| **322** ✅ memory 收尾与过期注释 | 正文 `\r\r` 丢空行；工具阻塞 worker；重复检查与格式；七处过期注释 | 小 | 已复核 |
 | **323** 补扫未覆盖模块（只读） | shell/sandbox/bash 后台/子代理/codemode、CLI 与 TUI 主体等未逐行读的部分 | 大，分批 | — |
 | **324** ✅ Chat 推理回放 | 把 Chat 推理从只进 transcript 改成同路由回放（pi 模式）；319 只做宽松解析 | 中 | 已复核；由 319 拆分 |
 
