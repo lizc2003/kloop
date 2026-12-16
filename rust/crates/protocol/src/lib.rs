@@ -86,6 +86,17 @@ pub fn clip_chars<'a>(text: &'a str, max_chars: usize, suffix: &str) -> Cow<'a, 
     }
 }
 
+/// A count followed by its noun, adding the regular `s` unless the count is 1.
+pub fn plural(n: usize, singular: &str) -> String {
+    format!("{n} {singular}{}", if n == 1 { "" } else { "s" })
+}
+
+/// The noun for `n`, for counts that print the number separately or whose
+/// plural is irregular (`entry` / `entries`).
+pub fn plural_noun<'a>(n: usize, singular: &'a str, plural: &'a str) -> &'a str {
+    if n == 1 { singular } else { plural }
+}
+
 /// Lowercase hex for an opaque digest or id. The caller owns the display
 /// contract (length, separators); this is only the encoding.
 pub fn hex_lower(bytes: &[u8]) -> String {
@@ -477,10 +488,6 @@ pub enum ProviderApiFamily {
 }
 
 impl ProviderApiFamily {
-    pub fn requires_exact_reasoning_replay(self) -> bool {
-        self != Self::OpenAiChatCompletions
-    }
-
     /// Output tokens this rail asks for per sampling call when neither the
     /// provider profile nor the model's `[models."<id>"]` table declares
     /// `max_output_tokens`. The route resolves the number an attempt actually
@@ -741,14 +748,6 @@ pub struct ProviderResponseProvenance {
 }
 
 impl ProviderResponseProvenance {
-    pub fn matches_attempt(&self, attempt: &ProviderAttemptIdentity) -> bool {
-        self.route_revision == attempt.route_revision
-            && self.provider_id == attempt.provider_id
-            && self.api_family == attempt.api_family
-            && self.endpoint_fingerprint == attempt.endpoint_fingerprint
-            && self.model == attempt.model
-    }
-
     pub fn exact_replay_compatible(&self, attempt: &ProviderAttemptIdentity) -> bool {
         self.provider_id == attempt.provider_id
             && self.api_family == attempt.api_family

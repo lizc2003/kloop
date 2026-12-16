@@ -101,6 +101,19 @@ pub struct TurnOutcome {
     pub structured_output: Option<Value>,
 }
 
+impl TurnOutcome {
+    /// The turn ended before its loop started, so it produced no text and no
+    /// round.
+    pub(crate) fn not_started(reason: EndReason) -> Self {
+        Self {
+            reason,
+            final_text: String::new(),
+            rounds: 0,
+            structured_output: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct TurnOptions {
     structured_schema: Option<Value>,
@@ -267,24 +280,14 @@ async fn run_turn_with_options(
         let reason = EndReason::Error(format!("{error:#}").into());
         history.record_turn_terminal(reason.terminal());
         report_persistence_warning(history, ui.as_ref());
-        return TurnOutcome {
-            reason,
-            final_text: String::new(),
-            rounds: 0,
-            structured_output: None,
-        };
+        return TurnOutcome::not_started(reason);
     }
     if let Err(error) = history.ensure_initial_provider_route(&cfg.provider_route) {
         let reason =
             EndReason::Error(format!("provider route initialization failed: {error}").into());
         history.record_turn_terminal(reason.terminal());
         report_persistence_warning(history, ui.as_ref());
-        return TurnOutcome {
-            reason,
-            final_text: String::new(),
-            rounds: 0,
-            structured_output: None,
-        };
+        return TurnOutcome::not_started(reason);
     }
     // A sub-agent (typed local identity set) fires subagent_start/subagent_stop instead
     // of pre_turn/post_turn — the split both cc and codex converge on (a
@@ -323,12 +326,7 @@ async fn run_turn_with_options(
                 EndReason::Error(format!("turn blocked by {which} hook: {reason}").into());
             history.record_turn_terminal(blocked.terminal());
             report_persistence_warning(history, ui.as_ref());
-            return TurnOutcome {
-                reason: blocked,
-                final_text: String::new(),
-                rounds: 0,
-                structured_output: None,
-            };
+            return TurnOutcome::not_started(blocked);
         }
         crate::hooks::HookDecision::Allow { context } => {
             for text in context {
@@ -643,12 +641,7 @@ impl Turn<'_> {
                 self.program_tool_manifest = manifest;
                 Ok(())
             }
-            Err(error) => Err(Ending {
-                reason: EndReason::Error(error.into()),
-                text: None,
-                rounds: self.rounds,
-                structured: None,
-            }),
+            Err(error) => Err(Ending::stop(EndReason::Error(error.into()), self.rounds)),
         }
     }
 
@@ -699,12 +692,7 @@ impl Turn<'_> {
             Ok(compact::CompactionOutcome::NoOp(_)) => None,
             Err(e) => {
                 if self.cancel.is_cancelled() {
-                    return Some(Ending {
-                        reason: EndReason::Aborted,
-                        text: None,
-                        rounds: round,
-                        structured: None,
-                    });
+                    return Some(Ending::stop(EndReason::Aborted, round));
                 }
                 // Predictive failure is not fatal: fall through and let
                 // the request itself succeed or overflow reactively. But each
@@ -729,14 +717,12 @@ impl Turn<'_> {
         // provider has already refused.
         self.history.note_overflow_at(estimated);
         if self.cfg.context_window.is_none() || self.overflow_compact_attempted {
-            return RoundStep::Stop(Ending {
-                reason: EndReason::Error(
+            return RoundStep::Stop(Ending::stop(
+                EndReason::Error(
                     "context window exceeded (compaction unavailable or already tried)".into(),
                 ),
-                text: None,
-                rounds: round,
-                structured: None,
-            });
+                round,
+            ));
         }
         self.overflow_compact_attempted = true;
         self.ui.emit(&Event::Note(
@@ -756,22 +742,18 @@ impl Turn<'_> {
                 self.ui.emit(&Event::Note(compact::describe(&receipt)));
                 RoundStep::Retry
             }
-            Ok(compact::CompactionOutcome::NoOp(_)) => RoundStep::Stop(Ending {
-                reason: EndReason::Error("reactive compaction made no changes".into()),
-                text: None,
-                rounds: round,
-                structured: None,
-            }),
-            Err(e) => RoundStep::Stop(Ending {
-                reason: if self.cancel.is_cancelled() {
+            Ok(compact::CompactionOutcome::NoOp(_)) => RoundStep::Stop(Ending::stop(
+                EndReason::Error("reactive compaction made no changes".into()),
+                round,
+            )),
+            Err(e) => RoundStep::Stop(Ending::stop(
+                if self.cancel.is_cancelled() {
                     EndReason::Aborted
                 } else {
                     EndReason::Error(format!("reactive compaction failed: {e:#}").into())
                 },
-                text: None,
-                rounds: round,
-                structured: None,
-            }),
+                round,
+            )),
         }
     }
 
@@ -855,12 +837,9 @@ impl Turn<'_> {
             Sampled::Partial { error, blocks } => {
                 Err(self.resume_after_partial(error, blocks, round))
             }
-            Sampled::Terminal(error) | Sampled::Failed(error) => Err(RoundStep::Stop(Ending {
-                reason: EndReason::Error(TurnError::ProviderFailure(error)),
-                text: None,
-                rounds: round,
-                structured: None,
-            })),
+            Sampled::Terminal(error) | Sampled::Failed(error) => Err(RoundStep::Stop(
+                Ending::stop(EndReason::Error(TurnError::ProviderFailure(error)), round),
+            )),
         }
     }
 
@@ -882,12 +861,7 @@ impl Turn<'_> {
         // nothing to record: an empty `blocks` appends no assistant message.
         self.history.commit_staged();
         if let Err(error) = validate_assistant_result(outcome, blocks) {
-            return Err(Ending {
-                reason: EndReason::Error(error.into()),
-                text: None,
-                rounds: round + 1,
-                structured: None,
-            });
+            return Err(Ending::stop(EndReason::Error(error.into()), round + 1));
         }
         if let Some(usage) = usage {
             self.history
@@ -1060,12 +1034,7 @@ impl Turn<'_> {
     fn nudge_structured(&mut self, failure: &str, round: usize) -> RoundStep {
         self.structured_failures += 1;
         if self.structured_failures >= 3 {
-            return RoundStep::Stop(Ending {
-                reason: EndReason::Error(failure.into()),
-                text: None,
-                rounds: round + 1,
-                structured: None,
-            });
+            return RoundStep::Stop(Ending::stop(EndReason::Error(failure.into()), round + 1));
         }
         self.history.record(Message::injected(
             Injected::Harness,
@@ -1087,20 +1056,24 @@ impl Turn<'_> {
         invalid: &[(String, String)],
         round: usize,
     ) -> RoundStep {
-        let tool_uses: Vec<(String, String, Value)> = blocks
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::ToolUse { id, name, input } => {
-                    (!invalid.iter().any(|(invalid_id, _)| invalid_id == id))
-                        .then(|| (id.clone(), name.clone(), input.clone()))
-                }
-                ContentBlock::Text { .. }
-                | ContentBlock::Thinking { .. }
-                | ContentBlock::RedactedThinking { .. }
-                | ContentBlock::Image { .. }
-                | ContentBlock::ToolResult { .. } => None,
-            })
-            .collect();
+        // Collected and normalized once: the dispatch list and the lazy
+        // subdirectory-instruction lookup must see the same calls, and
+        // `call_tool` envelopes are unwrapped before either uses them.
+        let tool_uses: Vec<(String, String, Value)> = crate::tools::normalize_tool_uses(
+            blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::ToolUse { id, name, input } => {
+                        Some((id.clone(), name.clone(), input.clone()))
+                    }
+                    ContentBlock::Text { .. }
+                    | ContentBlock::Thinking { .. }
+                    | ContentBlock::RedactedThinking { .. }
+                    | ContentBlock::Image { .. }
+                    | ContentBlock::ToolResult { .. } => None,
+                })
+                .collect(),
+        );
         // Freeze the workspace before dispatch, at the same point each call
         // takes its own snapshot. If the round changes it (enter/exit
         // worktree), no single snapshot can label every result, so the lazy
@@ -1125,28 +1098,23 @@ impl Turn<'_> {
             program_result: None,
             journal: Some(journal),
         };
+        let dispatch_uses: Vec<_> = tool_uses
+            .iter()
+            .filter(|(id, _, _)| !invalid.iter().any(|(invalid_id, _)| invalid_id == id))
+            .cloned()
+            .collect();
         let schema = &self.options.structured_schema;
         let dispatch = async {
             match schema {
-                Some(schema) => dispatch_structured_tools(tool_uses, &ctx, schema).await,
-                None => (dispatch_tools(tool_uses, &ctx).await, None),
+                Some(schema) => dispatch_structured_tools(dispatch_uses, &ctx, schema).await,
+                None => (dispatch_tools(dispatch_uses, &ctx).await, None),
             }
         };
         let (results, structured_output) =
             journal_tool_calls(self.history, journal_notes, dispatch).await;
         let results = merge_invalid_results(blocks, invalid, results);
         let mut message = Message::tool_results(results);
-        let lazy_calls = crate::tools::normalize_tool_uses(
-            blocks
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::ToolUse { id, name, input } => {
-                        Some((id.clone(), name.clone(), input.clone()))
-                    }
-                    _ => None,
-                })
-                .collect(),
-        );
+        let lazy_calls = tool_uses;
         let current = self.cfg.effective_workspace();
         let workspace_unchanged = current.workspace_epoch == workspace.workspace_epoch;
         if workspace_unchanged && !self.cancel.is_cancelled() {
@@ -1171,12 +1139,7 @@ impl Turn<'_> {
             self.history.record(Message::injected(Injected::Hook, text));
         }
         if self.cancel.is_cancelled() {
-            return RoundStep::Stop(Ending {
-                reason: EndReason::Aborted,
-                text: None,
-                rounds: round + 1,
-                structured: None,
-            });
+            return RoundStep::Stop(Ending::stop(EndReason::Aborted, round + 1));
         }
         if let Some(value) = structured_output {
             self.accepted_structured = Some(value);
@@ -1257,21 +1220,11 @@ async fn turn_rounds(
         // loop head, not in `dispatch_round`, so it also catches a No that a
         // foreground sibling answered after this turn's own batch had ended.
         if options.stop.is_cancelled() {
-            break 'turn Ending {
-                reason: EndReason::Stopped,
-                text: None,
-                rounds: turn.rounds,
-                structured: None,
-            };
+            break 'turn Ending::stop(EndReason::Stopped, turn.rounds);
         }
         if cfg.max_rounds.is_some_and(|limit| turn.rounds >= limit) {
-            break 'turn Ending {
-                reason: EndReason::MaxRounds,
-                // The default is exactly right here: hand back what was produced.
-                text: None,
-                rounds: turn.rounds,
-                structured: None,
-            };
+            // The default is exactly right here: hand back what was produced.
+            break 'turn Ending::stop(EndReason::MaxRounds, turn.rounds);
         }
         if turn.rounds > 0
             && let Err(ending) = turn.refresh_tools()
@@ -1309,12 +1262,7 @@ async fn turn_rounds(
         // inbox for the idle delivery turn instead of being announced for a
         // request that never goes out.
         if cancel.is_cancelled() {
-            break 'turn Ending {
-                reason: EndReason::Aborted,
-                text: None,
-                rounds: round,
-                structured: None,
-            };
+            break 'turn Ending::stop(EndReason::Aborted, round);
         }
         remind_background_shells(cfg, turn.history);
         let mut steering = drain_inbox(&cfg.inbox, turn.history, ui.as_ref());
@@ -1482,7 +1430,6 @@ async fn dispatch_structured_tools(
     ctx: &ToolCtx,
     schema: &Value,
 ) -> (Vec<ContentBlock>, Option<Value>) {
-    let tool_uses = crate::tools::normalize_tool_uses(tool_uses);
     let mut results: Vec<Option<ContentBlock>> = (0..tool_uses.len()).map(|_| None).collect();
     let mut ordinary_positions = Vec::new();
     let mut ordinary_calls = Vec::new();
@@ -1617,6 +1564,19 @@ struct Ending {
     structured: Option<serde_json::Value>,
 }
 
+impl Ending {
+    /// Stop without a narrowed deliverable: hand back everything the turn
+    /// produced, with no structured result.
+    fn stop(reason: EndReason, rounds: usize) -> Self {
+        Self {
+            reason,
+            text: None,
+            rounds,
+            structured: None,
+        }
+    }
+}
+
 /// Cap on resuming a turn after a retryable mid-response stream failure. Bounds
 /// a flapping upstream: each resume costs a round, and a stream that keeps dying
 /// is a real outage the turn should surface rather than grind against.
@@ -1742,7 +1702,7 @@ fn remind_todos(cfg: &Config, history: &mut History, depth: u8) -> bool {
 /// The disk check is synchronous IO over every re-armable path, so it runs on
 /// the blocking pool (plan 265); this round boundary waits for its answer but
 /// not on a runtime worker.
-async fn remind_changed_reads(cfg: &Config, history: &mut History) -> bool {
+async fn remind_changed_reads(cfg: &Config, history: &mut History) {
     let workspace = cfg.effective_workspace();
     let Some(reminder) = crate::tools::changed_reads_reminder_async(
         Arc::clone(&workspace.file_state),
@@ -1750,11 +1710,10 @@ async fn remind_changed_reads(cfg: &Config, history: &mut History) -> bool {
     )
     .await
     else {
-        return false;
+        return;
     };
     let reminder = history.offload_text(reminder);
     history.record(Message::injected(Injected::Harness, reminder));
-    true
 }
 
 fn remind_background_shells(cfg: &Config, history: &mut History) -> bool {
@@ -1764,15 +1723,14 @@ fn remind_background_shells(cfg: &Config, history: &mut History) -> bool {
     history.record_background_wait_reminder(cfg.background_shells.wait_reminder())
 }
 
-fn drain_local_mailbox(cfg: &Config, history: &mut History, ui: &Arc<dyn Ui>) -> bool {
+fn drain_local_mailbox(cfg: &Config, history: &mut History, ui: &Arc<dyn Ui>) {
     let Some(batch) = cfg.local_agent.claim_boundary() else {
-        return false;
+        return;
     };
     for item in batch.items().iter().cloned() {
         history.record(item.into_user_message());
     }
     batch.commit(ui);
-    true
 }
 
 /// The plan-mode operating instructions, injected while the session is in plan

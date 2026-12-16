@@ -449,6 +449,46 @@ impl BackgroundExecutions {
         Some(terminal)
     }
 
+    /// Finish one background execution and publish both sides of the terminal
+    /// state: the inbox delivery (or a bare activity wake-up when there is no
+    /// body) and the lifecycle row. The caller only builds its own item.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_and_deliver(
+        &self,
+        registration: &BackgroundExecutionRegistration,
+        observed: ExecutionStatus,
+        ui: &Arc<dyn crate::agent::Ui>,
+        id: &str,
+        run_id: Option<&str>,
+        kind: crate::event::BackgroundTaskKind,
+        description: &str,
+        output_path: Option<String>,
+        detail: impl FnOnce(ExecutionStatus) -> Option<String>,
+        item: impl FnOnce(ExecutionStatus, bool) -> Option<crate::inbox::InboxItem>,
+        inbox: &crate::inbox::Inbox,
+    ) -> Option<ExecutionStatus> {
+        let terminal =
+            self.finish_registration(registration, observed, |receipt, actual, deliver| {
+                debug_assert_eq!(receipt.execution().as_str(), id);
+                debug_assert!(deliver || actual == ExecutionStatus::Aborted);
+                match item(actual, deliver) {
+                    Some(item) => inbox.push(item),
+                    None => inbox.notify_activity(),
+                }
+            })?;
+        super::background_registry::emit(
+            ui,
+            id,
+            run_id,
+            kind,
+            description,
+            terminal,
+            output_path,
+            detail(terminal),
+        );
+        Some(terminal)
+    }
+
     /// Outstanding executions in one lock: every active one, and how many of
     /// those already finished and are only waiting for delivery. A waiter must
     /// not read zero before the delivery exists, so both live in the same read.

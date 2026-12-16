@@ -197,7 +197,7 @@ impl CredentialStore {
             self.notes.emit(&format!(
                 "{OAUTH_STORE_LABEL}: ignored {dropped} unreadable credential {}; \
                  this login will rewrite the file",
-                if dropped == 1 { "entry" } else { "entries" }
+                kloop_protocol::plural_noun(dropped, "entry", "entries")
             ));
         }
         file

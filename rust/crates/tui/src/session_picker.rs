@@ -333,8 +333,10 @@ fn relative_age(age: Duration) -> String {
         _ => (seconds / DAY, "day"),
     };
     let count = count.max(1);
-    let plural = if count == 1 { "" } else { "s" };
-    format!("{count} {unit}{plural} ago")
+    format!(
+        "{} ago",
+        kloop_protocol::plural(usize::try_from(count).unwrap_or(usize::MAX), unit)
+    )
 }
 
 fn human_bytes(bytes: u64) -> String {

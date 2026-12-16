@@ -491,6 +491,7 @@ impl Config {
         }
     }
 
+    #[cfg(test)]
     pub fn base_workspace(&self) -> EffectiveWorkspace {
         let current = self.active_worktree.read().unwrap();
         let workspace_epoch = self.active_worktree.transition_epoch();
@@ -781,15 +782,6 @@ impl Config {
         self.effective_field(|active| active.cwd.clone(), |config| config.cwd.clone())
     }
 
-    /// The permission gate in effect now — re-anchored at the active worktree
-    /// when in one (so contained writes key off the tree), else the base gate.
-    pub fn effective_permissions(&self) -> Arc<Permissions> {
-        self.effective_field(
-            |active| Arc::clone(&active.permissions),
-            |config| Arc::clone(&config.permissions),
-        )
-    }
-
     /// File-observation state in effect now. An entered worktree starts fresh
     /// and does not inherit observations from the main checkout.
     pub fn effective_file_state(&self) -> Arc<FileState> {
@@ -799,17 +791,9 @@ impl Config {
         )
     }
 
-    /// The OS sandbox policy in effect now — with the active worktree added as
-    /// a writable root when in one, else the base policy.
-    pub fn effective_sandbox(&self) -> Option<Arc<crate::sandbox::SandboxPolicy>> {
-        self.effective_field(
-            |active| active.sandbox.clone(),
-            |config| config.sandbox.clone(),
-        )
-    }
-
     /// The system prompt in effect now — its working-directory line rewritten
     /// to the active worktree when in one, else the base system.
+    #[cfg(test)]
     pub fn effective_system(&self) -> String {
         self.effective_field(
             |active| active.system.clone(),

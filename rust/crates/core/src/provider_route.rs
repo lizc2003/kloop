@@ -798,6 +798,7 @@ impl SessionProviderState {
     /// is the model's contract, not the rail's, and the provider states it
     /// precisely in its own error. The next frozen route carries the value to
     /// every attempt, children included.
+    #[cfg(test)]
     pub fn set_effort(&self, effort: Option<ReasoningEffort>) {
         let mut state = self.state.lock().unwrap();
         state.effort = effort;

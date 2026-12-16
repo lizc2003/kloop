@@ -1222,6 +1222,7 @@ fn sudo_command<'a>(
 }
 
 /// 仅供 deny/危险判断；allow 与只读判定不消费剥离后的命令。
+#[cfg(test)]
 pub fn strip_wrappers(argv: &[String]) -> Vec<String> {
     analyze_wrappers(argv).argv.to_vec()
 }

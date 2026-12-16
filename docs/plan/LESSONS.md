@@ -3485,3 +3485,17 @@ Plan 324 的 Kimi 写回说是照 opencode，却漏了它在正文为空时仍�
 写盘 helper 随后才刷审批积压。两次写入都能成功，恢复会话时却会拒绝来源序号和实际行号不一致的文件。
 把刷积压、取号和写消息放在同一个入口，取号后到达的审批留到下次写。回归测试要重新打开会话，内存请求投影
 只校验路由区间，抓不到落盘行号错位。
+
+502. **“只被测试调用”不等于能加 `#[cfg(test)]`：别的 crate 的测试是按普通依赖编译的。** Plan 321 把测试专用的
+公开函数逐个 `cfg(test)` 收掉时，`Rollout::new_with_runtime*` 出现在 server 集成测试里、
+`seatbelt_profile` 出现在 cli 的测试里、`Scheduler::with_clock` 出现在 cli 与 server 两侧；这些 crate 编译
+kloop-core 时没有 `cfg(test)`，收掉就直接断掉。判据：`grep` 到调用点后先看它在哪个 crate，本 crate 才谈
+`cfg(test)`；跨 crate 的要么保留公开，要么把测试搬进定义它的 crate。另一个容易漏的是本 crate 的集成测试
+（`tests/`）也按外部依赖编译，不受定义 crate 的 `cfg(test)` 影响。
+
+503. **抽走缓冲再取数据时，先把“丢了多少”算出来，`take` 之后长度就归零了。** Plan 321 把 bash 与 hooks 的
+有界前缀合成 `CappedPrefix` 后，`forward_captures` / `assemble_output` 先 `take_bytes()`，再读
+`omitted()`（= total − 当前 bytes），于是 omitted 变成整个总量，保留了的前缀被重复计入“省略”。
+原代码用取出的 `Vec` 长度算差值，所以搬进结构体时这个隐式依赖断了。判据：把字段搬进方法后，任何
+“总量 − 当前长度”的派生值，要么在可变借用之前取，要么改成显式参数；抽 helper 的同一个提交里，把
+原来读裸字段的测试改成读方法，能逼出这类顺序变化。

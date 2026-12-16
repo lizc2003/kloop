@@ -1518,6 +1518,7 @@ impl Permissions {
     /// is the expensive half (a test suite compiles, binds a port, and only
     /// then finds out it may not). Bypass mode is not consulted: it means "do
     /// not ask", not "do not contain".
+    #[cfg(test)]
     pub fn sandbox_escalation_remembered(&self, command: &str) -> bool {
         if self.allow_everything {
             return false;

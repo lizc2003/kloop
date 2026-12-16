@@ -261,11 +261,7 @@ impl MemoryStore {
         if entries.is_empty() {
             return Ok("memory: no memories saved for this project".into());
         }
-        let noun = if entries.len() == 1 {
-            "entry"
-        } else {
-            "entries"
-        };
+        let noun = kloop_protocol::plural_noun(entries.len(), "entry", "entries");
         let mut output = format!("memory: {} {noun}\n", entries.len());
         for entry in &entries {
             output.push_str(&format!(
@@ -327,7 +323,7 @@ impl MemoryStore {
             Ok(metadata) if metadata.is_dir() => Ok(()),
             Ok(_) => Err(std::io::Error::other("memory path is not a directory")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                create_private_dir_all(&self.dir)
+                crate::session_store::create_private_dir_all(&self.dir)
             }
             Err(error) => Err(error),
         }
@@ -530,27 +526,6 @@ fn read_bounded(path: &Path) -> Result<Option<(String, SystemTime)>> {
         bail!("memory entry is larger than {MAX_FILE_BYTES} bytes");
     }
     Ok(Some((raw, modified)))
-}
-
-fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
-    if path.is_dir() {
-        return Ok(());
-    }
-    if let Some(parent) = path.parent() {
-        create_private_dir_all(parent)?;
-    }
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
-    }
-    match builder.create(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(error),
-    }
 }
 
 #[cfg(test)]
@@ -801,10 +776,7 @@ mod tests {
 
     #[cfg(unix)]
     fn linked_message(path: &Path) -> String {
-        format!(
-            "replace the symlink {} with a real directory (kloop does not follow links in its private state)",
-            crate::paths::shell_path(path)
-        )
+        crate::session_store::linked_private_dir_fix(path)
     }
 
     #[cfg(unix)]

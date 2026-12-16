@@ -56,11 +56,7 @@ fn list(store: &crate::memory::MemoryStore) -> SlashResult {
             SlashResult::message(format!("no project memories saved\nfile: {directory}"))
         }
         Ok(entries) => {
-            let noun = if entries.len() == 1 {
-                "entry"
-            } else {
-                "entries"
-            };
+            let noun = kloop_protocol::plural_noun(entries.len(), "entry", "entries");
             let mut output = format!("project memory: {} {noun}", entries.len());
             for entry in entries {
                 output.push_str(&format!(

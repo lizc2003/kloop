@@ -367,8 +367,13 @@ impl Event {
                     .unwrap_or_default();
                 Some(format!("{origin} {} {state}{detail}", task.id))
             }
-            Event::TodoUpdated(_) => None,
-            _ => None,
+            Event::ItemStarted { .. } | Event::ItemCompleted { .. } => None,
+            Event::TurnStarted
+            | Event::TurnEnded(_)
+            | Event::ItemDelta { .. }
+            | Event::TodoUpdated(_)
+            | Event::SteerDelivered { .. }
+            | Event::Usage(_) => None,
         }
     }
 }

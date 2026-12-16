@@ -352,38 +352,26 @@ fn launch_workflow(
             ),
             Err(error) => persist_error(&run_dir, format!("workflow task panicked: {error}")),
         };
-        let terminal = background_executions.finish_registration(
+        background_executions.finish_and_deliver(
             &registration,
             observed,
-            |registered_receipt, actual, deliver| {
-                debug_assert_eq!(
-                    registered_receipt.execution().as_str(),
-                    execution_id_for_supervisor
-                );
-                if deliver && actual != ExecutionStatus::Aborted {
-                    parent_inbox.push(InboxItem::WorkflowResult {
-                        task_id: execution_id_for_supervisor.clone(),
-                        run_id: supervisor_run_id.clone(),
-                        summary: summary.clone(),
-                        output_path: output_path.to_string_lossy().to_string(),
-                    });
-                } else {
-                    parent_inbox.notify_activity();
-                }
+            &ui,
+            &execution_id_for_supervisor,
+            Some(&supervisor_run_id),
+            BackgroundTaskKind::Workflow,
+            &supervisor_description,
+            Some(output_path.to_string_lossy().to_string()),
+            super::background_registry::status_detail,
+            |actual, deliver| {
+                (deliver && actual != ExecutionStatus::Aborted).then(|| InboxItem::WorkflowResult {
+                    task_id: execution_id_for_supervisor.clone(),
+                    run_id: supervisor_run_id.clone(),
+                    summary: summary.clone(),
+                    output_path: output_path.to_string_lossy().to_string(),
+                })
             },
+            &parent_inbox,
         );
-        if let Some(terminal) = terminal {
-            super::background_registry::emit(
-                &ui,
-                &execution_id_for_supervisor,
-                Some(&supervisor_run_id),
-                BackgroundTaskKind::Workflow,
-                &supervisor_description,
-                terminal,
-                Some(output_path.to_string_lossy().to_string()),
-                super::background_registry::status_detail(terminal),
-            );
-        }
     });
 
     Ok(format!(

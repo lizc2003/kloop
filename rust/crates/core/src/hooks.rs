@@ -456,31 +456,16 @@ async fn run_hook(def: &HookDef, payload: &Value) -> HookRun {
 /// a full pipe — while retaining at most [`OUTPUT_CAP_BYTES`]. Returns the
 /// retained bytes and the total that passed through.
 async fn read_capped(mut reader: impl tokio::io::AsyncRead + Unpin) -> (Vec<u8>, usize) {
-    let mut bytes = Vec::new();
-    let mut total = 0usize;
-    // Once the cap is hit the retained prefix is final: trimming an incomplete
-    // character frees a byte or two, and refilling them would splice later
-    // bytes onto a prefix that no longer ends where the cap did.
-    let mut capped = false;
+    let mut prefix = crate::capped_prefix::CappedPrefix::default();
     let mut chunk = [0u8; 8192];
     while let Ok(count) = reader.read(&mut chunk).await {
         if count == 0 {
             break;
         }
-        total = total.saturating_add(count);
-        if capped {
-            continue;
-        }
-        let room = OUTPUT_CAP_BYTES.saturating_sub(bytes.len());
-        if count < room {
-            bytes.extend_from_slice(&chunk[..count]);
-            continue;
-        }
-        bytes.extend_from_slice(&chunk[..room]);
-        crate::tools::truncate_incomplete_utf8(&mut bytes);
-        capped = true;
+        prefix.push(&chunk[..count], OUTPUT_CAP_BYTES);
     }
-    (bytes, total)
+    let total = prefix.total();
+    (prefix.take_bytes(), total)
 }
 
 fn capped_text((bytes, total): (Vec<u8>, usize)) -> String {

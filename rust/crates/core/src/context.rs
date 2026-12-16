@@ -3,10 +3,10 @@
 //! job; this module only turns already-gathered inputs into prompt text, so
 //! every output shape is testable without a filesystem.
 
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
-
-use crate::rollout::civil_from_days;
+pub use crate::utc::utc_date;
+pub use crate::utc::utc_now_timestamp;
+pub use crate::utc::utc_timestamp;
+pub use crate::utc::utc_today;
 
 /// 默认基础正文，用户的 `system_prompt_file` 可整体替换。`assemble_system` 在选定正文后
 /// 追加环境块与 Git 快照；`--mock` 始终使用此常量，只附工作目录，不读取文件或 Git。
@@ -309,39 +309,6 @@ pub fn assemble_instructions(files: &[InstructionFile], max_bytes: usize) -> Ass
     }
 }
 
-/// UTC calendar date for a unix timestamp, `YYYY-MM-DD`.
-pub fn utc_date(unix_secs: u64) -> String {
-    let (y, m, d) = civil_from_days((unix_secs / 86_400) as i64);
-    format!("{y:04}-{m:02}-{d:02}")
-}
-
-/// UTC timestamp for a unix time, `YYYY-MM-DDTHH:MM:SSZ` — the readable form
-/// for a record a human may open, next to the millisecond `ts` the rollout log
-/// uses for a record only kloop reads.
-pub fn utc_timestamp(unix_secs: u64) -> String {
-    let date = utc_date(unix_secs);
-    let day = unix_secs % 86_400;
-    let (hours, minutes, seconds) = (day / 3600, (day % 3600) / 60, day % 60);
-    format!("{date}T{hours:02}:{minutes:02}:{seconds:02}Z")
-}
-
-/// Now, as [`utc_timestamp`].
-pub fn utc_now_timestamp() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    utc_timestamp(secs)
-}
-
-pub fn utc_today() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    utc_date(secs)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,19 +473,5 @@ mod tests {
         let assembled = assemble_instructions(&files, 4);
         assert!(assembled.message.unwrap().contains("abcd"));
         assert!(assembled.warnings.is_empty());
-    }
-
-    /// Epoch, a leap day, and the second before midnight.
-    #[test]
-    fn utc_timestamp_carries_the_time_of_day() {
-        assert_eq!(utc_timestamp(0), "1970-01-01T00:00:00Z");
-        assert_eq!(utc_timestamp(1_709_164_800), "2024-02-29T00:00:00Z");
-        assert_eq!(utc_timestamp(1_709_251_199), "2024-02-29T23:59:59Z");
-    }
-
-    #[test]
-    fn utc_date_matches_known_days() {
-        assert_eq!(utc_date(0), "1970-01-01");
-        assert_eq!(utc_date(1_782_864_000), "2026-07-01");
     }
 }

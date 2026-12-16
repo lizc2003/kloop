@@ -229,13 +229,12 @@ async fn sample_once(
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
-                finish_open_items(
+                fail_open_items(
                     ui,
                     &mut text_item,
                     &mut think_item,
                     &text_accum,
                     &think_accum,
-                    ItemStatus::Failed,
                 );
                 // 消费 blocks 前同时检查完成块和两类增量。只有三者全空才可撤回整个回合；
                 // 已显示但尚未完成的推理不能回放，partial 为空不能据此认定没有输出。
@@ -265,13 +264,12 @@ async fn sample_once(
                     "ProviderStream materializes premature producer close as a typed failure"
                 ),
                 Some(Err(error)) => {
-                    finish_open_items(
+                    fail_open_items(
                         ui,
                         &mut text_item,
                         &mut think_item,
                         &text_accum,
                         &think_accum,
-                        ItemStatus::Failed,
                     );
                     // 已完成的工具调用虽不进 partial，也代表调用方已看到行动决定，不能重采样。
                     // 不可回放的推理没有留下历史；若也没有工具决定，重试不会重复已记录的输出。
@@ -303,24 +301,14 @@ async fn sample_once(
                 Some(Ok(StreamEvent::TextDelta(t))) => {
                     text_accum.push_str(&t);
                     if stream_text && !t.is_empty() {
-                        let id = open_item(&mut text_item, item_seq, "msg", ui, || {
-                            Item::AssistantMessage {
-                                text: String::new(),
-                                status: ItemStatus::InProgress,
-                            }
-                        });
+                        let id = start_text_item(&mut text_item, item_seq, ui);
                         ui.emit(&Event::ItemDelta { id, delta: Delta::Text(t) });
                     }
                 }
                 Some(Ok(StreamEvent::ThinkingDelta(t))) => {
                     think_accum.push_str(&t);
                     if stream_text && !t.is_empty() {
-                        let id = open_item(&mut think_item, item_seq, "reasoning", ui, || {
-                            Item::Reasoning {
-                                text: String::new(),
-                                status: ItemStatus::InProgress,
-                            }
-                        });
+                        let id = start_reasoning_item(&mut think_item, item_seq, ui);
                         ui.emit(&Event::ItemDelta { id, delta: Delta::Reasoning(t) });
                     }
                 }
@@ -328,12 +316,7 @@ async fn sample_once(
                     if stream_text {
                         match &block {
                             AssistantBlock::Text { text } => {
-                                let id = open_item(&mut text_item, item_seq, "msg", ui, || {
-                                    Item::AssistantMessage {
-                                        text: String::new(),
-                                        status: ItemStatus::InProgress,
-                                    }
-                                });
+                                let id = start_text_item(&mut text_item, item_seq, ui);
                                 let _ = text_item.take();
                                 ui.emit(&Event::ItemCompleted {
                                     id,
@@ -344,16 +327,8 @@ async fn sample_once(
                                 });
                             }
                             AssistantBlock::Thinking { thinking, .. } if !thinking.is_empty() => {
-                                let id = open_item(
-                                    &mut think_item,
-                                    item_seq,
-                                    "reasoning",
-                                    ui,
-                                    || Item::Reasoning {
-                                        text: String::new(),
-                                        status: ItemStatus::InProgress,
-                                    },
-                                );
+                                let id =
+                                    start_reasoning_item(&mut think_item, item_seq, ui);
                                 let _ = think_item.take();
                                 ui.emit(&Event::ItemCompleted {
                                     id,
@@ -384,13 +359,12 @@ async fn sample_once(
                         || !text_accum.is_empty()
                         || !think_accum.is_empty()
                     {
-                        finish_open_items(
+                        fail_open_items(
                             ui,
                             &mut text_item,
                             &mut think_item,
                             &text_accum,
                             &think_accum,
-                            ItemStatus::Failed,
                         );
                         return Err(SampleError::AfterOutput {
                             error: ProviderFailure::protocol(
@@ -494,6 +468,39 @@ fn finish_open_items(
             },
         });
     }
+}
+
+/// Seal both open items as failed. Every stream failure path owes the UI the
+/// same closing pair.
+fn fail_open_items(
+    ui: &Arc<dyn Ui>,
+    text_item: &mut Option<String>,
+    think_item: &mut Option<String>,
+    text: &str,
+    thinking: &str,
+) {
+    finish_open_items(
+        ui,
+        text_item,
+        think_item,
+        text,
+        thinking,
+        ItemStatus::Failed,
+    );
+}
+
+fn start_text_item(slot: &mut Option<String>, seq: &mut u64, ui: &Arc<dyn Ui>) -> String {
+    open_item(slot, seq, "msg", ui, || Item::AssistantMessage {
+        text: String::new(),
+        status: ItemStatus::InProgress,
+    })
+}
+
+fn start_reasoning_item(slot: &mut Option<String>, seq: &mut u64, ui: &Arc<dyn Ui>) -> String {
+    open_item(slot, seq, "reasoning", ui, || Item::Reasoning {
+        text: String::new(),
+        status: ItemStatus::InProgress,
+    })
 }
 
 /// Return the open item's id, opening it (assigning an id and emitting

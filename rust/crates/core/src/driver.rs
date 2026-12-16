@@ -441,12 +441,7 @@ impl SessionDriver {
             // that nothing ran.
             (prompt, cancelled) if cancelled || (prompt.is_some() && cancel.is_cancelled()) => {
                 Some(TurnReport {
-                    outcome: TurnOutcome {
-                        reason: EndReason::Aborted,
-                        final_text: String::new(),
-                        rounds: 0,
-                        structured_output: None,
-                    },
+                    outcome: TurnOutcome::not_started(EndReason::Aborted),
                     returned: Some(Message::user_text(line)),
                     entered_loop: false,
                 })

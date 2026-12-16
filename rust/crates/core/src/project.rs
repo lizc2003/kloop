@@ -338,6 +338,7 @@ impl WorkspaceIdentity {
         self.status.clone()
     }
 
+    #[cfg(test)]
     pub fn project_available(&self) -> bool {
         self.project_id.is_some()
     }

@@ -48,7 +48,6 @@ pub use sessions::{
     session_id_of, session_origin, session_path, session_summary, sessions_by_recency,
     stage_fork_for_writing, validate_session_id,
 };
-pub(crate) use sessions::{civil_from_days, timestamp_id};
 
 use line::{LineMeta, RolloutLine};
 
@@ -315,6 +314,7 @@ impl Rollout {
 
     /// A sub-agent's rollout: like [`Rollout::new`], but the first appended
     /// line records the parent turn (`{parent stem}#{seq}`) that spawned it.
+    #[cfg(test)]
     pub fn new_subagent(path: PathBuf, subagent_of: String) -> Self {
         let mut rollout = Self::with_origin(path, Some(subagent_of));
         rollout

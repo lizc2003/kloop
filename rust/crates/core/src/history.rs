@@ -175,6 +175,7 @@ impl History {
     /// stub frozen after the cut, for a result from before it, is not in the
     /// branch's file, so it is written there now: otherwise resuming the
     /// branch would send that result whole where the cache holds its stub.
+    #[cfg(test)]
     pub fn rebase(&mut self, resumed: ResumedSession) {
         // Questions a background call asked so far belong to the conversation
         // being left: they go to its file, and the branch starts its own

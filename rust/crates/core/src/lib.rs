@@ -12,6 +12,7 @@
 pub mod agent;
 pub mod agent_mailbox;
 pub mod agent_type;
+mod capped_prefix;
 pub mod cleanup;
 pub mod commands;
 pub mod compact;
@@ -56,6 +57,7 @@ mod test_support;
 mod text_edit;
 pub mod tools;
 pub mod usage;
+pub mod utc;
 pub mod worktree;
 
 pub use config::Config;

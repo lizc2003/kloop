@@ -212,10 +212,7 @@ impl ProjectStore {
                 Finding::Link {
                     path,
                     directory: true,
-                } => format!(
-                    "replace the symlink {} with a real directory (kloop does not follow links in its private state)",
-                    shell_path(path)
-                ),
+                } => kloop_core::session_store::linked_private_dir_fix(path),
                 Finding::Link {
                     path,
                     directory: false,
@@ -357,11 +354,7 @@ fn rule_fixes<'a>(entries: impl IntoIterator<Item = Option<&'a str>>) -> Vec<Str
     grouped
         .into_iter()
         .map(|(reason, numbers)| {
-            let noun = if numbers.len() == 1 {
-                "entry"
-            } else {
-                "entries"
-            };
+            let noun = kloop_protocol::plural_noun(numbers.len(), "entry", "entries");
             format!(
                 "remove {noun} {} of \"allow\": {reason}",
                 number_ranges(&numbers)
@@ -878,10 +871,7 @@ mod tests {
         }
         assert_eq!(
             diagnose(&store),
-            vec![format!(
-                "replace the symlink {} with a real directory (kloop does not follow links in its private state)",
-                shell_path(&project)
-            )]
+            vec![kloop_core::session_store::linked_private_dir_fix(&project)]
         );
         let _ = std::fs::remove_dir_all(base);
     }

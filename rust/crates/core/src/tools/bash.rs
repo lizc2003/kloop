@@ -1111,36 +1111,17 @@ impl ForegroundOutput {
 
 #[derive(Default)]
 struct BoundedStream {
-    bytes: Vec<u8>,
-    total_bytes: usize,
+    prefix: crate::capped_prefix::CappedPrefix,
     /// Set once the run was promoted: later chunks bypass the bounded buffer
     /// and are sent to the background output writer. The channel is bounded so
     /// a fast producer is held back by the file writer instead of growing
     /// memory until the registry's size watchdog notices.
     forward: Option<Sender<Vec<u8>>>,
-    /// The cap was reached. Trimming an incomplete character opens a couple of
-    /// bytes of room again; without this flag the next chunks would refill them
-    /// and the capture would no longer be the stream's prefix.
-    capped: bool,
 }
 
 impl BoundedStream {
     fn push(&mut self, chunk: &[u8]) {
-        self.total_bytes = self.total_bytes.saturating_add(chunk.len());
-        if self.capped {
-            return;
-        }
-        let room = FOREGROUND_STREAM_CAP_BYTES.saturating_sub(self.bytes.len());
-        if chunk.len() < room {
-            self.bytes.extend_from_slice(chunk);
-            return;
-        }
-        self.bytes.extend_from_slice(&chunk[..room]);
-        // The cap can land inside a multi-byte character. Keeping that
-        // partial sequence would decode as U+FFFD and, worse, absorb the
-        // first bytes of the other stream when the two are merged.
-        truncate_incomplete_utf8(&mut self.bytes);
-        self.capped = true;
+        self.prefix.push(chunk, FOREGROUND_STREAM_CAP_BYTES);
     }
 }
 
@@ -1156,12 +1137,12 @@ fn forward_captures(
 ) -> (Vec<u8>, Vec<u8>, usize) {
     let mut stdout = stdout.lock().unwrap();
     let mut stderr = stderr.lock().unwrap();
-    let stdout_bytes = std::mem::take(&mut stdout.bytes);
-    let stderr_bytes = std::mem::take(&mut stderr.bytes);
     let omitted_bytes = stdout
-        .total_bytes
-        .saturating_sub(stdout_bytes.len())
-        .saturating_add(stderr.total_bytes.saturating_sub(stderr_bytes.len()));
+        .prefix
+        .omitted()
+        .saturating_add(stderr.prefix.omitted());
+    let stdout_bytes = stdout.prefix.take_bytes();
+    let stderr_bytes = stderr.prefix.take_bytes();
     let _ = forward.try_send(stdout_bytes.clone());
     let _ = forward.try_send(stderr_bytes.clone());
     stdout.forward = Some(forward.clone());
@@ -1180,16 +1161,16 @@ fn assemble_output(
     stderr: &Arc<Mutex<BoundedStream>>,
     pipe_stalled: bool,
 ) -> ForegroundOutput {
-    let stdout = take_capture(stdout);
-    let stderr = take_capture(stderr);
+    let mut stdout = take_capture(stdout);
+    let mut stderr = take_capture(stderr);
     let omitted_bytes = stdout
-        .total_bytes
-        .saturating_sub(stdout.bytes.len())
-        .saturating_add(stderr.total_bytes.saturating_sub(stderr.bytes.len()));
+        .prefix
+        .omitted()
+        .saturating_add(stderr.prefix.omitted());
     ForegroundOutput {
         status: Some(status),
-        stdout: stdout.bytes,
-        stderr: stderr.bytes,
+        stdout: stdout.prefix.take_bytes(),
+        stderr: stderr.prefix.take_bytes(),
         omitted_bytes,
         timed_out,
         promoted: None,
@@ -1267,28 +1248,6 @@ async fn read_bounded_stream(
             // draining so the child cannot block forever on a full pipe.
             let _ = forward.send(chunk[..count].to_vec()).await;
         }
-    }
-}
-
-/// Cut a byte buffer whose end fell inside a multi-byte UTF-8 character.
-/// A sequence is at most four bytes, so only the last three can hide a lead.
-pub(crate) fn truncate_incomplete_utf8(bytes: &mut Vec<u8>) {
-    let len = bytes.len();
-    let start = len.saturating_sub(3);
-    let Some(lead) = (start..len)
-        .rev()
-        .find(|&index| bytes[index] & 0xC0 != 0x80)
-    else {
-        return;
-    };
-    let width = match bytes[lead] {
-        0x00..=0x7F => 1,
-        0xC0..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        _ => 4,
-    };
-    if len - lead < width {
-        bytes.truncate(lead);
     }
 }
 
@@ -2544,17 +2503,17 @@ mod tests {
     fn a_cut_inside_a_character_is_trimmed_to_a_boundary() {
         let mut three_byte = "中".as_bytes().to_vec();
         three_byte.truncate(2);
-        super::truncate_incomplete_utf8(&mut three_byte);
+        crate::capped_prefix::truncate_incomplete_utf8(&mut three_byte);
         assert!(three_byte.is_empty(), "{three_byte:?}");
 
         let mut four_byte = "😀".as_bytes().to_vec();
         let keep = four_byte.len() - 2;
         four_byte.truncate(keep);
-        super::truncate_incomplete_utf8(&mut four_byte);
+        crate::capped_prefix::truncate_incomplete_utf8(&mut four_byte);
         assert!(four_byte.is_empty(), "{four_byte:?}");
 
         let mut complete = "ok中".as_bytes().to_vec();
-        super::truncate_incomplete_utf8(&mut complete);
+        crate::capped_prefix::truncate_incomplete_utf8(&mut complete);
         assert_eq!(complete, "ok中".as_bytes());
     }
 
@@ -2571,10 +2530,10 @@ mod tests {
         stream.push(&vec![b'a'; cap - 1]);
         // Two bytes of 中, so the cap lands inside the character.
         stream.push(&"中".as_bytes()[..2]);
-        assert_eq!(stream.bytes.len(), cap - 1);
+        assert_eq!(stream.prefix.bytes().len(), cap - 1);
         stream.push(b"STRAY");
-        assert_eq!(stream.bytes, vec![b'a'; cap - 1]);
-        assert_eq!(stream.total_bytes, cap - 1 + 2 + 5);
+        assert_eq!(stream.prefix.bytes(), vec![b'a'; cap - 1]);
+        assert_eq!(stream.prefix.total(), cap - 1 + 2 + 5);
     }
 
     #[test]

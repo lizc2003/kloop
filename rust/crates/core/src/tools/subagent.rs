@@ -933,38 +933,27 @@ async fn spawn_background(
                     }
                 }
             }
-            let terminal = background_executions.finish_registration(
+            background_executions.finish_and_deliver(
                 &registration,
                 status,
-                |registered_receipt, actual, deliver| {
-                    debug_assert_eq!(registered_receipt.execution().as_str(), label);
-                    if deliver {
-                        if let Some(summary) = reinject {
-                            parent_inbox.push(InboxItem::SubAgentResult {
-                                label: label.clone(),
-                                summary,
-                            });
-                        } else {
-                            parent_inbox.notify_activity();
-                        }
-                    } else {
-                        debug_assert_eq!(actual, ExecutionStatus::Aborted);
-                        parent_inbox.notify_activity();
+                &ui,
+                &label,
+                None,
+                BackgroundTaskKind::Agent,
+                &description,
+                None,
+                |terminal| background_terminal_detail(terminal, cleanup_detail),
+                |_, deliver| {
+                    if !deliver {
+                        return None;
                     }
+                    reinject.map(|summary| InboxItem::SubAgentResult {
+                        label: label.clone(),
+                        summary,
+                    })
                 },
+                &parent_inbox,
             );
-            if let Some(terminal) = terminal {
-                super::background_registry::emit(
-                    &ui,
-                    &label,
-                    None,
-                    BackgroundTaskKind::Agent,
-                    &description,
-                    terminal,
-                    None,
-                    background_terminal_detail(terminal, cleanup_detail),
-                );
-            }
         }
     });
     Ok(Admitted {

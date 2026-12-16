@@ -51,11 +51,14 @@ use crate::file_state::FileVersion;
 use crate::file_state::ReadDrift;
 use kloop_protocol::ContentBlock;
 
-use crate::image::MAX_IMAGE_BYTES;
 use crate::image::detect_media_type;
 use crate::image::prepare_image_from_bytes;
 use crate::text_edit::MatchLayer;
 use crate::text_edit::apply_text_edit;
+
+/// The most bytes one read (or edit) keeps in memory. Same size as an image:
+/// the tool's read cap, not a property of the image module.
+const MAX_TEXT_READ_BYTES: usize = 5 * 1024 * 1024;
 
 /// How many redundant rereads of one path pass between advisories.
 ///
@@ -389,7 +392,7 @@ pub(super) async fn read_file_tool(
     {
         notebook::MAX_NOTEBOOK_BYTES
     } else {
-        MAX_IMAGE_BYTES
+        MAX_TEXT_READ_BYTES
     };
     let display_path = path.to_string();
     let snapshot = tokio::task::spawn_blocking(move || {
@@ -1188,7 +1191,7 @@ fn commit_mutation(
                 ReadRequirement::AnyRead,
                 || unread_edit_hint(&mut target.file, &old),
             )?;
-            let snapshot = read_bounded(&mut target.file, MAX_IMAGE_BYTES)
+            let snapshot = read_bounded(&mut target.file, MAX_TEXT_READ_BYTES)
                 .with_context(|| format!("edit_file: cannot read {display_path}"))?;
             // Where `validate_observation_version` used to stand. `edit_file`
             // reads the fact for itself so that relaxing it cannot reach
@@ -1399,7 +1402,7 @@ const UNREAD_HINT_LIMIT: usize = 60;
 /// Silent (`None`) when the file cannot be read or `old_string` is not in it:
 /// a missing `old_string` is a different failure and keeps its own message.
 fn unread_edit_hint(file: &mut std::fs::File, old: &str) -> Option<String> {
-    let snapshot = read_bounded(file, MAX_IMAGE_BYTES).ok()?;
+    let snapshot = read_bounded(file, MAX_TEXT_READ_BYTES).ok()?;
     let current = std::str::from_utf8(&snapshot.bytes).ok()?;
     let line = crate::text_edit::first_match_line(current, old)?;
     let total = current.split('\n').count();
@@ -2014,10 +2017,10 @@ mod tests {
 
     #[tokio::test]
     async fn read_file_enforces_format_specific_raw_byte_limits() {
-        let text_at_limit = temp_bytes("read-5m.txt", &vec![b'x'; super::MAX_IMAGE_BYTES]);
+        let text_at_limit = temp_bytes("read-5m.txt", &vec![b'x'; super::MAX_TEXT_READ_BYTES]);
         let text_over_limit = temp_bytes(
             "read-5m-plus-one.txt",
-            &vec![b'x'; super::MAX_IMAGE_BYTES + 1],
+            &vec![b'x'; super::MAX_TEXT_READ_BYTES + 1],
         );
         let mut notebook =
             br#"{"cells":[],"metadata":{},"nbformat":4,"nbformat_minor":5}"#.to_vec();
@@ -2058,7 +2061,7 @@ mod tests {
             .write(true)
             .open(&path)
             .unwrap()
-            .set_len((super::MAX_IMAGE_BYTES + 1) as u64)
+            .set_len((super::MAX_TEXT_READ_BYTES + 1) as u64)
             .unwrap();
         let key = std::fs::canonicalize(&path).unwrap();
         let ctx = test_ctx(0, "read-sparse");
@@ -2737,7 +2740,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("large.txt");
-        let content = "x".repeat(super::MAX_IMAGE_BYTES + 1);
+        let content = "x".repeat(super::MAX_TEXT_READ_BYTES + 1);
         let ctx = test_ctx(0, "large-explicit-write");
 
         let (out, is_error) = run_tool(
@@ -2750,7 +2753,7 @@ mod tests {
         assert!(!is_error, "{out}");
         assert_eq!(
             std::fs::metadata(&path).unwrap().len(),
-            (super::MAX_IMAGE_BYTES + 1) as u64
+            (super::MAX_TEXT_READ_BYTES + 1) as u64
         );
         let key = std::fs::canonicalize(&path).unwrap();
         assert!(ctx.cfg.file_state.observation(&key).unwrap().is_complete());
@@ -2763,7 +2766,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("large.txt");
-        let bytes = vec![b'a'; super::MAX_IMAGE_BYTES + 1];
+        let bytes = vec![b'a'; super::MAX_TEXT_READ_BYTES + 1];
         std::fs::write(&path, &bytes).unwrap();
         let key = std::fs::canonicalize(&path).unwrap();
         let ctx = test_ctx(0, "large-edit");

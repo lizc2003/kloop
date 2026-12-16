@@ -327,7 +327,7 @@ fn run_grep_with_hook(
                     .unwrap_or_default();
                 format!(
                     "Found {}{detail}\n{}",
-                    plural(shown.len(), "file"),
+                    kloop_protocol::plural(shown.len(), "file"),
                     shown.join("\n")
                 )
             }
@@ -362,8 +362,8 @@ fn run_grep_with_hook(
                 .unwrap_or_default();
             format!(
                 "{base}\n\nFound {} across {}.{suffix}",
-                plural(total_matches as usize, "total occurrence"),
-                plural(total_files, "file"),
+                kloop_protocol::plural(total_matches as usize, "total occurrence"),
+                kloop_protocol::plural(total_files, "file"),
             )
         }
     };
@@ -374,13 +374,13 @@ fn run_grep_with_hook(
     if hard_links > 0 {
         out.push_str(&format!(
             "\n\n[{} skipped: multiple hard links]",
-            plural(hard_links, "path")
+            kloop_protocol::plural(hard_links, "path")
         ));
     }
     if unreadable > 0 {
         out.push_str(&format!(
             "\n\n[{} could not be opened for reading]",
-            plural(unreadable, "file")
+            kloop_protocol::plural(unreadable, "file")
         ));
     }
     if timed_out {
@@ -394,7 +394,10 @@ fn run_grep_with_hook(
 /// Appended when read-blocked files were skipped, so the model knows the
 /// result is filtered rather than empty (never silently pretend nothing exists).
 fn hidden_note(n: usize) -> String {
-    format!("\n\n[{} hidden by deny/sensitive rules]", plural(n, "path"))
+    format!(
+        "\n\n[{} hidden by deny/sensitive rules]",
+        kloop_protocol::plural(n, "path")
+    )
 }
 
 /// Returns the character-capped model text and the 100-entry path list a
@@ -662,11 +665,6 @@ fn append_content_pagination(mut content: String, pagination: Option<&str>) -> S
         ));
     }
     content
-}
-
-fn plural(n: usize, word: &str) -> String {
-    let s = if n == 1 { "" } else { "s" };
-    format!("{n} {word}{s}")
 }
 
 fn complete_items_in_capped_output(items: &[String]) -> usize {

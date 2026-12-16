@@ -53,6 +53,7 @@ pub(crate) struct MutationPreviewContext {
 /// Build the change preview for a gated tool call, or `None` when there is
 /// nothing to show (a non-file tool, a malformed input, or a no-op edit).
 /// Async because it reads the target file to diff against its real contents.
+#[cfg(test)]
 pub async fn file_change_preview(name: &str, input: &Value) -> Option<String> {
     file_change_preview_with_context(name, input, None).await
 }

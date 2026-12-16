@@ -749,26 +749,7 @@ async fn remove_for_session(
     verify_provenance(worktree).await?;
     let changes = inspect_changes(worktree).await?;
     if !discard_changes && (changes.changed_files > 0 || changes.commits > 0) {
-        let mut parts = Vec::new();
-        if changes.changed_files > 0 {
-            let suffix = if changes.changed_files == 1 {
-                "file"
-            } else {
-                "files"
-            };
-            parts.push(format!("{} uncommitted {suffix}", changes.changed_files));
-        }
-        if changes.commits > 0 {
-            let suffix = if changes.commits == 1 {
-                "commit"
-            } else {
-                "commits"
-            };
-            parts.push(format!(
-                "{} {suffix} on {}",
-                changes.commits, worktree.branch
-            ));
-        }
+        let parts = describe_changes(&changes, Some(&worktree.branch));
         bail!(
             "Worktree has {}. Removing will discard this work permanently. Confirm with the user, then re-invoke with discard_changes: true — or use action: \"keep\" to preserve the worktree.",
             parts.join(" and ")
@@ -778,28 +759,33 @@ async fn remove_for_session(
     Ok(changes)
 }
 
+/// What a removal would discard, in the two places that say it. `branch` is
+/// named only when the caller is refusing a removal the user may confirm; the
+/// post-removal message has no branch left to point at.
+fn describe_changes(changes: &WorktreeChanges, branch: Option<&str>) -> Vec<String> {
+    let mut parts = Vec::new();
+    if changes.changed_files > 0 {
+        parts.push(kloop_protocol::plural(
+            changes.changed_files,
+            "uncommitted file",
+        ));
+    }
+    if changes.commits > 0 {
+        let commits = kloop_protocol::plural(changes.commits, "commit");
+        parts.push(match branch {
+            Some(branch) => format!("{commits} on {branch}"),
+            None => commits,
+        });
+    }
+    parts
+}
+
 fn format_remove_message(
     worktree: &Worktree,
     original_cwd: &str,
     changes: WorktreeChanges,
 ) -> String {
-    let mut discarded = Vec::new();
-    if changes.changed_files > 0 {
-        let suffix = if changes.changed_files == 1 {
-            "file"
-        } else {
-            "files"
-        };
-        discarded.push(format!("{} uncommitted {suffix}", changes.changed_files));
-    }
-    if changes.commits > 0 {
-        let suffix = if changes.commits == 1 {
-            "commit"
-        } else {
-            "commits"
-        };
-        discarded.push(format!("{} {suffix}", changes.commits));
-    }
+    let discarded = describe_changes(&changes, None);
     let ignored = if changes.ignored_dirs.is_empty() {
         String::new()
     } else {

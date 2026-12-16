@@ -8,6 +8,7 @@ use crate::config::Config;
 use crate::history::History;
 use crate::history::estimate_message_tokens;
 use crate::provider_route::FrozenProviderAttempt;
+#[cfg(test)]
 use crate::provider_route::InheritedProviderModelOverride;
 use crate::usage::{ProviderUsageRecord, UsageOperation};
 use kloop_protocol::AssistantBlock;
@@ -299,16 +300,6 @@ pub(crate) fn describe(receipt: &CompactionReceipt) -> String {
             receipt.dropped
         )
     }
-}
-
-/// Outcome of a successful compaction, for the caller to report — the note
-/// text differs per call site (predictive, reactive, `/compact`).
-#[derive(Debug, PartialEq, Eq)]
-pub struct CompactionStats {
-    /// Messages replaced by the summary.
-    pub summarized: usize,
-    /// Recent messages kept verbatim (excludes the summary itself).
-    pub kept: usize,
 }
 
 #[derive(Debug, PartialEq)]
@@ -645,14 +636,16 @@ fn restore_budget(cfg: &Config, history: &History, replacement: &[Message]) -> u
     history.effective_window(window).saturating_sub(used) / 4
 }
 
-/// Compatibility wrapper for the original public stats-only API. Production
-/// callers use `compact_once` so they can distinguish a normal NoOp.
-pub async fn run_compaction(
+/// Test-only route setup: production callers build the attempt themselves and
+/// call `compact_once`. Tests name a model the way the old API did, so a NoOp
+/// stays an error here.
+#[cfg(test)]
+pub(crate) async fn run_compaction(
     cfg: &Arc<Config>,
     model: &str,
     history: &mut History,
     cancel: &CancellationToken,
-) -> Result<CompactionStats> {
+) -> Result<CompactionReceipt> {
     history.ensure_initial_provider_route(&cfg.provider_route)?;
     let model = InheritedProviderModelOverride::parse(model).map_err(anyhow::Error::msg)?;
     let provider_route = cfg
@@ -670,10 +663,7 @@ pub async fn run_compaction(
     )
     .await?
     {
-        CompactionOutcome::Applied(receipt) => Ok(CompactionStats {
-            summarized: receipt.summarized,
-            kept: receipt.kept,
-        }),
+        CompactionOutcome::Applied(receipt) => Ok(receipt),
         CompactionOutcome::NoOp(NoOpReason::HistoryTooShort) => {
             bail!("history too short to compact")
         }
@@ -1345,13 +1335,7 @@ mod tests {
         .await
         .expect("compaction should succeed");
         // [user, assistant(fat), user] → summarize the first two, keep the last.
-        assert_eq!(
-            stats,
-            CompactionStats {
-                summarized: 2,
-                kept: 1
-            }
-        );
+        assert_eq!((stats.summarized, stats.kept), (2, 1));
 
         let msgs = history.messages();
         // [anchors, summary, ...kept tail] — the fat prefix is summarized away,

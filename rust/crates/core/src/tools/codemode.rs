@@ -469,39 +469,28 @@ fn spawn_background_program(
                     )),
                 ),
             };
-            let terminal = background_executions.finish_registration(
+            background_executions.finish_and_deliver(
                 &registration,
                 status,
-                |registered_receipt, actual, deliver| {
-                    debug_assert_eq!(registered_receipt.execution().as_str(), label);
-                    if deliver {
-                        if let Some(summary) = reinject {
-                            parent_inbox.push(InboxItem::ProgramResult {
-                                label: label.clone(),
-                                run_id: supervisor_run_id.clone(),
-                                summary,
-                            });
-                        } else {
-                            parent_inbox.notify_activity();
-                        }
-                    } else {
-                        debug_assert_eq!(actual, ExecutionStatus::Aborted);
-                        parent_inbox.notify_activity();
+                &ui,
+                &label,
+                Some(&supervisor_run_id),
+                BackgroundTaskKind::Program,
+                &description,
+                None,
+                super::background_registry::status_detail,
+                |_, deliver| {
+                    if !deliver {
+                        return None;
                     }
+                    reinject.map(|summary| InboxItem::ProgramResult {
+                        label: label.clone(),
+                        run_id: supervisor_run_id.clone(),
+                        summary,
+                    })
                 },
+                &parent_inbox,
             );
-            if let Some(terminal) = terminal {
-                super::background_registry::emit(
-                    &ui,
-                    &label,
-                    Some(&supervisor_run_id),
-                    BackgroundTaskKind::Program,
-                    &description,
-                    terminal,
-                    None,
-                    super::background_registry::status_detail(terminal),
-                );
-            }
         }
     });
     Ok(format!(

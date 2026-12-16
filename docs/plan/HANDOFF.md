@@ -24,6 +24,14 @@
 
 ## 最近完成
 
+**Plan 321 ✅：core 死代码与共用 helper（2026-12-16）**。删掉零调用的 `Config::effective_permissions` /
+`effective_sandbox`、protocol 的两个 replay 判定，以及 `compact::run_compaction` 的生产形态（只留
+`#[cfg(test)]` route 包装，`CompactionStats` 删除）；十项只被测试调用的公开函数改 `#[cfg(test)]`，被
+server/cli 测试跨 crate 使用的 `Rollout::new_with_runtime*`、`seatbelt_profile`、`Scheduler::with_clock`
+保留公开。私有目录创建、链接提示文案、单复数、`worktree` 丢弃文案、有界前缀、三种后台执行收尾、
+`TurnOutcome` 未开始字面量、sampling 收尾和 UTC 时间格式各收成一份；`dispatch_round` 每轮只归一化一次
+tool_use，`as_note` 穷尽列举，`fs` 独立文本读取上限。可选条目 `tree_writes` 未做。验证见 plan 321。
+
 **Plan 320 ✅：会话落盘失败经 Ui 提示；回合终止行与 history 小整理（2026-12-15）**。
 `persist_into` 失败不再直接写 stderr，只在 `History` 里置一个待发警告；agent 循环在每轮边界和回合结束
 （含结构化 schema 无效、路由初始化失败、hook 阻止、静默中止这几个出口）取出，经 `Ui` 发
@@ -254,7 +262,7 @@ sub-agent 只读；索引按 mtime 倒序、超预算整条丢最旧，`list` �
 | **318** ✅ codemode | `performance.now()` 漏拦；根级调用被全局计数器误拒；meta 转义 | 小 | 四条都已实现；时钟由运行时禁用，根级拒绝为有意限制；复审修旧 run 失效与代理对 |
 | **319** ✅ provider | Chat 轨按 pi 放宽（未知键、null、帧/choice/tool call 结构、finish_reason）；截断 helper；删 `thinking_signature` 旧 receipt 分支 | 小 | 已复核；推理回放拆到 324 |
 | **320** ✅ 落盘失败提示 | `persist_into` 直接 `eprintln!` 打乱 TUI，改经 Ui；结构化回合终止行；spill 多次遍历 | 小中 | 已复核；已实现 |
-| **321** core 死代码与 helper | 零调用 / 仅测试用的公开函数（含 `run_compaction` 兼容包装）；私有目录、文案、plural、有界读取、后台收尾等重复 | 中 | 调用点已脚本 + grep 核对 |
+| **321** ✅ core 死代码与 helper | 零调用 / 仅测试用的公开函数（含 `run_compaction` 兼容包装）；私有目录、文案、plural、有界读取、后台收尾等重复 | 中 | 调用点已脚本 + grep 核对 |
 | **322** memory 收尾与过期注释 | 正文 `\r\r` 丢空行；工具阻塞 worker；重复检查与格式；七处过期注释 | 小 | 已复核 |
 | **323** 补扫未覆盖模块（只读） | shell/sandbox/bash 后台/子代理/codemode、CLI 与 TUI 主体等未逐行读的部分 | 大，分批 | — |
 | **324** ✅ Chat 推理回放 | 把 Chat 推理从只进 transcript 改成同路由回放（pi 模式）；319 只做宽松解析 | 中 | 已复核；由 319 拆分 |

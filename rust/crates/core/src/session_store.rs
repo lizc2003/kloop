@@ -67,12 +67,15 @@ pub enum SessionStore {
 /// the same fix whichever store meets the link first; Windows gets the native
 /// path and has no project-store fix list to match.
 pub(crate) fn linked_private_dir(path: &Path) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!(
-            "replace the symlink {} with a real directory (kloop does not follow links in its private state)",
-            crate::paths::shell_path(path)
-        ),
+    io::Error::new(io::ErrorKind::InvalidInput, linked_private_dir_fix(path))
+}
+
+/// The fix a user sees for a symlinked private directory. Shared with the CLI
+/// project store so whichever store meets the link first says the same thing.
+pub fn linked_private_dir_fix(path: &Path) -> String {
+    format!(
+        "replace the symlink {} with a real directory (kloop does not follow links in its private state)",
+        crate::paths::shell_path(path)
     )
 }
 
@@ -219,7 +222,7 @@ fn dirs_under(partition: &Path) -> SessionDirs {
 /// `create_dir_all` that restricts only the levels it creates. An existing
 /// directory keeps its permissions: the hermetic root is a real project's
 /// `.kloop/`, which also holds rules and skills the user manages.
-fn create_private_dir_all(path: &Path) -> io::Result<()> {
+pub(crate) fn create_private_dir_all(path: &Path) -> io::Result<()> {
     if path.is_dir() {
         return Ok(());
     }
