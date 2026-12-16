@@ -1,6 +1,6 @@
 # Plan 323 — 补扫：2026-12-08 扫描没有逐行读到的模块（只读）
 
-> 2026-12-08 立；进行中（2026-12-16 扫完第 1 批）。来源：2026-12-08 代码扫描（HANDOFF 〇⁷）的覆盖缺口。**只读任务**：不改代码、不编译、不跑测试；产出是发现清单与新的 plan。
+> 2026-12-08 立；进行中（2026-12-16 扫完第 1、2 批）。来源：2026-12-08 代码扫描（HANDOFF 〇⁷）的覆盖缺口。**只读任务**：不改代码、不编译、不跑测试；产出是发现清单与新的 plan。
 
 ## 范围
 
@@ -32,7 +32,7 @@
 | 批 | 范围 | 约 | 状态 |
 |---|---|---|---|
 | 1 | shell 解析与权限事实：`shell.rs`、`shell/`、`permissions/facts.rs`、`argv_roles.rs`、`shell_programs.rs` | 6.1k | ✅ 2026-12-16 → plan 325 |
-| 2 | 执行与沙箱：`sandbox/`、`tools/bash.rs`、`bash/background.rs`、`execution_provenance.rs`、`process_tree/windows.rs` | 6.4k | 待扫 |
+| 2 | 执行与沙箱：`sandbox/`、`tools/bash.rs`、`bash/background.rs`、`execution_provenance.rs`、`process_tree/windows.rs` | 6.4k | ✅ 2026-12-16 → plan 326 |
 | 3 | agent 类工具：`subagent`、`codemode`、`workflow`、`catalog`、`tool_search`、`run_store`、`agent_mailbox`、`provider_route` | 6.7k | 待扫 |
 | 4 | 文件、项目与会话：`notebook`、`search`、`file_state`、`text_edit/`、`skills`、`git`、`project`、`rollout/sessions`、`rollout/validate`，server 的 `thread_ui`、`params`、`dto` | 6.7k | 待扫 |
 | 5 | CLI：上面列出的 12 个文件 | 5.9k | 待扫 |
@@ -41,6 +41,10 @@
 第 1 批要点：严格分析把源码拼写当作 argv，导致 `find . \-delete` 被判为只读（上游 codex 已修同一处）；`sed -n 1p -e…`
 与 `uniq IN OUT` 也被误判为只读；`>&FILE` 的写入不进写目标；zsh 的 `noglob`、`=cmd` 以及 `doas` 能漏过 deny 规则。
 详见 plan 325。
+
+第 2 批要点：macOS 沙箱把整个 `~/Library/Caches` 设为可写，而里面有沙箱外会执行的程序（Playwright 浏览器、bazelisk 下载的
+bazel 等），沙箱内的写入可以变成沙箱外的执行；Windows 的 Bash/PowerShell 整棵树跑在 `DEBUG_PROCESS` 下，没设
+`_NO_DEBUG_HEAP`，会开调试堆；拒绝分类会把路径里带 `socket` 的写入拒绝标成网络。详见 plan 326。
 
 ## 附带：先测量再决定的优化
 
