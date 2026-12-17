@@ -1,0 +1,111 @@
+# Plan 330 — TUI：补扫第 6 批的发现
+
+> 2026-12-17 立；待实现。来源：plan 323 第 6 批补扫（tui 的 `app.rs`、`render.rs`、`composer.rs`、`session_picker.rs`、`menu.rs`、
+> `choice.rs`）。读代码确认，未运行。行号是 2026-12-17 的读数，开工先按函数定位。
+
+`composer.rs`、`session_picker.rs` 没有发现问题。composer 的每一次原始拼接最后都经过 `repair_boundaries`，图片标签和相邻
+字素粘在一起时补空格隔开；粘贴原子与图片原子的区间在每次编辑后都由 `assert_invariants` 核对。session picker 的 raw mode
+由 guard 在 `Drop` 里释放，绘制失败走 `?` 返回时也会恢复终端。`ProviderPicker::model()` 里的 `len() - 1` 不会下溢，因为
+`ProviderCatalog::new` 拒绝没有模型的 provider。
+
+plan 323 附带的流式帧耗时测量这次没做：要实际运行程序，用户同意本批只读代码。读代码能确认的部分记在第 3 节，测量仍挂在
+plan 323 名下。
+
+## 1. 错漏
+
+### 1.1 问答面板从来不显示选项的 preview（中低；把握高）
+
+- 位置：`app.rs` 的 `PendingQuestion::selected_preview`（约 375 行）读的是 `selected.first()`；`render.rs` 的 `question_panel`
+  （约 1596 行）只在它返回 `Some` 时才把 preview 放进面板 body。
+- 单选题浏览时 `selected` 一直是空的：只在按 Enter 的那一刻填进光标所在项，随即被 `finish_question` 取走。多选题按 core 的
+  校验（`interaction.rs` 约 97–106 行）不允许带 preview。所以在 TUI 里，preview 一次也显示不出来，问答阶段的 PgUp/PgDn 也
+  没有内容可翻。
+- 来历：plan 53 时，单选题选中带 preview 的选项后进入 Notes 阶段，preview 就在那一步显示。plan 214 删掉 Notes 阶段，这条
+  显示路径也随之消失。没有测试渲染过带 preview 的问答面板。plain 前端（cli `ui.rs` 约 169 行）照常逐项打印 preview。
+- 后果：工具描述让模型在「visual/code comparison」有帮助时才给 preview。模型准备的对比内容用户看不到，只能凭标签选。
+  答完之后，选中项的 preview 作为「selected preview」回到模型那里。
+- 建议：单选题的 body 跟随光标；光标落在选项行（`cursor < options.len()`）时，显示该项的 preview。光标换到另一项、或者
+  进入下一题时，把 `panel_scroll` 归零（现在 `finish_question` 推进到下一题时不归零）。DESIGN `tui.md` 里「单选进入自由输入时
+  没有已选预览」那段跟着改写。
+- 回归：带 preview 的单选题，光标停在第 2 项时，面板 body 是第 2 项的 preview；移到第 1 项后换成第 1 项的；移到
+  「Type something else」时 body 为空。
+
+### 1.2 「命令等回合结束再执行」的提示在空闲时也出现（低；把握高）
+
+- 位置：`render.rs` 的 `has_held_command_line`（约 1152 行）只判断 `!interaction_active() && held_command().is_some()`，没有看
+  `app.running`。`held_command_line` 和 `live_chrome_layout_with` 都依赖它。
+- 触发：空闲时输入 `/compact`，或者用 Tab 补全出 `/compact `，输入框上方就出现「/compact runs when this turn ends — press
+  Enter again then」，还占掉一行。回合结束时输入框里留着一条已知命令，也是这样。
+- 函数文档、DESIGN `tui.md` 和测试 `a_held_command_gets_a_hint_row_and_reserves_it` 的说明（「gone once the line is edited
+  away (or the turn ends)」）都说这一行只在回合进行中出现。测试只在 `running = true` 时做了断言。
+- 建议：`has_held_command_line` 加上 `app.running`。
+- 回归：在同一条测试里补 `running = false` 的情形：不出现这一行，`reserved_rows` 也不算它。
+
+### 1.3 `@` 补全插入的路径，core 的提及注入认不出来（低中；把握高；方向开工时定）
+
+- 位置：`menu.rs` 的 `file_items`（约 205 行）把文件搜索的结果原样插成 `@{path}`。core `tools/inject.rs` 的 `find_mentions`
+  和 `is_path_char`（约 414–439 行）只收 ASCII 字母数字和 `._/-`。
+- 两边的规则各自写在 DESIGN 里，都成立，但接不上。`tui.md` 有意让菜单能补全 `app/(auth)/login.tsx`、`O'Brien.md`、带中文的
+  文件名；`skills-commands-hooks.md` 写的是「正文仍按 ASCII 路径字符提取」。于是菜单补全出 `@docs/设计.md`，提交后 core 只
+  取到 `docs/`，文件没有附上，也没有任何提示。`@app/(auth)/login.tsx` 只取到 `app/`，`@src/c++/a.cc` 只取到 `src/c`，
+  `@My Notes/a.md` 只取到 `My`。
+- 后果：用户以为文件内容随消息一起发出去了。模型只看到正文里的路径，可能自己再读一次，也可能不读。
+- 建议（开工时定方向）：让 core 的提取规则与 TUI 的提及结束规则保持一致。比如把 `mention_closed` 这类结束判定挪进
+  `kloop_core::mention`，和 `starts_mention` 放在一起，两边共用。含空白的路径要么不进菜单，要么定一种两边都认的引号写法。
+- 回归：core 侧，`find_mentions` 对 `看@docs/设计.md`、`(@app/(auth)/login.tsx)` 按约定的规则取出完整路径；TUI 侧，菜单
+  不提供 core 取不全的条目。
+
+### 1.4 rewind 之后 footer 的上下文占用不刷新（低；把握高）
+
+- 位置：tui `lib.rs` 的 worker 处理 `WorkerMsg::Fork`（约 660–700 行）。成功时只发 `Forked`，不发 `Usage`；`app.rs` 的
+  `Forked` 分支（约 1003 行）也不动 `context_used`。对照：`/clear` 与 `/compact` 走 `send_command_result_events`，会补发一次
+  `Usage`，那段注释描述的正是这个问题。
+- 触发：在长会话里 rewind 到很早的位置。footer 仍显示 rewind 之前的「NN% ctx」，要等下一个回合结束才更新。
+- 建议：rewind 成功后补发 `Usage(context_estimate(cfg, history))`。也可以让 `SessionSwitch` 直接带上占用，这样 `Cleared`
+  不必再硬写 0。DESIGN `tui.md` 讲 footer 刷新时机的那句（「`/compact` and `/clear` move it without any turn」）把 rewind
+  加进去。
+- 回归：worker 测试里，rewind 之后的事件序列包含新的 `Usage`。
+
+### 1.5 小问题（nit）
+
+- `app.rs` 约 522 行：`Command` 的文档只剩后半句「counterpart to the pure state change already applied.」。前一行「What the
+  event loop must do after a key was handled; the side-effectful」是 2026-08-18 在它上方插入 provider 切换结构体时丢的，补回。
+- `choice.rs` 的 `Layout::more_above` 和 `more_below`（约 84–85 行）只有测试在读。选项列表被窗口裁掉时，屏幕上没有任何
+  提示，因为 hint 行只在 body 被裁剪时才追加 PgUp/PgDn。测试里那句「the panel says the list is clipped」说的只是这个字段。
+  要么给裁掉的选项一个看得见的提示，要么删掉这两个字段，测试改为断言行内容。
+- `app.rs` 的 `App::model`（约 692 行），文档写着「Compatibility mirror for legacy callers」。生产启动时一定会 `with_route`，
+  `selected_route` 之后也不会变回 `None`，所以 `render.rs` 的 `system_status` 里读 `app.model` 的回退分支（约 1314–1317 行）
+  只有测试走得到。按「不考虑兼容性」的约定，删掉这个镜像字段和回退分支，测试改为设置 route。
+- `render.rs` 的 `diff_stats_line`（约 1753 行）统计的是已经截断的预览。core 的预览最多 500 行（`diff.rs` 的
+  `MAX_PREVIEW_LINES`），超过的改动，`+N -M` 会偏小，也没有任何提示。可以在预览带有「… (N more line(s))」标记时把统计标成
+  下限，或者由 core 随预览给出真实的增删行数。
+
+## 2. 可合并的重复
+
+- 「记住的模型，否则用默认模型」写了两份：`App::remembered_or_default_model`（约 848 行；`picker_model` 只是它的公开包装）和
+  `ProviderPicker::remembered_model_row`（约 469 行）。后者改为在 `models` 里查找前者的结果。`on_provider_key`（约 2398 行）
+  每按一次键都克隆一整张 `remembered_models`，只是为了传给 `advance`；`provider_picker` 和 `remembered_models` 是两个互不相交
+  的字段，直接借用即可，不用克隆。
+- `freeze_selected_route`（约 812 行）只是转调 `freeze_selected_route_inner`，两者合成一个。
+- `apply_background_task`（约 1336 行）和 `apply_agent_message`（约 1371 行）逐行对应：活着时原地替换，到终态后释放，被冻进
+  scrollback 以后只追加终态行。两者只差类型和终态的判定；`drain_committed` 里登记冻结集合的两个分支也一样。可以抽一个按 id
+  管理状态行的小结构。
+- `apply_core` 里 `ScheduledTaskUpdated`、`Note`、`CwdChanged` 三个分支都写了一遍「关掉流式输出、记 `last_note`、追加 Note」，
+  抽一个 `push_note`。
+- `render.rs` 的 `todo_panel_allowed`（约 114 行）和 `queued_panel_allowed`（约 125 行）各写了一遍同一组覆盖层条件，注释里也说
+  「yields to exactly the overlays the todo panel does」。抽一个 `no_overlay(app)`。
+
+## 3. 风险（未测量）
+
+- **流式回答每帧都重新解析整段文本。** 从代码上能确认的是：plan 263 之后，一帧只算一次 `assistant_stream`，但每次都是对
+  这条回答的全文计算。`Split` 分支解析稳定前缀；如果回答停在一个还没闭合的代码块里，`OpenFence` 分支（`markdown.rs` 约
+  174 行）会解析两遍，一遍是全文，一遍是 `text[..complete]`，两遍都要做代码高亮。已经冻进 scrollback 的开头部分
+  （`head_frozen`）也在这次解析的范围内。所以最坏的情况是一条很长、并且以未闭合代码块结尾的回答。测量时先测这种情况，
+  再决定要不要按 split 的位置做缓存（plan 323「附带」一节）。
+
+## 验收
+
+- 1.1–1.4 各补一条回归，只跑相关的过滤用例。
+- 1.1 同步 DESIGN `tui.md` 里问答面板那段；1.3 同步 DESIGN `tui.md` 与 `skills-commands-hooks.md` 里讲 `@` 提及的段落；1.4
+  同步 DESIGN `tui.md` 里 footer 刷新时机那句。1.2 不用改 DESIGN，它现在的描述就是对的。
+- 开工时先定 1.3 的方向。
