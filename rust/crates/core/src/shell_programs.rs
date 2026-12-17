@@ -142,8 +142,8 @@ fn resolve_unix_shell(
     user_shell: Option<&std::ffi::OsStr>,
 ) -> Result<(PathBuf, ShellFlavor)> {
     if let Some(path) = override_path {
+        let flavor = flavor_of(path);
         let pinned = canonical_posix_executable(path, "[shells].bash")?;
-        let flavor = flavor_of(&pinned);
         return Ok((pinned, flavor));
     }
     if is_wsl() {
@@ -153,8 +153,7 @@ fn resolve_unix_shell(
         ));
     }
     if let Some(shell) = user_posix_shell_from(user_shell) {
-        let flavor = flavor_of(&shell);
-        return Ok((shell, flavor));
+        return Ok(shell);
     }
     Ok((
         resolve_posix_sh(std::env::var_os("PATH").as_deref(), Path::new("/bin/sh"))?,
@@ -183,16 +182,19 @@ fn flavor_of(executable: &Path) -> ShellFlavor {
 /// A shell kloop cannot classify buys none of that, so it falls through to the
 /// frozen lookup instead.
 #[cfg(not(windows))]
-fn user_posix_shell_from(shell: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+fn user_posix_shell_from(shell: Option<&std::ffi::OsStr>) -> Option<(PathBuf, ShellFlavor)> {
     let path = PathBuf::from(shell?);
     if !path.is_absolute() {
         return None;
     }
     let name = path.file_name()?.to_str()?;
-    if !matches!(name, "sh" | "bash" | "zsh") {
-        return None;
-    }
-    canonical_posix_executable(&path, "$SHELL").ok()
+    let flavor = match name {
+        "sh" | "bash" => ShellFlavor::PosixSh,
+        "zsh" => ShellFlavor::Zsh,
+        _ => return None,
+    };
+    let canonical = canonical_posix_executable(&path, "$SHELL").ok()?;
+    Some((canonical, flavor))
 }
 
 impl ShellDiscoveryEnv {
@@ -1006,7 +1008,23 @@ mod tests {
     fn the_users_own_shell_is_preferred_when_it_is_posix() {
         let dir = TestDir::new("user-shell");
         let zsh = install_shell(dir.path(), "zsh");
-        assert_eq!(user_posix_shell_from(Some(zsh.as_os_str())), Some(zsh));
+        assert_eq!(
+            user_posix_shell_from(Some(zsh.as_os_str())),
+            Some((zsh, ShellFlavor::Zsh))
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn user_shell_flavor_follows_the_validated_name_not_the_target() {
+        let dir = TestDir::new("user-shell-symlink");
+        let real = install_shell(dir.path(), "bash");
+        let link = dir.path().join("zsh");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(
+            user_posix_shell_from(Some(link.as_os_str())),
+            Some((real, ShellFlavor::Zsh))
+        );
     }
 
     #[test]

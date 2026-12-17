@@ -74,6 +74,7 @@ pub(crate) use capability::usable_write_grant;
 pub(crate) use describe::network_programs;
 mod describe;
 mod facts;
+pub(crate) use facts::bash_facts_are_readonly;
 pub(crate) use facts::bash_protection_requirement;
 pub(crate) use facts::path_is_sensitive_read;
 pub use verdict::Protection;
@@ -2564,6 +2565,93 @@ mod tests {
             0,
             "sensitive reads are not approvable"
         );
+    }
+
+    #[tokio::test]
+    async fn plan325_ampersand_file_redirects_keep_the_hard_write_boundary() {
+        for command in [
+            "echo x >&~/.zshrc",
+            "printf x >&.env",
+            "echo x >&\"$TARGET\"",
+        ] {
+            for mode in [Mode::Manual, Mode::Bypass] {
+                let approver = ScriptedApprover::new(vec![Decision::Allow(ApprovalScope::Once)]);
+                let p = gate(
+                    mode,
+                    rules(&["bash", "bash_write(**)"], &[], &[]),
+                    approver.clone(),
+                );
+                for sandbox_auto_allow in [false, true] {
+                    let error = p
+                        .check_call("bash", &bash(command), 0, sandbox_auto_allow)
+                        .await
+                        .expect_err(command);
+                    assert!(
+                        error.contains("writing this sensitive path"),
+                        "{command}: {error}"
+                    );
+                }
+                assert_eq!(approver.ask_count(), 0, "{command}");
+            }
+        }
+        let approver = ScriptedApprover::new(vec![]);
+        let p = gate(Mode::Manual, rules(&[], &[], &[]), approver.clone());
+        assert_eq!(
+            p.check_call("bash", &bash("echo x >&2"), 0, false).await,
+            allowed_in(Mode::Manual, false)
+        );
+        assert_eq!(approver.ask_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn plan325_unknown_command_option_values_are_checked_for_sensitive_paths() {
+        for mode in [Mode::Manual, Mode::Bypass] {
+            let approver = ScriptedApprover::new(vec![Decision::Allow(ApprovalScope::Once)]);
+            let p = gate(mode, rules(&[], &[], &[]), approver.clone());
+            for command in [
+                "node --env-file=.env -p process.env",
+                "node --env-file=.ssh/config -p process.env",
+            ] {
+                let error = p
+                    .check_call("bash", &bash(command), 0, /*sandbox_auto_allow*/ true)
+                    .await
+                    .expect_err(command);
+                assert!(
+                    error.contains("reading this sensitive path"),
+                    "{command}: {error}"
+                );
+            }
+            assert_eq!(approver.ask_count(), 0);
+        }
+        let approver = ScriptedApprover::new(vec![]);
+        let p = gate(Mode::Manual, rules(&[], &[], &[]), approver.clone());
+        assert_eq!(
+            p.check_call("bash", &bash("node -p process.env"), 0, true)
+                .await,
+            allowed_in(Mode::Manual, true)
+        );
+        assert_eq!(approver.ask_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn plan325_relative_recursive_search_after_cd_asks_instead_of_auto_allowing() {
+        let approver = ScriptedApprover::new(vec![Decision::Allow(ApprovalScope::Once)]);
+        let p = gate(Mode::Manual, rules(&[], &[], &[]), approver.clone());
+        p.check_call("bash", &bash("cd ~ && grep -r password ."), 0, false)
+            .await
+            .unwrap();
+        assert_eq!(approver.ask_count(), 1);
+        let approver = ScriptedApprover::new(vec![]);
+        let p = gate(Mode::Manual, rules(&[], &[], &[]), approver.clone());
+        p.check_call(
+            "bash",
+            &bash("cd sub && grep -r needle /abs/path"),
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(approver.ask_count(), 0);
     }
 
     #[tokio::test]

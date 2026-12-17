@@ -13,6 +13,7 @@ use crate::shell::BashAnalysis;
 use crate::shell::analyze_wrappers;
 use crate::shell::argv_is_dangerous;
 use crate::shell::argv_is_readonly;
+use crate::shell::executable_name;
 use crate::shell::risk_wrapper_views;
 use crate::shell::{
     BashFacts, CommandFact, Context, Direction, WordEvaluation, WordValue, analyze_bash_facts,
@@ -56,6 +57,8 @@ pub(crate) struct CallFacts {
     /// paths still judge the call before this fact is consulted.
     pub(super) trusted_readonly: bool,
     pub(super) sensitive_write: bool,
+    /// Bash 只读结论；`cd` 之后的相对递归搜索根不判只读。
+    bash_readonly: bool,
     pub(super) risk_commands: Vec<CommandFact>,
     pub(super) risk_writes: Vec<WriteTarget>,
     /// 可解析 Bash 的原文，供逐字会话记忆与升级授权使用；其它工具为空。
@@ -198,6 +201,14 @@ impl CallFacts {
                 // Git Bash 的 POSIX 路径不能按原生 Windows cwd 规范化；未建模映射前不生成文件授权。
                 let analysis = if cfg!(windows) && !analysis.writes().is_empty() {
                     BashAnalysis::Opaque
+                } else if analysis.is_readonly()
+                    && bash_facts
+                        .as_ref()
+                        .is_some_and(|facts| cwd_changed_relative_search(facts))
+                {
+                    // cwd 变了以后，相对或隐式的递归搜索根不再按会话 cwd 解析：
+                    // 不按只读放行，也不让 allow 规则把只读段当成已覆盖。
+                    BashAnalysis::Opaque
                 } else {
                     analysis
                 };
@@ -264,6 +275,8 @@ impl CallFacts {
                 && path.as_ref().is_some_and(|path| {
                     path.sensitivity(Access::Write) == Some(Sensitivity::Secret)
                 }));
+        let bash_readonly = matches!(&shell, Some(ShellFacts::Bash(_)))
+            && bash_facts.is_some_and(bash_facts_are_readonly);
         CallFacts {
             shell,
             shell_facts_complete: bash_facts
@@ -282,6 +295,7 @@ impl CallFacts {
             unresolved_read,
             trusted_readonly: false,
             sensitive_write,
+            bash_readonly,
             risk_commands: bash_facts
                 .as_ref()
                 .map_or_else(Vec::new, |facts| facts.commands.clone()),
@@ -314,12 +328,7 @@ impl CallFacts {
         let no_exemption = std::iter::once(argv)
             .chain(views.iter().map(Vec::as_slice))
             .filter_map(|view| view.first())
-            .any(|word| {
-                matches!(
-                    word.rsplit('/').next().unwrap_or(word),
-                    "sudo" | "doas" | "xargs"
-                )
-            });
+            .any(|word| matches!(executable_name(word), "sudo" | "doas" | "xargs"));
         let hazardous = |view: &[String]| {
             argv_is_dangerous(view) && (no_exemption || !self.removes_only_scratch(view))
         };
@@ -332,7 +341,7 @@ impl CallFacts {
         let Some(command) = argv.first() else {
             return false;
         };
-        if command.rsplit('/').next() != Some("rm") {
+        if executable_name(command) != "rm" {
             return false;
         }
         let roots = scratch_roots();
@@ -424,7 +433,7 @@ impl CallFacts {
     /// one decomposition, so `Builtin::concurrency_safe` asks the same question
     /// of its own copy of the analysis.
     pub(crate) fn bash_is_readonly(&self) -> bool {
-        matches!(&self.shell, Some(ShellFacts::Bash(analysis)) if analysis.is_readonly())
+        self.bash_readonly
     }
 
     /// Read-only in the permission sense: nothing on the user's system to sign
@@ -497,7 +506,9 @@ enum Placement {
 
 impl Placement {
     fn of_command(argv: &[String], context: &Context) -> Self {
-        let git = argv.first().and_then(|arg| arg.rsplit('/').next()) == Some("git");
+        let git = argv
+            .first()
+            .is_some_and(|arg| executable_name(arg) == "git");
         if !argv_is_readonly(argv) || git {
             Self::Untrusted
         } else {
@@ -579,15 +590,22 @@ fn argv_sensitive_access(argv: &[String], root: PathRoot<'_>, placement: Placeme
                     placement.access(value)
                 })
             }),
-        // 未知命令或语法：退回逐参数检查。
+        // 未知命令或语法：退回逐参数检查。`--name=value` 只看值；`-Xvalue`
+        // 分不清选项名与附着值，维持跳过。
         None => argv.iter().skip(1).any(|arg| {
-            if arg.starts_with('-') && !arg.contains('/') {
-                return false;
-            }
-            let word = if arg.contains('\0') {
-                WordEvaluation::Partial(arg.clone())
+            let candidate = match arg.split_once('=') {
+                Some((_, value)) => value,
+                None => {
+                    if arg.starts_with('-') && !arg.contains('/') {
+                        return false;
+                    }
+                    arg.as_str()
+                }
+            };
+            let word = if candidate.contains('\0') {
+                WordEvaluation::Partial(candidate.into())
             } else {
-                WordEvaluation::Resolved(arg.clone())
+                WordEvaluation::Resolved(candidate.into())
             };
             evaluation_is_sensitive(&word, root, false, |value| placement.access(value))
         }),
@@ -725,6 +743,28 @@ fn bash_reads_sensitive_path(
     }
 }
 
+/// Bash 只读结论：`cd` 之后 cwd 未知，相对或隐式的递归搜索根不再按会话 cwd
+/// 解析，不给只读放行（降为询问）。
+pub(crate) fn bash_facts_are_readonly(facts: &BashFacts) -> bool {
+    facts.analysis.is_readonly() && !cwd_changed_relative_search(facts)
+}
+
+fn cwd_changed_relative_search(facts: &BashFacts) -> bool {
+    facts.commands.iter().any(|command| {
+        if !command.context.cwd_unknown {
+            return false;
+        }
+        let argv = command.bound_risk_argv();
+        argv_roles::search_is_recursive(&argv)
+            && match argv_roles::search_roots(&argv) {
+                Some(roots) => {
+                    roots.is_empty() || roots.iter().any(|root| !Path::new(root).is_absolute())
+                }
+                None => true,
+            }
+    })
+}
+
 /// 命令原文里是否有一个词（按 shell 分隔符与 `/` 切开）是凭据文件名。
 fn names_secret_file(command: &str) -> bool {
     command
@@ -738,7 +778,7 @@ fn arguments_are_text(command: &CommandFact) -> bool {
     matches!(
         command.words.first().map(|word| &word.value),
         Some(WordValue::Literal(name))
-            if matches!(name.rsplit('/').next(), Some("echo" | "printf"))
+            if matches!(executable_name(name), "echo" | "printf")
     )
 }
 
@@ -2072,6 +2112,52 @@ mod tests {
             assert_eq!(facts.relative, None, "{raw}");
         }
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn plan325_cd_relative_recursive_search_is_not_readonly() {
+        for (script, readonly) in [
+            ("cd sub && grep -r needle .", false),
+            ("cd ~ && grep -r password .", false),
+            ("cd sub && grep -r needle", false),
+            ("cd sub && grep -r needle /abs/path", true),
+            ("grep -r needle .", true),
+            ("cd sub && cat file.txt", true),
+        ] {
+            let facts = crate::shell::analyze_bash_facts(script);
+            assert_eq!(bash_facts_are_readonly(&facts), readonly, "{script}");
+        }
+        let call = CallFacts::gather(
+            "bash",
+            &serde_json::json!({"command": "cd ~ && grep -r password ."}),
+            Path::new("/work"),
+            None,
+        );
+        assert!(!call.bash_is_readonly());
+    }
+
+    #[test]
+    fn uniq_second_operand_is_a_write_target() {
+        let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let roles = |words: &[&str]| {
+            argv_roles::path_arguments(&argv(words)).map(|paths| {
+                paths
+                    .into_iter()
+                    .map(|path| (path.value.to_string(), path.access))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            roles(&["uniq", "in.txt", "out.txt"]),
+            Some(vec![
+                ("in.txt".to_string(), argv_roles::PathAccess::Read),
+                ("out.txt".to_string(), argv_roles::PathAccess::Write),
+            ])
+        );
+        assert_eq!(
+            roles(&["uniq", "-f", "2", "in.txt"]),
+            Some(vec![("in.txt".to_string(), argv_roles::PathAccess::Read)])
+        );
     }
 
     #[test]

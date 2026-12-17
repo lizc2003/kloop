@@ -1,6 +1,6 @@
 # Plan 325 — shell 分析与只读判定：补扫第 1 批的发现
 
-> 2026-12-16 立；待实现。来源：plan 323 第 1 批补扫（`shell.rs`、`shell/facts.rs`、`shell/word.rs`、
+> 2026-12-16 立；✅ 2026-12-17 完成。来源：plan 323 第 1 批补扫（`shell.rs`、`shell/facts.rs`、`shell/word.rs`、
 > `permissions/facts.rs`、`permissions/argv_roles.rs`、`shell_programs.rs`）。读代码确认，未运行。
 > 行号是 2026-12-16 的读数，开工先按函数定位。
 
@@ -143,3 +143,27 @@ macOS 默认配置（`auto_allow = true`）下，第 8 层本来就按沙箱放�
 - 每条错漏都在 `shell.rs` / `permissions` 现有测试旁补回归，只跑相关的过滤用例。
 - 1.1、1.2、1.4、1.6 同步 DESIGN `permissions.md` 里对应的段落（只读分类器、重定向、未知选项）；1.5 同步 `foundations.md`。
 - 开工时按顺序逐个问用户：1.1 裸 `*`/`~`、1.4 动态 `>&` 目标、1.6 `-Xvalue`、1.7 口径、1.9 是否纳入。
+
+## 完成记录
+
+- 用户定的口径：1.1 按 claude-code，拒裸 glob（`* ? [ {` 等）、保留裸 `~` 为固定词；1.4 动态 `>&` 目标按写入处理（落到未知目标硬拦）；
+  1.6 只检查 `--name=value` 的 `=` 后半段，`-Xvalue` 维持跳过；1.7 选降为询问（cwd 未知时相对根和隐式 cwd 根不判只读）；
+  1.9 不纳入，维持只读分类器排除 `find -delete`/`-exec`。
+- 1.1：`ShellWord::strict_literal` 解码引号与转义，拒 Pattern/Variable/未知和裸 `=cmd`；`plain_word` 改用它，双引号内的 `$?`
+  例外保留；`=cmd` 在 `risk_wrapper_views` 补去掉 `=` 的视图。`find . -name *.rs`、`find . -{delete,true}` 变 opaque，
+  `ls ~` 仍只读。
+- 1.2/1.3/1.8：`sed` 第四词不得以 `-` 开头；`uniq` 与 `file` 移出无条件只读名单，`uniq` 第二操作数在 `path_arguments` 为写目标，
+  `file` 排除 `-C`/`--compile`；xargs 补 `-L`/`-l`。
+- 1.4：`redirect_write` 与 `facts` 把非数字、非 `-` 的 `>&` 目标归为写，动态目标也归为写；`>&2`/`<&2` 仍是描述符，
+  `>&-` 保持保守未知效果。
+- 1.5：包装器加入 `noglob`/`nocorrect`/`-`/`doas`，`doas` 环境未知、`-u`/`-C` 取操作数、`-s` 让 cwd 未知；名单收成
+  `is_wrapper`；只扩大 deny/危险判定，不进 allow。
+- 1.7：`bash_facts_are_readonly` 在 cwd 未知且命令是带相对/隐式根的递归搜索时返回 false；`CallFacts` 同时把这种只读分析降为
+  Opaque，避免 `allow_rules_match` 继续按只读段放行；并发判定走同一 helper。plan 271 的 `cd` + 相对根与裸 glob 用例在 Plan
+  无沙箱策略下改为断言拒绝，其余模式不变。
+- 第 2、3 节：`executable_name` 共用、`is_wrapper`、`is_duration`、`strict_analysis` 单次 `extract_wrapped_script`；
+  `analyze_wrappers` 不完整时清空 `replacements` 并给 `rewrites_wrapper` 加 `checked_sub`；`user_posix_shell_from` 按校验过的
+  原文件名定 flavor，`$SHELL` 软链接指向别的名字时仍保留 zsh 的 `-f`。
+- 未做：`rg -iz` 簇内 `-z` 仍只按整词识别；递归搜索根仍只检查一层子项（DESIGN 已记录）。
+- 验证：`cargo test -p kloop-core --lib shell::` 37 项、`permissions::` 248 项（另 1 项忽略）、`shell_programs::` 18 项、
+  `concurrency` 5 项通过；`cargo fmt -p kloop-core`、`git diff --check` 通过；未跑 workspace 全量、clippy、parity、真实 API。

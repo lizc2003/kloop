@@ -413,7 +413,7 @@ See [methodology and history](../refs/README.md), [Plan 59 final acceptance](../
 
 | Runtime | Bash-family tool | PowerShell tool | Process-tree ownership | OS filesystem/network sandbox |
 |---|---|---|---|---|
-| macOS | the user's `$SHELL` (`sh`/`bash`/`zsh`), else a frozen executable POSIX `sh`; the login environment is captured once and commands run non-login (`-c`) carrying it | not registered | dedicated process group | Seatbelt for Bash by default |
+| macOS | the user's `$SHELL` (`sh`/`bash`/`zsh`), else a frozen executable POSIX `sh`; the login environment is captured once and commands run non-login (`-c`) carrying it; command analysis parses bash syntax and models zsh precommand modifiers and `=cmd` only in risk views | not registered | dedicated process group | Seatbelt for Bash by default |
 | Linux | the user's `$SHELL` (`sh`/`bash`/`zsh`), else a frozen executable POSIX `sh`; WSL uses an executable `/bin/bash` | not registered | dedicated process group | not implemented |
 | Native Windows | validated Git for Windows `bin\bash.exe -lc`, registered only when available | highest trusted PowerShell 7 MSI/MSIX `pwsh.exe`, falling back to Windows PowerShell 5.1; foreground-only | kill-on-close root Job established before user code; every Bash/PowerShell spawn also debug-gates descendants into a fixed containment Job set | not implemented |
 
@@ -421,8 +421,9 @@ Shell executables are resolved once at startup and inherited unchanged by server
 threads, sub-agents, worktrees, and code mode. Unix discovery skips non-executable
 `sh` candidates and validates the final regular-file executable, including the
 fallback and a symlink's target. On Unix the shell is the user's own `$SHELL`
-when it is one the command analysis already understands (`sh`, `bash`, or `zsh`)
-and an executable regular file; `[shells].bash` pins an explicit absolute path
+when its validated basename is `sh`, `bash`, or `zsh` and it is an executable
+regular file; the flavor follows that validated name, not the canonicalized
+symlink target. `[shells].bash` pins an explicit absolute path
 (Windows or Unix), and WSL keeps its validated `/bin/bash`. A shell kloop cannot
 classify falls through to the frozen `sh` lookup.
 

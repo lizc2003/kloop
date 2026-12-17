@@ -103,6 +103,36 @@ impl ShellWord {
         }
     }
 
+    /// 严格授权用的字面拼写：引号与转义已经解码，裸 `~` 保留为单个固定词。
+    /// glob、变量、替换与 `~user` 都可能变成别的词形，裸 `=cmd` 是 zsh 的
+    /// EQUALS 展开，一律拒绝。
+    pub(crate) fn strict_literal(&self) -> Option<String> {
+        let mut text = String::new();
+        let mut at_start = true;
+        for part in &self.parts {
+            match &part.kind {
+                PartKind::Text(value) => {
+                    if at_start && !value.is_empty() {
+                        if part.quoting == Quoting::Bare && value.starts_with('=') {
+                            return None;
+                        }
+                        at_start = false;
+                    }
+                    text.push_str(value);
+                }
+                PartKind::Home => {
+                    at_start = false;
+                    text.push('~');
+                }
+                PartKind::Pattern(_)
+                | PartKind::Variable(_)
+                | PartKind::ScalarExpansion
+                | PartKind::Unknown => return None,
+            }
+        }
+        (!self.parts.is_empty()).then_some(text)
+    }
+
     pub fn evaluate(&self, home: Option<&Path>) -> WordEvaluation {
         let mut text = String::new();
         let mut partial = false;
@@ -299,6 +329,22 @@ impl ShellWord {
             },
             quoting,
         );
+    }
+}
+
+/// 解码双引号内一段纯文本（含转义），不做任何展开。
+pub(super) fn decode_double_quoted(raw: &str) -> Option<String> {
+    let mut word = ShellWord::default();
+    word.text(raw, Quoting::Double);
+    match word.parts.as_slice() {
+        [] => Some(String::new()),
+        [
+            WordPart {
+                kind: PartKind::Text(text),
+                ..
+            },
+        ] => Some(text.clone()),
+        _ => None,
     }
 }
 

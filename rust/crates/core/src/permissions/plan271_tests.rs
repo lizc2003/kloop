@@ -22,8 +22,9 @@ async fn plan271_project_kloop_reads_pass() {
             .unwrap();
         for command in [
             // 会话里被误拦的原命令：仓库根下有 kloop 自己建的 `.kloop/worktrees/`。
+            // `cd` 后的相对根不算只读，Plan 无沙箱策略时另行拒绝。
             format!(
-                "cd {shown} && grep -rn \"EndpointGeminiNative\" --include='*.go' . | grep -v _test.go"
+                "grep -rn \"EndpointGeminiNative\" --include='*.go' {shown} | grep -v _test.go"
             ),
             "grep -rn EndpointGeminiNative .".to_string(),
             "cat .kloop/rules/style.md".into(),
@@ -33,13 +34,66 @@ async fn plan271_project_kloop_reads_pass() {
             format!("ls -la {shown}/.kloop/"),
             "ls ./.kloop/".into(),
             format!("rg style {shown}/.kloop"),
-            format!("cat {shown}/.k*/rules/style.md"),
         ] {
             assert_eq!(
                 p.check_call("bash", &bash(&command), 0, /*sandbox_auto_allow*/ true)
                     .await,
                 allowed_in(mode, /*sandbox_auto_allow*/ true),
                 "{mode:?}: {command}"
+            );
+        }
+        let glob_command = format!("cat {shown}/.k*/rules/style.md");
+        if mode == Mode::Plan {
+            assert!(
+                p.check_call(
+                    "bash",
+                    &bash(&glob_command),
+                    0,
+                    /*sandbox_auto_allow*/ true
+                )
+                .await
+                .is_err(),
+                "bare globs are not read-only in plan mode"
+            );
+        } else {
+            assert_eq!(
+                p.check_call(
+                    "bash",
+                    &bash(&glob_command),
+                    0,
+                    /*sandbox_auto_allow*/ true
+                )
+                .await,
+                allowed_in(mode, /*sandbox_auto_allow*/ true),
+                "{mode:?}: {glob_command}"
+            );
+        }
+        let cd_relative = format!(
+            "cd {shown} && grep -rn \"EndpointGeminiNative\" --include='*.go' . | grep -v _test.go"
+        );
+        if mode == Mode::Plan {
+            assert!(
+                p.check_call(
+                    "bash",
+                    &bash(&cd_relative),
+                    0,
+                    /*sandbox_auto_allow*/ true
+                )
+                .await
+                .is_err(),
+                "relative recursive roots after cd are not read-only in plan mode"
+            );
+        } else {
+            assert_eq!(
+                p.check_call(
+                    "bash",
+                    &bash(&cd_relative),
+                    0,
+                    /*sandbox_auto_allow*/ true
+                )
+                .await,
+                allowed_in(mode, /*sandbox_auto_allow*/ true),
+                "{mode:?}: {cd_relative}"
             );
         }
         assert_eq!(

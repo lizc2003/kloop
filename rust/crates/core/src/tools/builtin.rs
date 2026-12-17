@@ -553,10 +553,12 @@ impl Builtin {
             // (plan 204).
             Self::Skill => false,
             Self::Bash => match facts {
-                Some(facts) => facts.analysis.is_readonly(),
-                None => input["command"]
-                    .as_str()
-                    .is_some_and(|cmd| crate::shell::analyze_bash(cmd).is_readonly()),
+                Some(facts) => crate::permissions::bash_facts_are_readonly(facts),
+                None => input["command"].as_str().is_some_and(|cmd| {
+                    crate::permissions::bash_facts_are_readonly(&crate::shell::analyze_bash_facts(
+                        cmd,
+                    ))
+                }),
             },
             Self::AskUserQuestion | Self::CronList | Self::ListAgents => true,
             Self::SendMessage

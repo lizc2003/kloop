@@ -24,6 +24,16 @@
 
 ## 最近完成
 
+**Plan 325 ✅：shell 分析与只读判定（2026-12-17）**。用户定：裸 glob 拒绝、裸 `~` 保留；动态 `>&` 目标按写入硬拦；
+`--name=value` 只查 `=` 后值、`-Xvalue` 跳过；`cd` 后的相对/隐式递归搜索根降为询问；`find` 不进危险名单。
+严格分析改由 `ShellWord::strict_literal` 解码引号与转义并拒 Pattern/Variable/裸 `=cmd`，`echo $?` 例外保留；`=cmd`
+在风险视图补去 `=` 视图。`sed -n Np` 第四词不得以 `-` 开头；`uniq` 第二操作数为写目标、`file` 排除 `-C`/`--compile`；
+`>&` 非数字目标与动态目标归写；包装器加入 `noglob`/`nocorrect`/`-`/`doas`；xargs 补 `-L`/`-l`；未知命令 `=` 后缀检查。
+`cd` 降级同时落到分析 Opaque，避免 `allow_rules_match` 按只读段放行；并发判定共用 helper。收拢 `executable_name`、
+`is_wrapper`、`is_duration`、单次 `extract_wrapped_script`，修 `rewrites_wrapper` 下溢与 `$SHELL` 软链接 flavor。
+同步 DESIGN `permissions.md` / `foundations.md`；教训 514。验证：core lib `shell::` 37、`permissions::` 248（另 1 忽略）、
+`shell_programs::` 18、`concurrency` 5 项通过，fmt 与 `git diff --check`；未跑 workspace 全量、clippy、parity、真实 API。
+
 **Plan 322 ✅：memory 模块收尾与过期注释（2026-12-16）**。`sanitize_content` 先把 `\r\n` 归一为 `\n` 再单独替换 `\r`，`\r\r` 不再丢空行；`memory` 工具调用改走 `spawn_blocking`，避免持锁写删阻塞 runtime worker；列表与索引共用的读取不再重复校验，索引只读 frontmatter；目录存在/缺失/错误检查收拢成一处，`delete` 不再重复 `symlink_metadata`。条目索引行、完整渲染和类型名列表各收成一份，write 省略提示按单复数措辞，schema 的 name pattern 从 `MAX_NAME_BYTES` 派生；两个各写 80 份带 fsync 文件的截断测试合并，截断边界改用 `index_for` 在内存条目上测。修正七处过期注释与 plan 307 的 R1 注记。验证：core lib 过滤 `memory::` 24 项通过、`cargo fmt -p kloop-core`、`git diff --check`；未跑 workspace 全量、clippy、parity、真实 API。复审追加修复索引读取的字节上限与正文 UTF-8 校验、取消与 memory 提交的 `CommitGate` 原子竞争处理，以及同步信号驱动的等锁/提交后取消测试（`memory::` 29 项通过）。
 
 **Plan 321 ✅：core 死代码与共用 helper（2026-12-16）**。删掉零调用的 `Config::effective_permissions` /
@@ -270,7 +280,7 @@ sub-agent 只读；索引按 mtime 倒序、超预算整条丢最旧，`list` �
 | **322** ✅ memory 收尾与过期注释 | 正文 `\r\r` 丢空行；工具阻塞 worker；重复检查与格式；七处过期注释 | 小 | 已复核 |
 | **323** ✅ 补扫未覆盖模块（只读） | shell/sandbox/bash 后台/子代理/codemode、CLI 与 TUI 主体等未逐行读的部分；分 6 批，第 1 批 → 325，第 2 批 → 326，第 3 批 → 327，第 4 批 → 328，第 5 批 → 329，第 6 批 → 330；附带的流式测量移到 331 | 大，分批 | 批次表见 plan 323 |
 | **324** ✅ Chat 推理回放 | 把 Chat 推理从只进 transcript 改成同路由回放（pi 模式）；319 只做宽松解析 | 中 | 已复核；由 319 拆分 |
-| **325** shell 分析与只读判定 | 严格分析把源码拼写当 argv（`find . \-delete` 判只读）；`sed -n 1p -e…`、`uniq` 误判只读；`>&FILE` 不进写目标；zsh `noglob`/`=cmd` 与 `doas` 漏过 deny；`--opt=.env` 不查 | 中 | 323 第 1 批；读代码确认，未运行；1.1 有上游 codex 同处修复为旁证 |
+| **325** ✅ shell 分析与只读判定 | 严格分析把源码拼写当 argv（`find . \-delete` 判只读）；`sed -n 1p -e…`、`uniq` 误判只读；`>&FILE` 不进写目标；zsh `noglob`/`=cmd` 与 `doas` 漏过 deny；`--opt=.env` 不查 | 中 | 323 第 1 批；已完成，见 plan 325 完成记录 |
 | **326** 执行与沙箱 | macOS 沙箱整个 `~/Library/Caches` 可写，沙箱内写入可变成沙箱外执行；Windows 整棵树在 `DEBUG_PROCESS` 下开调试堆；拒绝分类把路径里的 `socket` 当网络；stderr 截头无标记 | 小中 | 323 第 2 批；读代码确认，未运行；1.1 需用户定方案，1.2 待 Windows 实测 |
 | **327** agent 类工具 | 后台 workflow 沿用发起回合的 stop；被 No 停掉的子 agent 结果写进 journal、恢复时重放；Windows run 锁崩溃后不释放；两份子 agent 准备逻辑重复 | 小中 | 323 第 3 批；读代码确认，未运行；1.1 语义需用户定 |
 | **328** 文件、项目与会话 | glob 工具把模式按空白拆开，路径带空格找不到；`edit_file` 最近匹配无种子时偏向文件开头；skill `allowed-tools` 映射缺项；rewind 的 fork 先进会话目录再拿租约；notebook 写回格式与 nbformat 不同 | 小 | 323 第 4 批；读代码确认，未运行；notebook 格式需用户定；顺带更正 327 第 1.4 节 |

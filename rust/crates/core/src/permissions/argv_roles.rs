@@ -5,6 +5,7 @@
 //! 路径分别保留内容读取、元数据访问和写入方向；只读授权另行判定。
 
 use crate::shell::argv_is_readonly;
+use crate::shell::executable_name;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PathAccess {
@@ -51,7 +52,7 @@ pub(super) fn unknown_effects(argv: &[String]) -> UnknownEffects {
     let Some(name) = argv.first().filter(|word| !word.contains('\0')) else {
         return UnknownEffects::UNKNOWN;
     };
-    let paths = match name.rsplit('/').next().unwrap_or(name) {
+    let paths = match executable_name(name) {
         "rm" => {
             return UnknownEffects {
                 unresolved_access: false,
@@ -77,7 +78,7 @@ pub(super) fn unknown_effects(argv: &[String]) -> UnknownEffects {
 ///
 /// 返回 `None` 表示未识别：调用方必须检查 `argv[1..]` 的每个参数。
 pub(super) fn path_arguments(argv: &[String]) -> Option<Vec<PathArgument<'_>>> {
-    let command = argv.first()?.rsplit('/').next()?;
+    let command = executable_name(argv.first()?);
     // echo/printf 的参数只是文本，也没有会打开文件的选项。
     if matches!(command, "echo" | "printf") {
         return Some(Vec::new());
@@ -109,6 +110,7 @@ pub(super) fn path_arguments(argv: &[String]) -> Option<Vec<PathArgument<'_>>> {
         }
         "ls" => Some(metadata_paths(argv, &LS, Positionals::AllPaths)),
         "stat" => Some(metadata_paths(argv, &STAT, Positionals::AllPaths)),
+        "uniq" => option_paths(argv, &UNIQ, Positionals::Uniq),
         "git" => git_paths(argv),
         "touch" => Some(metadata_paths(argv, &TOUCH, Positionals::AllPaths)),
         "mkdir" => Some(metadata_paths(argv, &MKDIR, Positionals::AllPaths)),
@@ -137,7 +139,7 @@ fn metadata_paths<'a>(
 /// grep/rg 实际遍历的搜索根：位置参数才是根，`-f patterns.txt` 这类选项读取
 /// 的文件不算。返回 `None` 表示语法未识别。
 pub(super) fn search_roots(argv: &[String]) -> Option<Vec<&str>> {
-    let command = argv.first()?.rsplit('/').next()?;
+    let command = executable_name(argv.first()?);
     match command {
         "grep" => walk_options(argv, &GREP, Positionals::PatternThenPaths)
             .map(|walked| walked.positional_paths),
@@ -152,7 +154,7 @@ pub(super) fn search_roots(argv: &[String]) -> Option<Vec<&str>> {
 /// 不再只认原样的 `-r`。选项簇解析失败（夹了未收录的选项）时仍按同一组拼写
 /// 复核：`rg --no-config -.` 这类调用不该因为多一个选项就丢掉递归证据。
 pub(super) fn search_is_recursive(argv: &[String]) -> bool {
-    let Some(command) = argv.first().and_then(|raw| raw.rsplit('/').next()) else {
+    let Some(command) = argv.first().map(|raw| executable_name(raw)) else {
         return false;
     };
     match command {
@@ -301,6 +303,8 @@ struct Spec {
 enum Positionals {
     AllPaths,
     PatternThenPaths,
+    /// `uniq [INPUT [OUTPUT]]`：第一个位置参数读，第二个写。
+    Uniq,
 }
 
 struct Walked<'a> {
@@ -372,6 +376,15 @@ fn walk_options<'a>(
                         });
                         walked.positional_paths.push(arg);
                     }
+                }
+                Positionals::Uniq => {
+                    let access = if walked.positional_paths.is_empty() {
+                        PathAccess::Read
+                    } else {
+                        PathAccess::Write
+                    };
+                    walked.paths.push(PathArgument { value: arg, access });
+                    walked.positional_paths.push(arg);
                 }
             }
             index += 1;
@@ -1060,6 +1073,31 @@ fn du_long(name: &str) -> Option<Operand> {
         "all" | "apparent-size" | "bytes" | "count-links" | "dereference" | "no-dereference"
         | "human-readable" | "inodes" | "null" | "one-file-system" | "separate-dirs" | "si"
         | "summarize" | "sync" | "time" | "total" | "help" | "version" => Some(Operand::None),
+        _ => None,
+    }
+}
+
+const UNIQ: Spec = Spec {
+    short: uniq_short,
+    long: uniq_long,
+    short_operands: ShortOperands::AttachedOrNext,
+    digits_are_context: false,
+    positionals: PathAccess::Read,
+};
+
+fn uniq_short(ch: char) -> Option<Operand> {
+    match ch {
+        'f' | 's' | 'w' => Some(Operand::Literal),
+        'c' | 'd' | 'D' | 'u' | 'i' | 'z' => Some(Operand::None),
+        _ => None,
+    }
+}
+
+fn uniq_long(name: &str) -> Option<Operand> {
+    match name {
+        "skip-fields" | "skip-chars" | "check-chars" => Some(Operand::Literal),
+        "count" | "repeated" | "all-repeated" | "unique" | "ignore-case" | "zero-terminated"
+        | "group" | "help" | "version" => Some(Operand::None),
         _ => None,
     }
 }

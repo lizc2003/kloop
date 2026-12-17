@@ -425,20 +425,16 @@ fn analyze_depth(src: &str, depth: u8) -> BashFacts {
             }
             "file_redirect" | "herestring_redirect" | "heredoc_redirect" => {
                 let mut op = None;
-                let direction = match node.kind() {
-                    "herestring_redirect" => Direction::HereString,
-                    "heredoc_redirect" => Direction::HereDoc,
+                let fixed_direction = match node.kind() {
+                    "herestring_redirect" => Some(Direction::HereString),
+                    "heredoc_redirect" => Some(Direction::HereDoc),
                     _ => {
                         let mut cursor = node.walk();
                         op = node
                             .children(&mut cursor)
                             .find(|child| !child.is_named())
                             .map(|child| child.kind());
-                        match op {
-                            Some("<") => Direction::Read,
-                            Some(">" | ">>" | ">|" | "&>" | "&>>") => Direction::Write,
-                            _ => Direction::Descriptor,
-                        }
+                        None
                     }
                 };
                 let fd = node
@@ -462,6 +458,24 @@ fn analyze_depth(src: &str, depth: u8) -> BashFacts {
                         ShellWord::bind_quoted_variable,
                     )
                 }) {
+                    let direction = fixed_direction.unwrap_or_else(|| match op {
+                        Some("<") => Direction::Read,
+                        Some(">" | ">>" | ">|" | "&>" | "&>>") => Direction::Write,
+                        // `>&word` writes a file unless word is a descriptor
+                        // number or `-`; a dynamic word may be either, so it
+                        // stays a write target.
+                        Some(">&") => match syntax.evaluate(None) {
+                            WordEvaluation::Resolved(target)
+                                if target == "-"
+                                    || (!target.is_empty()
+                                        && target.bytes().all(|b| b.is_ascii_digit())) =>
+                            {
+                                Direction::Descriptor
+                            }
+                            _ => Direction::Write,
+                        },
+                        _ => Direction::Descriptor,
+                    });
                     let may_open_for_write = match direction {
                         Direction::Read | Direction::HereDoc | Direction::HereString => false,
                         Direction::Write | Direction::Descriptor => {

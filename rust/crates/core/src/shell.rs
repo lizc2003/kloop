@@ -79,15 +79,16 @@ fn strict_analysis(
     // 不能退回 wrapper argv 后反而命中更宽的 allow。
     let mut flattened = Vec::with_capacity(commands.len());
     for argv in commands {
+        let wrapped = extract_wrapped_script(&argv);
         if argv
             .first()
             .is_some_and(|name| matches!(executable_name(name), "bash" | "sh" | "zsh"))
             && argv.get(1).is_some_and(|arg| arg.starts_with('-'))
-            && extract_wrapped_script(&argv).is_none()
+            && wrapped.is_none()
         {
             return BashAnalysis::Opaque;
         }
-        match extract_wrapped_script(&argv) {
+        match wrapped {
             Some(_) if depth < MAX_UNWRAP_DEPTH => match nested
                 .iter()
                 .find(|(outer, _)| outer == &argv)
@@ -249,22 +250,20 @@ impl RedirectWrite<'_> {
 /// glob, or no destination at all).
 pub(crate) fn redirect_write<'a>(operator: &str, target: Option<&'a str>) -> RedirectWrite<'a> {
     const OUTPUT_OPS: &[&str] = &[">", ">>", ">|", "&>", "&>>"];
-    const DUP_OPS: &[&str] = &[">&", "<&"];
     match (operator, target) {
-        (op, Some(target)) if OUTPUT_OPS.contains(&op) => {
-            if target == "/dev/null" {
+        (op, Some(target)) if OUTPUT_OPS.contains(&op) => fixed_output_write(target),
+        // `>&word` writes a file unless word is a descriptor number or `-`
+        // (close). `<&` only accepts a descriptor.
+        (">&", Some(target)) => {
+            if !target.is_empty() && target.bytes().all(|b| b.is_ascii_digit()) {
                 RedirectWrite::None
-            } else if !target.is_empty() && !target.contains(['\\', '\n', '\r']) {
-                RedirectWrite::Path(target)
-            } else {
+            } else if target == "-" {
                 RedirectWrite::Unknown
+            } else {
+                fixed_output_write(target)
             }
         }
-        // Only a numeric descriptor duplicates a stream. Descriptor closes
-        // (`3>&-`, `>& -`, `>& "-"`) do not write files, but are kept `Unknown`
-        // conservatively so spaced forms stay aligned with the strict walk's
-        // opaque verdict on `3>&-`.
-        (op, Some(target)) if DUP_OPS.contains(&op) => {
+        ("<&", Some(target)) => {
             if !target.is_empty() && target.bytes().all(|b| b.is_ascii_digit()) {
                 RedirectWrite::None
             } else {
@@ -272,6 +271,16 @@ pub(crate) fn redirect_write<'a>(operator: &str, target: Option<&'a str>) -> Red
             }
         }
         _ => RedirectWrite::Unknown,
+    }
+}
+
+fn fixed_output_write(target: &str) -> RedirectWrite<'_> {
+    if target == "/dev/null" {
+        RedirectWrite::None
+    } else if !target.is_empty() && !target.contains(['\\', '\n', '\r']) {
+        RedirectWrite::Path(target)
+    } else {
+        RedirectWrite::Unknown
     }
 }
 
@@ -359,7 +368,7 @@ fn plain_command_argv(cmd: Node, src: &str) -> Option<Vec<String>> {
                 if word.kind() != "word" {
                     return None;
                 }
-                words.push(word.utf8_text(src.as_bytes()).ok()?.to_owned());
+                words.push(plain_word(word, src, /*status_allowed*/ false)?);
             }
             "comment" => {}
             _ => words.push(plain_word(child, src, status_allowed)?),
@@ -368,15 +377,14 @@ fn plain_command_argv(cmd: Node, src: &str) -> Option<Vec<String>> {
     (!words.is_empty()).then_some(words)
 }
 
+/// 严格授权的词值：按词求值解码引号与转义，只接受固定字面与裸 `~`；
+/// `$?` 仅在 echo 参数中降为稳定占位符。
 fn plain_word(node: Node, src: &str, status_allowed: bool) -> Option<String> {
+    if status_allowed && echo_status_expansion(node, src) {
+        return Some("0".to_string());
+    }
     match node.kind() {
-        "word" | "number" => {
-            let raw = node.utf8_text(src.as_bytes()).ok()?;
-            Some(raw.to_string())
-        }
-        "raw_string" => raw_string_content(node, src),
         "string" => {
-            // 原始切片保留换行和转义；只替换已经认可的退出码节点。
             let mut value = String::new();
             let mut start = node.start_byte() + 1;
             let mut cursor = node.walk();
@@ -387,11 +395,13 @@ fn plain_word(node: Node, src: &str, status_allowed: bool) -> Option<String> {
                 if !status_allowed || !echo_status_expansion(part, src) {
                     return None;
                 }
-                value.push_str(&src[start..part.start_byte()]);
+                value.push_str(&word::decode_double_quoted(&src[start..part.start_byte()])?);
                 value.push('0');
                 start = part.end_byte();
             }
-            value.push_str(&src[start..node.end_byte() - 1]);
+            value.push_str(&word::decode_double_quoted(
+                &src[start..node.end_byte() - 1],
+            )?);
             Some(value)
         }
         "concatenation" => {
@@ -402,19 +412,11 @@ fn plain_word(node: Node, src: &str, status_allowed: bool) -> Option<String> {
             }
             (!value.is_empty()).then_some(value)
         }
-        "simple_expansion" | "expansion" if status_allowed && echo_status_expansion(node, src) => {
-            Some("0".to_string())
-        }
-        _ => None,
+        _ => ShellWord::from_node(node, src).strict_literal(),
     }
 }
 
-fn raw_string_content(node: Node, src: &str) -> Option<String> {
-    let raw = node.utf8_text(src.as_bytes()).ok()?;
-    Some(raw.strip_prefix('\'')?.strip_suffix('\'')?.to_string())
-}
-
-fn executable_name(raw: &str) -> &str {
+pub(crate) fn executable_name(raw: &str) -> &str {
     raw.rsplit('/').next().unwrap_or(raw)
 }
 
@@ -431,7 +433,6 @@ pub(crate) fn readonly_whatever_the_arguments(name: &str) -> bool {
             | "echo"
             | "expr"
             | "false"
-            | "file"
             | "head"
             | "id"
             | "ls"
@@ -445,7 +446,6 @@ pub(crate) fn readonly_whatever_the_arguments(name: &str) -> bool {
             | "tr"
             | "true"
             | "uname"
-            | "uniq"
             | "wc"
             | "which"
             | "whoami"
@@ -467,6 +467,16 @@ pub fn argv_is_readonly(argv: &[String]) -> bool {
         "base64" => !rest
             .iter()
             .any(|a| a.starts_with("-o") || a == "--output" || a.starts_with("--output=")),
+
+        // `file -C -m x` compiles a magic file and writes `x.mgc` in cwd.
+        "file" => !rest.iter().any(|a| {
+            a == "--compile"
+                || a.starts_with("--compile=")
+                || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('C'))
+        }),
+
+        // `uniq IN OUT` writes OUT; only a single operand (or stdin) is read-only.
+        "uniq" => uniq_operand_count(rest).is_some_and(|operands| operands <= 1),
 
         // Options that execute commands or write files.
         "find" => !rest.iter().any(|a| {
@@ -493,15 +503,77 @@ pub fn argv_is_readonly(argv: &[String]) -> bool {
 
         "git" => git_is_readonly(argv),
 
-        // Only the `sed -n {N|M,N}p FILE` query form.
+        // Only the `sed -n {N|M,N}p FILE` query form; GNU sed reorders options,
+        // so a 4th token starting with `-` would supply the script instead.
         "sed" => {
             argv.len() <= 4
                 && rest.first().map(String::as_str) == Some("-n")
                 && is_valid_sed_n_arg(rest.get(1).map(String::as_str))
+                && rest.get(2).is_none_or(|arg| !arg.starts_with('-'))
         }
 
         _ => false,
     }
+}
+
+/// `uniq [OPTION]... [INPUT [OUTPUT]]`: counts operands after its own options.
+fn uniq_operand_count(args: &[String]) -> Option<usize> {
+    let mut operands = 0usize;
+    let mut index = 0;
+    let mut options_done = false;
+    while let Some(raw) = args.get(index) {
+        let arg = raw.as_str();
+        if options_done || !arg.starts_with('-') || arg == "-" {
+            operands += 1;
+            index += 1;
+            continue;
+        }
+        if arg == "--" {
+            options_done = true;
+            index += 1;
+            continue;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, attached) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (long, None),
+            };
+            match name {
+                "skip-fields" | "skip-chars" | "check-chars" => {
+                    if attached.is_none() {
+                        args.get(index + 1)?;
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                }
+                "count" | "repeated" | "all-repeated" | "unique" | "ignore-case"
+                | "zero-terminated" | "group" | "help" | "version" => index += 1,
+                _ => return None,
+            }
+            continue;
+        }
+        let body = &arg[1..];
+        let mut cursor = 0;
+        let mut consumes_next = false;
+        while cursor < body.len() {
+            let ch = body[cursor..].chars().next()?;
+            let next = cursor + ch.len_utf8();
+            match ch {
+                'f' | 's' | 'w' => {
+                    if next == body.len() {
+                        args.get(index + 1)?;
+                        consumes_next = true;
+                    }
+                    break;
+                }
+                'c' | 'd' | 'D' | 'u' | 'i' | 'z' => cursor = next,
+                _ => return None,
+            }
+        }
+        index += if consumes_next { 2 } else { 1 };
+    }
+    Some(operands)
 }
 
 /// How one `tree` option is spelled. The read-only classifier and the
@@ -711,12 +783,36 @@ impl WrapperAnalysis<'_> {
 
     pub fn rewrites_wrapper(&self) -> bool {
         self.replacements.iter().any(|replacement| {
-            let consumed = replacement.argv.len() - self.argv.len();
+            let Some(consumed) = replacement.argv.len().checked_sub(self.argv.len()) else {
+                return true;
+            };
             replacement.argv[..consumed]
                 .iter()
                 .any(|argument| argument.contains(replacement.marker))
         })
     }
+}
+
+/// Every command that [`analyze_wrappers`] strips and [`argv_prefix_is_unstable`]
+/// treats as a wrapper. Keep the match in [`analyze_wrappers`] aligned.
+fn is_wrapper(name: &str) -> bool {
+    matches!(
+        name,
+        "env"
+            | "sudo"
+            | "doas"
+            | "nohup"
+            | "nice"
+            | "time"
+            | "timeout"
+            | "xargs"
+            | "command"
+            | "builtin"
+            | "exec"
+            | "noglob"
+            | "nocorrect"
+            | "-"
+    )
 }
 
 pub(crate) fn analyze_wrappers(argv: &[String]) -> WrapperAnalysis<'_> {
@@ -733,9 +829,13 @@ pub(crate) fn analyze_wrappers(argv: &[String]) -> WrapperAnalysis<'_> {
     let mut rest = argv;
     while let Some(first) = rest.first() {
         let wrapper = executable_name(first);
+        if !is_wrapper(wrapper) {
+            break;
+        }
         let next = match wrapper {
             "env" => env_command(&rest[1..], &mut analysis),
             "sudo" => sudo_command(&rest[1..], &mut analysis),
+            "doas" => doas_command(&rest[1..], &mut analysis),
             // 查询模式不执行后面的名字，不能把它当成被包命令。
             "command"
                 if rest
@@ -758,13 +858,20 @@ pub(crate) fn analyze_wrappers(argv: &[String]) -> WrapperAnalysis<'_> {
             "nohup" | "nice" | "time" | "timeout" | "xargs" => {
                 transparent_wrapper_command(wrapper, &rest[1..], &mut analysis)
             }
-            _ => break,
+            // zsh 预命令修饰符：没有选项，只是标记随后命令的执行方式。
+            "noglob" | "nocorrect" | "-" => Some(&rest[1..]),
+            _ => {
+                debug_assert!(!is_wrapper(wrapper));
+                break;
+            }
         };
         analysis.wrapper_commands.push(rest);
         rest = match next {
             Some(next) => next,
             None => {
                 analysis.complete = false;
+                // 不完整分析上的替换记录长度不再可信，直接清掉。
+                analysis.replacements.clear();
                 // 保留原有 deny/危险前缀的近似剥离；事实层不能把它当成完整命令。
                 risk_wrapper_command(&rest[1..], &mut analysis)
             }
@@ -846,6 +953,7 @@ fn wrapper_option_takes_value(wrapper: &str, token: &str) -> bool {
                 | "--arg-file"
                 | "-a"
                 | "-E"
+                | "-L"
         ),
         _ => false,
     }
@@ -926,6 +1034,7 @@ fn wrapper_option_takes_no_value(wrapper: &str, token: &str) -> bool {
                 | "--eof"
                 | "--max-lines"
                 | "-i"
+                | "-l"
                 | "--help"
                 | "--version"
         ),
@@ -997,11 +1106,7 @@ fn transparent_wrapper_command<'a>(
     }
     if wrapper == "timeout" {
         let duration = rest.first()?;
-        if !duration
-            .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, '.' | 's' | 'm' | 'h' | 'd'))
-            || !duration.chars().any(|c| c.is_ascii_digit())
-        {
+        if !is_duration(duration) {
             return None;
         }
         rest = &rest[1..];
@@ -1012,17 +1117,20 @@ fn transparent_wrapper_command<'a>(
     Some(rest)
 }
 
+fn is_duration(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | 's' | 'm' | 'h' | 'd'))
+        && token.chars().any(|c| c.is_ascii_digit())
+}
+
 fn risk_wrapper_command<'a>(
     mut rest: &'a [String],
     analysis: &mut WrapperAnalysis<'_>,
 ) -> &'a [String] {
     while let Some(tok) = rest.first() {
-        let is_duration = !tok.is_empty()
-            && tok
-                .chars()
-                .all(|c| c.is_ascii_digit() || matches!(c, '.' | 's' | 'm' | 'h' | 'd'))
-            && tok.chars().any(|c| c.is_ascii_digit());
-        if tok.starts_with('-') || environment_assignment(tok) || is_duration {
+        if tok.starts_with('-') || environment_assignment(tok) || is_duration(tok) {
             analysis.environment_unknown |= environment_assignment(tok);
             rest = &rest[1..];
         } else {
@@ -1221,6 +1329,41 @@ fn sudo_command<'a>(
     Some(rest)
 }
 
+/// `doas [-Lns] [-u user] [-C config] command …`：与 sudo 一样重置环境；
+/// `-s` 走 shell，HOME 与 cwd 未知。未知选项定位失败。
+fn doas_command<'a>(
+    mut rest: &'a [String],
+    analysis: &mut WrapperAnalysis<'_>,
+) -> Option<&'a [String]> {
+    analysis.environment_unknown = true;
+    const VALUE_OPTIONS: &[&str] = &["-u", "-C"];
+    while let Some(token) = rest.first().filter(|token| token.starts_with('-')) {
+        let token = token.as_str();
+        if token == "--" {
+            rest = &rest[1..];
+            break;
+        }
+        let option = token.split_once('=').map_or(token, |(name, _)| name);
+        if VALUE_OPTIONS.contains(&option) {
+            if !token.contains('=') {
+                rest = rest.get(1..)?;
+                rest.first()?;
+            }
+        } else if !VALUE_OPTIONS
+            .iter()
+            .any(|option| token.starts_with(*option) && token.len() > 2)
+        {
+            if matches!(token, "-L" | "-n" | "-s") {
+                analysis.cwd_unknown |= token == "-s";
+            } else {
+                return None;
+            }
+        }
+        rest = &rest[1..];
+    }
+    Some(rest)
+}
+
 /// 仅供 deny/危险判断；allow 与只读判定不消费剥离后的命令。
 #[cfg(test)]
 pub fn strip_wrappers(argv: &[String]) -> Vec<String> {
@@ -1229,14 +1372,15 @@ pub fn strip_wrappers(argv: &[String]) -> Vec<String> {
 
 /// deny 与危险判定保留每个已定位的包装器及其命令；只有定位失败时才尝试剩余起点。
 /// 参数替换的未知身份由词事实承载，不能把已定位命令的数据参数猜成另一个命令。
+/// zsh 的 `=cmd` 是 EQUALS 展开，补一个去掉 `=` 的风险视图。
 pub(crate) fn risk_wrapper_views(argv: &[String]) -> Vec<Vec<String>> {
+    let mut views = Vec::new();
+    if let Some(expanded) = equals_expanded_command(argv) {
+        views.extend(risk_wrapper_views(&expanded));
+    }
     let analysis = analyze_wrappers(argv);
     // 每个已定位的包装器本身也可能被显式 deny，继续剥离不能抹掉这份证据。
-    let mut views: Vec<_> = analysis
-        .wrapper_commands
-        .iter()
-        .map(|argv| argv.to_vec())
-        .collect();
+    views.extend(analysis.wrapper_commands.iter().map(|argv| argv.to_vec()));
     if !analysis.complete {
         for start in 1..analysis.argv.len() {
             views.push(analysis.argv[start..].to_vec());
@@ -1246,16 +1390,24 @@ pub(crate) fn risk_wrapper_views(argv: &[String]) -> Vec<Vec<String>> {
     views
 }
 
+fn equals_expanded_command(argv: &[String]) -> Option<Vec<String>> {
+    let first = argv.first()?;
+    let stripped = first.strip_prefix('=')?;
+    if stripped.is_empty() {
+        return None;
+    }
+    let mut view = argv.to_vec();
+    view[0] = stripped.to_string();
+    Some(view)
+}
+
 /// 两词前缀只在两个词都描述命令本身时才稳：首词是包装器时前缀描述的是包装器，
 /// 第二词是选项或赋值时前缀描述的是这一次调用的参数。
 pub(crate) fn argv_prefix_is_unstable(argv: &[String]) -> bool {
-    const WRAPPERS: &[&str] = &[
-        "env", "sudo", "nohup", "nice", "time", "timeout", "xargs", "command", "builtin", "exec",
-    ];
     let Some(first) = argv.first() else {
         return true;
     };
-    WRAPPERS.contains(&executable_name(first))
+    is_wrapper(executable_name(first))
         || argv
             .get(1)
             .is_some_and(|second| second.starts_with('-') || second.contains('='))
@@ -1668,6 +1820,90 @@ mod tests {
     }
 
     #[test]
+    fn strict_analysis_uses_decoded_word_values() {
+        // 转义后的选项按真实 argv 分类，不再当字面参数放行。
+        for script in [
+            r"find . \-delete",
+            r"rg \--pre=./x pat",
+            r"git log \--output=PATH",
+            r"find . -exe\c sh -c 'x' \;",
+        ] {
+            assert!(!analyze_bash(script).is_readonly(), "{script}");
+        }
+        // 花括号展开与裸 glob 的 argv 无法确定，整条脚本不透明。
+        assert_eq!(analyze_bash("find . -{delete,true}"), BashAnalysis::Opaque);
+        assert_eq!(analyze_bash("find . -name *.rs"), BashAnalysis::Opaque);
+        assert_eq!(analyze_bash("ls $HOME"), BashAnalysis::Opaque);
+        assert_eq!(analyze_bash("=rm -rf build"), BashAnalysis::Opaque);
+        // 裸 `~` 仍是单个固定词；双引号里的转义按字面值解码。
+        assert!(analyze_bash("ls ~").is_readonly());
+        assert_eq!(
+            commands(r#"echo "\$HOME""#).unwrap(),
+            vec![argv(&["echo", "$HOME"])]
+        );
+        assert_eq!(
+            commands(r#"rg -n "foo" -g"*.py""#).unwrap(),
+            vec![argv(&["rg", "-n", "foo", "-g*.py"])]
+        );
+        assert_eq!(
+            commands("git commit -m \"line1\nline2\"").unwrap(),
+            vec![argv(&["git", "commit", "-m", "line1\nline2"])]
+        );
+    }
+
+    #[test]
+    fn sed_and_uniq_and_file_check_write_forms() {
+        assert!(argv_is_readonly(&argv(&["sed", "-n", "1,20p", "f.txt"])));
+        assert!(argv_is_readonly(&argv(&["sed", "-n", "1p"])));
+        assert!(!argv_is_readonly(&argv(&[
+            "sed",
+            "-n",
+            "1p",
+            "--expression=w /home/u/.bashrc"
+        ])));
+        assert!(!argv_is_readonly(&argv(&["sed", "-n", "1p", "-fscript"])));
+
+        assert!(argv_is_readonly(&argv(&["uniq", "in.txt"])));
+        assert!(argv_is_readonly(&argv(&["uniq", "-f", "2", "in.txt"])));
+        assert!(!argv_is_readonly(&argv(&["uniq", "in.txt", "out.txt"])));
+        assert!(!argv_is_readonly(&argv(&[
+            "uniq", "-f", "2", "in.txt", "out.txt"
+        ])));
+
+        assert!(argv_is_readonly(&argv(&["file", "x"])));
+        assert!(!argv_is_readonly(&argv(&["file", "-C", "-m", "x"])));
+        assert!(!argv_is_readonly(&argv(&["file", "--compile", "-m", "x"])));
+    }
+
+    #[test]
+    fn ampersand_file_redirects_are_writes() {
+        let facts = analyze_bash_facts("echo x >&/tmp/out");
+        assert_eq!(facts.redirects[0].direction, Direction::Write);
+        assert_eq!(facts.analysis.writes(), ["/tmp/out"]);
+        for (script, direction) in [
+            ("echo x >&2", Direction::Descriptor),
+            ("echo x >&-", Direction::Descriptor),
+            ("echo x >&$fd", Direction::Write),
+        ] {
+            let facts = analyze_bash_facts(script);
+            assert_eq!(facts.redirects[0].direction, direction, "{script}");
+        }
+    }
+
+    #[test]
+    fn zsh_equals_command_reaches_risk_views() {
+        let views = risk_wrapper_views(&argv(&["=rm", "-rf", "build"]));
+        assert!(
+            views
+                .iter()
+                .any(|view| view.as_slice() == argv(&["rm", "-rf", "build"]).as_slice())
+        );
+        assert!(views.iter().any(|view| argv_is_dangerous(view)));
+        let views = risk_wrapper_views(&argv(&["=env", "rm", "-rf", "build"]));
+        assert!(views.iter().any(|view| argv_is_dangerous(view)));
+    }
+
+    #[test]
     fn git_readonly_blocks_global_and_subcommand_injection() {
         assert!(argv_is_readonly(&argv(&["git", "status"])));
         assert!(argv_is_readonly(&argv(&["git", "log", "-5"])));
@@ -1763,6 +1999,15 @@ mod tests {
             ),
             (&["env", "-u", "CI", "git", "push"], &["git", "push"]),
             (&["cargo", "build"], &["cargo", "build"]),
+            (&["noglob", "rm", "-rf", "build"], &["rm", "-rf", "build"]),
+            (
+                &["nocorrect", "rm", "-rf", "build"],
+                &["rm", "-rf", "build"],
+            ),
+            (&["-", "rm", "-rf", "build"], &["rm", "-rf", "build"]),
+            (&["doas", "rm", "-rf", "/"], &["rm", "-rf", "/"]),
+            (&["doas", "-u", "root", "rm", "x"], &["rm", "x"]),
+            (&["doas", "-C", "/etc/doas.conf", "rm", "x"], &["rm", "x"]),
         ];
         for (input, expected) in cases {
             assert_eq!(strip_wrappers(&argv(input)), argv(expected), "{input:?}");
@@ -1770,8 +2015,18 @@ mod tests {
         for input in [
             &["xargs", "-z", "{}", "rm", "-rf", "build"][..],
             &["xargs", "-I"][..],
+            &["doas", "--bogus", "rm"][..],
         ] {
             assert!(!analyze_wrappers(&argv(input)).complete, "{input:?}");
+        }
+        for input in [
+            &["xargs", "-L", "1", "cat"][..],
+            &["xargs", "-l", "cat"][..],
+        ] {
+            let input = argv(input);
+            let analysis = analyze_wrappers(&input);
+            assert!(analysis.complete, "{input:?}");
+            assert_eq!(analysis.argv, ["cat"], "{input:?}");
         }
         for (input, skipped, replacement_starts, writes_unknown) in [
             (
@@ -1857,6 +2112,8 @@ mod tests {
             &["python3", "-c", "print(1)"][..],
             &["./scripts/run", "--fast"][..],
             &["make", "VAR=1", "check"][..],
+            &["noglob", "ls"][..],
+            &["doas", "rm", "-rf", "x"][..],
         ] {
             assert!(argv_prefix_is_unstable(&argv(unstable)), "{unstable:?}");
         }
@@ -1875,6 +2132,8 @@ mod tests {
             (&["sudo", "--preserve-env=HOME"], &[0]),
             (&["sudo", "-u", "root", "env", "HOME=/tmp"], &[0, 3]),
             (&["timeout", "5", "/usr/bin/env", "HOME=/tmp"], &[0, 2]),
+            (&["doas"], &[0]),
+            (&["doas", "-u", "root"], &[0]),
         ];
         for (prefix, wrapper_starts) in prefixes {
             let mut input = argv(prefix);
