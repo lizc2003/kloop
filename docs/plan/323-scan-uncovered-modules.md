@@ -1,6 +1,6 @@
 # Plan 323 — 补扫：2026-12-08 扫描没有逐行读到的模块（只读）
 
-> 2026-12-08 立；进行中（2026-12-17 扫完第 1–4 批）。来源：2026-12-08 代码扫描（HANDOFF 〇⁷）的覆盖缺口。**只读任务**：不改代码、不编译、不跑测试；产出是发现清单与新的 plan。
+> 2026-12-08 立；进行中（2026-12-17 扫完第 1–5 批）。来源：2026-12-08 代码扫描（HANDOFF 〇⁷）的覆盖缺口。**只读任务**：不改代码、不编译、不跑测试；产出是发现清单与新的 plan。
 
 ## 范围
 
@@ -35,7 +35,7 @@
 | 2 | 执行与沙箱：`sandbox/`、`tools/bash.rs`、`bash/background.rs`、`execution_provenance.rs`、`process_tree/windows.rs` | 6.4k | ✅ 2026-12-16 → plan 326 |
 | 3 | agent 类工具：`subagent`、`codemode`、`workflow`、`catalog`、`tool_search`、`run_store`、`agent_mailbox`、`provider_route` | 6.7k | ✅ 2026-12-17 → plan 327 |
 | 4 | 文件、项目与会话：`notebook`、`search`、`file_state`、`text_edit/`、`skills`、`git`、`project`、`rollout/sessions`、`rollout/validate`，server 的 `thread_ui`、`params`、`dto` | 6.7k | ✅ 2026-12-17 → plan 328 |
-| 5 | CLI：上面列出的 12 个文件 | 5.9k | 待扫 |
+| 5 | CLI：上面列出的 12 个文件 | 5.9k | ✅ 2026-12-17 → plan 329 |
 | 6 | TUI：`app`、`render`、`composer`、`session_picker`、`menu`、`choice`（附带下面的流式测量） | 7.0k | 待扫 |
 
 第 1 批要点：严格分析把源码拼写当作 argv，导致 `find . \-delete` 被判为只读（上游 codex 已修同一处）；`sed -n 1p -e…`
@@ -52,6 +52,11 @@ bazel 等），沙箱内的写入可以变成沙箱外的执行；Windows 的 Ba
 第 4 批要点：glob 工具把模式按空白和逗号拆开，路径带空格就找不到；`edit_file` 的最近匹配在没有原样种子时（最常见的是
 缩进不一致）按文件顺序花预算，文件后半段的近似匹配给不出提示；skill 的 `allowed-tools` 映射表有缺项；rewind 的 fork
 在拿到租约前就出现在会话目录里。另外更正了 plan 327 里 `from_provider` 只被测试使用的说法。详见 plan 328。
+
+第 5 批要点：CLI 的 `--fork` 不校验来源会话，还给副本盖上当前格式版本，旧格式的会话借此绕过版本门；恢复失败时
+副本留在目录里，成了 `-c` 的首选。`app-server --mock` 的每个回合都只回「mock exhausted」；启动时只检查初始 provider 的
+effort；两处代码注释写了闭源参考的坐标。另外更正了 plan 328 里 `fork_session` 只剩 rewind 一个生产调用方的说法。
+详见 plan 329。
 
 ## 附带：先测量再决定的优化
 

@@ -75,9 +75,10 @@
 ## 2. 可合并的重复
 
 - `rollout/sessions.rs` 有两条写 fork 的路径：`fork_session`（约 258–271 行）先在会话目录里占好 id、写入，再由调用方
-  去拿租约；`stage_fork_for_writing`（约 298–343 行）在临时文件里写好、拿到租约，最后 `publish`。server 用后者，rewind
-  （`rewind.rs` 的 `fork_here`，约 170–183 行）用前者。rewind 改用 `stage_fork_for_writing(…, source_is_live = true)`
-  以后，`fork_session` 只剩测试在用（见第 3 节第一条）。
+  去拿租约；`stage_fork_for_writing`（约 298–343 行）在临时文件里写好、拿到租约，最后 `publish`。server 用后者；rewind
+  （`rewind.rs` 的 `fork_here`，约 170–183 行）和 CLI 的 `--fork`（`cli/src/args.rs` 的 `open_history`）用前者。两处都改用
+  `stage_fork_for_writing` 以后（rewind 传 `source_is_live = true`），`fork_session` 才只剩测试在用（见第 3 节第一条和
+  plan 329 第 1.1 节）。（第 5 批补扫时更正：这里原先只写了 rewind，漏了 CLI 的 `--fork`。）
 - `session_digest`（约 656–710 行）和 `session_summary`（约 725–776 行）各写了一遍 digest 的组装：起源取第一行，标题取
   第一条用户文本（`user_snippet(…, 200)`），遇到 Message/Compacted/Repaired 时置 `has_content`。可以抽一个逐行累积的
   小结构，前者遇到标题就停，后者扫完整个文件。
@@ -89,7 +90,8 @@
   kloop 进程如果按最近修改时间 `--continue`，会选中这个刚写好的 fork，先拿到租约。于是本进程的 `open_fork` 失败，
   guard 删掉的是对方正在写的会话；在 Unix 上，对方此后的写入落在一个已经 unlink 的 inode 上，退出后全部丢失。
   窗口很窄。server 的 fork 正是为了这个原因改成先在临时文件里拿租约、最后再 publish（`StagedFork` 的文档）。
-  建议 rewind 也走同一条路径，和第 2 节第一条一起做。
+  建议 rewind 也走同一条路径，和第 2 节第一条一起做。CLI 的 `--fork` 也走 `fork_session`，而且来源会话不经校验，
+  恢复失败时也不删副本，见 plan 329 第 1.1 节。这几处改动放在同一个会话里做。
 - **notebook 写回的格式和 Jupyter 不一样，编辑后 git diff 有噪声（需用户定）。** `serialize_notebook`（`tools/notebook.rs`
   约 591–599 行）不写结尾换行；替换和插入都把 `source` 写成一个字符串（约 296–299、323–326 行），而 nbformat 写的是
   行数组；新插入的 cell 按 cell_type/id/source/metadata/… 的顺序写键，nbformat 则按键名排序。用 Jupyter 保存过的
