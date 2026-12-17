@@ -292,11 +292,13 @@ fn analyze_depth(src: &str, depth: u8) -> BashFacts {
                         context: context.clone(),
                     };
                     let argv = command.wrapper_prefix();
+                    let expanded = equals_expanded_command(&argv);
+                    let argv = expanded.as_deref().unwrap_or(&argv);
                     let dynamic_argv = argv.len() != command.words.len();
                     if dynamic_argv {
                         facts.unknown.push("dynamic argument".into());
                     }
-                    let wrappers = analyze_wrappers(&argv);
+                    let wrappers = analyze_wrappers(argv);
                     // 剥离成功后仍有命令名，普通动态参数不等于未知执行体。
                     if !wrappers.complete || (dynamic_argv && wrappers.argv.is_empty()) {
                         facts.reliable = false;
@@ -406,7 +408,7 @@ fn analyze_depth(src: &str, depth: u8) -> BashFacts {
                                     redirect.context.cwd_unknown |= nested_cwd_unknown;
                                 }
                             }
-                            nested_analyses.push((argv.clone(), nested.analysis.clone()));
+                            nested_analyses.push((argv.to_vec(), nested.analysis.clone()));
                             wrapper_effects_unknown |= nested.verbatim_escalation;
                             facts.reliable &= nested.reliable;
                             facts.facts_complete &= nested.facts_complete;
@@ -458,13 +460,6 @@ fn analyze_depth(src: &str, depth: u8) -> BashFacts {
                         ShellWord::bind_quoted_variable,
                     )
                 }) {
-                    let syntax = if syntax.starts_with_bare_equals() {
-                        // zsh 的 `=cmd` 在重定向目标里也展开到 PATH 查到的文件，
-                        // 不能按字面路径当成写目标。
-                        ShellWord::unknown()
-                    } else {
-                        syntax
-                    };
                     let direction = fixed_direction.unwrap_or_else(|| match op {
                         Some("<") => Direction::Read,
                         Some(">" | ">>" | ">|" | "&>" | "&>>") => Direction::Write,
@@ -483,6 +478,14 @@ fn analyze_depth(src: &str, depth: u8) -> BashFacts {
                         },
                         _ => Direction::Descriptor,
                     });
+                    let syntax =
+                        if direction == Direction::Write && syntax.starts_with_bare_equals() {
+                            // zsh 的 `=cmd` 写目标会展开到 PATH 查到的文件，不能按字面路径
+                            // 当成写目标；读目标保留原拼写，路径检查仍能看见其中的 `.git` 等。
+                            ShellWord::unknown()
+                        } else {
+                            syntax
+                        };
                     let may_open_for_write = match direction {
                         Direction::Read | Direction::HereDoc | Direction::HereString => false,
                         Direction::Write | Direction::Descriptor => {

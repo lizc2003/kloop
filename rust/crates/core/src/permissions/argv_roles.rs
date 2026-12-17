@@ -357,7 +357,11 @@ fn walk_options<'a>(
         if !options_done && arg.starts_with('\0') {
             return None;
         }
-        if options_done || !arg.starts_with('-') || arg == "-" {
+        if options_done
+            || !arg.starts_with('-')
+            || arg == "-"
+            || (positionals == Positionals::Uniq && !walked.positional_paths.is_empty())
+        {
             match positionals {
                 Positionals::AllPaths => {
                     walked.paths.push(PathArgument {
@@ -1094,12 +1098,21 @@ fn uniq_short(ch: char) -> Option<Operand> {
 }
 
 fn uniq_long(name: &str) -> Option<Operand> {
-    match name {
-        "skip-fields" | "skip-chars" | "check-chars" => Some(Operand::Literal),
-        "count" | "repeated" | "all-repeated" | "unique" | "ignore-case" | "zero-terminated"
-        | "group" | "help" | "version" => Some(Operand::None),
-        _ => None,
-    }
+    const OPTIONS: &[(&str, Operand)] = &[
+        ("skip-fields", Operand::Literal),
+        ("skip-chars", Operand::Literal),
+        ("check-chars", Operand::Literal),
+        ("count", Operand::None),
+        ("repeated", Operand::None),
+        ("all-repeated", Operand::None),
+        ("unique", Operand::None),
+        ("ignore-case", Operand::None),
+        ("zero-terminated", Operand::None),
+        ("group", Operand::None),
+        ("help", Operand::None),
+        ("version", Operand::None),
+    ];
+    crate::shell::unambiguous_long_option(name, OPTIONS)
 }
 
 const TREE: Spec = Spec {

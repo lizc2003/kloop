@@ -532,6 +532,12 @@ fn uniq_operand_count(args: &[String]) -> Option<usize> {
             index += 1;
             continue;
         }
+        if operands > 0 {
+            // POSIXLY_CORRECT 下第一个操作数之后的 `-x` 也是文件名。
+            operands += 1;
+            index += 1;
+            continue;
+        }
         if arg == "--" {
             options_done = true;
             index += 1;
@@ -542,18 +548,26 @@ fn uniq_operand_count(args: &[String]) -> Option<usize> {
                 Some((name, value)) => (name, Some(value)),
                 None => (long, None),
             };
-            match name {
-                "skip-fields" | "skip-chars" | "check-chars" => {
-                    if attached.is_none() {
-                        args.get(index + 1)?;
-                        index += 2;
-                    } else {
-                        index += 1;
-                    }
-                }
-                "count" | "repeated" | "all-repeated" | "unique" | "ignore-case"
-                | "zero-terminated" | "group" | "help" | "version" => index += 1,
-                _ => return None,
+            const LONG_OPTIONS: &[(&str, bool)] = &[
+                ("skip-fields", true),
+                ("skip-chars", true),
+                ("check-chars", true),
+                ("count", false),
+                ("repeated", false),
+                ("all-repeated", false),
+                ("unique", false),
+                ("ignore-case", false),
+                ("zero-terminated", false),
+                ("group", false),
+                ("help", false),
+                ("version", false),
+            ];
+            let takes_value = unambiguous_long_option(name, LONG_OPTIONS)?;
+            if takes_value && attached.is_none() {
+                args.get(index + 1)?;
+                index += 2;
+            } else {
+                index += 1;
             }
             continue;
         }
@@ -578,6 +592,16 @@ fn uniq_operand_count(args: &[String]) -> Option<usize> {
         index += if consumes_next { 2 } else { 1 };
     }
     Some(operands)
+}
+
+/// getopt_long 的无歧义前缀缩写（`--skip-f` → `--skip-fields`）。
+pub(crate) fn unambiguous_long_option<T: Copy>(name: &str, options: &[(&str, T)]) -> Option<T> {
+    if let Some((_, value)) = options.iter().find(|(full, _)| *full == name) {
+        return Some(*value);
+    }
+    let mut matches = options.iter().filter(|(full, _)| full.starts_with(name));
+    let (_, value) = matches.next()?;
+    matches.next().is_none().then_some(*value)
 }
 
 /// How one `tree` option is spelled. The read-only classifier and the
@@ -1378,37 +1402,63 @@ pub fn strip_wrappers(argv: &[String]) -> Vec<String> {
 /// 参数替换的未知身份由词事实承载，不能把已定位命令的数据参数猜成另一个命令。
 /// zsh 的 `=cmd` 是 EQUALS 展开，补一个去掉 `=` 的风险视图。
 pub(crate) fn risk_wrapper_views(argv: &[String]) -> Vec<Vec<String>> {
+    // 每层视图都是剩余 argv 的拷贝，包装器链很长时无界收集会平方增长；
+    // 保留前几层足够覆盖包装器自身的 deny/危险规则，最终命令视图总是保留。
+    const MAX_RECORDED_VIEWS: usize = 32;
     let mut views = Vec::new();
-    if let Some(expanded) = equals_expanded_command(argv) {
-        views.extend(wrapper_views(&expanded));
-    }
-    views.extend(wrapper_views(argv));
-    views
-}
-
-fn wrapper_views(argv: &[String]) -> Vec<Vec<String>> {
-    let analysis = analyze_wrappers(argv);
-    // 每个已定位的包装器本身也可能被显式 deny，继续剥离不能抹掉这份证据。
-    let mut views: Vec<Vec<String>> = analysis
-        .wrapper_commands
-        .iter()
-        .map(|argv| argv.to_vec())
-        .collect();
-    if !analysis.complete {
-        for start in 1..analysis.argv.len() {
-            views.push(analysis.argv[start..].to_vec());
+    let mut owned = argv.to_vec();
+    let mut start = 0usize;
+    loop {
+        let analysis = analyze_wrappers(&owned[start..]);
+        // 每个已定位的包装器本身也可能被显式 deny，继续剥离不能抹掉这份证据。
+        for view in analysis
+            .wrapper_commands
+            .iter()
+            .take(MAX_RECORDED_VIEWS.saturating_sub(views.len()))
+        {
+            views.push(view.to_vec());
         }
+        if !analysis.complete {
+            if views.len() < MAX_RECORDED_VIEWS {
+                for index in 1..analysis.argv.len() {
+                    if views.len() == MAX_RECORDED_VIEWS {
+                        break;
+                    }
+                    views.push(analysis.argv[index..].to_vec());
+                }
+            }
+            views.push(analysis.argv.to_vec());
+            return views;
+        }
+        let stripped = owned.len() - start - analysis.argv.len();
+        if stripped > 0 {
+            start += stripped;
+            continue;
+        }
+        // 包装器之后的命令名或原始命令名也可能带 zsh EQUALS 前缀；只展开一层。
+        let Some(first) = owned.get_mut(start) else {
+            break;
+        };
+        let Some(rest) = first.strip_prefix('=') else {
+            break;
+        };
+        if rest.is_empty() || rest.starts_with('=') {
+            break;
+        }
+        *first = rest.to_string();
     }
-    views.push(analysis.argv.to_vec());
-    // 包装器之后的命令名也可能带 zsh EQUALS 前缀（`noglob =rm …`）。
-    if let Some(expanded) = equals_expanded_command(analysis.argv) {
-        views.extend(wrapper_views(&expanded));
+    if start < owned.len()
+        && views
+            .last()
+            .is_none_or(|last| last.as_slice() != &owned[start..])
+    {
+        views.push(owned[start..].to_vec());
     }
     views
 }
 
 /// zsh 的 EQUALS 展开只做一层：`=cmd` → `cmd`，`==cmd` 不会再展开。
-fn equals_expanded_command(argv: &[String]) -> Option<Vec<String>> {
+pub(crate) fn equals_expanded_command(argv: &[String]) -> Option<Vec<String>> {
     let first = argv.first()?;
     let stripped = first.strip_prefix('=')?;
     if stripped.is_empty() || stripped.starts_with('=') {
@@ -1897,6 +1947,13 @@ mod tests {
         assert!(!argv_is_readonly(&argv(&[
             "uniq", "-1", "in.txt", "out.txt"
         ])));
+        assert!(!argv_is_readonly(&argv(&["uniq", "in.txt", "-1"])));
+        assert!(argv_is_readonly(&argv(&[
+            "uniq", "--skip-f", "2", "in.txt"
+        ])));
+        assert!(!argv_is_readonly(&argv(&[
+            "uniq", "--skip-f", "2", "in.txt", "out.txt"
+        ])));
     }
 
     #[test]
@@ -1914,6 +1971,9 @@ mod tests {
             assert_eq!(facts.redirects[0].direction, direction, "{script}");
         }
         assert_eq!(analyze_bash("echo x >&=cmd"), BashAnalysis::Opaque);
+        let escaped = analyze_bash_facts(r"echo x > \=result");
+        assert!(!escaped.redirects[0].syntax.starts_with_bare_equals());
+        assert_eq!(escaped.redirects[0].direction, Direction::Write);
     }
 
     #[test]
@@ -1933,6 +1993,12 @@ mod tests {
         let views = risk_wrapper_views(&argv(&["==rm", "-rf", "build"]));
         assert_eq!(views.len(), 1);
         assert_eq!(views[0][0], "==rm");
+        // 多层 `=env` 不再按层无界保留整段 argv，最终命令视图仍在。
+        let mut chain = vec!["=env".to_string(); 100];
+        chain.extend(argv(&["rm", "-rf", "x"]));
+        let views = risk_wrapper_views(&chain);
+        assert!(views.len() <= 33, "{}", views.len());
+        assert!(views.iter().any(|view| argv_is_dangerous(view)));
     }
 
     #[test]

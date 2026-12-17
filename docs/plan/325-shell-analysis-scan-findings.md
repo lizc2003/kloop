@@ -168,5 +168,8 @@ macOS 默认配置（`auto_allow = true`）下，第 8 层本来就按沙箱放�
 - 复审追加：`risk_wrapper_views` 的 `=cmd` 只展开一层（不再按前导 `=` 递归复制 argv），包装器之后与 `>&=cmd` 重定向目标同样处理；
   `--name=value` 拆分只限 `-` 开头的选项词（`.env=local` 仍是敏感文件名）；`file` 拦 getopt_long 缩写；`uniq` 接受数字短选项；
   `cd` 降级不再要求整条脚本原本只读；`$SHELL`/`[shells].bash` 的 zsh 判定看原名或规范目标任一。
+- 二次复审追加：`risk_wrapper_views` 改成单份 owned argv 原地迭代并限制保留的视图数（多层 `=env` 不再平方增长，最终命令视图保留）；
+  输入重定向保留 `=dir` 拼写，只对写目标按未知处理；未知命令兜底跟踪 `--`；`=sh -c` 正文进入事实分析；`uniq` 支持数字短选项、
+  POSIXLY_CORRECT 下操作数后的 `-x` 与长选项缩写；转义后的 `\=` 不再被当作 zsh 展开。
 - 验证：`cargo test -p kloop-core --lib shell::` 37 项、`permissions::` 248 项（另 1 项忽略）、`shell_programs::` 19 项、
   `concurrency` 5 项通过；`cargo fmt -p kloop-core`、`git diff --check` 通过；未跑 workspace 全量、clippy、parity、真实 API。

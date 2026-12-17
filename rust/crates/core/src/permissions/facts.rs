@@ -13,6 +13,7 @@ use crate::shell::BashAnalysis;
 use crate::shell::analyze_wrappers;
 use crate::shell::argv_is_dangerous;
 use crate::shell::argv_is_readonly;
+use crate::shell::equals_expanded_command;
 use crate::shell::executable_name;
 use crate::shell::risk_wrapper_views;
 use crate::shell::{
@@ -590,28 +591,36 @@ fn argv_sensitive_access(argv: &[String], root: PathRoot<'_>, placement: Placeme
                 })
             }),
         // 未知命令或语法：退回逐参数检查。`--name=value` 只看值；`-Xvalue`
-        // 分不清选项名与附着值，维持跳过；普通词里的 `=` 是文件名的一部分。
-        None => argv.iter().skip(1).any(|arg| {
-            let candidate = if let Some(option) = arg.strip_prefix('-') {
-                match option.split_once('=') {
-                    Some((_, value)) => value,
-                    None => {
-                        if !arg.contains('/') {
-                            return false;
-                        }
-                        arg.as_str()
-                    }
+        // 分不清选项名与附着值，维持跳过；普通词里的 `=` 是文件名的一部分，
+        // `--` 之后的词全部按文件名检查。
+        None => {
+            let mut options_done = false;
+            argv.iter().skip(1).any(|arg| {
+                if !options_done && arg == "--" {
+                    options_done = true;
+                    return false;
                 }
-            } else {
-                arg.as_str()
-            };
-            let word = if candidate.contains('\0') {
-                WordEvaluation::Partial(candidate.into())
-            } else {
-                WordEvaluation::Resolved(candidate.into())
-            };
-            evaluation_is_sensitive(&word, root, false, |value| placement.access(value))
-        }),
+                let candidate = if !options_done && arg.starts_with('-') {
+                    match arg.split_once('=') {
+                        Some((_, value)) => value,
+                        None => {
+                            if !arg.contains('/') {
+                                return false;
+                            }
+                            arg.as_str()
+                        }
+                    }
+                } else {
+                    arg.as_str()
+                };
+                let word = if candidate.contains('\0') {
+                    WordEvaluation::Partial(candidate.into())
+                } else {
+                    WordEvaluation::Resolved(candidate.into())
+                };
+                evaluation_is_sensitive(&word, root, false, |value| placement.access(value))
+            })
+        }
     };
     if sensitive || recursive_search_covers_sensitive_path(argv, root.cwd) {
         ReadVerdict::Sensitive
@@ -1239,7 +1248,9 @@ fn write_targets(
             })
             .collect();
         let argv = placeholder_argv(&words);
-        let wrappers = analyze_wrappers(&argv);
+        let expanded = equals_expanded_command(&argv);
+        let argv = expanded.as_deref().unwrap_or(&argv);
+        let wrappers = analyze_wrappers(argv);
         if !wrappers.complete || wrappers.rewrites_wrapper() {
             continue;
         }
@@ -2163,6 +2174,20 @@ mod tests {
         );
         assert_eq!(
             roles(&["uniq", "-1", "in.txt", "out.txt"]),
+            Some(vec![
+                ("in.txt".to_string(), argv_roles::PathAccess::Read),
+                ("out.txt".to_string(), argv_roles::PathAccess::Write),
+            ])
+        );
+        assert_eq!(
+            roles(&["uniq", "in.txt", "-1"]),
+            Some(vec![
+                ("in.txt".to_string(), argv_roles::PathAccess::Read),
+                ("-1".to_string(), argv_roles::PathAccess::Write),
+            ])
+        );
+        assert_eq!(
+            roles(&["uniq", "--skip-f", "2", "in.txt", "out.txt"]),
             Some(vec![
                 ("in.txt".to_string(), argv_roles::PathAccess::Read),
                 ("out.txt".to_string(), argv_roles::PathAccess::Write),

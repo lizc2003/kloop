@@ -2613,6 +2613,9 @@ mod tests {
                 "node --env-file=.env -p process.env",
                 "node --env-file=.ssh/config -p process.env",
                 "cat .env=local",
+                "cat -- -dir/.env=local",
+                "=sh -c 'cat .env'",
+                "cat < =dir/.git/config",
             ] {
                 let error = p
                     .check_call("bash", &bash(command), 0, /*sandbox_auto_allow*/ true)
@@ -2633,6 +2636,13 @@ mod tests {
             allowed_in(Mode::Manual, true)
         );
         assert_eq!(approver.ask_count(), 0);
+        // 转义后的 `\=result` 是普通文件名，不是 zsh 展开。
+        let p = gate(Mode::Bypass, rules(&[], &[], &[]), approver.clone());
+        assert_eq!(
+            p.check_call("bash", &bash(r"echo x > \=result"), 0, true)
+                .await,
+            allowed_in(Mode::Bypass, true)
+        );
     }
 
     #[tokio::test]

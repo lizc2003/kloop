@@ -326,6 +326,11 @@ impl ShellWord {
                     if quoting == Quoting::Double && !matches!(escaped, '"' | '\\' | '$' | '`') {
                         text.push('\\');
                     }
+                    if quoting == Quoting::Bare && escaped == '=' && text.is_empty() && !pattern {
+                        // 转义后的 `=` 不是 zsh EQUALS 展开，单独记成已引用片段。
+                        self.push(PartKind::Text("=".into()), Quoting::Single);
+                        continue;
+                    }
                     text.push(escaped);
                 } else {
                     self.push(PartKind::Unknown, quoting);
