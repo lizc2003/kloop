@@ -142,8 +142,8 @@ fn resolve_unix_shell(
     user_shell: Option<&std::ffi::OsStr>,
 ) -> Result<(PathBuf, ShellFlavor)> {
     if let Some(path) = override_path {
-        let flavor = flavor_of(path);
         let pinned = canonical_posix_executable(path, "[shells].bash")?;
+        let flavor = flavor_for(path, &pinned);
         return Ok((pinned, flavor));
     }
     if is_wsl() {
@@ -172,6 +172,17 @@ fn flavor_of(executable: &Path) -> ShellFlavor {
     }
 }
 
+/// 配置路径与规范化目标任一 basename 是 zsh 就按 zsh 启动（`-f`）：链接名可能
+/// 是任意名字，目标名才暴露真实 shell；反过来 `$SHELL` 的校验名是 zsh 时也不能丢。
+#[cfg(not(windows))]
+fn flavor_for(original: &Path, canonical: &Path) -> ShellFlavor {
+    if flavor_of(original) == ShellFlavor::Zsh || flavor_of(canonical) == ShellFlavor::Zsh {
+        ShellFlavor::Zsh
+    } else {
+        ShellFlavor::PosixSh
+    }
+}
+
 /// The user's own shell from `$SHELL`, when it is one the command analysis
 /// already understands (`sh`/`bash`/`zsh`) and an executable regular file.
 ///
@@ -188,12 +199,11 @@ fn user_posix_shell_from(shell: Option<&std::ffi::OsStr>) -> Option<(PathBuf, Sh
         return None;
     }
     let name = path.file_name()?.to_str()?;
-    let flavor = match name {
-        "sh" | "bash" => ShellFlavor::PosixSh,
-        "zsh" => ShellFlavor::Zsh,
-        _ => return None,
-    };
+    if !matches!(name, "sh" | "bash" | "zsh") {
+        return None;
+    }
     let canonical = canonical_posix_executable(&path, "$SHELL").ok()?;
+    let flavor = flavor_for(&path, &canonical);
     Some((canonical, flavor))
 }
 
@@ -1024,6 +1034,19 @@ mod tests {
         assert_eq!(
             user_posix_shell_from(Some(link.as_os_str())),
             Some((real, ShellFlavor::Zsh))
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pinned_shell_flavor_sees_zsh_behind_an_arbitrary_link_name() {
+        let dir = TestDir::new("pinned-shell-symlink");
+        let real = install_shell(dir.path(), "zsh");
+        let link = dir.path().join("shell");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(
+            resolve_unix_shell(Some(&link), None).unwrap(),
+            (real, ShellFlavor::Zsh)
         );
     }
 

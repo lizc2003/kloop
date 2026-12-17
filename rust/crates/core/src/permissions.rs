@@ -2573,6 +2573,7 @@ mod tests {
             "echo x >&~/.zshrc",
             "printf x >&.env",
             "echo x >&\"$TARGET\"",
+            "echo x >&=cmd",
         ] {
             for mode in [Mode::Manual, Mode::Bypass] {
                 let approver = ScriptedApprover::new(vec![Decision::Allow(ApprovalScope::Once)]);
@@ -2611,6 +2612,7 @@ mod tests {
             for command in [
                 "node --env-file=.env -p process.env",
                 "node --env-file=.ssh/config -p process.env",
+                "cat .env=local",
             ] {
                 let error = p
                     .check_call("bash", &bash(command), 0, /*sandbox_auto_allow*/ true)
@@ -2652,6 +2654,22 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(approver.ask_count(), 0);
+        // 同一脚本里另一段命中 allow 规则，也不能把相对递归搜索段当成只读跳过。
+        let approver = ScriptedApprover::new(vec![Decision::Allow(ApprovalScope::Once)]);
+        let p = gate(
+            Mode::Manual,
+            rules(&["bash(make *)"], &[], &[]),
+            approver.clone(),
+        );
+        p.check_call(
+            "bash",
+            &bash("make && cd sub && grep -r needle ."),
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(approver.ask_count(), 1);
     }
 
     #[tokio::test]

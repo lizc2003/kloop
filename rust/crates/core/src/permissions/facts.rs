@@ -201,10 +201,9 @@ impl CallFacts {
                 // Git Bash 的 POSIX 路径不能按原生 Windows cwd 规范化；未建模映射前不生成文件授权。
                 let analysis = if cfg!(windows) && !analysis.writes().is_empty() {
                     BashAnalysis::Opaque
-                } else if analysis.is_readonly()
-                    && bash_facts
-                        .as_ref()
-                        .is_some_and(|facts| cwd_changed_relative_search(facts))
+                } else if bash_facts
+                    .as_ref()
+                    .is_some_and(|facts| cwd_changed_relative_search(facts))
                 {
                     // cwd 变了以后，相对或隐式的递归搜索根不再按会话 cwd 解析：
                     // 不按只读放行，也不让 allow 规则把只读段当成已覆盖。
@@ -591,16 +590,20 @@ fn argv_sensitive_access(argv: &[String], root: PathRoot<'_>, placement: Placeme
                 })
             }),
         // 未知命令或语法：退回逐参数检查。`--name=value` 只看值；`-Xvalue`
-        // 分不清选项名与附着值，维持跳过。
+        // 分不清选项名与附着值，维持跳过；普通词里的 `=` 是文件名的一部分。
         None => argv.iter().skip(1).any(|arg| {
-            let candidate = match arg.split_once('=') {
-                Some((_, value)) => value,
-                None => {
-                    if arg.starts_with('-') && !arg.contains('/') {
-                        return false;
+            let candidate = if let Some(option) = arg.strip_prefix('-') {
+                match option.split_once('=') {
+                    Some((_, value)) => value,
+                    None => {
+                        if !arg.contains('/') {
+                            return false;
+                        }
+                        arg.as_str()
                     }
-                    arg.as_str()
                 }
+            } else {
+                arg.as_str()
             };
             let word = if candidate.contains('\0') {
                 WordEvaluation::Partial(candidate.into())
@@ -2157,6 +2160,13 @@ mod tests {
         assert_eq!(
             roles(&["uniq", "-f", "2", "in.txt"]),
             Some(vec![("in.txt".to_string(), argv_roles::PathAccess::Read)])
+        );
+        assert_eq!(
+            roles(&["uniq", "-1", "in.txt", "out.txt"]),
+            Some(vec![
+                ("in.txt".to_string(), argv_roles::PathAccess::Read),
+                ("out.txt".to_string(), argv_roles::PathAccess::Write),
+            ])
         );
     }
 

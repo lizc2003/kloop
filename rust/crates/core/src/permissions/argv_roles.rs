@@ -1088,7 +1088,7 @@ const UNIQ: Spec = Spec {
 fn uniq_short(ch: char) -> Option<Operand> {
     match ch {
         'f' | 's' | 'w' => Some(Operand::Literal),
-        'c' | 'd' | 'D' | 'u' | 'i' | 'z' => Some(Operand::None),
+        'c' | 'd' | 'D' | 'u' | 'i' | 'z' | '0'..='9' => Some(Operand::None),
         _ => None,
     }
 }

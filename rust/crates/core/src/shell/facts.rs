@@ -458,6 +458,13 @@ fn analyze_depth(src: &str, depth: u8) -> BashFacts {
                         ShellWord::bind_quoted_variable,
                     )
                 }) {
+                    let syntax = if syntax.starts_with_bare_equals() {
+                        // zsh 的 `=cmd` 在重定向目标里也展开到 PATH 查到的文件，
+                        // 不能按字面路径当成写目标。
+                        ShellWord::unknown()
+                    } else {
+                        syntax
+                    };
                     let direction = fixed_direction.unwrap_or_else(|| match op {
                         Some("<") => Direction::Read,
                         Some(">" | ">>" | ">|" | "&>" | "&>>") => Direction::Write,

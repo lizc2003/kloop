@@ -133,6 +133,20 @@ impl ShellWord {
         (!self.parts.is_empty()).then_some(text)
     }
 
+    /// 词首是否有未引用的 `=`（zsh 的 EQUALS 展开）；只看第一个非空片段。
+    pub(crate) fn starts_with_bare_equals(&self) -> bool {
+        for part in &self.parts {
+            match &part.kind {
+                PartKind::Text(value) if value.is_empty() => {}
+                PartKind::Text(value) => {
+                    return part.quoting == Quoting::Bare && value.starts_with('=');
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     pub fn evaluate(&self, home: Option<&Path>) -> WordEvaluation {
         let mut text = String::new();
         let mut partial = false;

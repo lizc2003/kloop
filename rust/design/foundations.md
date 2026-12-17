@@ -422,8 +422,8 @@ threads, sub-agents, worktrees, and code mode. Unix discovery skips non-executab
 `sh` candidates and validates the final regular-file executable, including the
 fallback and a symlink's target. On Unix the shell is the user's own `$SHELL`
 when its validated basename is `sh`, `bash`, or `zsh` and it is an executable
-regular file; the flavor follows that validated name, not the canonicalized
-symlink target. `[shells].bash` pins an explicit absolute path
+regular file; the flavor is zsh when either the validated name or the canonicalized
+target is named `zsh` (so an arbitrary link name cannot drop `-f`). `[shells].bash` pins an explicit absolute path
 (Windows or Unix), and WSL keeps its validated `/bin/bash`. A shell kloop cannot
 classify falls through to the frozen `sh` lookup.
 

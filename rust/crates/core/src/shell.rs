@@ -317,8 +317,9 @@ fn fixed_output_target(node: Node, src: &str) -> Option<String> {
     match node.kind() {
         "word" | "number" => {
             let raw = node.utf8_text(src.as_bytes()).ok()?;
-            (!raw.contains(['*', '?', '[', ']', '{', '}', '~', '$', '`', '\\']))
-                .then(|| raw.to_string())
+            (!raw.starts_with('=')
+                && !raw.contains(['*', '?', '[', ']', '{', '}', '~', '$', '`', '\\']))
+            .then(|| raw.to_string())
         }
         "string" | "raw_string" => plain_word(node, src, /*status_allowed*/ false),
         "concatenation" => {
@@ -469,9 +470,12 @@ pub fn argv_is_readonly(argv: &[String]) -> bool {
             .any(|a| a.starts_with("-o") || a == "--output" || a.starts_with("--output=")),
 
         // `file -C -m x` compiles a magic file and writes `x.mgc` in cwd.
+        // getopt_long accepts unambiguous abbreviations such as `--compil`.
         "file" => !rest.iter().any(|a| {
-            a == "--compile"
-                || a.starts_with("--compile=")
+            let long = a
+                .strip_prefix("--")
+                .map(|long| long.split_once('=').map_or(long, |(name, _)| name));
+            matches!(long, Some(name) if name.len() >= 2 && "compile".starts_with(name))
                 || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('C'))
         }),
 
@@ -567,7 +571,7 @@ fn uniq_operand_count(args: &[String]) -> Option<usize> {
                     }
                     break;
                 }
-                'c' | 'd' | 'D' | 'u' | 'i' | 'z' => cursor = next,
+                'c' | 'd' | 'D' | 'u' | 'i' | 'z' | '0'..='9' => cursor = next,
                 _ => return None,
             }
         }
@@ -1376,24 +1380,38 @@ pub fn strip_wrappers(argv: &[String]) -> Vec<String> {
 pub(crate) fn risk_wrapper_views(argv: &[String]) -> Vec<Vec<String>> {
     let mut views = Vec::new();
     if let Some(expanded) = equals_expanded_command(argv) {
-        views.extend(risk_wrapper_views(&expanded));
+        views.extend(wrapper_views(&expanded));
     }
+    views.extend(wrapper_views(argv));
+    views
+}
+
+fn wrapper_views(argv: &[String]) -> Vec<Vec<String>> {
     let analysis = analyze_wrappers(argv);
     // 每个已定位的包装器本身也可能被显式 deny，继续剥离不能抹掉这份证据。
-    views.extend(analysis.wrapper_commands.iter().map(|argv| argv.to_vec()));
+    let mut views: Vec<Vec<String>> = analysis
+        .wrapper_commands
+        .iter()
+        .map(|argv| argv.to_vec())
+        .collect();
     if !analysis.complete {
         for start in 1..analysis.argv.len() {
             views.push(analysis.argv[start..].to_vec());
         }
     }
     views.push(analysis.argv.to_vec());
+    // 包装器之后的命令名也可能带 zsh EQUALS 前缀（`noglob =rm …`）。
+    if let Some(expanded) = equals_expanded_command(analysis.argv) {
+        views.extend(wrapper_views(&expanded));
+    }
     views
 }
 
+/// zsh 的 EQUALS 展开只做一层：`=cmd` → `cmd`，`==cmd` 不会再展开。
 fn equals_expanded_command(argv: &[String]) -> Option<Vec<String>> {
     let first = argv.first()?;
     let stripped = first.strip_prefix('=')?;
-    if stripped.is_empty() {
+    if stripped.is_empty() || stripped.starts_with('=') {
         return None;
     }
     let mut view = argv.to_vec();
@@ -1873,6 +1891,12 @@ mod tests {
         assert!(argv_is_readonly(&argv(&["file", "x"])));
         assert!(!argv_is_readonly(&argv(&["file", "-C", "-m", "x"])));
         assert!(!argv_is_readonly(&argv(&["file", "--compile", "-m", "x"])));
+        assert!(!argv_is_readonly(&argv(&["file", "--compil", "-m", "x"])));
+
+        assert!(argv_is_readonly(&argv(&["uniq", "-1", "in.txt"])));
+        assert!(!argv_is_readonly(&argv(&[
+            "uniq", "-1", "in.txt", "out.txt"
+        ])));
     }
 
     #[test]
@@ -1884,10 +1908,12 @@ mod tests {
             ("echo x >&2", Direction::Descriptor),
             ("echo x >&-", Direction::Descriptor),
             ("echo x >&$fd", Direction::Write),
+            ("echo x >&=cmd", Direction::Write),
         ] {
             let facts = analyze_bash_facts(script);
             assert_eq!(facts.redirects[0].direction, direction, "{script}");
         }
+        assert_eq!(analyze_bash("echo x >&=cmd"), BashAnalysis::Opaque);
     }
 
     #[test]
@@ -1901,6 +1927,12 @@ mod tests {
         assert!(views.iter().any(|view| argv_is_dangerous(view)));
         let views = risk_wrapper_views(&argv(&["=env", "rm", "-rf", "build"]));
         assert!(views.iter().any(|view| argv_is_dangerous(view)));
+        let views = risk_wrapper_views(&argv(&["noglob", "=rm", "-rf", "build"]));
+        assert!(views.iter().any(|view| argv_is_dangerous(view)));
+        // EQUALS 只展开一层，连续前导 `=` 不再递归复制整份 argv。
+        let views = risk_wrapper_views(&argv(&["==rm", "-rf", "build"]));
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0][0], "==rm");
     }
 
     #[test]
