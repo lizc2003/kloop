@@ -53,8 +53,9 @@ shutdown 各条路径上加减一致；单条消息的上限（8KB）小于一�
 
 - `tools/subagent.rs` 约 967–978 行：`sub_history` 的文档段落（「Build the sub-agent's History…」）落在了 `child_history`
   上方，和 `child_history` 自己的文档叠在一起。挪回 `sub_history`。
-- `provider_route.rs` 的 `SessionProviderState::restore`（约 955 行）在生产代码和测试里都没有调用方；
-  `ProviderCatalog::from_provider`（约 248 行）是 `pub`，但只有测试在用。按 plan 321 的口径，删掉前者，后者改成 `#[cfg(test)]`。
+- `provider_route.rs` 的 `SessionProviderState::restore`（约 955 行）在生产代码和测试里都没有调用方，按 plan 321 的口径
+  删掉。（2026-12-17 第 4 批补扫时更正：原先这里还说 `ProviderCatalog::from_provider` 只有测试在用，要改成
+  `#[cfg(test)]`。这不对：CLI 的 `--mock` 路径和 server 的 `ServerConfig::new` 都在生产代码里调用它，保持原样。）
 - `tools/codemode.rs` 的 `ts_type_kind`/`ts_object`（约 919–965 行）：枚举值用 `format!("\"{v}\"")` 拼接，没有转义；
   属性名也没加引号。MCP schema 里如果有带 `"` 的枚举值或者 `foo-bar` 这样的属性名，`run_program` 描述里的 TypeScript
   声明就是非法的。只影响模型读到的文本，顺手改用 `serde_json::to_string` 转义，并在需要时给属性名加引号。

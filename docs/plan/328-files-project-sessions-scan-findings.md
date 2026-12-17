@@ -1,0 +1,107 @@
+# Plan 328 — 文件、项目与会话：补扫第 4 批的发现
+
+> 2026-12-17 立；待实现。来源：plan 323 第 4 批补扫（`tools/notebook.rs`、`tools/search.rs`、`file_state.rs`、`text_edit.rs` 与
+> `text_edit/closest.rs`、`skills.rs`、`git.rs`、`project.rs`、`rollout/sessions.rs`、`rollout/validate.rs`，server 的 `thread_ui.rs`、
+> `params.rs`、`dto.rs`）。读代码确认，未运行。行号是 2026-12-17 的读数，开工先按函数定位。
+
+`file_state.rs`、`text_edit.rs`、`git.rs`、`project.rs`、`rollout/validate.rs`、`thread_ui.rs`、`dto.rs` 没有发现问题。
+`file_state` 的淘汰是 O(n)，但条目数有上限；`changed_since_read` 的 IO 在锁外，并用 NONBLOCK 打开。`project` 用
+`git_marker_root` 与 `--show-toplevel` 互相核对，指向别处的 `core.worktree` 骗不过它。`validate` 遇到一行完整但不是合法 JSON
+的行时，会把它和之后的内容都当成残尾，恢复时截掉。写入端出错就进入 poison 状态，不会在半行后面再追加；由此看，
+这是有意的取舍，不算问题。
+
+**更正 plan 327**：plan 327 第 1.4 节说 `ProviderCatalog::from_provider` 只有测试在用，这是错的。CLI 的 `--mock` 路径
+（`cli/src/startup.rs` 的 `config_from_settings`、`cli/src/provider_config.rs` 的 `ResolvedProviderSettings::mock`）和 server 的
+`ServerConfig::new` 都在生产代码里调用它。plan 327 的这条已同步改掉，只保留删除 `SessionProviderState::restore` 一项。
+
+## 1. 错漏
+
+### 1.1 glob 工具把模式按空白和逗号拆开，路径带空格就找不到（低中；把握高）
+
+- 位置：`tools/search.rs` 的 `run_glob`（约 501 行）把整个 `pattern` 交给 `glob_overrides`（约 601 行）。后者经
+  `expand_glob_filters`（约 614–624 行）先按空白拆开，不含花括号的部分再按逗号拆开。
+- 这套拆分是为 grep 的 `glob` 过滤参数准备的，那里允许一次写多个过滤条件。glob 工具的 `pattern` 在工具描述里是
+  「一个」glob 模式，不该拆。
+- 触发：`pattern: "docs/My Notes/*.md"` 被拆成 `docs/My` 和 `Notes/*.md` 两条 override，前者什么也匹配不到，后者去根下
+  找 `Notes/`，结果为空或者不对。macOS 上的 `Library/Application Support/**`、文件名里带逗号的情况同理。模型只会看到
+  「没有匹配」，而不是一个错误。测试里没有带空格的 glob 模式。
+- 建议：glob 工具把整个模式当成一条 override 加进去，不经 `expand_glob_filters`；grep 的 `glob` 参数保留拆分。
+- 回归：在临时目录里建 `My Notes/a.md`，用 `My Notes/*.md` 能找到它。
+
+### 1.2 `edit_file` 找最近匹配时，无种子的扫描按文件顺序花预算，文件后半段的近似匹配找不到（低；把握高）
+
+- 位置：`text_edit/closest.rs` 的 `candidate_windows`（约 191–240 行）与 `closest_match` 的测量循环（约 124–144 行）。
+- 有种子时（`old_string` 的某一行在文件里原样出现），窗口超过 256 个就先按长度接近程度排序再截断，注释写明这是为了
+  「不悄悄偏向文件开头」。没有种子、而 `old_string` 不超过 256 字符时，所有起点按文件顺序排列，不排序也不截断；循环
+  对每个通过长度过滤的窗口累计 `old_len × (2·bound + 1)` 个单元，超过 `MAX_DISTANCE_CELLS`（3000 万）就 `break`。
+- 估算：200 字符的块，初始 bound 是 80，每个窗口约 3.2 万单元，预算大约够 930 个窗口。代码里 5 行一窗的字符数大多
+  落在 200±80 之内，几乎每个窗口都要测；在出现一个相似度 ≥60% 的窗口把 bound 压下去之前，扫描到文件第 900 行
+  左右就停了。高度 ±1 的窗口排在后面，根本轮不到。
+- 触发：没有种子最常见的原因正是缩进不一致。比如 Go 文件用 tab，模型写的 `old_string` 用了 4 个空格，函数体内的
+  5 行里没有一行能原样对上（`fold` 不处理缩进，DESIGN 也明确说缩进是内容）。同样的错误，在文件第 300 行能拿到
+  「最接近的是第 N 行，差在这几处」的提示，在第 2000 行就只剩「not found」。这条提示本来就是为了省掉一次凭记忆重打。
+- 建议：没有原样种子时，先按「去掉行首空白后相等」找一次种子，缩进不一致就走有种子的路径；这一步也找不到时，再做
+  全量扫描，并且和有种子的路径一样，先按长度接近程度排序再花预算。
+- 回归：3000 行、tab 缩进的文件，在第 2500 行附近放目标块；`old_string` 用空格缩进，`closest_match` 应指到那里。
+
+### 1.3 skill 的 `allowed-tools` 映射表有缺项，字符串形式还会把带空格的作用域拆坏（低；把握高）
+
+- 位置：`skills.rs` 的 `map_tool_name`（约 307–329 行）和 `into_skill` 里的拆分（约 151 行）。
+- 函数的文档和测试 `every_cc_tool_with_a_kloop_counterpart_is_mapped` 都说「凡是 kloop 有对应工具的 cc 名称都要列出」，
+  否则 allowlist 会把那个工具扣下。现在缺的有：`TodoWrite`→`todo_write`、`ToolSearch`→`tool_search`，以及计划模式、
+  worktree、定时任务这几类工具（`EnterPlanMode`、`EnterWorktree`/`ExitWorktree`、`CronCreate`/`CronDelete`/`CronList`、
+  `ScheduleWakeup`）。cc 现在的子 agent 工具叫 `Agent`（早先叫 `Task`），表里只有 `Task`。`send_message`、
+  `list_agents` 不受 allowlist 限制（`agent_type::tool_available`），不用补。
+- 后果：fork 型 skill 写了 `allowed-tools: Read, Grep, TodoWrite` 时，子 agent 拿不到 `todo_write`。`fork_skill`
+  （`tools/subagent.rs` 约 730–747 行）会发一条 Note，说「allowed-tools names no kloop tool: TodoWrite」，所以不是
+  完全静默，但用户要自己去对照这个名字。
+- 字符串形式按 `[',', ' ']` 拆分：`allowed-tools: Bash(git log:*), Read` 会拆出 `Bash(git`、`log:*)`、`Read`。前者映射成
+  `bash`，结果没错，但多出来的 `log:*)` 进了 allowlist，还会触发一条假的「names no kloop tool: log:*)」。列表形式不受影响
+  （现有测试只覆盖了列表形式）。
+- 建议：按 kloop 现有工具名把表补齐，测试改为逐项列出；字符串形式只在括号外按逗号或空白拆。
+- 回归：字符串形式的 `Bash(git log:*), Read` 解析成 `["bash", "read_file"]`；补上的每个名字各断言一次。
+
+### 1.4 小问题（nit）
+
+- `tools/search.rs` 约 612–613 行：「Match rg's path presentation: an explicitly absolute search path yields absolute results…」
+  这段文档落在 `expand_glob_filters` 上，说的却是紧跟其后的 `output_path`。挪过去。
+- `server/src/params.rs` 的 `resume_options(snapshot, _params, _default_cwd)`（约 227–242 行）有两个参数没用到，
+  `prepare_resume` 和 `prepare_fork`（`methods/threads.rs` 约 389、412 行）把 `params` 和 `default_cwd` 一路传下来，
+  只是为了喂给它。删掉这两个参数，调用链跟着收窄。
+- `thread/start`、`thread/resume`、`thread/fork` 不检查未知参数，`config/read`、`skills/list` 等查询方法却用
+  `ensure_known_params` 拒绝。客户端给 `thread/resume` 传 `cwd` 或 `model`，期望它生效，结果被静默忽略。
+  建议这三个方法也用 `ensure_known_params`，各自写明接受的参数。
+
+## 2. 可合并的重复
+
+- `rollout/sessions.rs` 有两条写 fork 的路径：`fork_session`（约 258–271 行）先在会话目录里占好 id、写入，再由调用方
+  去拿租约；`stage_fork_for_writing`（约 298–343 行）在临时文件里写好、拿到租约，最后 `publish`。server 用后者，rewind
+  （`rewind.rs` 的 `fork_here`，约 170–183 行）用前者。rewind 改用 `stage_fork_for_writing(…, source_is_live = true)`
+  以后，`fork_session` 只剩测试在用（见第 3 节第一条）。
+- `session_digest`（约 656–710 行）和 `session_summary`（约 725–776 行）各写了一遍 digest 的组装：起源取第一行，标题取
+  第一条用户文本（`user_snippet(…, 200)`），遇到 Message/Compacted/Repaired 时置 `has_content`。可以抽一个逐行累积的
+  小结构，前者遇到标题就停，后者扫完整个文件。
+
+## 3. 风险（推不出具体触发场景，或者需要用户定）
+
+- **rewind 的 fork 在拿到租约之前就已经出现在会话目录里。** `fork_session` 用 `claim_new_session` 建好文件，用
+  `std::fs::write` 写入内容，然后 `open_fork` 才去拿租约，失败时由 `RemoveFileOnDrop` 删掉文件。在这两步之间，另一个
+  kloop 进程如果按最近修改时间 `--continue`，会选中这个刚写好的 fork，先拿到租约。于是本进程的 `open_fork` 失败，
+  guard 删掉的是对方正在写的会话；在 Unix 上，对方此后的写入落在一个已经 unlink 的 inode 上，退出后全部丢失。
+  窗口很窄。server 的 fork 正是为了这个原因改成先在临时文件里拿租约、最后再 publish（`StagedFork` 的文档）。
+  建议 rewind 也走同一条路径，和第 2 节第一条一起做。
+- **notebook 写回的格式和 Jupyter 不一样，编辑后 git diff 有噪声（需用户定）。** `serialize_notebook`（`tools/notebook.rs`
+  约 591–599 行）不写结尾换行；替换和插入都把 `source` 写成一个字符串（约 296–299、323–326 行），而 nbformat 写的是
+  行数组；新插入的 cell 按 cell_type/id/source/metadata/… 的顺序写键，nbformat 则按键名排序。用 Jupyter 保存过的
+  notebook 被改一个 cell 之后，diff 里会出现整段 source 从数组变成字符串，以及「No newline at end of file」；下次在
+  Jupyter 里保存，又全部变回去。DESIGN `tools.md` 明确写了「emits no trailing newline」，测试也断言了这一点，所以这是
+  有意与对照产品保持一致，不算错漏。要不要改成跟 nbformat 一致（结尾补换行、按行拆分 source、新 cell 的键排序），
+  **开工时问用户**。
+
+## 验收
+
+- 1.1、1.2、1.3 各补一条回归，只跑相关的过滤用例。
+- 1.2 若改了种子策略，同步 DESIGN `tools.md` 中 `edit_file` 最近匹配那一段。
+- rewind 改用暂存路径时，同步 DESIGN `sessions.md` 里 rewind 与 fork 的那一段；notebook 格式如果改，同步 DESIGN
+  `tools.md` 的 notebook 段落。
+- 开工时先问用户 notebook 格式的取舍。
