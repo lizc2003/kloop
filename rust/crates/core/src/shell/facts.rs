@@ -77,22 +77,28 @@ impl CommandFact {
     }
 
     fn wrapper_prefix(&self) -> Vec<String> {
-        let mut argv = Vec::new();
+        let mut plain = Vec::new();
+        let mut expanded = Vec::new();
         for word in &self.words {
-            if let Some(expanded) = word.syntax.bare_equals_expansion() {
-                argv.push(expanded);
-                continue;
-            }
-            match word.syntax.evaluate(None) {
-                WordEvaluation::Resolved(value) => argv.push(value),
+            let evaluation = word.syntax.evaluate(None);
+            let expansion = word.syntax.bare_equals_expansion();
+            match evaluation {
+                WordEvaluation::Resolved(value) => {
+                    expanded.push(expansion.unwrap_or_else(|| value.clone()));
+                    plain.push(value);
+                }
                 // 单独的 {} 不发生 brace expansion；它也是 xargs 的默认替换串。
-                WordEvaluation::Partial(value) if value == "{}" => argv.push(value),
+                WordEvaluation::Partial(value) if value == "{}" => {
+                    plain.push(value.clone());
+                    expanded.push(value);
+                }
                 WordEvaluation::Partial(_) => {
                     let Some(value) = word.syntax.fixed_assignment() else {
                         break;
                     };
-                    argv.push(value);
-                    let wrappers = analyze_wrappers(&argv);
+                    plain.push(value.clone());
+                    expanded.push(value);
+                    let wrappers = analyze_wrappers(&expanded);
                     // 只越过 env 控制区中的固定赋值，不能把 -c 正文或其它参数猜成字面词。
                     let fixed_assignment = wrappers.complete
                         && wrappers.argv.is_empty()
@@ -101,14 +107,21 @@ impl CommandFact {
                             .last()
                             .is_some_and(|wrapper| executable_name(&wrapper[0]) == "env");
                     if !fixed_assignment {
-                        argv.pop();
+                        plain.pop();
+                        expanded.pop();
                         break;
                     }
                 }
                 WordEvaluation::Unknown => break,
             }
         }
-        argv
+        // 命令位置（含包装器之后）的裸 `=cmd` 按 zsh EQUALS 展开；参数保留字面拼写。
+        for start in wrapper_command_positions(&expanded) {
+            if let (Some(slot), Some(expanded_word)) = (plain.get_mut(start), expanded.get(start)) {
+                *slot = expanded_word.clone();
+            }
+        }
+        plain
     }
 
     /// 未知词保留成不可执行占位符，后面的已知词仍在原位置。只供 deny 与危险判定
@@ -131,33 +144,47 @@ impl CommandFact {
             .collect()
     }
 
-    /// 与 [`Self::risk_argv`] 同样只供 blocklist，但按 syntax 求值：循环绑定只细化 syntax，
-    /// 包装器剥离也按 syntax 走，`for w in rm; do env "$w" -rf x; done` 的被包命令名在这里
-    /// 是 `rm`，在 `risk_argv` 里只是未知词。deny/ask 与危险判定两个视图都要看。
+    /// 与 [`Self::risk_argv`] 同样只供 blocklist，但按 syntax 求值且不做 EQUALS 展开：
+    /// 循环绑定只细化 syntax，`bash(=helper *)` 仍能匹配字面命令名 `=helper`。
     pub(crate) fn bound_risk_argv(&self) -> Vec<String> {
         self.words
             .iter()
-            .map(|word| {
-                if let Some(expanded) = word.syntax.bare_equals_expansion() {
-                    return expanded;
-                }
-                match word.syntax.evaluate(None) {
-                    WordEvaluation::Resolved(text) | WordEvaluation::Partial(text) => text,
-                    WordEvaluation::Unknown => "\0unknown".into(),
-                }
+            .map(|word| match word.syntax.evaluate(None) {
+                WordEvaluation::Resolved(text) | WordEvaluation::Partial(text) => text,
+                WordEvaluation::Unknown => "\0unknown".into(),
             })
             .collect()
     }
 
-    /// 带 home 的词求值；裸 `=cmd` 按 zsh EQUALS 展开一层，转义/引用的 `=` 保持字面。
+    /// 带 home 的词求值：命令位置（含包装器之后）的裸 `=cmd` 按 zsh EQUALS 展开，
+    /// 参数位置保留字面拼写（`touch =report` 不会被当成 cwd 下的 `report`）。
     pub(crate) fn evaluate_words(&self, home: Option<&std::path::Path>) -> Vec<WordEvaluation> {
-        self.words
+        let mut plain: Vec<WordEvaluation> = self
+            .words
+            .iter()
+            .map(|word| word.syntax.evaluate(home))
+            .collect();
+        let expanded: Vec<String> = self
+            .words
             .iter()
             .map(|word| match word.syntax.bare_equals_expansion() {
-                Some(target) => WordEvaluation::Resolved(target),
-                None => word.syntax.evaluate(home),
+                Some(target) => target,
+                None => match word.syntax.evaluate(home) {
+                    WordEvaluation::Resolved(text) | WordEvaluation::Partial(text) => text,
+                    WordEvaluation::Unknown => "\0unknown".into(),
+                },
             })
-            .collect()
+            .collect();
+        for start in wrapper_command_positions(&expanded) {
+            if let Some(target) = self
+                .words
+                .get(start)
+                .and_then(|word| word.syntax.bare_equals_expansion())
+            {
+                plain[start] = WordEvaluation::Resolved(target);
+            }
+        }
+        plain
     }
 }
 

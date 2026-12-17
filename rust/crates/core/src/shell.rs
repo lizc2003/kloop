@@ -909,6 +909,18 @@ pub(crate) fn analyze_wrappers(argv: &[String]) -> WrapperAnalysis<'_> {
     analysis
 }
 
+/// 展开后的 argv 里哪些下标是命令位置：每层包装器与最终命令。
+pub(crate) fn wrapper_command_positions(expanded: &[String]) -> Vec<usize> {
+    let analysis = analyze_wrappers(expanded);
+    let mut starts: Vec<usize> = analysis
+        .wrapper_commands
+        .iter()
+        .map(|view| expanded.len() - view.len())
+        .collect();
+    starts.push(expanded.len() - analysis.argv.len());
+    starts
+}
+
 /// `exec [-cl] [-a name] [命令 …]`（bash、zsh）。`exec sh -c '…'` 与直接写 `sh -c '…'`
 /// 执行同一段正文，不剥掉它正文就无人分析（plan 281 实测放行 `cat .env`）。`-c` 清空
 /// 环境；`-l` 与 `-a` 改写 argv[0]，可能让 shell 按登录 shell 读启动文件，HOME 与 cwd 未知。
@@ -1935,7 +1947,7 @@ mod tests {
         };
         let rm = command("=rm -rf build");
         assert_eq!(rm.risk_argv(), argv(&["rm", "-rf", "build"]));
-        assert_eq!(rm.bound_risk_argv(), argv(&["rm", "-rf", "build"]));
+        assert_eq!(rm.bound_risk_argv(), argv(&["=rm", "-rf", "build"]));
         assert!(
             risk_wrapper_views(&rm.risk_argv())
                 .iter()

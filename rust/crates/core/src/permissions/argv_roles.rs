@@ -390,7 +390,9 @@ fn walk_options<'a>(
             index += 1;
             continue;
         }
-        if positionals == Positionals::Uniq && !walked.positional_paths.is_empty() {
+        let uniq_after_operand =
+            positionals == Positionals::Uniq && !walked.positional_paths.is_empty();
+        if uniq_after_operand {
             // POSIXLY_CORRECT 下第一个操作数之后的 `-x` 可能是输出文件名；默认模式
             // 仍按选项解析以保留后面的字面输出路径，这里额外记一个保守的写目标。
             walked.paths.push(PathArgument {
@@ -408,7 +410,14 @@ fn walk_options<'a>(
                 Some((name, value)) => (name, Some(value)),
                 None => (long, None),
             };
-            let role = (spec.long)(name)?;
+            let Some(role) = (spec.long)(name) else {
+                if uniq_after_operand {
+                    options_done = true;
+                    index += 1;
+                    continue;
+                }
+                return None;
+            };
             walked.long_flags.push(name);
             match (role, attached) {
                 (Operand::None | Operand::Optional, _) => index += 1,
@@ -461,7 +470,13 @@ fn walk_options<'a>(
         }
         let mut consumed_next = false;
         for (offset, ch) in body.char_indices() {
-            let role = (spec.short)(ch)?;
+            let Some(role) = (spec.short)(ch) else {
+                if uniq_after_operand {
+                    options_done = true;
+                    break;
+                }
+                return None;
+            };
             match role {
                 Operand::None | Operand::Optional => {
                     walked.short_flags.push(ch);

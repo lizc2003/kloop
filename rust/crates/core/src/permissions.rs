@@ -2677,6 +2677,34 @@ mod tests {
             .await
             .expect_err("uniq output target");
         assert!(error.contains("deny permission rule"), "{error}");
+        // 未知短选项在 POSIXLY_CORRECT 下是输出文件，deny 规则仍能看到。
+        let p = gate(
+            Mode::Bypass,
+            rules(&[], &["bash_write(**)"], &[]),
+            approver.clone(),
+        );
+        let error = p
+            .check_call("bash", &bash("uniq in.txt -report"), 0, true)
+            .await
+            .expect_err("uniq posix output target");
+        assert!(error.contains("deny permission rule"), "{error}");
+        // 普通文件名含 `=` 不是选项，按整词检查，不因 `.env` 后缀误拦。
+        let p = gate(Mode::Bypass, rules(&[], &[], &[]), approver.clone());
+        assert_eq!(
+            p.check_call("bash", &bash("cat cache=.env"), 0, true).await,
+            allowed_in(Mode::Bypass, true)
+        );
+        // 字面命令名 `=helper` 仍命中按原名的 deny 规则。
+        let p = gate(
+            Mode::Bypass,
+            rules(&[], &["bash(=helper *)"], &[]),
+            approver.clone(),
+        );
+        let error = p
+            .check_call("bash", &bash("=helper arg"), 0, true)
+            .await
+            .expect_err("literal equals command deny");
+        assert!(error.contains("deny permission rule"), "{error}");
     }
 
     #[tokio::test]

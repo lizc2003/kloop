@@ -172,5 +172,8 @@ macOS 默认配置（`auto_allow = true`）下，第 8 层本来就按沙箱放�
   `=cmd` 改为在 `ShellWord` 词求值处按 syntax 展开一层（`CommandFact` 的 risk/bound/evaluate_words、包装器之后、读取入口与写目标共用；
   转义或引用的 `=` 不展开）；未知命令兜底不再把 `--` 当终止符，而是对带 `=` 的词同时检查整词与后缀；`uniq` 操作数后的选项按
   默认模式消费其值，同时保留 POSIXLY_CORRECT 的保守写目标。
-- 验证：`cargo test -p kloop-core --lib shell::` 37 项、`permissions::` 248 项（另 1 项忽略）、`shell_programs::` 19 项、
+- 四次复审追加：裸 `=cmd` 只在命令位置（含包装器之后）展开用于识别，参数位置保留字面拼写，写目标不再错查 cwd 下的展开名；
+  危险/deny 同时看展开视图与字面视图，`bash(=helper *)` 仍匹配；未知命令兜底的双重 `=` 检查只限以 `-` 开头的选项词；
+  `uniq` 操作数后的未知选项保留 POSIXLY_CORRECT 写目标。
+- 验证：`cargo test -p kloop-core --lib shell::` 37 项、`plan325` 5 项、`permissions::` 249 项（另 1 项忽略）、`shell_programs::` 19 项、
   `concurrency` 5 项通过；`cargo fmt -p kloop-core`、`git diff --check` 通过；未跑 workspace 全量、clippy、parity、真实 API。

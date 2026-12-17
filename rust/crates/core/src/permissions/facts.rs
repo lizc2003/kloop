@@ -586,7 +586,8 @@ fn argv_sensitive_access(argv: &[String], root: PathRoot<'_>, placement: Placeme
                 })
             }),
         // 未知命令或语法：退回逐参数检查。`--name=value` 同时检查整词与 `=` 后的值
-        // （`--` 可能只是前一个选项的值）；`-Xvalue` 分不清选项名与附着值，维持跳过。
+        // （`--` 可能只是前一个选项的值）；`-Xvalue` 分不清选项名与附着值，维持跳过；
+        // 普通词里的 `=` 是文件名的一部分，只按整词检查。
         None => argv.iter().skip(1).any(|arg| {
             let check = |candidate: &str| {
                 let word = if candidate.contains('\0') {
@@ -596,10 +597,14 @@ fn argv_sensitive_access(argv: &[String], root: PathRoot<'_>, placement: Placeme
                 };
                 evaluation_is_sensitive(&word, root, false, |value| placement.access(value))
             };
-            if let Some((_, value)) = arg.split_once('=') {
-                check(arg) || check(value)
-            } else if arg.starts_with('-') && !arg.contains('/') {
-                false
+            if arg.starts_with('-') {
+                if let Some((_, value)) = arg.split_once('=') {
+                    check(arg) || check(value)
+                } else if arg.contains('/') {
+                    check(arg)
+                } else {
+                    false
+                }
             } else {
                 check(arg)
             }
@@ -2120,6 +2125,36 @@ mod tests {
     }
 
     #[test]
+    fn plan325_command_position_equals_expands_but_arguments_stay_literal() {
+        let call = CallFacts::gather(
+            "bash",
+            &serde_json::json!({"command": "touch =report"}),
+            Path::new("/work"),
+            None,
+        );
+        assert!(call.risk_writes.iter().any(|target| matches!(
+            target,
+            WriteTarget::Resolved(path)
+                if path.original == Path::new("/work/=report")
+        )));
+        assert!(!call.risk_writes.iter().any(|target| matches!(
+            target,
+            WriteTarget::Resolved(path) if path.original == Path::new("/work/report")
+        )));
+        let call = CallFacts::gather(
+            "bash",
+            &serde_json::json!({"command": "=touch out.txt"}),
+            Path::new("/work"),
+            None,
+        );
+        assert!(call.risk_writes.iter().any(|target| matches!(
+            target,
+            WriteTarget::Resolved(path)
+                if path.original == Path::new("/work/out.txt")
+        )));
+    }
+
+    #[test]
     fn uniq_second_operand_is_a_write_target() {
         let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
         let roles = |words: &[&str]| {
@@ -2169,6 +2204,14 @@ mod tests {
                 ("in.txt".to_string(), argv_roles::PathAccess::Read),
                 ("-f".to_string(), argv_roles::PathAccess::Write),
                 ("out.txt".to_string(), argv_roles::PathAccess::Write),
+            ])
+        );
+        // POSIXLY_CORRECT 下未知短选项是输出文件名，不能因选项解析失败丢掉它。
+        assert_eq!(
+            roles(&["uniq", "in.txt", "-report"]),
+            Some(vec![
+                ("in.txt".to_string(), argv_roles::PathAccess::Read),
+                ("-report".to_string(), argv_roles::PathAccess::Write),
             ])
         );
     }
