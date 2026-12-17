@@ -79,6 +79,10 @@ impl CommandFact {
     fn wrapper_prefix(&self) -> Vec<String> {
         let mut argv = Vec::new();
         for word in &self.words {
+            if let Some(expanded) = word.syntax.bare_equals_expansion() {
+                argv.push(expanded);
+                continue;
+            }
             match word.syntax.evaluate(None) {
                 WordEvaluation::Resolved(value) => argv.push(value),
                 // 单独的 {} 不发生 brace expansion；它也是 xargs 的默认替换串。
@@ -112,12 +116,17 @@ impl CommandFact {
     pub(crate) fn risk_argv(&self) -> Vec<String> {
         self.words
             .iter()
-            .map(|word| match &word.value {
-                WordValue::Literal(value) => value.clone(),
-                WordValue::Unknown => word
-                    .syntax
-                    .fixed_assignment()
-                    .unwrap_or_else(|| "\0unknown".into()),
+            .map(|word| {
+                if let Some(expanded) = word.syntax.bare_equals_expansion() {
+                    return expanded;
+                }
+                match &word.value {
+                    WordValue::Literal(value) => value.clone(),
+                    WordValue::Unknown => word
+                        .syntax
+                        .fixed_assignment()
+                        .unwrap_or_else(|| "\0unknown".into()),
+                }
             })
             .collect()
     }
@@ -128,9 +137,25 @@ impl CommandFact {
     pub(crate) fn bound_risk_argv(&self) -> Vec<String> {
         self.words
             .iter()
-            .map(|word| match word.syntax.evaluate(None) {
-                WordEvaluation::Resolved(text) | WordEvaluation::Partial(text) => text,
-                WordEvaluation::Unknown => "\0unknown".into(),
+            .map(|word| {
+                if let Some(expanded) = word.syntax.bare_equals_expansion() {
+                    return expanded;
+                }
+                match word.syntax.evaluate(None) {
+                    WordEvaluation::Resolved(text) | WordEvaluation::Partial(text) => text,
+                    WordEvaluation::Unknown => "\0unknown".into(),
+                }
+            })
+            .collect()
+    }
+
+    /// 带 home 的词求值；裸 `=cmd` 按 zsh EQUALS 展开一层，转义/引用的 `=` 保持字面。
+    pub(crate) fn evaluate_words(&self, home: Option<&std::path::Path>) -> Vec<WordEvaluation> {
+        self.words
+            .iter()
+            .map(|word| match word.syntax.bare_equals_expansion() {
+                Some(target) => WordEvaluation::Resolved(target),
+                None => word.syntax.evaluate(home),
             })
             .collect()
     }
@@ -292,13 +317,11 @@ fn analyze_depth(src: &str, depth: u8) -> BashFacts {
                         context: context.clone(),
                     };
                     let argv = command.wrapper_prefix();
-                    let expanded = equals_expanded_command(&argv);
-                    let argv = expanded.as_deref().unwrap_or(&argv);
                     let dynamic_argv = argv.len() != command.words.len();
                     if dynamic_argv {
                         facts.unknown.push("dynamic argument".into());
                     }
-                    let wrappers = analyze_wrappers(argv);
+                    let wrappers = analyze_wrappers(&argv);
                     // 剥离成功后仍有命令名，普通动态参数不等于未知执行体。
                     if !wrappers.complete || (dynamic_argv && wrappers.argv.is_empty()) {
                         facts.reliable = false;
@@ -408,7 +431,7 @@ fn analyze_depth(src: &str, depth: u8) -> BashFacts {
                                     redirect.context.cwd_unknown |= nested_cwd_unknown;
                                 }
                             }
-                            nested_analyses.push((argv.to_vec(), nested.analysis.clone()));
+                            nested_analyses.push((argv.clone(), nested.analysis.clone()));
                             wrapper_effects_unknown |= nested.verbatim_escalation;
                             facts.reliable &= nested.reliable;
                             facts.facts_complete &= nested.facts_complete;
@@ -478,14 +501,15 @@ fn analyze_depth(src: &str, depth: u8) -> BashFacts {
                         },
                         _ => Direction::Descriptor,
                     });
-                    let syntax =
-                        if direction == Direction::Write && syntax.starts_with_bare_equals() {
-                            // zsh 的 `=cmd` 写目标会展开到 PATH 查到的文件，不能按字面路径
-                            // 当成写目标；读目标保留原拼写，路径检查仍能看见其中的 `.git` 等。
-                            ShellWord::unknown()
-                        } else {
-                            syntax
-                        };
+                    let syntax = if direction == Direction::Write
+                        && syntax.bare_equals_expansion().is_some()
+                    {
+                        // zsh 的 `=cmd` 写目标会展开到 PATH 查到的文件，不能按字面路径
+                        // 当成写目标；读目标保留原拼写，路径检查仍能看见其中的 `.git` 等。
+                        ShellWord::unknown()
+                    } else {
+                        syntax
+                    };
                     let may_open_for_write = match direction {
                         Direction::Read | Direction::HereDoc | Direction::HereString => false,
                         Direction::Write | Direction::Descriptor => {

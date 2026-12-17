@@ -2615,6 +2615,9 @@ mod tests {
                 "cat .env=local",
                 "cat -- -dir/.env=local",
                 "=sh -c 'cat .env'",
+                "noglob =sh -c 'cat .env'",
+                "noglob =touch .env",
+                "file --separator -- --files-from=.env",
                 "cat < =dir/.git/config",
             ] {
                 let error = p
@@ -2636,13 +2639,44 @@ mod tests {
             allowed_in(Mode::Manual, true)
         );
         assert_eq!(approver.ask_count(), 0);
-        // 转义后的 `\=result` 是普通文件名，不是 zsh 展开。
+        // 转义后的 `\=result` 是普通文件名，不是 zsh 展开；`\=sh` 也不是 shell。
         let p = gate(Mode::Bypass, rules(&[], &[], &[]), approver.clone());
         assert_eq!(
             p.check_call("bash", &bash(r"echo x > \=result"), 0, true)
                 .await,
             allowed_in(Mode::Bypass, true)
         );
+        assert_eq!(
+            p.check_call("bash", &bash(r"\=sh -c 'cat .env'"), 0, true)
+                .await,
+            allowed_in(Mode::Bypass, true)
+        );
+        // `=grep` 展开后仍做递归搜索根检查：临时目录里有 `.env` 时硬拦。
+        let dir = std::env::temp_dir()
+            .join(crate::resource_id::fresh("kloop-plan325-equals-").expect("fresh id"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env"), "secret").unwrap();
+        let command = format!("=grep -r password {}", dir.display());
+        let error = p
+            .check_call("bash", &bash(&command), 0, true)
+            .await
+            .expect_err(&command);
+        assert!(
+            error.contains("reading this sensitive path"),
+            "{command}: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        // `uniq in -f "$n" out` 的输出路径仍进入写目标，deny 规则看得到。
+        let p = gate(
+            Mode::Bypass,
+            rules(&[], &["bash_write(**/out.txt)"], &[]),
+            approver.clone(),
+        );
+        let error = p
+            .check_call("bash", &bash("uniq in.txt -f \"$n\" out.txt"), 0, true)
+            .await
+            .expect_err("uniq output target");
+        assert!(error.contains("deny permission rule"), "{error}");
     }
 
     #[tokio::test]

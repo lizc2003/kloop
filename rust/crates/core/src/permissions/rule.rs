@@ -459,7 +459,7 @@ pub(super) fn rules_hit(rules: &[Rule], name: &str, call: &CallFacts) -> bool {
                         .iter()
                         .any(|view| rule.matches_argv(view))
             }) || matches!(rule, Rule::BashPrefix { tokens, wildcard }
-            if call.unresolved_read && std::iter::once(bound.clone())
+            if call.unresolved_read && std::iter::once(bound.as_slice())
                 .chain(risk_wrapper_views(&bound))
                 .any(|view| {
                     let known = view.iter().take_while(|word| !word.contains('\0')).count();

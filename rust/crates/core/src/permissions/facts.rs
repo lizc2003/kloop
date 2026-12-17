@@ -13,7 +13,6 @@ use crate::shell::BashAnalysis;
 use crate::shell::analyze_wrappers;
 use crate::shell::argv_is_dangerous;
 use crate::shell::argv_is_readonly;
-use crate::shell::equals_expanded_command;
 use crate::shell::executable_name;
 use crate::shell::risk_wrapper_views;
 use crate::shell::{
@@ -326,7 +325,7 @@ impl CallFacts {
         // 只看命令位置：原 argv 和每个包装器视图的第一个词。扫每个参数会把名叫 `xargs` 的临时文件
         // （`rm -f /tmp/xargs`）也当成包装器（第二轮复审 P3）。
         let no_exemption = std::iter::once(argv)
-            .chain(views.iter().map(Vec::as_slice))
+            .chain(views.iter().copied())
             .filter_map(|view| view.first())
             .any(|word| matches!(executable_name(word), "sudo" | "doas" | "xargs"));
         let hazardous = |view: &[String]| {
@@ -393,11 +392,7 @@ impl CallFacts {
         }
         if self.risk_commands.iter().any(|command| {
             if command.context.argument_rewrite {
-                let words: Vec<_> = command
-                    .words
-                    .iter()
-                    .map(|word| word.syntax.evaluate(None))
-                    .collect();
+                let words = command.evaluate_words(None);
                 if argv_roles::unknown_effects(&placeholder_argv(&words)).dangerous {
                     return true;
                 }
@@ -590,37 +585,25 @@ fn argv_sensitive_access(argv: &[String], root: PathRoot<'_>, placement: Placeme
                     placement.access(value)
                 })
             }),
-        // 未知命令或语法：退回逐参数检查。`--name=value` 只看值；`-Xvalue`
-        // 分不清选项名与附着值，维持跳过；普通词里的 `=` 是文件名的一部分，
-        // `--` 之后的词全部按文件名检查。
-        None => {
-            let mut options_done = false;
-            argv.iter().skip(1).any(|arg| {
-                if !options_done && arg == "--" {
-                    options_done = true;
-                    return false;
-                }
-                let candidate = if !options_done && arg.starts_with('-') {
-                    match arg.split_once('=') {
-                        Some((_, value)) => value,
-                        None => {
-                            if !arg.contains('/') {
-                                return false;
-                            }
-                            arg.as_str()
-                        }
-                    }
-                } else {
-                    arg.as_str()
-                };
+        // 未知命令或语法：退回逐参数检查。`--name=value` 同时检查整词与 `=` 后的值
+        // （`--` 可能只是前一个选项的值）；`-Xvalue` 分不清选项名与附着值，维持跳过。
+        None => argv.iter().skip(1).any(|arg| {
+            let check = |candidate: &str| {
                 let word = if candidate.contains('\0') {
                     WordEvaluation::Partial(candidate.into())
                 } else {
                     WordEvaluation::Resolved(candidate.into())
                 };
                 evaluation_is_sensitive(&word, root, false, |value| placement.access(value))
-            })
-        }
+            };
+            if let Some((_, value)) = arg.split_once('=') {
+                check(arg) || check(value)
+            } else if arg.starts_with('-') && !arg.contains('/') {
+                false
+            } else {
+                check(arg)
+            }
+        }),
     };
     if sensitive || recursive_search_covers_sensitive_path(argv, root.cwd) {
         ReadVerdict::Sensitive
@@ -658,11 +641,8 @@ fn mask_project_kloop_words(
             continue;
         }
         let home = home.filter(|_| !command.context.home_unknown);
-        let words: Vec<_> = command
-            .words
-            .iter()
-            .map(|word| word.syntax.evaluate(home))
-            .collect();
+        let home = home.filter(|_| !command.context.home_unknown);
+        let words = command.evaluate_words(home);
         let placement = Placement::of_command(&placeholder_argv(&words), &command.context);
         for (word, evaluation) in command.words.iter().zip(&words).skip(1) {
             mask(&word.range, evaluation, placement);
@@ -714,13 +694,10 @@ fn bash_reads_sensitive_path(
     let mut unresolved = false;
     for command in &facts.commands {
         let home = home.as_deref().filter(|_| !command.context.home_unknown);
-        let words: Vec<_> = command
-            .words
-            .iter()
-            .map(|word| word.syntax.evaluate(home))
-            .collect();
-        let placement = Placement::of_command(&placeholder_argv(&words), &command.context);
-        match argv_sensitive_access(&placeholder_argv(&words), root, placement) {
+        let words = command.evaluate_words(home);
+        let argv = placeholder_argv(&words);
+        let placement = Placement::of_command(&argv, &command.context);
+        match argv_sensitive_access(&argv, root, placement) {
             ReadVerdict::Clear => {}
             ReadVerdict::Unresolved => unresolved = true,
             ReadVerdict::Sensitive => return BashRead::Blocked,
@@ -1239,18 +1216,10 @@ fn write_targets(
         })
         .collect();
     for command in &facts.commands {
-        let words: Vec<_> = command
-            .words
-            .iter()
-            .map(|word| {
-                word.syntax
-                    .evaluate(home.as_deref().filter(|_| !command.context.home_unknown))
-            })
-            .collect();
+        let words =
+            command.evaluate_words(home.as_deref().filter(|_| !command.context.home_unknown));
         let argv = placeholder_argv(&words);
-        let expanded = equals_expanded_command(&argv);
-        let argv = expanded.as_deref().unwrap_or(&argv);
-        let wrappers = analyze_wrappers(argv);
+        let wrappers = analyze_wrappers(&argv);
         if !wrappers.complete || wrappers.rewrites_wrapper() {
             continue;
         }
@@ -2190,6 +2159,15 @@ mod tests {
             roles(&["uniq", "--skip-f", "2", "in.txt", "out.txt"]),
             Some(vec![
                 ("in.txt".to_string(), argv_roles::PathAccess::Read),
+                ("out.txt".to_string(), argv_roles::PathAccess::Write),
+            ])
+        );
+        // 默认模式下操作数后的 -f 仍消费下一个词；动态值不能让后面的字面输出路径消失。
+        assert_eq!(
+            roles(&["uniq", "in.txt", "-f", "\0unknown", "out.txt"]),
+            Some(vec![
+                ("in.txt".to_string(), argv_roles::PathAccess::Read),
+                ("-f".to_string(), argv_roles::PathAccess::Write),
                 ("out.txt".to_string(), argv_roles::PathAccess::Write),
             ])
         );

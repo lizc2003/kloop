@@ -1401,72 +1401,20 @@ pub fn strip_wrappers(argv: &[String]) -> Vec<String> {
 /// deny 与危险判定保留每个已定位的包装器及其命令；只有定位失败时才尝试剩余起点。
 /// 参数替换的未知身份由词事实承载，不能把已定位命令的数据参数猜成另一个命令。
 /// zsh 的 `=cmd` 是 EQUALS 展开，补一个去掉 `=` 的风险视图。
-pub(crate) fn risk_wrapper_views(argv: &[String]) -> Vec<Vec<String>> {
-    // 每层视图都是剩余 argv 的拷贝，包装器链很长时无界收集会平方增长；
-    // 保留前几层足够覆盖包装器自身的 deny/危险规则，最终命令视图总是保留。
-    const MAX_RECORDED_VIEWS: usize = 32;
-    let mut views = Vec::new();
-    let mut owned = argv.to_vec();
-    let mut start = 0usize;
-    loop {
-        let analysis = analyze_wrappers(&owned[start..]);
-        // 每个已定位的包装器本身也可能被显式 deny，继续剥离不能抹掉这份证据。
-        for view in analysis
-            .wrapper_commands
-            .iter()
-            .take(MAX_RECORDED_VIEWS.saturating_sub(views.len()))
-        {
-            views.push(view.to_vec());
+/// deny 与危险判定保留每个已定位的包装器及其命令；只有定位失败时才尝试剩余起点。
+/// 参数替换的未知身份由词事实承载，不能把已定位命令的数据参数猜成另一个命令。
+/// 视图是原 argv 的子切片，不复制参数；每一层包装器都保留，没有数量上限。
+pub(crate) fn risk_wrapper_views<'a>(argv: &'a [String]) -> Vec<&'a [String]> {
+    let analysis = analyze_wrappers(argv);
+    // 每个已定位的包装器本身也可能被显式 deny，继续剥离不能抹掉这份证据。
+    let mut views: Vec<&[String]> = analysis.wrapper_commands.clone();
+    if !analysis.complete {
+        for start in 1..analysis.argv.len() {
+            views.push(&analysis.argv[start..]);
         }
-        if !analysis.complete {
-            if views.len() < MAX_RECORDED_VIEWS {
-                for index in 1..analysis.argv.len() {
-                    if views.len() == MAX_RECORDED_VIEWS {
-                        break;
-                    }
-                    views.push(analysis.argv[index..].to_vec());
-                }
-            }
-            views.push(analysis.argv.to_vec());
-            return views;
-        }
-        let stripped = owned.len() - start - analysis.argv.len();
-        if stripped > 0 {
-            start += stripped;
-            continue;
-        }
-        // 包装器之后的命令名或原始命令名也可能带 zsh EQUALS 前缀；只展开一层。
-        let Some(first) = owned.get_mut(start) else {
-            break;
-        };
-        let Some(rest) = first.strip_prefix('=') else {
-            break;
-        };
-        if rest.is_empty() || rest.starts_with('=') {
-            break;
-        }
-        *first = rest.to_string();
     }
-    if start < owned.len()
-        && views
-            .last()
-            .is_none_or(|last| last.as_slice() != &owned[start..])
-    {
-        views.push(owned[start..].to_vec());
-    }
+    views.push(analysis.argv);
     views
-}
-
-/// zsh 的 EQUALS 展开只做一层：`=cmd` → `cmd`，`==cmd` 不会再展开。
-pub(crate) fn equals_expanded_command(argv: &[String]) -> Option<Vec<String>> {
-    let first = argv.first()?;
-    let stripped = first.strip_prefix('=')?;
-    if stripped.is_empty() || stripped.starts_with('=') {
-        return None;
-    }
-    let mut view = argv.to_vec();
-    view[0] = stripped.to_string();
-    Some(view)
 }
 
 /// 两词前缀只在两个词都描述命令本身时才稳：首词是包装器时前缀描述的是包装器，
@@ -1978,26 +1926,46 @@ mod tests {
 
     #[test]
     fn zsh_equals_command_reaches_risk_views() {
-        let views = risk_wrapper_views(&argv(&["=rm", "-rf", "build"]));
+        let command = |script: &str| {
+            analyze_bash_facts(script)
+                .commands
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("{script}"))
+        };
+        let rm = command("=rm -rf build");
+        assert_eq!(rm.risk_argv(), argv(&["rm", "-rf", "build"]));
+        assert_eq!(rm.bound_risk_argv(), argv(&["rm", "-rf", "build"]));
         assert!(
-            views
+            risk_wrapper_views(&rm.risk_argv())
                 .iter()
-                .any(|view| view.as_slice() == argv(&["rm", "-rf", "build"]).as_slice())
+                .any(|view| argv_is_dangerous(view))
         );
-        assert!(views.iter().any(|view| argv_is_dangerous(view)));
-        let views = risk_wrapper_views(&argv(&["=env", "rm", "-rf", "build"]));
-        assert!(views.iter().any(|view| argv_is_dangerous(view)));
-        let views = risk_wrapper_views(&argv(&["noglob", "=rm", "-rf", "build"]));
-        assert!(views.iter().any(|view| argv_is_dangerous(view)));
-        // EQUALS 只展开一层，连续前导 `=` 不再递归复制整份 argv。
-        let views = risk_wrapper_views(&argv(&["==rm", "-rf", "build"]));
-        assert_eq!(views.len(), 1);
-        assert_eq!(views[0][0], "==rm");
-        // 多层 `=env` 不再按层无界保留整段 argv，最终命令视图仍在。
-        let mut chain = vec!["=env".to_string(); 100];
-        chain.extend(argv(&["rm", "-rf", "x"]));
-        let views = risk_wrapper_views(&chain);
-        assert!(views.len() <= 33, "{}", views.len());
+        let env = command("=env rm -rf build");
+        assert!(
+            risk_wrapper_views(&env.risk_argv())
+                .iter()
+                .any(|view| argv_is_dangerous(view))
+        );
+        let noglob = command("noglob =rm -rf build");
+        assert!(
+            risk_wrapper_views(&noglob.risk_argv())
+                .iter()
+                .any(|view| argv_is_dangerous(view))
+        );
+        // EQUALS 只展开一层；转义后的 `\=sh` 是字面命令名，不进入 -c 正文分析。
+        let escaped = command(r"\=sh -c 'cat .env'");
+        assert_eq!(escaped.risk_argv()[0], "\0unknown");
+        assert_eq!(escaped.bound_risk_argv()[0], "=sh");
+        assert_eq!(analyze_bash_facts(r"\=sh -c 'cat .env'").commands.len(), 1);
+        assert_eq!(command("==rm -rf build").risk_argv()[0], "\0unknown");
+        assert_eq!(command("==rm -rf build").bound_risk_argv()[0], "==rm");
+        // 多层 `=env` 的视图只是原 argv 的切片，不复制参数，每一层都在。
+        let chain_script = format!("{} rm -rf x", vec!["=env"; 100].join(" "));
+        let chain = command(&chain_script);
+        let argv = chain.risk_argv();
+        let views = risk_wrapper_views(&argv);
+        assert_eq!(views.len(), 101);
         assert!(views.iter().any(|view| argv_is_dangerous(view)));
     }
 
@@ -2177,11 +2145,11 @@ mod tests {
                 &["cargo", "build"][..],
             ),
         ] {
-            let views = risk_wrapper_views(&argv(input));
+            let input = argv(input);
+            let views = risk_wrapper_views(&input);
+            let expected = argv(expected);
             assert!(
-                views
-                    .iter()
-                    .any(|view| view.as_slice() == argv(expected).as_slice()),
+                views.iter().any(|view| *view == expected.as_slice()),
                 "{input:?}: {views:?}"
             );
         }

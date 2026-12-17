@@ -147,6 +147,19 @@ impl ShellWord {
         false
     }
 
+    /// zsh EQUALS 展开后的词（去掉一层开头的裸 `=`）；转义/引用开头的 `=` 和
+    /// `==cmd` 不展开。
+    pub(crate) fn bare_equals_expansion(&self) -> Option<String> {
+        if !self.starts_with_bare_equals() {
+            return None;
+        }
+        let WordEvaluation::Resolved(text) = self.evaluate(None) else {
+            return None;
+        };
+        let rest = text.strip_prefix('=')?;
+        (!rest.is_empty() && !rest.starts_with('=')).then(|| rest.to_string())
+    }
+
     pub fn evaluate(&self, home: Option<&Path>) -> WordEvaluation {
         let mut text = String::new();
         let mut partial = false;

@@ -357,11 +357,7 @@ fn walk_options<'a>(
         if !options_done && arg.starts_with('\0') {
             return None;
         }
-        if options_done
-            || !arg.starts_with('-')
-            || arg == "-"
-            || (positionals == Positionals::Uniq && !walked.positional_paths.is_empty())
-        {
+        if options_done || !arg.starts_with('-') || arg == "-" {
             match positionals {
                 Positionals::AllPaths => {
                     walked.paths.push(PathArgument {
@@ -393,6 +389,14 @@ fn walk_options<'a>(
             }
             index += 1;
             continue;
+        }
+        if positionals == Positionals::Uniq && !walked.positional_paths.is_empty() {
+            // POSIXLY_CORRECT 下第一个操作数之后的 `-x` 可能是输出文件名；默认模式
+            // 仍按选项解析以保留后面的字面输出路径，这里额外记一个保守的写目标。
+            walked.paths.push(PathArgument {
+                value: arg,
+                access: PathAccess::Write,
+            });
         }
         if arg == "--" {
             options_done = true;
