@@ -1275,9 +1275,8 @@ mod tests {
         )));
     }
 
-    /// A No inside a workflow child can make parallel/pipeline produce null and
-    /// let the script return normally; the host must still end the workflow
-    /// cancelled, not write result.json or deliver a success, and keep the reason.
+    /// An unawaited child can receive a No after the script returns. Delivery
+    /// must wait for that verdict and give the parent the stop reason.
     #[tokio::test]
     async fn workflow_stopped_by_child_no_is_cancelled_and_keeps_reason() {
         struct AnswersNo;
@@ -1295,13 +1294,18 @@ mod tests {
         let mut ctx = enabled_ctx("workflow-child-no-terminal");
         let ui = Arc::new(RecordingUi::default());
         ctx.ui = ui.clone();
-        let (provider, _seen) = kloop_provider::Provider::mock_recording(vec![
-            kloop_provider::MockTurn::Blocks(vec![kloop_protocol::AssistantBlock::ToolUse {
-                id: "b1".into(),
-                name: "bash".into(),
-                input: json!({"command": "printf x > one.txt"}),
-            }]),
-        ]);
+        let (started, sampling_started) = tokio::sync::oneshot::channel();
+        let (release, release_sampling) = tokio::sync::oneshot::channel();
+        let provider =
+            kloop_provider::Provider::mock_scripted(vec![kloop_provider::MockTurn::Gate {
+                started,
+                release: release_sampling,
+                blocks: vec![kloop_protocol::AssistantBlock::ToolUse {
+                    id: "b1".into(),
+                    name: "bash".into(),
+                    input: json!({"command": "printf x > one.txt"}),
+                }],
+            }]);
         let mut cfg = ctx.cfg.test_clone();
         cfg.set_test_provider(provider);
         cfg.permissions = std::sync::Arc::new(
@@ -1316,7 +1320,7 @@ mod tests {
         ctx.cfg = std::sync::Arc::new(cfg);
         let launched = workflow_tool(
             &json!({
-                "script": "export const meta = { name: 'stop-terminal', description: 'stop terminal' }; const values = await parallel([(scope) => scope.agent('one')]); return { values };"
+                "script": "export const meta = { name: 'stop-terminal', description: 'stop terminal' }; agent('one'); phase('returning'); return 'done';"
             }),
             &ctx,
         )
@@ -1327,6 +1331,18 @@ mod tests {
             .parent()
             .unwrap()
             .to_path_buf();
+        tokio::time::timeout(std::time::Duration::from_secs(2), sampling_started)
+            .await
+            .expect("the child did not start")
+            .unwrap();
+        assert!(
+            ui.background()
+                .iter()
+                .any(|event| { event.detail.as_deref() == Some("returning") })
+        );
+        assert_eq!(ctx.cfg.background_executions.running_count(), 1);
+        assert!(!run_dir.join("result.json").exists());
+        release.send(()).unwrap();
         wait_idle(&ctx).await;
         let events = ui.background();
         assert_eq!(

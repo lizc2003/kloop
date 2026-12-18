@@ -588,11 +588,13 @@ race, not the handler, is what lets `stop_program` end it. Both agent bridges
 also check the token at entry and prefer it in their slot `select!`, so a stopped
 Program or Workflow cannot start one more child. Foreground Program passes its
 turn's approval stop to the engine. Background Program and Workflow pass their
-own. After an approval stop, the engine lets in-flight host calls settle even
-if the root promise has already returned. New host calls suspend the script at
-the next await, and the engine ends a suspended script when the in-flight calls
-are done. JavaScript that keeps running after a stop gets one bounded interval
-using the existing CPU-burst limit. Orchestration limits are:
+own. When the root promise settles, the engine stops accepting host calls and
+drives dispatched calls through completion before publishing the outcome. This
+includes calls the script invoked without awaiting. An approval No during this
+interval stops the run. Calls attempted after approval stop suspend at the next
+await, and the engine ends a suspended script when the in-flight calls are done.
+JavaScript that keeps running after a stop gets one bounded interval using the
+existing CPU-burst limit. Orchestration limits are:
 
 - `max_agents` — hard cap on total live-miss `agent()` calls (default 1000); the
   next call throws instead of allowing an unbounded loop.
@@ -802,14 +804,13 @@ sub-agent or its transcript exists, so the failure returns to the workflow as
 a rejected `agent()` call. The agent loop keeps the same check as a guard for a
 structured turn that reaches it another way; such a turn may already have its
 prompt recorded, and its exit still writes a `turn_terminal` so the file says
-why no answer followed. A valid value
-ends the child turn and reaches JavaScript as its native JSON type. The final
-verdict is taken once after the round's async subdirectory-instruction discovery;
-when an ordinary call in the same batch stopped or interrupted the turn, the
-synthetic tool's receipt is rejected in that same verdict. A round without an
-accepted structured value can still observe cancellation during history
-persistence before checking the round limit. A value
-accepted just before late work pulls the child into another round is kept with
+why no answer followed. The synthetic tool's receipt confirms schema validation.
+A stop observed before writing the receipt produces an error receipt. After
+writing the batch and hook context, the turn checks cancellation and approval
+stop before delivering a value or retrying. The `turn_terminal` records how the
+turn actually ended, and a completed child delivers its value to JavaScript as
+the native JSON type. A value validated just before late work pulls the child
+into another round is kept with
 the turn: if the model then ends without calling the tool again, that value is
 the result rather than a missed-delivery nudge. That final ending drains late
 work before taking the value, so a message that lands during the closing

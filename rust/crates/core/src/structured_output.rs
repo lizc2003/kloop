@@ -85,10 +85,10 @@ pub(crate) fn validate_value(schema: &Value, value: &Value) -> Result<(), String
     }
 }
 
-pub(crate) fn success_result(tool_use_id: String) -> kloop_protocol::ContentBlock {
+pub(crate) fn validated_result(tool_use_id: String) -> kloop_protocol::ContentBlock {
     kloop_protocol::ContentBlock::ToolResult {
         tool_use_id,
-        content: "Structured output accepted.".into(),
+        content: "Structured output validated.".into(),
         is_error: false,
     }
 }

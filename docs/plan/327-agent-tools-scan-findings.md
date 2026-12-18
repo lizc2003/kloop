@@ -180,3 +180,12 @@ shutdown 各条路径上加减一致；单条消息的上限（8KB）小于一�
 - 终态文件发布期间，`stop_workflow` 等入口报告正在收尾。回归在发布闭包内请求停止，再模拟文件写入失败，断言最终状态为 Failed。
 - 验证：`cargo test --locked -p kloop-codemode` 40 项，core lib 定向过滤共 117 项，格式与 Git 差异检查通过。验证范围为
   本机局部测试，未跑 workspace 全量、clippy、parity、真实 API 或 Windows。
+
+## 复审修订（五）
+
+- 工具结果和 hook 上下文写完后再次检查 `cancel` 与 `stop`，覆盖结构化值交付和重试耗尽。结构化回执确认 schema 校验结果，
+  最终是否交付由回合终态决定。回归在写入期间分别注入取消、停止，以及最后一次重试时的停止，同时检查落盘终态。
+- 在 JS 发起异步宿主调用时登记，根 Promise 结算后关闭新调用入口并等已登记调用收尾。子代理在这段时间收到审批 No 时，
+  workflow 按停止收尾。引擎回归在旧实现复现提前返回，并覆盖无停止和延迟停止两种结果。workflow 回归在父脚本返回后释放子代理采样。
+- 验证：`cargo test --locked -p kloop-codemode` 41 项，core lib 定向过滤 98 项，格式、工作树与暂存差异检查通过。
+  验证范围为本机局部测试，未跑 workspace 全量、clippy、parity、真实 API 或 Windows。

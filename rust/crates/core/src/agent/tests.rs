@@ -1305,6 +1305,86 @@ async fn cancel_during_tool_result_persistence_wins_over_the_round_limit() {
 }
 
 #[tokio::test]
+async fn structured_turn_observes_cancel_and_stop_during_tool_result_persistence() {
+    for (tag, valid, expected) in [
+        ("cancel-valid", true, EndReason::Aborted),
+        ("stop-valid", true, EndReason::Stopped),
+        ("stop-exhausted", false, EndReason::Stopped),
+    ] {
+        let mut turns = Vec::new();
+        if !valid {
+            turns.extend([
+                MockTurn::Blocks(text("first missing value")),
+                MockTurn::Blocks(text("second missing value")),
+            ]);
+        }
+        let count = if valid { json!(1) } else { json!("bad") };
+        turns.push(MockTurn::Blocks(vec![tool_use_named(
+            "s1",
+            "structured_output",
+            json!({"count": count}),
+        )]));
+        let rounds = turns.len();
+        let (cfg, seen) = structured_config(turns);
+        let cancel = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let path = cfg
+            .offload_dir
+            .join(format!("{tag}-{}.jsonl", std::process::id()));
+        let mut rollout =
+            crate::rollout::Rollout::new_with_initial_route(path.clone(), &cfg.provider_route)
+                .unwrap();
+        rollout.inject_cancel_on_tool_results(if expected == EndReason::Aborted {
+            cancel.clone()
+        } else {
+            stop.clone()
+        });
+        let mut history = History::new(cfg.offload_dir.clone());
+        history.attach_rollout(rollout);
+        history.record(Message::user_text("return a count"));
+        let ui: Arc<dyn Ui> = Arc::new(NullUi);
+        let options = TurnOptions {
+            stop,
+            structured_schema: Some(json!({
+                "type": "object",
+                "properties": {"count": {"type": "integer"}},
+                "required": ["count"],
+            })),
+        };
+
+        let outcome =
+            run_structured_turn_in_context(&cfg, &mut history, &ui, &cancel, 1, options, None)
+                .await;
+
+        assert_eq!(outcome.reason, expected, "{tag}");
+        assert_eq!(outcome.structured_output, None, "{tag}");
+        assert_eq!(seen.lock().unwrap().len(), rounds, "{tag}");
+        let receipt = &history.messages().last().unwrap().content[0];
+        if valid {
+            assert_eq!(
+                receipt,
+                &ContentBlock::ToolResult {
+                    tool_use_id: "s1".into(),
+                    content: "Structured output validated.".into(),
+                    is_error: false,
+                }
+            );
+        } else {
+            assert!(matches!(
+                receipt,
+                ContentBlock::ToolResult { is_error: true, .. }
+            ));
+        }
+        drop(history);
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        let terminal: Value = serde_json::from_str(persisted.lines().last().unwrap()).unwrap();
+        assert_eq!(terminal["type"], "turn_terminal", "{tag}");
+        assert_eq!(terminal["status"], expected.terminal_status(), "{tag}");
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[tokio::test]
 async fn structured_turn_cancellation_never_accepts_a_late_value() {
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();

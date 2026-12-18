@@ -121,6 +121,18 @@ struct TurnOptions {
     stop: CancellationToken,
 }
 
+impl TurnOptions {
+    fn stop_reason(&self, cancel: &CancellationToken) -> Option<EndReason> {
+        if cancel.is_cancelled() {
+            Some(EndReason::Aborted)
+        } else if self.stop.is_cancelled() {
+            Some(EndReason::Stopped)
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) async fn run_structured_turn(
     cfg: &Arc<Config>,
@@ -953,6 +965,9 @@ impl Turn<'_> {
             }
             AssistantOutcome::EndTurn => {
                 if self.options.structured_schema.is_some() {
+                    if let Some(reason) = self.options.stop_reason(self.cancel) {
+                        return Some(RoundStep::Stop(Ending::stop(reason, round + 1)));
+                    }
                     if self.accepted_structured.is_some() {
                         // The value was validated in an earlier round. Ask the
                         // same late-work question as an ordinary ending before
@@ -1132,16 +1147,9 @@ impl Turn<'_> {
                 )
                 .await;
         }
-        // One verdict covers both the receipt written into history and the
-        // round ending, after any async discovery has settled.
-        let stopped = if self.cancel.is_cancelled() {
-            Some(EndReason::Aborted)
-        } else if self.options.stop.is_cancelled() {
-            Some(EndReason::Stopped)
-        } else {
-            None
-        };
-        if stopped.is_some()
+        // A validation receipt makes no promise about delivery. Cancel/stop
+        // may still arrive while the receipt or the hook context is written.
+        if self.options.stop_reason(self.cancel).is_some()
             && let Some(id) = accepted_id
         {
             for block in &mut message.content {
@@ -1164,12 +1172,7 @@ impl Turn<'_> {
         {
             self.history.record(Message::injected(Injected::Hook, text));
         }
-        // A batch without an accepted structured value has no success receipt
-        // to reconcile and can still observe an interrupt during persistence.
-        if structured_output.is_none() && self.cancel.is_cancelled() {
-            return RoundStep::Stop(Ending::stop(EndReason::Aborted, round + 1));
-        }
-        if let Some(reason) = stopped {
+        if let Some(reason) = self.options.stop_reason(self.cancel) {
             return RoundStep::Stop(Ending::stop(reason, round + 1));
         }
         if let Some(value) = structured_output {
@@ -1248,11 +1251,8 @@ async fn turn_rounds(
         report_persistence_warning(turn.history, ui.as_ref());
         // An interrupt or a sibling's No may land after the previous batch
         // settled. Check both before choosing a round-limit outcome.
-        if cancel.is_cancelled() {
-            break 'turn Ending::stop(EndReason::Aborted, turn.rounds);
-        }
-        if options.stop.is_cancelled() {
-            break 'turn Ending::stop(EndReason::Stopped, turn.rounds);
+        if let Some(reason) = options.stop_reason(cancel) {
+            break 'turn Ending::stop(reason, turn.rounds);
         }
         if cfg.max_rounds.is_some_and(|limit| turn.rounds >= limit) {
             // The default is exactly right here: hand back what was produced.
@@ -1482,7 +1482,7 @@ async fn dispatch_structured_tools(
                     Ok(value) => {
                         accepted = Some(value);
                         accepted_id = Some(id.clone());
-                        crate::structured_output::success_result(id)
+                        crate::structured_output::validated_result(id)
                     }
                     Err(error) => crate::structured_output::error_result(id, &error),
                 }

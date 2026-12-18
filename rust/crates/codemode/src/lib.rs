@@ -665,10 +665,16 @@ async fn run_js(
                     .map_err(|e| e.to_string())
             }
             .await;
-            // Keep driving QuickJS's host futures after the root promise settles.
-            // Returning here immediately would drop pending siblings on a No.
-            if stop.is_cancelled() {
-                host_calls.wait_idle().await;
+            // The script can return before its calls have even been polled.
+            // Freeze admission and keep QuickJS driving the ones it dispatched.
+            host_calls.close();
+            let stopped_before_drain = stop.is_cancelled();
+            host_calls.wait_idle().await;
+            if cancel.is_cancelled() {
+                return Err(anyhow!("program interrupted"));
+            }
+            if !stopped_before_drain && stop.is_cancelled() {
+                return Err(anyhow!("program stopped by the user"));
             }
             outcome.map_err(|raw| match stop_reason.load(Ordering::Relaxed) {
                 STOP_CANCEL => anyhow!("program interrupted"),
@@ -686,23 +692,35 @@ async fn run_js(
 /// to settle before ending a suspended script.
 struct HostCalls {
     active: watch::Sender<usize>,
+    accepting: AtomicBool,
 }
 
 impl HostCalls {
     fn new() -> Self {
         let (active, _) = watch::channel(0);
-        Self { active }
+        Self {
+            active,
+            accepting: AtomicBool::new(true),
+        }
     }
 
     async fn wait_idle(&self) {
         let _ = self.active.subscribe().wait_for(|count| *count == 0).await;
     }
 
-    fn enter(self: &Arc<Self>) -> HostCallGuard {
-        self.active.send_modify(|count| *count += 1);
-        HostCallGuard {
-            calls: Arc::clone(self),
+    // Both admission and closing run inside the same QuickJS context.
+    fn reserve(self: &Arc<Self>, stop: &CancellationToken) -> Option<HostCallGuard> {
+        if !self.accepting.load(Ordering::Relaxed) || stop.is_cancelled() {
+            return None;
         }
+        self.active.send_modify(|count| *count += 1);
+        Some(HostCallGuard {
+            calls: Arc::clone(self),
+        })
+    }
+
+    fn close(&self) {
+        self.accepting.store(false, Ordering::Relaxed);
     }
 }
 
@@ -787,16 +805,16 @@ fn install_host_functions(
             Async(move |name: String, args_json: String| {
                 let bridge = tool_bridge.clone();
                 let activity = tool_activity.clone();
-                let calls = tool_calls.clone();
                 let stop = tool_stop.clone();
+                let call = tool_calls.reserve(&stop);
                 async move {
-                    // A post-stop call cannot start. Leave its Promise pending
-                    // so retries cannot keep the VM busy while the engine drains.
-                    if stop.is_cancelled() {
+                    // Leave refused Promises pending so retry loops yield to
+                    // the engine. `filter` also releases a queued reservation
+                    // if the approval stop arrived before its first poll.
+                    let Some(_call) = call.filter(|_| !stop.is_cancelled()) else {
                         return std::future::pending().await;
-                    }
+                    };
                     let args: Value = serde_json::from_str(&args_json).unwrap_or(Value::Null);
-                    let _active = calls.enter();
                     let result = bridge.call_tool(name, args).await;
                     activity.store(true, Ordering::Relaxed);
                     envelope(result)
@@ -818,14 +836,13 @@ fn install_host_functions(
         Async(move |call_id: String, prompt: String, opts_json: String| {
             let bridge = agent_bridge.clone();
             let activity = agent_activity.clone();
-            let calls = agent_calls.clone();
             let stop = agent_stop.clone();
+            let call = agent_calls.reserve(&stop);
             async move {
-                if stop.is_cancelled() {
+                let Some(_call) = call.filter(|_| !stop.is_cancelled()) else {
                     return std::future::pending().await;
-                }
+                };
                 let opts: Value = serde_json::from_str(&opts_json).unwrap_or(Value::Null);
-                let _active = calls.enter();
                 let result = bridge.call_agent(call_id, prompt, opts).await;
                 activity.store(true, Ordering::Relaxed);
                 envelope(result)

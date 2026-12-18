@@ -615,8 +615,12 @@ impl HostBridge for StopGateBridge {
         self.started.notify_one();
         let release = Arc::clone(&self.release);
         let finished = Arc::clone(&self.finished);
+        let stop = self.stop.clone();
         Box::pin(async move {
             release.notified().await;
+            if opts["stop_on_release"] == true {
+                stop.cancel();
+            }
             finished.notify_one();
             Ok(Value::String(format!("agent#{call_id}[{opts}]: {prompt}")))
         })
@@ -682,6 +686,45 @@ async fn approval_stop_drains_an_in_flight_sibling_after_the_script_returns() {
     tokio::time::timeout(Duration::ZERO, bridge.finished.notified())
         .await
         .expect("the in-flight sibling did not finish");
+}
+
+#[tokio::test]
+async fn script_return_waits_for_work_that_can_still_stop_the_run() {
+    for stop_on_release in [false, true] {
+        let bridge = Arc::new(StopGateBridge::default());
+        let source = if stop_on_release {
+            "agent('work', { stop_on_release: true }); log('returning'); return 'done';"
+        } else {
+            "agent('work'); log('returning'); return 'done';"
+        };
+        let mut handle = spawn_stoppable_program(source, bridge.clone());
+        tokio::time::timeout(Duration::from_secs(2), bridge.script_returning.notified())
+            .await
+            .expect("the script did not return");
+        assert!(!bridge.stop.is_cancelled());
+        tokio::select! {
+            biased;
+            result = &mut handle => panic!("the run returned before the host call: {result:?}"),
+            _ = bridge.started.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("the host call did not start"),
+        }
+        bridge.release.notify_one();
+        let result = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("the run did not finish")
+            .unwrap();
+        if stop_on_release {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "program stopped by the user"
+            );
+        } else {
+            assert_eq!(result.unwrap(), "done");
+        }
+        tokio::time::timeout(Duration::ZERO, bridge.finished.notified())
+            .await
+            .expect("the in-flight call did not finish");
+    }
 }
 
 #[tokio::test]
