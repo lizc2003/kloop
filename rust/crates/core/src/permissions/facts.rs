@@ -597,7 +597,7 @@ fn argv_sensitive_access(argv: &[String], root: PathRoot<'_>, placement: Placeme
                 };
                 evaluation_is_sensitive(&word, root, false, |value| placement.access(value))
             };
-            if arg.starts_with('-') {
+            if arg.starts_with("--") {
                 if let Some((_, value)) = arg.split_once('=') {
                     check(arg) || check(value)
                 } else if arg.contains('/') {
@@ -605,6 +605,8 @@ fn argv_sensitive_access(argv: &[String], root: PathRoot<'_>, placement: Placeme
                 } else {
                     false
                 }
+            } else if arg.starts_with('-') {
+                arg.contains('/') && check(arg)
             } else {
                 check(arg)
             }
@@ -1231,9 +1233,16 @@ fn write_targets(
         let Some(paths) = argv_roles::path_arguments(wrappers.argv) else {
             continue;
         };
+        let bare_equals_args = command
+            .bare_equals_argument_values(home.as_deref().filter(|_| !command.context.home_unknown));
         for path in paths.into_iter().filter(|path| path.access.writes()) {
             // 改写后的子命令已有自己的词事实，不能再把原始 marker 当真实输出。
             if wrappers.arguments_unknown && wrappers.rewrites_argument(path.value) {
+                continue;
+            }
+            if bare_equals_args.iter().any(|value| value == path.value) {
+                // zsh EQUALS 展开后落点在 PATH 里，按未知写目标交给 deny/ask。
+                writes.push(WriteTarget::Unknown);
                 continue;
             }
             let value = if path.value.contains('\0') {
@@ -2132,14 +2141,17 @@ mod tests {
             Path::new("/work"),
             None,
         );
-        assert!(call.risk_writes.iter().any(|target| matches!(
-            target,
-            WriteTarget::Resolved(path)
-                if path.original == Path::new("/work/=report")
-        )));
+        // zsh 的 `=report` 参数展开到 PATH 文件，不能按 cwd 下的 report 或字面 =report 定论。
+        assert!(
+            call.risk_writes
+                .iter()
+                .any(|target| matches!(target, WriteTarget::Unknown))
+        );
         assert!(!call.risk_writes.iter().any(|target| matches!(
             target,
-            WriteTarget::Resolved(path) if path.original == Path::new("/work/report")
+            WriteTarget::Resolved(path)
+                if path.original == Path::new("/work/report")
+                    || path.original == Path::new("/work/=report")
         )));
         let call = CallFacts::gather(
             "bash",
@@ -2212,6 +2224,21 @@ mod tests {
             Some(vec![
                 ("in.txt".to_string(), argv_roles::PathAccess::Read),
                 ("-report".to_string(), argv_roles::PathAccess::Write),
+            ])
+        );
+        // 已知选项缺值时，POSIX 写目标也保留。
+        assert_eq!(
+            roles(&["uniq", "in.txt", "-f"]),
+            Some(vec![
+                ("in.txt".to_string(), argv_roles::PathAccess::Read),
+                ("-f".to_string(), argv_roles::PathAccess::Write),
+            ])
+        );
+        assert_eq!(
+            roles(&["uniq", "in.txt", "--skip-fields"]),
+            Some(vec![
+                ("in.txt".to_string(), argv_roles::PathAccess::Read),
+                ("--skip-fields".to_string(), argv_roles::PathAccess::Write),
             ])
         );
     }

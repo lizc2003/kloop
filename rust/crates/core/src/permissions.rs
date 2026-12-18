@@ -2705,6 +2705,33 @@ mod tests {
             .await
             .expect_err("literal equals command deny");
         assert!(error.contains("deny permission rule"), "{error}");
+        // 普通参数里的 `=report` 不应被改写成 `report`：Bash 下的 deny 不误拦。
+        let p = gate(
+            Mode::Bypass,
+            rules(&[], &["bash(cat report)"], &[]),
+            approver.clone(),
+        );
+        assert_eq!(
+            p.check_call("bash", &bash("cat =report"), 0, true).await,
+            allowed_in(Mode::Bypass, true)
+        );
+        // zsh 展开后的实际落点未知，任何 bash_write deny 都要看到它。
+        let p = gate(
+            Mode::Bypass,
+            rules(&[], &["bash_write(**/report)"], &[]),
+            approver.clone(),
+        );
+        let error = p
+            .check_call("bash", &bash("touch =report"), 0, true)
+            .await
+            .expect_err("unknown equals write target");
+        assert!(error.contains("deny permission rule"), "{error}");
+        // 单横线选项不拆 `=`，`-X=.env` 不按 `.env` 读取误拦。
+        let p = gate(Mode::Bypass, rules(&[], &[], &[]), approver.clone());
+        assert_eq!(
+            p.check_call("bash", &bash("cat -X=.env"), 0, true).await,
+            allowed_in(Mode::Bypass, true)
+        );
     }
 
     #[tokio::test]

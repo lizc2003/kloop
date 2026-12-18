@@ -126,19 +126,71 @@ impl CommandFact {
 
     /// 未知词保留成不可执行占位符，后面的已知词仍在原位置。只供 deny 与危险判定
     /// 这类 blocklist 使用，不能进入 allow、只读或记忆。
+    /// 只供 deny/危险判定的展开视图：命令位置（含包装器之后）的裸 `=cmd` 按 zsh
+    /// EQUALS 展开，参数位置保持字面/未知（`cat =report` 不能被当成 `cat report`）。
     pub(crate) fn risk_argv(&self) -> Vec<String> {
+        let mut plain: Vec<String> = self
+            .words
+            .iter()
+            .map(|word| match &word.value {
+                WordValue::Literal(value) => value.clone(),
+                WordValue::Unknown => word
+                    .syntax
+                    .fixed_assignment()
+                    .unwrap_or_else(|| "\0unknown".into()),
+            })
+            .collect();
+        let expanded: Vec<String> = self
+            .words
+            .iter()
+            .map(|word| match word.syntax.bare_equals_expansion() {
+                Some(target) => target,
+                None => match word.syntax.evaluate(None) {
+                    WordEvaluation::Resolved(text) | WordEvaluation::Partial(text) => text,
+                    WordEvaluation::Unknown => "\0unknown".into(),
+                },
+            })
+            .collect();
+        for start in wrapper_command_positions(&expanded) {
+            if let Some(target) = self
+                .words
+                .get(start)
+                .and_then(|word| word.syntax.bare_equals_expansion())
+            {
+                plain[start] = target;
+            }
+        }
+        plain
+    }
+
+    /// 非命令位置里裸 `=cmd` 的原始拼写：zsh 会在参数位置展开成 PATH 文件，
+    /// 写目标必须保留未知落点，不能只按字面路径判断。
+    pub(crate) fn bare_equals_argument_values(
+        &self,
+        home: Option<&std::path::Path>,
+    ) -> Vec<String> {
+        let expanded: Vec<String> = self
+            .words
+            .iter()
+            .map(|word| match word.syntax.bare_equals_expansion() {
+                Some(target) => target,
+                None => match word.syntax.evaluate(home) {
+                    WordEvaluation::Resolved(text) | WordEvaluation::Partial(text) => text,
+                    WordEvaluation::Unknown => "\0unknown".into(),
+                },
+            })
+            .collect();
+        let positions = wrapper_command_positions(&expanded);
         self.words
             .iter()
-            .map(|word| {
-                if let Some(expanded) = word.syntax.bare_equals_expansion() {
-                    return expanded;
+            .enumerate()
+            .filter_map(|(index, word)| {
+                if positions.contains(&index) || word.syntax.bare_equals_expansion().is_none() {
+                    return None;
                 }
-                match &word.value {
-                    WordValue::Literal(value) => value.clone(),
-                    WordValue::Unknown => word
-                        .syntax
-                        .fixed_assignment()
-                        .unwrap_or_else(|| "\0unknown".into()),
+                match word.syntax.evaluate(home) {
+                    WordEvaluation::Resolved(value) | WordEvaluation::Partial(value) => Some(value),
+                    WordEvaluation::Unknown => None,
                 }
             })
             .collect()

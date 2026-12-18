@@ -175,5 +175,8 @@ macOS 默认配置（`auto_allow = true`）下，第 8 层本来就按沙箱放�
 - 四次复审追加：裸 `=cmd` 只在命令位置（含包装器之后）展开用于识别，参数位置保留字面拼写，写目标不再错查 cwd 下的展开名；
   危险/deny 同时看展开视图与字面视图，`bash(=helper *)` 仍匹配；未知命令兜底的双重 `=` 检查只限以 `-` 开头的选项词；
   `uniq` 操作数后的未知选项保留 POSIXLY_CORRECT 写目标。
+- 五次复审追加：参数位置裸 `=cmd` 的写目标按未知交给 deny/ask（读仍按字面）；`risk_argv` 只展开命令位置，普通参数保持
+  未知/字面，`bash(cat report)` 不再误拦 `cat =report`；`uniq` 操作数后的选项缺值也保留 POSIXLY_CORRECT 写目标；
+  未知命令兜底的双重 `=` 检查只限 `--name=value`，`-X=.env` 维持跳过。
 - 验证：`cargo test -p kloop-core --lib shell::` 37 项、`plan325` 5 项、`permissions::` 249 项（另 1 项忽略）、`shell_programs::` 19 项、
   `concurrency` 5 项通过；`cargo fmt -p kloop-core`、`git diff --check` 通过；未跑 workspace 全量、clippy、parity、真实 API。

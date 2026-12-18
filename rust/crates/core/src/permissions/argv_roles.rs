@@ -452,7 +452,15 @@ fn walk_options<'a>(
                     | Operand::WritePath,
                     None,
                 ) => {
-                    let value = argv.get(index + 1)?.as_str();
+                    let Some(next) = argv.get(index + 1) else {
+                        if uniq_after_operand {
+                            options_done = true;
+                            index += 1;
+                            continue;
+                        }
+                        return None;
+                    };
+                    let value = next.as_str();
                     pattern_source |= role.supplies_pattern();
                     if let Some(access) = role.access() {
                         walked.paths.push(PathArgument { value, access });
@@ -491,8 +499,15 @@ fn walk_options<'a>(
             }
             let rest = &arg[1 + offset + ch.len_utf8()..];
             let value = if rest.is_empty() {
+                let Some(next) = argv.get(index + 1) else {
+                    if uniq_after_operand {
+                        options_done = true;
+                        break;
+                    }
+                    return None;
+                };
                 consumed_next = true;
-                argv.get(index + 1)?.as_str()
+                next.as_str()
             } else {
                 match spec.short_operands {
                     ShortOperands::AttachedOrNext => rest,
