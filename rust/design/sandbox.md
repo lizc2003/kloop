@@ -220,9 +220,9 @@ not treated as opening a quoted span, and a line that names both write and
 network hints is `unclassified` rather than guessed at (plan 326). Network/write
 hints drop quoted content, while DNS matching keeps a quoted resolver error
 phrase such as `gaierror(8, 'nodename nor servname provided, or not known')`
-only when it contains a multi-word DNS keyword or a strong resolver phrase;
-quoted filenames such as `'getaddrinfo trace.log'`, quoted path-like tokens and
-single-token names are still dropped. Either way
+only when it contains a strong resolver phrase; quoted filenames such as
+`'getaddrinfo trace.log'` or `'name resolution notes.txt'`, quoted path-like
+tokens and single-token names are still dropped. Either way
 **kloop decides whether it leaves the sandbox; the model
 cannot** (plan 283). The bash tool has no `disable_sandbox` parameter any more —
 a call still carrying it fails as an unknown field, and dispatch checks bash

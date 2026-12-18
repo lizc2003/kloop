@@ -952,29 +952,58 @@ pub(super) async fn spawn_process_tree(
     mut spec: ProcessSpec,
     cancel: &CancellationToken,
 ) -> std::io::Result<kloop_process_spawn::ProcessTreeChild> {
-    struct AbandonOnDrop(Arc<AtomicBool>);
+    /// Sets `abandoned` only when the caller's future is dropped before the
+    /// spawn finishes; `disarm` hands ownership to the caller and stops the
+    /// debugger loop from treating creation-time cancellation as ongoing
+    /// (a promoted background shell must survive the original turn's cancel).
+    struct CreationGuard {
+        abandoned: Arc<AtomicBool>,
+        active: Arc<AtomicBool>,
+        armed: bool,
+    }
 
-    impl Drop for AbandonOnDrop {
+    impl CreationGuard {
+        fn disarm(&mut self) {
+            self.active.store(false, Ordering::Release);
+            self.armed = false;
+        }
+    }
+
+    impl Drop for CreationGuard {
         fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
+            if self.armed {
+                self.abandoned.store(true, Ordering::Release);
+            }
         }
     }
 
     let abandoned = Arc::new(AtomicBool::new(false));
+    let active = Arc::new(AtomicBool::new(true));
     let flag = Arc::clone(&abandoned);
+    let owned = Arc::clone(&active);
     let token = cancel.clone();
-    spec.cancel_if(move || flag.load(Ordering::Acquire) || token.is_cancelled());
-    let _abandoned = AbandonOnDrop(abandoned);
+    spec.cancel_if(move || {
+        owned.load(Ordering::Acquire) && (flag.load(Ordering::Acquire) || token.is_cancelled())
+    });
+    let mut guard = CreationGuard {
+        abandoned: Arc::clone(&abandoned),
+        active: Arc::clone(&active),
+        armed: true,
+    };
     #[cfg(windows)]
-    {
-        tokio::task::spawn_blocking(move || kloop_process_spawn::spawn_process_tree(spec))
+    let result =
+        match tokio::task::spawn_blocking(move || kloop_process_spawn::spawn_process_tree(spec))
             .await
-            .map_err(|error| std::io::Error::other(format!("process spawn task failed: {error}")))?
-    }
+        {
+            Ok(result) => result,
+            Err(error) => Err(std::io::Error::other(format!(
+                "process spawn task failed: {error}"
+            ))),
+        };
     #[cfg(not(windows))]
-    {
-        kloop_process_spawn::spawn_process_tree(spec)
-    }
+    let result = kloop_process_spawn::spawn_process_tree(spec);
+    guard.disarm();
+    result
 }
 
 /// The non-promoting entry point: PowerShell and tests keep the old semantics,

@@ -121,11 +121,12 @@
   是为了 `bash_output` 查旧 id；前台 Windows 进程树创建移到 `spawn_blocking`，后台保持同步（复审确认：取消丢弃 future 时
   脱离的阻塞任务不能在调用报 interrupted 后仍启动子进程）。
 - 复审追加：DNS 关键词按词边界判定，路径 token 里的 `getaddrinfo` 不再触发网络授权；词内撇号不再开启引号段；
-  DNS 匹配只保留含多词 DNS 关键词或强解析短语的引号内容（如 `gaierror(8, 'nodename nor servname provided, or not known')`），
-  `'getaddrinfo trace.log'` 这类引号文件名、路径 token 和单 token 名仍去掉；进程创建新增 `ProcessSpec::cancel_if`，
-  前台阻塞 spawn 带取消 token 与 future 丢弃标志，进程创建锁后、resume 前与 resume 后各检查一次；调试事件循环在继续
-  事件前检查同一标志，取消时终止两个 Job 并把异常按未处理继续（不放进 initial breakpoint）；调试线程失败路径不在未处理
-  调试事件时等待进程退出，避免卡在全局进程创建锁；技能注入与定时检查被中止时也不会晚启动 shell；
+  DNS 匹配只保留含强解析短语的引号内容（如 `gaierror(8, 'nodename nor servname provided, or not known')`），
+  `'getaddrinfo trace.log'`、`'name resolution notes.txt'` 这类引号文件名、路径 token 和单 token 名仍去掉；
+  进程创建新增 `ProcessSpec::cancel_if`，前台阻塞 spawn 带取消 token 与 future 丢弃标志，进程创建锁后、resume 前与
+  resume 后各检查一次，成功交给调用方后解除创建期守卫（正常启动不误判放弃，转后台后也不受原回合取消影响）；
+  调试事件循环在继续事件前检查同一标志，取消时终止两个 Job 并把异常按未处理继续（不放进 initial breakpoint）；
+  调试线程失败路径不在未处理调试事件时等待进程退出，避免卡在全局进程创建锁；技能注入与定时检查被中止时也不会晚启动 shell；
   DESIGN 与完成记录把补换行限定在截断摘录，短输出仍是直接拼接。
 - 验证：`cargo test -p kloop-core --lib sandbox::tests::` 32 项、`tools::bash::background::` 22 项、
   `execution_provenance::` 8 项、`shell_env::` 15 项，前台大输出/截断标记/掩码拒绝定向各 1 项，

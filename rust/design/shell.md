@@ -123,7 +123,9 @@ token plus an abandon-on-drop flag, and process creation checks them after
 taking the process-creation gate, again before resuming the root, and the
 debugger event loop checks them before continuing an event, so a future dropped
 by skill injections or an aborted scheduled check cannot launch a shell
-afterwards. While cancelling, the debugger terminates both Jobs and continues
+afterwards. A normal spawn disarms that check when the child is handed back, so
+a promoted background shell is not killed by the original turn's cancellation
+token. While cancelling, the debugger terminates both Jobs and continues
 exceptions as unhandled rather than forwarding an initial breakpoint; failure
 paths in the debugger thread never wait for a process exit whose debug events
 that same thread has not drained. The debug-event round trips remain the price
