@@ -120,10 +120,14 @@ stalled `CreateProcessW` or debugger startup wait does not hold a Tokio worker;
 background creation stays synchronous so turn cancellation cannot detach a
 task that later starts a child. The blocking spawn gets the caller's cancel
 token plus an abandon-on-drop flag, and process creation checks them after
-taking the process-creation gate and again before resuming the root, so a
-future dropped by skill injections or an aborted scheduled check cannot launch
-a shell afterwards. The debug-event round trips remain the price of admission
-and are unmeasured on Windows hardware.
+taking the process-creation gate, again before resuming the root, and the
+debugger event loop checks them before continuing an event, so a future dropped
+by skill injections or an aborted scheduled check cannot launch a shell
+afterwards. While cancelling, the debugger terminates both Jobs and continues
+exceptions as unhandled rather than forwarding an initial breakpoint; failure
+paths in the debugger thread never wait for a process exit whose debug events
+that same thread has not drained. The debug-event round trips remain the price
+of admission and are unmeasured on Windows hardware.
 
 The stdio handle-list owns both its attribute storage and handle-value array until
 `CreateProcessW` completes. A workspace-wide child-creation gate serializes that

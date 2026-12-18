@@ -401,6 +401,7 @@ fn spawn_impl(spec: ProcessSpec, fault: SpawnFault) -> io::Result<Child> {
 }
 
 fn spawn_debugged(spec: ProcessSpec, fault: SpawnFault) -> io::Result<Child> {
+    let cancel = spec.cancel.clone();
     let failure = Arc::new(Mutex::new(None));
     let thread_failure = failure.clone();
     let (startup_tx, startup_rx) = mpsc::sync_channel(1);
@@ -412,6 +413,7 @@ fn spawn_debugged(spec: ProcessSpec, fault: SpawnFault) -> io::Result<Child> {
                     let parent_process = match root.process.duplicate(false) {
                         Ok(process) => process,
                         Err(error) => {
+                            terminate_jobs(&root.jobs);
                             let _ = startup_tx.send(Err(error));
                             return;
                         }
@@ -427,7 +429,7 @@ fn spawn_debugged(spec: ProcessSpec, fault: SpawnFault) -> io::Result<Child> {
                         terminate_jobs(&root.jobs);
                         return;
                     }
-                    if let Err(error) = debug_descendants(root.pid, &root.jobs) {
+                    if let Err(error) = debug_descendants(root.pid, &root.jobs, cancel.as_deref()) {
                         record_debug_failure(&thread_failure, &error);
                         terminate_jobs(&root.jobs);
                     }
@@ -606,34 +608,38 @@ fn create_suspended_root(
 
     #[cfg(test)]
     if fault == SpawnFault::BeforeAssign {
-        kill_unassigned_root(&process);
+        kill_unassigned_root(&process, debug);
         return Err(io::Error::other("injected failure before Job assignment"));
     }
     if unsafe { AssignProcessToJobObject(jobs.root.handle.raw(), process.raw()) } == 0 {
         let error = last_error();
-        kill_unassigned_root(&process);
+        kill_unassigned_root(&process, debug);
         return Err(error);
     }
     #[cfg(test)]
     if fault == SpawnFault::RealAssignFailure {
-        terminate_job_and_wait(&jobs.root, &process);
+        terminate_created_root(&jobs, &process, debug);
         return Err(io::Error::other(
             "expected active-process limit to reject Job assignment",
         ));
     }
     #[cfg(test)]
     if fault == SpawnFault::BeforeResume {
-        terminate_job_and_wait(&jobs.root, &process);
+        terminate_created_root(&jobs, &process, debug);
         return Err(io::Error::other("injected failure before root resume"));
     }
     if cancel.as_ref().is_some_and(|cancelled| cancelled()) {
-        terminate_job_and_wait(&jobs.root, &process);
+        terminate_created_root(&jobs, &process, debug);
         return Err(creation_cancelled());
     }
     if unsafe { ResumeThread(thread.raw()) } == u32::MAX {
         let error = last_error();
-        terminate_job_and_wait(&jobs.root, &process);
+        terminate_created_root(&jobs, &process, debug);
         return Err(error);
+    }
+    if cancel.as_ref().is_some_and(|cancelled| cancelled()) {
+        terminate_created_root(&jobs, &process, debug);
+        return Err(creation_cancelled());
     }
     drop(thread);
     drop(attributes);
@@ -654,11 +660,28 @@ fn create_suspended_root(
 }
 
 /// Kill a root the Job Object does not own yet — the process would otherwise
-/// survive the failed creation, since no Job was assigned to reap it.
-fn kill_unassigned_root(process: &OwnedHandle) {
+/// survive the failed creation, since no Job was assigned to reap it. Under
+/// `DEBUG_PROCESS` the calling thread is the debugger and has not entered its
+/// event loop yet, so waiting could block on an exit debug event only that
+/// thread can continue (plan 326 review).
+fn kill_unassigned_root(process: &OwnedHandle, debug: bool) {
     unsafe {
         TerminateProcess(process.raw(), 1);
-        WaitForSingleObject(process.raw(), INFINITE);
+        if !debug {
+            WaitForSingleObject(process.raw(), INFINITE);
+        }
+    }
+}
+
+/// Terminate a root that was already assigned to its Job. The debug path must
+/// not wait for the process here for the same event-loop reason as
+/// [`kill_unassigned_root`]; `TerminateJobObject` is enough to stop a suspended
+/// child, and the debug event loop (or thread exit) finishes it.
+fn terminate_created_root(jobs: &JobSet, process: &OwnedHandle, debug: bool) {
+    if debug {
+        terminate_jobs(jobs);
+    } else {
+        terminate_job_and_wait(&jobs.root, process);
     }
 }
 
@@ -727,9 +750,14 @@ fn record_debug_failure(failure: &Mutex<Option<DebugFailure>>, error: &io::Error
     }
 }
 
-fn debug_descendants(root_pid: u32, jobs: &JobSet) -> io::Result<()> {
+fn debug_descendants(
+    root_pid: u32,
+    jobs: &JobSet,
+    cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+) -> io::Result<()> {
     let mut processes = HashSet::new();
     let mut pending_initial_breakpoints = HashSet::new();
+    let mut cancelling = false;
     loop {
         let mut event: DEBUG_EVENT = unsafe { std::mem::zeroed() };
         if unsafe { WaitForDebugEvent(&mut event, INFINITE) } == 0 {
@@ -737,6 +765,15 @@ fn debug_descendants(root_pid: u32, jobs: &JobSet) -> io::Result<()> {
                 "Windows descendant debugger wait failed: {}",
                 last_error()
             )));
+        }
+        // The root executes user code only after the debugger continues its
+        // initial breakpoint. A cancelled/dropped caller must stop the tree
+        // instead of forwarding that event (plan 326 review).
+        if cancel.is_some_and(|cancelled| cancelled()) {
+            if !cancelling {
+                cancelling = true;
+                terminate_jobs(jobs);
+            }
         }
 
         let mut event_failure = None;
@@ -772,17 +809,21 @@ fn debug_descendants(root_pid: u32, jobs: &JobSet) -> io::Result<()> {
             _ => {}
         }
 
-        let status = if event.dwDebugEventCode == EXCEPTION_DEBUG_EVENT {
-            let exception = unsafe { event.u.Exception };
-            exception_continue_status(
-                &mut pending_initial_breakpoints,
-                event.dwProcessId,
-                exception.ExceptionRecord.ExceptionCode,
-                exception.dwFirstChance,
-            )
-        } else {
-            DBG_CONTINUE
-        };
+        let status = debugger_continue_status(
+            cancelling,
+            &mut pending_initial_breakpoints,
+            event.dwDebugEventCode,
+            event.dwProcessId,
+            if event.dwDebugEventCode == EXCEPTION_DEBUG_EVENT {
+                let exception = unsafe { event.u.Exception };
+                Some((
+                    exception.ExceptionRecord.ExceptionCode,
+                    exception.dwFirstChance,
+                ))
+            } else {
+                None
+            },
+        );
         if unsafe { ContinueDebugEvent(event.dwProcessId, event.dwThreadId, status) } == 0 {
             return Err(io::Error::other(format!(
                 "Windows descendant debugger continue failed: {}",
@@ -795,6 +836,30 @@ fn debug_descendants(root_pid: u32, jobs: &JobSet) -> io::Result<()> {
         if all_exited {
             return Ok(());
         }
+    }
+}
+
+/// While cancelling, never forward an exception to a process that should die:
+/// an unhandled exception terminates it instead of letting user code run.
+fn debugger_continue_status(
+    cancelling: bool,
+    pending_initial_breakpoints: &mut HashSet<u32>,
+    event_code: u32,
+    process_id: u32,
+    exception: Option<(i32, u32)>,
+) -> i32 {
+    if cancelling {
+        return if event_code == EXCEPTION_DEBUG_EVENT {
+            DBG_EXCEPTION_NOT_HANDLED
+        } else {
+            DBG_CONTINUE
+        };
+    }
+    match (event_code, exception) {
+        (EXCEPTION_DEBUG_EVENT, Some((code, first_chance))) => {
+            exception_continue_status(pending_initial_breakpoints, process_id, code, first_chance)
+        }
+        _ => DBG_CONTINUE,
     }
 }
 
@@ -1509,6 +1574,26 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_never_continues_an_exception() {
+        let mut pending = HashSet::from([3]);
+        assert_eq!(
+            debugger_continue_status(
+                true,
+                &mut pending,
+                EXCEPTION_DEBUG_EVENT,
+                3,
+                Some((EXCEPTION_BREAKPOINT, 1))
+            ),
+            DBG_EXCEPTION_NOT_HANDLED
+        );
+        assert!(pending.contains(&3));
+        assert_eq!(
+            debugger_continue_status(true, &mut pending, CREATE_PROCESS_DEBUG_EVENT, 3, None),
+            DBG_CONTINUE
+        );
+    }
+
+    #[test]
     fn job_admission_and_termination_are_linearized_in_both_orders() {
         let cwd = std::env::current_dir().unwrap();
 
@@ -1572,6 +1657,31 @@ mod tests {
         let error = spawn(spec).err().expect("relative executable must fail");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("absolute"));
+    }
+
+    #[test]
+    fn cancellation_after_creation_gate_does_not_wait_for_debug_events() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let executable =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+                .join("System32")
+                .join("cmd.exe");
+        let mut spec = ProcessSpec::new(executable, std::env::current_dir().unwrap());
+        for arg in ["/D", "/S", "/C", "exit 0"] {
+            spec.arg(arg);
+        }
+        spec.require_windows_descendant_debugging();
+        // First check (after the creation gate) passes; the second (before
+        // resume) cancels while the process is still suspended under
+        // DEBUG_PROCESS, where a waiting termination would deadlock.
+        spec.cancel_if(move || counter.fetch_add(1, Ordering::SeqCst) >= 1);
+        let error = spawn(spec).err().expect("cancelled creation must fail");
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(calls.load(Ordering::SeqCst) >= 2);
     }
 
     #[test]

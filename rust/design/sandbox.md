@@ -218,9 +218,11 @@ single-word keywords match as whole words: `node_modules/socket.io`,
 turn a write denial into a network verdict, an in-word apostrophe (`can't`) is
 not treated as opening a quoted span, and a line that names both write and
 network hints is `unclassified` rather than guessed at (plan 326). Network/write
-hints drop quoted content, while DNS matching keeps a quoted multi-word error
-phrase such as `gaierror(8, 'nodename nor servname provided, or not known')`;
-quoted path-like or single-token names are still dropped. Either way
+hints drop quoted content, while DNS matching keeps a quoted resolver error
+phrase such as `gaierror(8, 'nodename nor servname provided, or not known')`
+only when it contains a multi-word DNS keyword or a strong resolver phrase;
+quoted filenames such as `'getaddrinfo trace.log'`, quoted path-like tokens and
+single-token names are still dropped. Either way
 **kloop decides whether it leaves the sandbox; the model
 cannot** (plan 283). The bash tool has no `disable_sandbox` parameter any more —
 a call still carrying it fails as an unknown field, and dispatch checks bash

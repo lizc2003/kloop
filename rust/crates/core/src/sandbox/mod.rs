@@ -1449,17 +1449,23 @@ fn hint_text(line: &str) -> String {
     strip_path_tokens(&quoted_text(line, |_| false))
 }
 
-/// Like [`hint_text`], but keeps a quoted multi-word phrase: resolver errors
-/// put the real message in quotes (`gaierror(8, 'nodename nor servname
-/// provided, or not known')`), while a quoted path-like or single-token name
-/// still is not wording. Path-like tokens are dropped after unquoting.
+/// Like [`hint_text`], but keeps a quoted DNS error phrase: resolver errors put
+/// the real message in quotes (`gaierror(8, 'nodename nor servname provided,
+/// or not known')`). A quoted filename such as `'getaddrinfo trace.log'` is
+/// not wording; keep a quoted span only when it contains a multi-word DNS
+/// keyword or a strong resolver phrase, and never when it holds a path token.
 fn dns_text(line: &str) -> String {
-    strip_path_tokens(&quoted_text(line, |content| {
-        let mut words = content.split_whitespace();
-        words.next().is_some()
-            && words.next().is_some()
-            && !content.split_whitespace().any(is_path_token)
-    }))
+    strip_path_tokens(&quoted_text(line, quoted_dns_wording))
+}
+
+fn quoted_dns_wording(content: &str) -> bool {
+    !content.split_whitespace().any(is_path_token)
+        && (DNS_KEYWORDS
+            .iter()
+            .any(|keyword| keyword.contains(' ') && content.contains(keyword))
+            || STRONG_DNS_KEYWORDS
+                .iter()
+                .any(|keyword| content.contains(keyword)))
 }
 
 fn strip_path_tokens(text: &str) -> String {
@@ -2555,6 +2561,14 @@ mod tests {
         assert_eq!(
             kind("touch: 'getaddrinfo': Permission denied"),
             DenialKind::Unclassified
+        );
+        assert_eq!(
+            kind("touch: 'getaddrinfo trace.log': Permission denied"),
+            DenialKind::Unclassified
+        );
+        assert_eq!(
+            kind("mkdir: 'getaddrinfo trace.log': Permission denied"),
+            DenialKind::Write
         );
         assert_eq!(
             kind("can't bind socket: Permission denied"),
