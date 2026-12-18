@@ -511,7 +511,7 @@ impl PreparedCall {
             .mutation
             .as_ref()
             .and_then(fs::PreparedMutation::preview_context);
-        let sandbox_auto_allow = bash::execution_context(name, workspace, &ctx.cfg.shell_login_env);
+        let sandbox_auto_allow = bash::execution_context(name, workspace, &ctx.cfg);
         let gated = unless_stopped(
             &ctx.stop,
             workspace.permissions.gate_call_with_source(

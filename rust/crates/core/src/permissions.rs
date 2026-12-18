@@ -2712,7 +2712,15 @@ mod tests {
             approver.clone(),
         );
         assert_eq!(
-            p.check_call("bash", &bash("cat =report"), 0, true).await,
+            p.check_call_with_execution(
+                "bash",
+                &bash("cat =report"),
+                0,
+                crate::sandbox::ExecutionContext::approval_only(true)
+                    .with_shell_flavor(Some(crate::shell_programs::ShellFlavor::PosixSh)),
+                None,
+            )
+            .await,
             allowed_in(Mode::Bypass, true)
         );
         // zsh 展开后的实际落点未知，任何 bash_write deny 都要看到它。
@@ -2731,6 +2739,69 @@ mod tests {
         assert_eq!(
             p.check_call("bash", &bash("cat -X=.env"), 0, true).await,
             allowed_in(Mode::Bypass, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn plan325_equals_paths_follow_shell_flavor_and_argument_position() {
+        use crate::sandbox::ExecutionContext;
+        use crate::shell_programs::ShellFlavor;
+
+        let p = gate(
+            Mode::Bypass,
+            rules(&[], &[], &[]),
+            ScriptedApprover::new(vec![]),
+        );
+        let posix =
+            ExecutionContext::approval_only(false).with_shell_flavor(Some(ShellFlavor::PosixSh));
+        let zsh = ExecutionContext::approval_only(false).with_shell_flavor(Some(ShellFlavor::Zsh));
+        for (command, execution, expected) in [
+            ("cat =report", posix, None),
+            ("cat =report", zsh, Some("reading this sensitive path")),
+            ("cat < =report", posix, None),
+            ("cat < =report", zsh, Some("reading this sensitive path")),
+            ("cat '=report'", zsh, None),
+            ("echo =report", zsh, None),
+            ("uniq in.txt =report", posix, None),
+            (
+                "uniq in.txt =report",
+                zsh,
+                Some("writing this sensitive path"),
+            ),
+            (
+                "uniq in.txt =dir/.env",
+                posix,
+                Some("writing this sensitive path"),
+            ),
+            ("echo x > =report", posix, None),
+            ("echo x > =report", zsh, Some("writing this sensitive path")),
+            (
+                "zsh -c 'cat =report'",
+                posix,
+                Some("reading this sensitive path"),
+            ),
+            ("find . -name =report -fprint '=report'", zsh, None),
+        ] {
+            let result = p
+                .check_call_with_execution("bash", &bash(command), 0, execution, None)
+                .await;
+            if let Some(expected) = expected {
+                let error = result.expect_err(command);
+                assert!(error.contains(expected), "{command}: {error}");
+            } else {
+                assert_eq!(result, allowed_in(Mode::Bypass, false), "{command}");
+            }
+        }
+        let p = gate(
+            Mode::Bypass,
+            rules(&[], &["bash_write(**/other.txt)"], &[]),
+            ScriptedApprover::new(vec![]),
+        );
+        let command = "find . -name =report -fprint '=report'";
+        assert_eq!(
+            p.check_call_with_execution("bash", &bash(command), 0, zsh, None)
+                .await,
+            allowed_in(Mode::Bypass, false),
         );
     }
 

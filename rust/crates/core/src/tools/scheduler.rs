@@ -278,8 +278,7 @@ impl CheckRunner for GatedCheck {
             let workspace = self.cfg.effective_workspace();
             let input = json!({ "command": command });
             let facts = super::analyze_shell_call("bash", &input);
-            let sandbox_auto =
-                super::bash::execution_context("bash", &workspace, &self.cfg.shell_login_env);
+            let sandbox_auto = super::bash::execution_context("bash", &workspace, &self.cfg);
             let verdict = match workspace
                 .permissions
                 .check_call_with_execution("bash", &input, 0, sandbox_auto, facts.as_deref())

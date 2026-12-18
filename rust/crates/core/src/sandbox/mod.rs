@@ -426,6 +426,7 @@ pub(crate) struct ExecutionContext<'a> {
     pub(crate) auto_allow: bool,
     sandbox: Option<&'a SandboxPolicy>,
     home: ShellHome<'a>,
+    shell_flavor: Option<crate::shell_programs::ShellFlavor>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -446,6 +447,7 @@ impl<'a> ExecutionContext<'a> {
                 None
             },
             home: ShellHome::Process,
+            shell_flavor: None,
         }
     }
 
@@ -454,6 +456,7 @@ impl<'a> ExecutionContext<'a> {
             auto_allow,
             sandbox: None,
             home: ShellHome::Process,
+            shell_flavor: None,
         }
     }
 
@@ -466,6 +469,21 @@ impl<'a> ExecutionContext<'a> {
     pub(crate) fn with_shell_home(mut self, home: Option<&'a str>) -> Self {
         self.home = ShellHome::Replayed(home);
         self
+    }
+
+    pub(crate) fn with_shell_flavor(
+        mut self,
+        flavor: Option<crate::shell_programs::ShellFlavor>,
+    ) -> Self {
+        self.shell_flavor = flavor;
+        self
+    }
+
+    pub(crate) fn shell_may_expand_equals(self) -> bool {
+        matches!(
+            self.shell_flavor,
+            None | Some(crate::shell_programs::ShellFlavor::Zsh)
+        )
     }
 
     pub(crate) fn shell_home(self) -> Option<PathBuf> {

@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 use super::Builtin;
 use super::ToolCtx;
 use crate::agent::Ui;
+use crate::config::Config;
 use crate::config::EffectiveWorkspace;
 use crate::event::Event;
 use crate::permissions::Escalation;
@@ -264,13 +265,20 @@ fn shell_args(
 pub(super) fn execution_context<'a>(
     name: &str,
     workspace: &'a EffectiveWorkspace,
-    login_env: &'a ShellLoginEnv,
+    config: &'a Config,
 ) -> sandbox::ExecutionContext<'a> {
-    let policy = (name == "bash")
-        .then_some(workspace.sandbox.as_deref())
-        .flatten();
-    sandbox::ExecutionContext::sandboxed(policy)
-        .with_shell_home((name == "bash").then(|| replayed_home(login_env)).flatten())
+    if name != "bash" {
+        return sandbox::ExecutionContext::sandboxed(None);
+    }
+    sandbox::ExecutionContext::sandboxed(workspace.sandbox.as_deref())
+        .with_shell_home(replayed_home(&config.shell_login_env))
+        .with_shell_flavor(
+            config
+                .shell_programs
+                .bash
+                .as_ref()
+                .map(|shell| shell.flavor),
+        )
 }
 
 pub(super) fn replayed_home(login_env: &ShellLoginEnv) -> Option<&str> {
@@ -2127,6 +2135,10 @@ mod tests {
             run_tool("bash", bash_input("printf x > \"$HOME/other.txt\""), &ctx).await;
         assert!(!is_error, "{out}");
         assert_eq!(std::fs::read(root.join("other.txt")).unwrap(), b"x");
+
+        let (out, is_error) = run_tool("bash", bash_input("printf x > =report"), &ctx).await;
+        assert!(!is_error, "{out}");
+        assert_eq!(std::fs::read(root.join("=report")).unwrap(), b"x");
         std::fs::remove_dir_all(root).unwrap();
     }
 

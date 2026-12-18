@@ -18,7 +18,7 @@
 mod facts;
 mod word;
 pub(crate) use facts::analyze as analyze_bash_facts;
-pub(crate) use facts::{BashFacts, CommandFact, Context, Direction, WordValue};
+pub(crate) use facts::{BashFacts, CommandFact, Context, Direction, RedirectFact, WordValue};
 #[cfg(test)]
 pub(crate) use facts::{analyses as bash_analyses, reset_analyses as reset_bash_analyses};
 pub(crate) use word::{ShellWord, WordEvaluation};

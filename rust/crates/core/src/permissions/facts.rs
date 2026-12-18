@@ -554,7 +554,12 @@ fn placeholder_argv(words: &[WordEvaluation]) -> Vec<String> {
         .collect()
 }
 
-fn argv_sensitive_access(argv: &[String], root: PathRoot<'_>, placement: Placement) -> ReadVerdict {
+fn argv_sensitive_access(
+    argv: &[String],
+    root: PathRoot<'_>,
+    placement: Placement,
+    expand_equals: impl Fn(usize) -> bool,
+) -> ReadVerdict {
     let wrappers = analyze_wrappers(argv);
     let (prefix, argv) = if wrappers.complete {
         (&argv[..argv.len() - wrappers.argv.len()], wrappers.argv)
@@ -562,11 +567,10 @@ fn argv_sensitive_access(argv: &[String], root: PathRoot<'_>, placement: Placeme
         (&[][..], argv)
     };
     // 包装器自己的操作数仍须检查，例如 xargs -a 的输入文件。
-    if prefix
-        .iter()
-        .skip(1)
-        .any(|arg| path_argument_is_sensitive_in(arg, root, false, placement.access(arg)))
-    {
+    if prefix.iter().enumerate().skip(1).any(|(index, arg)| {
+        expand_equals(index)
+            || path_argument_is_sensitive_in(arg, root, false, placement.access(arg))
+    }) {
         return ReadVerdict::Sensitive;
     }
     let paths = argv_roles::path_arguments(argv);
@@ -576,6 +580,9 @@ fn argv_sensitive_access(argv: &[String], root: PathRoot<'_>, placement: Placeme
             .into_iter()
             .filter(|path| path.access != argv_roles::PathAccess::Write)
             .any(|path| {
+                if expand_equals(prefix.len() + path.index) {
+                    return true;
+                }
                 let word = if path.value.contains('\0') {
                     WordEvaluation::Partial(path.value.into())
                 } else {
@@ -588,7 +595,10 @@ fn argv_sensitive_access(argv: &[String], root: PathRoot<'_>, placement: Placeme
         // 未知命令或语法：退回逐参数检查。`--name=value` 同时检查整词与 `=` 后的值
         // （`--` 可能只是前一个选项的值）；`-Xvalue` 分不清选项名与附着值，维持跳过；
         // 普通词里的 `=` 是文件名的一部分，只按整词检查。
-        None => argv.iter().skip(1).any(|arg| {
+        None => argv.iter().enumerate().skip(1).any(|(index, arg)| {
+            if expand_equals(prefix.len() + index) {
+                return true;
+            }
             let check = |candidate: &str| {
                 let word = if candidate.contains('\0') {
                     WordEvaluation::Partial(candidate.into())
@@ -622,6 +632,30 @@ fn argv_sensitive_access(argv: &[String], root: PathRoot<'_>, placement: Placeme
     }
 }
 
+fn equals_path_is_unresolved(
+    syntax: &crate::shell::ShellWord,
+    spelling: &str,
+    context: &Context,
+    execution: ExecutionContext<'_>,
+) -> bool {
+    // 嵌套 shell 有自己的选项，外层 Bash 的 flavor 不能替它保证字面值。
+    syntax.may_expand_equals_path(spelling)
+        && (context.script_depth != 0 || execution.shell_may_expand_equals())
+}
+
+fn redirect_equals_path_is_unresolved(
+    redirect: &crate::shell::RedirectFact,
+    value: &WordEvaluation,
+    execution: ExecutionContext<'_>,
+) -> bool {
+    match value {
+        WordEvaluation::Resolved(path) | WordEvaluation::Partial(path) => {
+            equals_path_is_unresolved(&redirect.syntax, path, &redirect.context, execution)
+        }
+        WordEvaluation::Unknown => false,
+    }
+}
+
 /// 只读命令里能定位、且落在项目 `.kloop` 的参数，原文层不再按名字筛：它们已由
 /// 路径判定证明不是私有状态根。`echo`/`printf` 的文本不算——别的命令可能换个目录
 /// 重新解释它；嵌套 `-c` 的词范围属于它自己的源字符串，也不算。
@@ -647,7 +681,6 @@ fn mask_project_kloop_words(
         if command.context.script_depth != 0 || arguments_are_text(command) {
             continue;
         }
-        let home = home.filter(|_| !command.context.home_unknown);
         let home = home.filter(|_| !command.context.home_unknown);
         let words = command.evaluate_words(home);
         let placement = Placement::of_command(&placeholder_argv(&words), &command.context);
@@ -704,7 +737,15 @@ fn bash_reads_sensitive_path(
         let words = command.evaluate_words(home);
         let argv = placeholder_argv(&words);
         let placement = Placement::of_command(&argv, &command.context);
-        match argv_sensitive_access(&argv, root, placement) {
+        let expand_equals = |index: usize| {
+            equals_path_is_unresolved(
+                &command.words[index].syntax,
+                &argv[index],
+                &command.context,
+                execution,
+            )
+        };
+        match argv_sensitive_access(&argv, root, placement, expand_equals) {
             ReadVerdict::Clear => {}
             ReadVerdict::Unresolved => unresolved = true,
             ReadVerdict::Sensitive => return BashRead::Blocked,
@@ -717,7 +758,9 @@ fn bash_reads_sensitive_path(
         let home = home.as_deref().filter(|_| !redirect.context.home_unknown);
         let target = redirect.syntax.evaluate(home);
         let placement = Placement::of_shell(&redirect.context);
-        if evaluation_is_sensitive(&target, root, false, |spelling| placement.access(spelling)) {
+        if redirect_equals_path_is_unresolved(redirect, &target, execution)
+            || evaluation_is_sensitive(&target, root, false, |spelling| placement.access(spelling))
+        {
             return BashRead::Blocked;
         }
         if matches!(&target, WordEvaluation::Unknown)
@@ -1216,10 +1259,13 @@ fn write_targets(
         .filter(|redirect| redirect.direction == Direction::Write)
         .filter_map(|redirect| {
             let home = home.as_deref().filter(|_| !redirect.context.home_unknown);
-            write_target(
-                redirect.syntax.evaluate(home),
-                /*cwd_unknown*/ redirect.context.cwd_unknown,
-            )
+            let value = redirect.syntax.evaluate(home);
+            let value = if redirect_equals_path_is_unresolved(redirect, &value, execution) {
+                WordEvaluation::Unknown
+            } else {
+                value
+            };
+            write_target(value, /*cwd_unknown*/ redirect.context.cwd_unknown)
         })
         .collect();
     for command in &facts.commands {
@@ -1233,19 +1279,21 @@ fn write_targets(
         let Some(paths) = argv_roles::path_arguments(wrappers.argv) else {
             continue;
         };
-        let bare_equals_args = command
-            .bare_equals_argument_values(home.as_deref().filter(|_| !command.context.home_unknown));
+        let prefix_len = argv.len() - wrappers.argv.len();
         for path in paths.into_iter().filter(|path| path.access.writes()) {
             // 改写后的子命令已有自己的词事实，不能再把原始 marker 当真实输出。
             if wrappers.arguments_unknown && wrappers.rewrites_argument(path.value) {
                 continue;
             }
-            if bare_equals_args.iter().any(|value| value == path.value) {
-                // zsh EQUALS 展开后落点在 PATH 里，按未知写目标交给 deny/ask。
-                writes.push(WriteTarget::Unknown);
-                continue;
-            }
-            let value = if path.value.contains('\0') {
+            let index = prefix_len + path.index;
+            let value = if equals_path_is_unresolved(
+                &command.words[index].syntax,
+                &argv[index],
+                &command.context,
+                execution,
+            ) {
+                WordEvaluation::Unknown
+            } else if path.value.contains('\0') {
                 WordEvaluation::Partial(path.value.into())
             } else {
                 WordEvaluation::Resolved(path.value.into())
@@ -2142,11 +2190,13 @@ mod tests {
             None,
         );
         // zsh 的 `=report` 参数展开到 PATH 文件，不能按 cwd 下的 report 或字面 =report 定论。
-        assert!(
-            call.risk_writes
-                .iter()
-                .any(|target| matches!(target, WriteTarget::Unknown))
-        );
+        assert!(call.risk_writes.iter().any(|target| matches!(
+            target,
+            WriteTarget::Partial {
+                value_unknown: true,
+                ..
+            }
+        )));
         assert!(!call.risk_writes.iter().any(|target| matches!(
             target,
             WriteTarget::Resolved(path)

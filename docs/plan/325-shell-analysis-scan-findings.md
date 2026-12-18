@@ -178,5 +178,9 @@ macOS 默认配置（`auto_allow = true`）下，第 8 层本来就按沙箱放�
 - 五次复审追加：参数位置裸 `=cmd` 的写目标按未知交给 deny/ask（读仍按字面）；`risk_argv` 只展开命令位置，普通参数保持
   未知/字面，`bash(cat report)` 不再误拦 `cat =report`；`uniq` 操作数后的选项缺值也保留 POSIXLY_CORRECT 写目标；
   未知命令兜底的双重 `=` 检查只限 `--name=value`，`-X=.env` 维持跳过。
+- 六次复审中，文件参数保留 argv 下标，读写与重定向共用裸 `=cmd` 的落点判定。顶层 Bash/POSIX sh 按字面路径检查，
+  zsh、未声明 shell 的入口及嵌套脚本按可能展开处理。明确的文件访问落点未决时走敏感读写硬拦；同名的引用词仍按自身语法判定。
+  定向验证通过，包括 `permissions::` 250 项（另 1 项忽略）、`shell::` 37 项、`shell_programs::` 19 项、
+  `concurrency` 5 项和实际 POSIX shell 派发用例 1 项。未跑 workspace 全量、clippy、parity 或真实 zsh 端到端。
 - 验证：`cargo test -p kloop-core --lib shell::` 37 项、`plan325` 5 项、`permissions::` 249 项（另 1 项忽略）、`shell_programs::` 19 项、
   `concurrency` 5 项通过；`cargo fmt -p kloop-core`、`git diff --check` 通过；未跑 workspace 全量、clippy、parity、真实 API。

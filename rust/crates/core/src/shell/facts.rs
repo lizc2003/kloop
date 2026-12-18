@@ -163,39 +163,6 @@ impl CommandFact {
         plain
     }
 
-    /// 非命令位置里裸 `=cmd` 的原始拼写：zsh 会在参数位置展开成 PATH 文件，
-    /// 写目标必须保留未知落点，不能只按字面路径判断。
-    pub(crate) fn bare_equals_argument_values(
-        &self,
-        home: Option<&std::path::Path>,
-    ) -> Vec<String> {
-        let expanded: Vec<String> = self
-            .words
-            .iter()
-            .map(|word| match word.syntax.bare_equals_expansion() {
-                Some(target) => target,
-                None => match word.syntax.evaluate(home) {
-                    WordEvaluation::Resolved(text) | WordEvaluation::Partial(text) => text,
-                    WordEvaluation::Unknown => "\0unknown".into(),
-                },
-            })
-            .collect();
-        let positions = wrapper_command_positions(&expanded);
-        self.words
-            .iter()
-            .enumerate()
-            .filter_map(|(index, word)| {
-                if positions.contains(&index) || word.syntax.bare_equals_expansion().is_none() {
-                    return None;
-                }
-                match word.syntax.evaluate(home) {
-                    WordEvaluation::Resolved(value) | WordEvaluation::Partial(value) => Some(value),
-                    WordEvaluation::Unknown => None,
-                }
-            })
-            .collect()
-    }
-
     /// 与 [`Self::risk_argv`] 同样只供 blocklist，但按 syntax 求值且不做 EQUALS 展开：
     /// 循环绑定只细化 syntax，`bash(=helper *)` 仍能匹配字面命令名 `=helper`。
     pub(crate) fn bound_risk_argv(&self) -> Vec<String> {
@@ -580,15 +547,6 @@ fn analyze_depth(src: &str, depth: u8) -> BashFacts {
                         },
                         _ => Direction::Descriptor,
                     });
-                    let syntax = if direction == Direction::Write
-                        && syntax.bare_equals_expansion().is_some()
-                    {
-                        // zsh 的 `=cmd` 写目标会展开到 PATH 查到的文件，不能按字面路径
-                        // 当成写目标；读目标保留原拼写，路径检查仍能看见其中的 `.git` 等。
-                        ShellWord::unknown()
-                    } else {
-                        syntax
-                    };
                     let may_open_for_write = match direction {
                         Direction::Read | Direction::HereDoc | Direction::HereString => false,
                         Direction::Write | Direction::Descriptor => {

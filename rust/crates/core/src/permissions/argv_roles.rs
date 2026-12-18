@@ -27,6 +27,8 @@ impl PathAccess {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PathArgument<'a> {
+    /// 下标相对于 `path_arguments` 收到的 argv，含命令名。
+    pub index: usize,
     pub value: &'a str,
     pub access: PathAccess,
 }
@@ -127,8 +129,10 @@ fn metadata_paths<'a>(
     // 这些命令没有打开目标正文的选项；角色不明时仍检查所有值的元数据访问。
     option_paths(argv, spec, positionals).unwrap_or_else(|| {
         argv.iter()
+            .enumerate()
             .skip(1)
-            .map(|value| PathArgument {
+            .map(|(index, value)| PathArgument {
+                index,
                 value,
                 access: spec.positionals,
             })
@@ -347,7 +351,7 @@ fn walk_options<'a>(
     let mut pattern_source = false;
     // 第一个位置参数可能是模式，也可能是路径：`-f`/`--file` 可以出现在它后面
     // （getopt 会把选项换到前面），所以推迟到解析结束再决定。
-    let mut first_positional: Option<&'a str> = None;
+    let mut first_positional = None;
     let mut options_done = false;
     let mut index = 1;
     while let Some(raw) = argv.get(index) {
@@ -361,6 +365,7 @@ fn walk_options<'a>(
             match positionals {
                 Positionals::AllPaths => {
                     walked.paths.push(PathArgument {
+                        index,
                         value: arg,
                         access: spec.positionals,
                     });
@@ -368,9 +373,10 @@ fn walk_options<'a>(
                 }
                 Positionals::PatternThenPaths => {
                     if first_positional.is_none() && !pattern_source {
-                        first_positional = Some(arg);
+                        first_positional = Some((index, arg));
                     } else {
                         walked.paths.push(PathArgument {
+                            index,
                             value: arg,
                             access: spec.positionals,
                         });
@@ -383,7 +389,11 @@ fn walk_options<'a>(
                     } else {
                         PathAccess::Write
                     };
-                    walked.paths.push(PathArgument { value: arg, access });
+                    walked.paths.push(PathArgument {
+                        index,
+                        value: arg,
+                        access,
+                    });
                     walked.positional_paths.push(arg);
                 }
             }
@@ -396,6 +406,7 @@ fn walk_options<'a>(
             // POSIXLY_CORRECT 下第一个操作数之后的 `-x` 可能是输出文件名；默认模式
             // 仍按选项解析以保留后面的字面输出路径，这里额外记一个保守的写目标。
             walked.paths.push(PathArgument {
+                index,
                 value: arg,
                 access: PathAccess::Write,
             });
@@ -437,7 +448,11 @@ fn walk_options<'a>(
                 ) => {
                     pattern_source |= role.supplies_pattern();
                     if let Some(access) = role.access() {
-                        walked.paths.push(PathArgument { value, access });
+                        walked.paths.push(PathArgument {
+                            index,
+                            value,
+                            access,
+                        });
                     }
                     walked.long_values.push((name, value));
                     index += 1;
@@ -463,7 +478,11 @@ fn walk_options<'a>(
                     let value = next.as_str();
                     pattern_source |= role.supplies_pattern();
                     if let Some(access) = role.access() {
-                        walked.paths.push(PathArgument { value, access });
+                        walked.paths.push(PathArgument {
+                            index: index + 1,
+                            value,
+                            access,
+                        });
                     }
                     walked.long_values.push((name, value));
                     index += 2;
@@ -518,7 +537,11 @@ fn walk_options<'a>(
             pattern_source |= role.supplies_pattern();
             walked.short_values.push((ch, value));
             if let Some(access) = role.access() {
-                walked.paths.push(PathArgument { value, access });
+                walked.paths.push(PathArgument {
+                    index: index + usize::from(consumed_next),
+                    value,
+                    access,
+                });
             }
             break;
         }
@@ -526,9 +549,10 @@ fn walk_options<'a>(
     }
     if positionals == Positionals::PatternThenPaths
         && pattern_source
-        && let Some(first) = first_positional
+        && let Some((index, first)) = first_positional
     {
         walked.paths.push(PathArgument {
+            index,
             value: first,
             access: spec.positionals,
         });
@@ -551,6 +575,7 @@ fn parse_find(argv: &[String]) -> Option<Found<'_>> {
             "-f" => {
                 // BSD `-f` 后面是搜索根，即使它恰好叫 `-path` 也不是谓词。
                 found.paths.push(PathArgument {
+                    index: index + 1,
                     value: argv.get(index + 1)?,
                     access: PathAccess::Metadata,
                 });
@@ -572,6 +597,7 @@ fn parse_find(argv: &[String]) -> Option<Found<'_>> {
             break;
         }
         found.paths.push(PathArgument {
+            index,
             value: arg,
             access: PathAccess::Metadata,
         });
@@ -614,6 +640,7 @@ fn parse_find(argv: &[String]) -> Option<Found<'_>> {
             "-anewer" | "-cnewer" | "-mnewer" | "-Bnewer" | "-samefile" => {
                 index += 1;
                 found.paths.push(PathArgument {
+                    index,
                     value: argv.get(index)?,
                     access: PathAccess::Metadata,
                 });
@@ -622,6 +649,7 @@ fn parse_find(argv: &[String]) -> Option<Found<'_>> {
             _ if arg.starts_with("-newer") => {
                 index += 1;
                 found.paths.push(PathArgument {
+                    index,
                     value: argv.get(index)?,
                     access: PathAccess::Metadata,
                 });
@@ -631,6 +659,7 @@ fn parse_find(argv: &[String]) -> Option<Found<'_>> {
             "-files0-from" => {
                 index += 1;
                 found.paths.push(PathArgument {
+                    index,
                     value: argv.get(index)?,
                     access: PathAccess::Read,
                 });
@@ -640,6 +669,7 @@ fn parse_find(argv: &[String]) -> Option<Found<'_>> {
                 let formatted = arg == "-fprintf";
                 index += 1;
                 found.paths.push(PathArgument {
+                    index,
                     value: argv.get(index)?,
                     access: PathAccess::Write,
                 });
@@ -733,6 +763,7 @@ fn git_paths(argv: &[String]) -> Option<Vec<PathArgument<'_>>> {
             value
         };
         paths.push(PathArgument {
+            index,
             value,
             access: PathAccess::Read,
         });
@@ -741,11 +772,14 @@ fn git_paths(argv: &[String]) -> Option<Vec<PathArgument<'_>>> {
     if argv.get(index)? != "commit" {
         return None;
     }
-    paths.extend(option_paths(
-        &argv[index..],
-        &GIT_COMMIT,
-        Positionals::AllPaths,
-    )?);
+    paths.extend(
+        option_paths(&argv[index..], &GIT_COMMIT, Positionals::AllPaths)?
+            .into_iter()
+            .map(|mut path| {
+                path.index += index;
+                path
+            }),
+    );
     Some(paths)
 }
 

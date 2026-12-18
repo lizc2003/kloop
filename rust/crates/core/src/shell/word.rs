@@ -138,13 +138,17 @@ impl ShellWord {
         for part in &self.parts {
             match &part.kind {
                 PartKind::Text(value) if value.is_empty() => {}
-                PartKind::Text(value) => {
+                PartKind::Text(value) | PartKind::Pattern(value) => {
                     return part.quoting == Quoting::Bare && value.starts_with('=');
                 }
                 _ => return false,
             }
         }
         false
+    }
+
+    pub(crate) fn may_expand_equals_path(&self, spelling: &str) -> bool {
+        spelling.starts_with('=') && spelling.len() > 1 && self.starts_with_bare_equals()
     }
 
     /// zsh EQUALS 展开后的词（去掉一层开头的裸 `=`）；转义/引用开头的 `=` 和
