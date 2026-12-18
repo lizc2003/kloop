@@ -35,6 +35,7 @@
 `shell_programs::` 18、`concurrency` 5 项通过，fmt 与 `git diff --check`；未跑 workspace 全量、clippy、parity、真实 API。
 复审后读写共用裸 `=cmd` 路径检查。顶层 Bash/POSIX sh 用字面路径，可能发生 EQUALS 展开的文件访问按未决落点硬拒，
 引用和转义按 argv 下标保留。详见 plan 325 完成记录。
+后续复审区分了 xargs 改写和嵌套 shell，并将 shell flavor 接入审批回放。`==cmd` 按 zsh 的实际行为只消费一个 `=`。
 
 **Plan 322 ✅：memory 模块收尾与过期注释（2026-12-16）**。`sanitize_content` 先把 `\r\n` 归一为 `\n` 再单独替换 `\r`，`\r\r` 不再丢空行；`memory` 工具调用改走 `spawn_blocking`，避免持锁写删阻塞 runtime worker；列表与索引共用的读取不再重复校验，索引只读 frontmatter；目录存在/缺失/错误检查收拢成一处，`delete` 不再重复 `symlink_metadata`。条目索引行、完整渲染和类型名列表各收成一份，write 省略提示按单复数措辞，schema 的 name pattern 从 `MAX_NAME_BYTES` 派生；两个各写 80 份带 fsync 文件的截断测试合并，截断边界改用 `index_for` 在内存条目上测。修正七处过期注释与 plan 307 的 R1 注记。验证：core lib 过滤 `memory::` 24 项通过、`cargo fmt -p kloop-core`、`git diff --check`；未跑 workspace 全量、clippy、parity、真实 API。复审追加修复索引读取的字节上限与正文 UTF-8 校验、取消与 memory 提交的 `CommitGate` 原子竞争处理，以及同步信号驱动的等锁/提交后取消测试（`memory::` 29 项通过）。
 

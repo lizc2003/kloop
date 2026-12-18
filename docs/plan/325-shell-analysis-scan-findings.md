@@ -182,5 +182,10 @@ macOS 默认配置（`auto_allow = true`）下，第 8 层本来就按沙箱放�
   zsh、未声明 shell 的入口及嵌套脚本按可能展开处理。明确的文件访问落点未决时走敏感读写硬拦；同名的引用词仍按自身语法判定。
   定向验证通过，包括 `permissions::` 250 项（另 1 项忽略）、`shell::` 37 项、`shell_programs::` 19 项、
   `concurrency` 5 项和实际 POSIX shell 派发用例 1 项。未跑 workspace 全量、clippy、parity 或真实 zsh 端到端。
+- 七次复审将嵌套 `-c` 和 xargs 改写的范围标记分开。审批回放按本机规则解析 shell flavor，可用
+  `KLOOP_REPLAY_BASH` 指定录制所用的 shell。实测 zsh 的 `==cmd` 查找 PATH 中名为 `=cmd` 的程序，
+  命令识别与读写落点检查统一按一层展开。
+  定向验证通过，包括 `permissions::` 251 项（本机会话语料回放忽略）、`shell::` 37 项、
+  `concurrency` 5 项、fmt 和差异检查。
 - 验证：`cargo test -p kloop-core --lib shell::` 37 项、`plan325` 5 项、`permissions::` 249 项（另 1 项忽略）、`shell_programs::` 19 项、
   `concurrency` 5 项通过；`cargo fmt -p kloop-core`、`git diff --check` 通过；未跑 workspace 全量、clippy、parity、真实 API。

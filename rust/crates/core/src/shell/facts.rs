@@ -33,7 +33,9 @@ pub(crate) struct Context {
     pub home_unknown: bool,
     /// xargs 在执行前改写了词；未知位置的命令、参数不能按字面风险排除。
     pub argument_rewrite: bool,
-    /// 嵌套 -c 的范围属于它自己的源字符串，不能拿来裁外层原文。
+    /// 嵌套 `-c` 有自己的 shell 选项，独立于 argv 改写。
+    pub nested_shell: bool,
+    /// 嵌套正文与改写出的命令范围都不能拿来裁外层原文。
     pub script_depth: u8,
 }
 
@@ -928,6 +930,7 @@ fn push_word(words: &mut Vec<WordFact>, node: Node, range: Range<usize>, src: &s
 
 fn context(node: Node, depth: u8, cwd_unknown: bool, home_unknown: bool) -> Context {
     let mut context = Context {
+        nested_shell: depth != 0,
         script_depth: depth,
         cwd_unknown,
         home_unknown,

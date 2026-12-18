@@ -671,8 +671,8 @@ impl Permissions {
     /// Whether this tool call may run. A successful result may carry a safe,
     /// user-visible notice (for example, a project grant that ran once because
     /// durable persistence failed).
-    /// The sandbox-blind form (no auto-allow layer); dispatch uses
-    /// [`Permissions::check_call`] with the per-call sandbox verdict.
+    /// This form assumes an unknown shell flavor and leaves auto-allow disabled.
+    /// Dispatch passes its execution context to the gate directly.
     pub async fn check(&self, name: &str, input: &Value, depth: u8) -> Result<Verdict, String> {
         self.check_call(name, input, depth, /*sandbox_auto_allow*/ false)
             .await
@@ -683,8 +683,9 @@ impl Permissions {
     /// can know that (it is a fact of the call, not of the gate), so it
     /// arrives as a parameter.
     ///
-    /// For a caller outside any turn (a `!cmd` injection, a scheduled check):
-    /// there is no turn to stop, so a [`Decision::Stop`] reads as a plain denial.
+    /// This form assumes an unknown shell flavor and reports [`Decision::Stop`]
+    /// as a denial. Runtime dispatch, injections and scheduled checks pass the
+    /// selected flavor through the execution context.
     pub async fn check_call(
         &self,
         name: &str,
@@ -2758,6 +2759,9 @@ mod tests {
         for (command, execution, expected) in [
             ("cat =report", posix, None),
             ("cat =report", zsh, Some("reading this sensitive path")),
+            ("cat ==report", posix, None),
+            ("cat ==report", zsh, Some("reading this sensitive path")),
+            ("cat '==report'", zsh, None),
             ("cat < =report", posix, None),
             ("cat < =report", zsh, Some("reading this sensitive path")),
             ("cat '=report'", zsh, None),
@@ -2775,6 +2779,22 @@ mod tests {
             ),
             ("echo x > =report", posix, None),
             ("echo x > =report", zsh, Some("writing this sensitive path")),
+            (
+                "echo x > ==report",
+                zsh,
+                Some("writing this sensitive path"),
+            ),
+            ("xargs -I '{}' grep -e '{}' =report", posix, None),
+            (
+                "xargs -I '{}' grep -e '{}' =report",
+                zsh,
+                Some("reading this sensitive path"),
+            ),
+            (
+                "xargs -I '{}' cat =report '{}'",
+                posix,
+                Some("reading this sensitive path"),
+            ),
             (
                 "zsh -c 'cat =report'",
                 posix,

@@ -1970,7 +1970,7 @@ mod tests {
         assert_eq!(escaped.risk_argv()[0], "\0unknown");
         assert_eq!(escaped.bound_risk_argv()[0], "=sh");
         assert_eq!(analyze_bash_facts(r"\=sh -c 'cat .env'").commands.len(), 1);
-        assert_eq!(command("==rm -rf build").risk_argv()[0], "\0unknown");
+        assert_eq!(command("==rm -rf build").risk_argv()[0], "=rm");
         assert_eq!(command("==rm -rf build").bound_risk_argv()[0], "==rm");
         // 多层 `=env` 的视图只是原 argv 的切片，不复制参数，每一层都在。
         let chain_script = format!("{} rm -rf x", vec!["=env"; 100].join(" "));

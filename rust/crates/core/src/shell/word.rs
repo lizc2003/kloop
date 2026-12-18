@@ -151,8 +151,7 @@ impl ShellWord {
         spelling.starts_with('=') && spelling.len() > 1 && self.starts_with_bare_equals()
     }
 
-    /// zsh EQUALS 展开后的词（去掉一层开头的裸 `=`）；转义/引用开头的 `=` 和
-    /// `==cmd` 不展开。
+    /// zsh EQUALS 用第一个裸 `=` 后的拼写查找命令名，`==cmd` 查找 `=cmd`。
     pub(crate) fn bare_equals_expansion(&self) -> Option<String> {
         if !self.starts_with_bare_equals() {
             return None;
@@ -160,8 +159,7 @@ impl ShellWord {
         let WordEvaluation::Resolved(text) = self.evaluate(None) else {
             return None;
         };
-        let rest = text.strip_prefix('=')?;
-        (!rest.is_empty() && !rest.starts_with('=')).then(|| rest.to_string())
+        self.may_expand_equals_path(&text).then(|| text[1..].into())
     }
 
     pub fn evaluate(&self, home: Option<&Path>) -> WordEvaluation {

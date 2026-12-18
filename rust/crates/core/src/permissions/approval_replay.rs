@@ -12,12 +12,13 @@
 //! - `KLOOP_REPLAY_DIR`：语料根，下面一层是项目分区目录。
 //! - `KLOOP_REPLAY_SESSIONS`：取最近多少个根会话（子 agent 的文件并进它的根），默认 40。
 //! - `KLOOP_REPLAY_OUT`：另把汇总写成 JSON，供下一阶段对比。
+//! - `KLOOP_REPLAY_BASH`：录制时用的 shell 可执行文件绝对路径。缺省按本机规则发现 shell。
 //! - `KLOOP_REPLAY_ASSUME_DENIED`：原来脱沙箱跑、现在会进沙箱的调用，结果里没有拒绝痕迹，
 //!   离线不知道会不会被拒；设了它就按“全部被拒”替它们问升级，得到这部分询问的上界。
 //!
-//! 调用先过生产入口的 `normalize_tool_uses`（拆 `call_tool` 外壳、参数别名改名），权限门看到的
-//! 和真实分发一样。简化：每个项目的持久规则从窗口开头的空集开始累积；全局 deny/ask 规则、
-//! 权限模式都不回放（一律 manual）；fork 出来的会话按 tool_use id 去重。
+//! 调用与真实分发共用 `normalize_tool_uses` 和 shell flavor 的解析规则。每个项目的持久规则从
+//! 窗口开头的空集开始累积。回放统一使用 manual，省略全局 deny/ask 规则，fork 出来的会话按
+//! tool_use id 去重。
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -52,6 +53,7 @@ use crate::sandbox::DenialKind;
 use crate::sandbox::ExecutionContext;
 use crate::sandbox::SandboxDenial;
 use crate::sandbox::SandboxPolicy;
+use crate::shell_programs::{ShellFlavor, ShellOverrides, resolve_shell_programs};
 
 /// Says yes with the widest scope offered, so every memory that could spare a
 /// later question gets the chance to. For the network that is the session:
@@ -482,6 +484,18 @@ fn clip(text: &str, chars: usize) -> String {
     kloop_protocol::clip_chars(text, chars, "…").into_owned()
 }
 
+fn replay_execution<'a>(
+    name: &str,
+    policy: &'a SandboxPolicy,
+    bash_flavor: Option<ShellFlavor>,
+) -> ExecutionContext<'a> {
+    if name == "bash" {
+        ExecutionContext::sandboxed(Some(policy)).with_shell_flavor(bash_flavor)
+    } else {
+        ExecutionContext::sandboxed(None)
+    }
+}
+
 #[tokio::test]
 #[ignore = "reads the local session corpus; run by hand (plan 283)"]
 async fn approval_replay() {
@@ -489,6 +503,12 @@ async fn approval_replay() {
         println!("skipped: no session corpus (set KLOOP_REPLAY_DIR)");
         return;
     };
+    let (shells, _) = resolve_shell_programs(ShellOverrides {
+        bash: std::env::var_os("KLOOP_REPLAY_BASH").map(PathBuf::from),
+        ..ShellOverrides::default()
+    })
+    .expect("resolve the replay shell");
+    let bash_flavor = shells.bash.map(|shell| shell.flavor);
     // `network` assumes those calls were refused the network; any other value,
     // an unclassified refusal.
     let assume_denied = std::env::var("KLOOP_REPLAY_ASSUME_DENIED")
@@ -599,8 +619,6 @@ async fn approval_replay() {
                 tally.bash += 1;
                 tally.no_sandbox += usize::from(no_sandbox);
             }
-            // The executor's choice of sandbox context, as dispatch makes it.
-            let sandbox = (name == "bash").then_some(&policy);
             let outcome = gate
                 .gate_call(
                     &name,
@@ -608,7 +626,7 @@ async fn approval_replay() {
                     None,
                     None,
                     call.depth,
-                    ExecutionContext::sandboxed(sandbox),
+                    replay_execution(&name, &policy, bash_flavor),
                     None,
                 )
                 .await;
@@ -789,6 +807,31 @@ fn replay_gates_the_normalized_call() {
         replayed_call(&escaped),
         Some(("bash".to_string(), json!({"command": "cargo test"}), true))
     );
+}
+
+#[tokio::test]
+async fn approval_replay_uses_the_selected_shell_for_equals_paths() {
+    let cwd = std::env::current_dir().unwrap();
+    let policy = SandboxPolicy::workspace(&cwd, &[], false);
+    let gate =
+        Permissions::new(Mode::Bypass, &super::PermissionRules::default(), cwd, None).unwrap();
+    let input = json!({"command": "cat =report"});
+    for flavor in [ShellFlavor::PosixSh, ShellFlavor::Zsh] {
+        let result = gate
+            .check_call_with_execution(
+                "bash",
+                &input,
+                0,
+                replay_execution("bash", &policy, Some(flavor)),
+                None,
+            )
+            .await;
+        if flavor == ShellFlavor::Zsh {
+            assert!(result.unwrap_err().contains("reading this sensitive path"));
+        } else {
+            result.unwrap();
+        }
+    }
 }
 
 /// The replay reads every widening a recorded run went through, in order, and

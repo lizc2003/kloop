@@ -640,7 +640,7 @@ fn equals_path_is_unresolved(
 ) -> bool {
     // 嵌套 shell 有自己的选项，外层 Bash 的 flavor 不能替它保证字面值。
     syntax.may_expand_equals_path(spelling)
-        && (context.script_depth != 0 || execution.shell_may_expand_equals())
+        && (context.nested_shell || execution.shell_may_expand_equals())
 }
 
 fn redirect_equals_path_is_unresolved(

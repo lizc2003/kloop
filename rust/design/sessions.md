@@ -239,7 +239,9 @@ written before the next line the history writes. A rewind writes the backlog
 into the file it is leaving and gives the branch a backlog of its own, so a
 question never lands in a branch it was not asked in. Nothing on the resume path
 reads it: it is for offline counting (`permissions/approval_replay.rs`, an
-ignored test that replays the local corpus through the real gate). Prompts
+ignored test that replays the local corpus through the real gate). Replay
+uses the current machine's shell discovery rules. Set `KLOOP_REPLAY_BASH`
+to the recorded shell's absolute executable path when it differs. Prompts
 withdrawn by a stop or cancel leave no line, and harness commands (`!cmd`, a
 scheduled check) have no session channel and record nothing.
 
