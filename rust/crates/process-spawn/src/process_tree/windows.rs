@@ -518,6 +518,7 @@ fn create_suspended_root(
         stdin,
         stdout,
         stderr,
+        cancel,
         windows_debug_descendants: _,
     } = spec;
     if !executable.is_absolute() {
@@ -545,6 +546,9 @@ fn create_suspended_root(
         None
     };
     let creation_guard = crate::lock();
+    if cancel.as_ref().is_some_and(|cancelled| cancelled()) {
+        return Err(creation_cancelled());
+    }
     let mut stdio = prepare_stdio(stdin, stdout, stderr)?;
     let attributes =
         AttributeList::for_handles(&[stdio.stdin.raw(), stdio.stdout.raw(), stdio.stderr.raw()])?;
@@ -622,6 +626,10 @@ fn create_suspended_root(
         terminate_job_and_wait(&jobs.root, &process);
         return Err(io::Error::other("injected failure before root resume"));
     }
+    if cancel.as_ref().is_some_and(|cancelled| cancelled()) {
+        terminate_job_and_wait(&jobs.root, &process);
+        return Err(creation_cancelled());
+    }
     if unsafe { ResumeThread(thread.raw()) } == u32::MAX {
         let error = last_error();
         terminate_job_and_wait(&jobs.root, &process);
@@ -652,6 +660,10 @@ fn kill_unassigned_root(process: &OwnedHandle) {
         TerminateProcess(process.raw(), 1);
         WaitForSingleObject(process.raw(), INFINITE);
     }
+}
+
+fn creation_cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "process creation cancelled")
 }
 
 impl Debugger {

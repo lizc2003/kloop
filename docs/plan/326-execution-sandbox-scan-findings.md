@@ -120,7 +120,10 @@
 - 第 3 节：`ExecutionContext::sandboxed` 在策略不被平台应用时连 `auto_allow` 一起置 false；后台注册表注释写明完成条目保留
   是为了 `bash_output` 查旧 id；前台 Windows 进程树创建移到 `spawn_blocking`，后台保持同步（复审确认：取消丢弃 future 时
   脱离的阻塞任务不能在调用报 interrupted 后仍启动子进程）。
-- 复审追加：DNS 关键词也按去路径/引号后的词边界文本判定，路径里的 `getaddrinfo` 不再触发网络授权；词内撇号不再开启引号段；
+- 复审追加：DNS 关键词按词边界判定，路径 token 里的 `getaddrinfo` 不再触发网络授权；词内撇号不再开启引号段；
+  DNS 匹配保留带引号的多词解析错误（如 `gaierror(8, 'nodename nor servname provided, or not known')`），
+  路径 token 和单 token 引号名仍去掉；进程创建新增 `ProcessSpec::cancel_if`，前台阻塞 spawn 带取消 token
+  与 future 丢弃标志，进程创建锁后与 resume 前各检查一次，技能注入与定时检查被中止时也不会晚启动 shell；
   DESIGN 与完成记录把补换行限定在截断摘录，短输出仍是直接拼接。
 - 验证：`cargo test -p kloop-core --lib sandbox::tests::` 32 项、`tools::bash::background::` 22 项、
   `execution_provenance::` 8 项、`shell_env::` 15 项，前台大输出/截断标记/掩码拒绝定向各 1 项，

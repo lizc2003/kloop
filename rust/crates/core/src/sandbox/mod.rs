@@ -1418,7 +1418,12 @@ fn classify_lines(
         // (`node_modules/socket.io`, `src/listener.ts`, `tcp_server.go`); only
         // the message itself names the refused resource (plan 326).
         let hints = hint_text(&lower);
-        let dns = raw_dns && dns_keywords.iter().any(|k| has_hint(&hints, k));
+        let dns = raw_dns && {
+            let resolver = dns_text(&lower);
+            dns_keywords
+                .iter()
+                .any(|keyword| has_hint(&resolver, keyword))
+        };
         if !denied && !dns {
             continue;
         }
@@ -1441,30 +1446,58 @@ fn classify_lines(
 
 /// A line with quoted spans and path-like tokens removed, for hint matching.
 fn hint_text(line: &str) -> String {
-    let mut unquoted = String::with_capacity(line.len());
-    let mut quote: Option<char> = None;
-    let mut previous: Option<char> = None;
-    for ch in line.chars() {
-        match quote {
-            Some(open) if ch == open => quote = None,
-            Some(_) => {}
-            // An apostrophe inside a word ("can't") is wording, not a quote
-            // opener; treating it as one swallowed the rest of the line.
-            None if matches!(ch, '\'' | '"')
-                && !previous.is_some_and(|previous| previous.is_alphanumeric()) =>
-            {
-                quote = Some(ch);
-                unquoted.push(' ');
-            }
-            None => unquoted.push(ch),
-        }
-        previous = Some(ch);
-    }
-    unquoted
-        .split_whitespace()
+    strip_path_tokens(&quoted_text(line, |_| false))
+}
+
+/// Like [`hint_text`], but keeps a quoted multi-word phrase: resolver errors
+/// put the real message in quotes (`gaierror(8, 'nodename nor servname
+/// provided, or not known')`), while a quoted path-like or single-token name
+/// still is not wording. Path-like tokens are dropped after unquoting.
+fn dns_text(line: &str) -> String {
+    strip_path_tokens(&quoted_text(line, |content| {
+        let mut words = content.split_whitespace();
+        words.next().is_some()
+            && words.next().is_some()
+            && !content.split_whitespace().any(is_path_token)
+    }))
+}
+
+fn strip_path_tokens(text: &str) -> String {
+    text.split_whitespace()
         .filter(|token| !is_path_token(token))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn quoted_text(line: &str, keep_quoted: impl Fn(&str) -> bool) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut previous: Option<char> = None;
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        // An apostrophe inside a word ("can't") is wording, not a quote
+        // opener; treating it as one swallowed the rest of the line.
+        if matches!(ch, '\'' | '"') && !previous.is_some_and(|previous| previous.is_alphanumeric())
+        {
+            if let Some(offset) = chars[index + 1..].iter().position(|&closing| closing == ch) {
+                let end = index + 1 + offset;
+                let content: String = chars[index + 1..end].iter().collect();
+                out.push(' ');
+                if keep_quoted(&content) {
+                    out.push_str(&content);
+                }
+                out.push(' ');
+                previous = Some(ch);
+                index = end + 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        previous = Some(ch);
+        index += 1;
+    }
+    out
 }
 
 /// A token that is a filesystem path rather than error wording. URLs keep
@@ -2527,6 +2560,22 @@ mod tests {
             kind("can't bind socket: Permission denied"),
             DenialKind::Network
         );
+        assert_eq!(
+            kind("gaierror(8, 'nodename nor servname provided, or not known')"),
+            DenialKind::Network
+        );
+    }
+
+    /// A masked zero whose resolver error is quoted must still classify; the
+    /// quoted phrase is the error, not a path to strip.
+    #[test]
+    fn quoted_resolver_errors_still_classify_when_the_status_is_masked() {
+        let masked = classify_masked_denial(
+            "gaierror(8, 'nodename nor servname provided, or not known')",
+            true,
+        )
+        .expect("strong resolver wording");
+        assert_eq!(masked.kind, DenialKind::Network);
     }
 
     /// The escalated result keeps what had been refused: the unsandboxed run

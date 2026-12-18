@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::AsyncRead;
@@ -58,6 +59,7 @@ pub struct ProcessSpec {
     pub stdin: ProcessStdio,
     pub stdout: ProcessStdio,
     pub stderr: ProcessStdio,
+    cancel: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     #[cfg(windows)]
     windows_debug_descendants: bool,
 }
@@ -73,6 +75,7 @@ impl ProcessSpec {
             stdin: ProcessStdio::Null,
             stdout: ProcessStdio::Pipe,
             stderr: ProcessStdio::Pipe,
+            cancel: None,
             #[cfg(windows)]
             windows_debug_descendants: false,
         }
@@ -88,6 +91,14 @@ impl ProcessSpec {
 
     pub fn env_remove(&mut self, name: impl Into<OsString>) {
         self.env_remove.push(name.into());
+    }
+
+    /// Veto process creation: checked after the process-creation gate is
+    /// acquired and again before the root is resumed, so a caller cancelled
+    /// while a blocking spawn queued for the gate cannot start a child
+    /// afterwards (plan 326 review).
+    pub fn cancel_if(&mut self, check: impl Fn() -> bool + Send + Sync + 'static) {
+        self.cancel = Some(Arc::new(check));
     }
 
     #[cfg(windows)]
@@ -176,6 +187,17 @@ impl ProcessTreeKiller {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_creation_returns_interrupted_without_spawning() {
+        let mut spec = ProcessSpec::new(
+            std::env::current_exe().unwrap(),
+            std::env::current_dir().unwrap(),
+        );
+        spec.cancel_if(|| true);
+        let error = spawn(spec).err().expect("cancelled creation must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+    }
 
     #[tokio::test]
     async fn root_exit_is_reaped_and_tree_becomes_empty() {

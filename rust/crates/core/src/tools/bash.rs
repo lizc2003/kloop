@@ -12,6 +12,8 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -941,12 +943,28 @@ async fn run_foreground(
 /// Create a foreground process tree without blocking an async worker: on
 /// Windows `CreateProcessW` under the descendant debugger waits for startup and
 /// the process-creation gate, which can stall concurrent bash, hook, and MCP
-/// spawns (plan 326). Background spawning stays synchronous so turn
-/// cancellation cannot drop a future while a detached task still starts a
-/// child; Unix keeps the direct synchronous call too.
+/// spawns (plan 326). The process-spawn layer checks `cancel_if` after taking
+/// the creation gate and before resuming the child, so a future dropped by any
+/// caller — skill injections, scheduled checks, dispatcher cancellation — cannot
+/// leave a detached task that starts a shell afterwards. Background spawning
+/// stays synchronous for the same reason.
 pub(super) async fn spawn_process_tree(
-    spec: kloop_process_spawn::ProcessSpec,
+    mut spec: ProcessSpec,
+    cancel: &CancellationToken,
 ) -> std::io::Result<kloop_process_spawn::ProcessTreeChild> {
+    struct AbandonOnDrop(Arc<AtomicBool>);
+
+    impl Drop for AbandonOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&abandoned);
+    let token = cancel.clone();
+    spec.cancel_if(move || flag.load(Ordering::Acquire) || token.is_cancelled());
+    let _abandoned = AbandonOnDrop(abandoned);
     #[cfg(windows)]
     {
         tokio::task::spawn_blocking(move || kloop_process_spawn::spawn_process_tree(spec))
@@ -984,9 +1002,13 @@ async fn run_process_foreground_inner(
     spec.stdin = ProcessStdio::Null;
     spec.stdout = ProcessStdio::Pipe;
     spec.stderr = ProcessStdio::Pipe;
-    let mut child = spawn_process_tree(spec)
-        .await
-        .with_context(|| format!("{tool}: failed to spawn shell"))?;
+    let mut child = match spawn_process_tree(spec, cancel).await {
+        Ok(child) => child,
+        Err(_) if cancel.is_cancelled() => bail!("interrupted"),
+        Err(error) => {
+            return Err(error).with_context(|| format!("{tool}: failed to spawn shell"));
+        }
+    };
     let killer = child.killer();
     let stdout = child
         .take_stdout()

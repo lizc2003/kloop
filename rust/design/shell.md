@@ -118,8 +118,12 @@ user already configured that variable (plan 326, matching Visual Studio's
 default since 2015). Process-tree creation for foreground runs uses a blocking task on Windows so a
 stalled `CreateProcessW` or debugger startup wait does not hold a Tokio worker;
 background creation stays synchronous so turn cancellation cannot detach a
-task that later starts a child. The debug-event round trips remain the price of
-admission and are unmeasured on Windows hardware.
+task that later starts a child. The blocking spawn gets the caller's cancel
+token plus an abandon-on-drop flag, and process creation checks them after
+taking the process-creation gate and again before resuming the root, so a
+future dropped by skill injections or an aborted scheduled check cannot launch
+a shell afterwards. The debug-event round trips remain the price of admission
+and are unmeasured on Windows hardware.
 
 The stdio handle-list owns both its attribute storage and handle-value array until
 `CreateProcessW` completes. A workspace-wide child-creation gate serializes that

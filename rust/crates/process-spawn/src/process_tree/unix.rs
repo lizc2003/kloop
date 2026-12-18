@@ -32,6 +32,12 @@ pub(super) struct Child {
 }
 
 pub(super) fn spawn(spec: ProcessSpec) -> io::Result<Child> {
+    if spec.cancel.as_ref().is_some_and(|cancelled| cancelled()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "process creation cancelled",
+        ));
+    }
     let mut command = tokio::process::Command::new(&spec.executable);
     command
         .args(spec.args)
