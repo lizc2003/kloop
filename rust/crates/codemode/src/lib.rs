@@ -19,7 +19,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
@@ -113,6 +112,7 @@ impl Default for Limits {
 const STOP_NONE: u8 = 0;
 const STOP_CANCEL: u8 = 1;
 const STOP_CPU: u8 = 2;
+const STOP_APPROVAL: u8 = 3;
 
 const MAX_WORKFLOW_SOURCE_BYTES: usize = 512 * 1024;
 const MAX_WORKFLOW_ARGS_BYTES: usize = 512 * 1024;
@@ -619,6 +619,7 @@ async fn run_js(
     install_interrupt_handler(
         &rt,
         cancel.clone(),
+        stop.clone(),
         stop_reason.clone(),
         host_activity.clone(),
         limits.cpu_burst,
@@ -638,19 +639,17 @@ async fn run_js(
         let host_calls = host_calls.clone();
         async move {
             stop.cancelled().await;
-            let mut active = host_calls.subscribe();
-            while *active.borrow() != 0 {
-                if active.changed().await.is_err() {
-                    break;
-                }
-            }
+            host_calls.wait_idle().await;
         }
     };
     let result = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(anyhow!("program interrupted")),
         result = ctx.async_with(async |ctx| {
-            install_host_functions(&ctx, bridge, surface, host_activity, host_calls)?;
+            if stop.is_cancelled() {
+                return Err(anyhow!("program stopped by the user"));
+            }
+            install_host_functions(&ctx, bridge, surface, host_activity, &host_calls, &stop)?;
             ctx.eval::<(), _>(prelude.as_bytes())
                 .catch(&ctx)
                 .map_err(|e| anyhow!("codemode: prelude failed: {e}"))?;
@@ -666,9 +665,15 @@ async fn run_js(
                     .map_err(|e| e.to_string())
             }
             .await;
+            // Keep driving QuickJS's host futures after the root promise settles.
+            // Returning here immediately would drop pending siblings on a No.
+            if stop.is_cancelled() {
+                host_calls.wait_idle().await;
+            }
             outcome.map_err(|raw| match stop_reason.load(Ordering::Relaxed) {
                 STOP_CANCEL => anyhow!("program interrupted"),
                 STOP_CPU => anyhow!("program killed: exceeded CPU time limit"),
+                STOP_APPROVAL => anyhow!("program stopped by the user"),
                 _ => anyhow!("{raw}"),
             })
         }) => result,
@@ -680,26 +685,21 @@ async fn run_js(
 /// Tracks host calls currently in flight so the stop token can wait for them
 /// to settle before ending a suspended script.
 struct HostCalls {
-    active: AtomicUsize,
-    changed: watch::Sender<usize>,
+    active: watch::Sender<usize>,
 }
 
 impl HostCalls {
     fn new() -> Self {
-        let (changed, _) = watch::channel(0);
-        Self {
-            active: AtomicUsize::new(0),
-            changed,
-        }
+        let (active, _) = watch::channel(0);
+        Self { active }
     }
 
-    fn subscribe(&self) -> watch::Receiver<usize> {
-        self.changed.subscribe()
+    async fn wait_idle(&self) {
+        let _ = self.active.subscribe().wait_for(|count| *count == 0).await;
     }
 
     fn enter(self: &Arc<Self>) -> HostCallGuard {
-        let count = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.changed.send_replace(count);
+        self.active.send_modify(|count| *count += 1);
         HostCallGuard {
             calls: Arc::clone(self),
         }
@@ -712,14 +712,14 @@ struct HostCallGuard {
 
 impl Drop for HostCallGuard {
     fn drop(&mut self) {
-        let count = self.calls.active.fetch_sub(1, Ordering::SeqCst) - 1;
-        let _ = self.calls.changed.send_replace(count);
+        self.calls.active.send_modify(|count| *count -= 1);
     }
 }
 
 async fn install_interrupt_handler(
     rt: &AsyncRuntime,
     cancel: CancellationToken,
+    stop: CancellationToken,
     stop_reason: Arc<AtomicU8>,
     host_activity: Arc<AtomicBool>,
     cpu_burst: Duration,
@@ -733,12 +733,22 @@ async fn install_interrupt_handler(
     const AWAIT_GAP: Duration = Duration::from_millis(50);
     let mut burst_start: Option<Instant> = None;
     let mut last_tick: Option<Instant> = None;
+    let mut stop_started = None;
     rt.set_interrupt_handler(Some(Box::new(move || {
         if cancel.is_cancelled() {
             stop_reason.store(STOP_CANCEL, Ordering::Relaxed);
             return true;
         }
         let now = Instant::now();
+        // Give JS a chance to consume an in-flight result. Bound that work even
+        // if the script keeps scheduling new Promise jobs.
+        if stop.is_cancelled() {
+            if now.duration_since(*stop_started.get_or_insert(now)) >= cpu_burst {
+                stop_reason.store(STOP_APPROVAL, Ordering::Relaxed);
+                return true;
+            }
+            return false;
+        }
         if host_activity.swap(false, Ordering::Relaxed) {
             burst_start = Some(now);
         } else {
@@ -762,21 +772,29 @@ fn install_host_functions(
     bridge: Arc<dyn HostBridge>,
     surface: JsSurface,
     host_activity: Arc<AtomicBool>,
-    host_calls: Arc<HostCalls>,
+    host_calls: &Arc<HostCalls>,
+    stop: &CancellationToken,
 ) -> Result<()> {
     let globals = ctx.globals();
 
     if matches!(surface, JsSurface::Program) {
         let tool_bridge = bridge.clone();
         let tool_activity = host_activity.clone();
-        let tool_calls = host_calls.clone();
+        let tool_calls = Arc::clone(host_calls);
+        let tool_stop = stop.clone();
         let call_tool = Function::new(
             ctx.clone(),
             Async(move |name: String, args_json: String| {
                 let bridge = tool_bridge.clone();
                 let activity = tool_activity.clone();
                 let calls = tool_calls.clone();
+                let stop = tool_stop.clone();
                 async move {
+                    // A post-stop call cannot start. Leave its Promise pending
+                    // so retries cannot keep the VM busy while the engine drains.
+                    if stop.is_cancelled() {
+                        return std::future::pending().await;
+                    }
                     let args: Value = serde_json::from_str(&args_json).unwrap_or(Value::Null);
                     let _active = calls.enter();
                     let result = bridge.call_tool(name, args).await;
@@ -793,14 +811,19 @@ fn install_host_functions(
 
     let agent_bridge = bridge.clone();
     let agent_activity = host_activity;
-    let agent_calls = host_calls;
+    let agent_calls = Arc::clone(host_calls);
+    let agent_stop = stop.clone();
     let agent = Function::new(
         ctx.clone(),
         Async(move |call_id: String, prompt: String, opts_json: String| {
             let bridge = agent_bridge.clone();
             let activity = agent_activity.clone();
             let calls = agent_calls.clone();
+            let stop = agent_stop.clone();
             async move {
+                if stop.is_cancelled() {
+                    return std::future::pending().await;
+                }
                 let opts: Value = serde_json::from_str(&opts_json).unwrap_or(Value::Null);
                 let _active = calls.enter();
                 let result = bridge.call_agent(call_id, prompt, opts).await;

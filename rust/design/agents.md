@@ -586,11 +586,13 @@ suspended on a promise that never settles has no tick and no host future at all,
 so the engine races the cancellation token against the whole execution — that
 race, not the handler, is what lets `stop_program` end it. Both agent bridges
 also check the token at entry and prefer it in their slot `select!`, so a stopped
-Program or Workflow cannot start one more child. The execution's own approval
-stop is also passed to the engine: it waits for already-started host calls to
-settle, then ends a script still suspended on a promise whose remaining calls
-would not run (foreground Program passes its turn's stop, background Program and
-Workflow pass their own). Orchestration limits are:
+Program or Workflow cannot start one more child. Foreground Program passes its
+turn's approval stop to the engine. Background Program and Workflow pass their
+own. After an approval stop, the engine lets in-flight host calls settle even
+if the root promise has already returned. New host calls suspend the script at
+the next await, and the engine ends a suspended script when the in-flight calls
+are done. JavaScript that keeps running after a stop gets one bounded interval
+using the existing CPU-burst limit. Orchestration limits are:
 
 - `max_agents` — hard cap on total live-miss `agent()` calls (default 1000); the
   next call throws instead of allowing an unbounded loop.
@@ -783,8 +785,9 @@ that reason, never a completed result. The run lease is held by the supervisor
 through terminal file publication and delivery, so another attempt on the same
 `wf_*` cannot race those writes. The terminal file and lifecycle event follow
 the registry's single atomic finish decision: a cancellation that wins before
-that decision writes no result/error file and reports Aborted, while one arriving
-after a finishing decision observes the completed terminal instead of racing it.
+that decision writes no result/error file and reports Aborted. Once publication
+starts, later stop requests report that the execution is finishing until its
+final status is available.
 
 Passing `schema` in a Workflow `agent()` call activates the internal
 **`structured_output`** protocol for that child. The requested JSON Schema is
@@ -803,8 +806,9 @@ why no answer followed. A valid value
 ends the child turn and reaches JavaScript as its native JSON type. The final
 verdict is taken once after the round's async subdirectory-instruction discovery;
 when an ordinary call in the same batch stopped or interrupted the turn, the
-synthetic tool's receipt is rejected in that same verdict, so history never
-claims the value was accepted when it was discarded. A value
+synthetic tool's receipt is rejected in that same verdict. A round without an
+accepted structured value can still observe cancellation during history
+persistence before checking the round limit. A value
 accepted just before late work pulls the child into another round is kept with
 the turn: if the model then ends without calling the tool again, that value is
 the result rather than a missed-delivery nudge. That final ending drains late

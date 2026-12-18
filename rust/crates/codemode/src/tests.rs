@@ -585,10 +585,13 @@ async fn approval_stop_ends_a_program_parked_on_a_never_settling_promise() {
     assert!(error.contains("stopped"), "{error}");
 }
 
+#[derive(Default)]
 struct StopGateBridge {
-    started: Arc<tokio::sync::Notify>,
+    started: tokio::sync::Notify,
     release: Arc<tokio::sync::Notify>,
-    returned: Arc<std::sync::atomic::AtomicBool>,
+    finished: Arc<tokio::sync::Notify>,
+    script_returning: tokio::sync::Notify,
+    stop: CancellationToken,
 }
 
 impl HostBridge for StopGateBridge {
@@ -600,68 +603,143 @@ impl HostBridge for StopGateBridge {
         &self,
         call_id: String,
         prompt: String,
-        _opts: Value,
+        opts: Value,
     ) -> BoxFuture<Result<Value, String>> {
-        let started = Arc::clone(&self.started);
+        if matches!(prompt.as_str(), "stop" | "retry") {
+            let stop = self.stop.clone();
+            return Box::pin(async move {
+                stop.cancel();
+                Err(format!("{prompt} refused"))
+            });
+        }
+        self.started.notify_one();
         let release = Arc::clone(&self.release);
-        let returned = Arc::clone(&self.returned);
+        let finished = Arc::clone(&self.finished);
         Box::pin(async move {
-            started.notify_one();
             release.notified().await;
-            returned.store(true, std::sync::atomic::Ordering::SeqCst);
-            Ok(Value::String(format!("agent#{call_id}: {prompt}")))
+            finished.notify_one();
+            Ok(Value::String(format!("agent#{call_id}[{opts}]: {prompt}")))
         })
     }
 
-    fn log(&self, _message: String) {}
+    fn log(&self, _message: String) {
+        self.script_returning.notify_one();
+    }
 }
 
 /// The approval stop must let an already-started host call finish, then end a
 /// script suspended on a promise that will never settle.
 #[tokio::test]
 async fn approval_stop_waits_for_the_in_flight_host_call_then_ends_a_suspended_script() {
-    let started = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let bridge = Arc::new(StopGateBridge {
-        started: Arc::clone(&started),
-        release: Arc::clone(&release),
-        returned: Arc::clone(&returned),
-    });
-    let stop = CancellationToken::new();
-    let run_stop = stop.clone();
-    let mut handle = tokio::spawn(async move {
-        run_program_with_stop(
-            "const value = await agent('work'); await new Promise(() => {}); return value;",
-            &tool_names(),
-            bridge,
-            CancellationToken::new(),
-            run_stop,
-            Limits::default(),
-        )
-        .await
-    });
-    tokio::time::timeout(Duration::from_secs(2), started.notified())
+    let bridge = Arc::new(StopGateBridge::default());
+    let mut handle = spawn_stoppable_program(
+        "const value = await agent('work'); await new Promise(() => {}); return value;",
+        bridge.clone(),
+    );
+    tokio::time::timeout(Duration::from_secs(2), bridge.started.notified())
         .await
         .expect("host call did not start");
-    stop.cancel();
+    bridge.stop.cancel();
     assert!(
         tokio::time::timeout(Duration::from_millis(50), &mut handle)
             .await
             .is_err(),
         "approval stop killed an in-flight host call"
     );
-    release.notify_one();
+    bridge.release.notify_one();
     let outcome = tokio::time::timeout(Duration::from_secs(2), handle)
         .await
         .expect("stopped script stayed suspended")
         .unwrap();
     let error = outcome.unwrap_err().to_string();
     assert!(error.contains("stopped"), "{error}");
-    assert!(
-        returned.load(std::sync::atomic::Ordering::SeqCst),
-        "the in-flight host call did not finish"
+    tokio::time::timeout(Duration::ZERO, bridge.finished.notified())
+        .await
+        .expect("the in-flight host call did not finish");
+}
+
+#[tokio::test]
+async fn approval_stop_drains_an_in_flight_sibling_after_the_script_returns() {
+    let bridge = Arc::new(StopGateBridge::default());
+    let handle = spawn_stoppable_program(
+        "agent('work'); try { await agent('stop'); } catch {} log('returning'); return 'done';",
+        bridge.clone(),
     );
+    tokio::time::timeout(Duration::from_secs(2), bridge.script_returning.notified())
+        .await
+        .expect("the script did not reach its return");
+    tokio::time::timeout(Duration::ZERO, bridge.started.notified())
+        .await
+        .expect("the sibling did not start");
+    assert!(!handle.is_finished(), "the sibling was still in flight");
+    bridge.release.notify_one();
+    let value = tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("the run did not finish")
+        .unwrap()
+        .unwrap();
+    assert_eq!(value, "done");
+    tokio::time::timeout(Duration::ZERO, bridge.finished.notified())
+        .await
+        .expect("the in-flight sibling did not finish");
+}
+
+#[tokio::test]
+async fn approval_stop_ends_a_script_that_catches_rejected_calls_and_retries() {
+    let bridge = Arc::new(StopGateBridge::default());
+    let handle = spawn_stoppable_program(
+        "try { await agent('stop'); } catch {} \
+         for (let i = 0; i < 100; ++i) { try { await agent('retry'); } catch {} } \
+         return 'kept retrying';",
+        bridge,
+    );
+    let error = tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("the run did not stop")
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, "program stopped by the user");
+}
+
+#[tokio::test]
+async fn approval_stop_bounds_js_that_keeps_computing_after_the_last_call() {
+    let bridge = Arc::new(StopGateBridge::default());
+    let stop = bridge.stop.clone();
+    let limits = Limits {
+        cpu_burst: Duration::from_millis(30),
+        ..Limits::default()
+    };
+    let error = run_program_with_stop(
+        "try { await agent('stop'); } catch {} while (true) {}",
+        &tool_names(),
+        bridge,
+        CancellationToken::new(),
+        stop,
+        limits,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert_eq!(error, "program stopped by the user");
+}
+
+fn spawn_stoppable_program(
+    source: &'static str,
+    bridge: Arc<StopGateBridge>,
+) -> tokio::task::JoinHandle<Result<String>> {
+    tokio::spawn(async move {
+        let stop = bridge.stop.clone();
+        run_program_with_stop(
+            source,
+            &tool_names(),
+            bridge,
+            CancellationToken::new(),
+            stop,
+            Limits::default(),
+        )
+        .await
+    })
 }
 
 /// Tool calls that return quickly used to look like one continuous synchronous

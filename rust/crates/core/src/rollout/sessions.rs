@@ -114,6 +114,8 @@ impl SessionRead {
             poisoned: false,
             #[cfg(test)]
             fail_next_append: false,
+            #[cfg(test)]
+            cancel_on_tool_results: None,
         };
         if repair.changed {
             rollout.append_repaired(&snapshot, &repair.stats)?;

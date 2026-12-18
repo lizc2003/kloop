@@ -170,3 +170,13 @@ shutdown 各条路径上加减一致；单条消息的上限（8KB）小于一�
   `tools::background_executions::`/`tools::subagent::` 62、相关 agent 过滤集通过；`cargo check --workspace --all-targets`、
   `cargo xwin check -p kloop-core --target x86_64-pc-windows-msvc --lib`、fmt、`git diff --check`；未跑 clippy、parity、
   真实 API 与 Windows 实机。
+
+## 复审修订（四）
+
+- 审批 No 后，根 Promise 即使先返回，QuickJS 仍会驱动在途宿主调用直到完成。之后提交的宿主调用留在挂起状态，脚本不能靠
+  捕获并重试错误持续占用解释器。持续执行的 JS 用现有 CPU burst 上限收尾。新增引擎回归覆盖提前返回、捕获后重试和持续计算。
+- 无已接受结构化值的工具批次在写完历史后再检查显式取消，回合顶部也先检查取消再判断轮次上限。回归在最后一轮工具结果写入时
+  注入取消。已接受值的结构化回执与终态仍共用写入前裁决。
+- 终态文件发布期间，`stop_workflow` 等入口报告正在收尾。回归在发布闭包内请求停止，再模拟文件写入失败，断言最终状态为 Failed。
+- 验证：`cargo test --locked -p kloop-codemode` 40 项，core lib 定向过滤共 117 项，格式与 Git 差异检查通过。验证范围为
+  本机局部测试，未跑 workspace 全量、clippy、parity、真实 API 或 Windows。

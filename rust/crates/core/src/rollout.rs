@@ -214,6 +214,8 @@ pub struct Rollout {
     /// cannot inject this any more — the writer already owns an open handle.
     #[cfg(test)]
     fail_next_append: bool,
+    #[cfg(test)]
+    cancel_on_tool_results: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl Drop for Rollout {
@@ -361,6 +363,8 @@ impl Rollout {
             poisoned: false,
             #[cfg(test)]
             fail_next_append: false,
+            #[cfg(test)]
+            cancel_on_tool_results: None,
         }
     }
 
@@ -592,6 +596,14 @@ impl Rollout {
         self.fail_next_append = true;
     }
 
+    #[cfg(test)]
+    pub(crate) fn inject_cancel_on_tool_results(
+        &mut self,
+        cancel: tokio_util::sync::CancellationToken,
+    ) {
+        self.cancel_on_tool_results = Some(cancel);
+    }
+
     fn ensure_lease(&mut self) -> io::Result<()> {
         if self.lease.is_none() {
             self.lease = Some(SessionLease::open_or_create(&self.path).map_err(|error| {
@@ -640,6 +652,17 @@ impl Rollout {
         let file = lease.transcript_mut();
         file.seek(io::SeekFrom::End(0))?;
         writeln!(file, "{json}")?;
+        #[cfg(test)]
+        if self.cancel_on_tool_results.is_some()
+            && let RolloutLine::Message { message, .. } = &line
+            && message
+                .content
+                .iter()
+                .any(|block| matches!(block, kloop_protocol::ContentBlock::ToolResult { .. }))
+            && let Some(cancel) = self.cancel_on_tool_results.take()
+        {
+            cancel.cancel();
+        }
         if line.needs_sync() {
             file.sync_data()?;
         }

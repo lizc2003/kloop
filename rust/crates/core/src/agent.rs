@@ -1113,7 +1113,7 @@ impl Turn<'_> {
                 ),
             }
         };
-        let (results, mut structured_output, accepted_id) =
+        let (results, structured_output, accepted_id) =
             journal_tool_calls(self.history, journal_notes, dispatch).await;
         let results = merge_invalid_results(blocks, invalid, results);
         let mut message = Message::tool_results(results);
@@ -1141,30 +1141,33 @@ impl Turn<'_> {
         } else {
             None
         };
-        if stopped.is_some() {
-            if let Some(id) = accepted_id {
-                for block in &mut message.content {
-                    if let ContentBlock::ToolResult { tool_use_id, .. } = block
-                        && tool_use_id == &id
-                    {
-                        *block = crate::structured_output::error_result(
-                            id.clone(),
-                            "the turn was stopped before this value was delivered",
-                        );
-                        break;
-                    }
+        if stopped.is_some()
+            && let Some(id) = accepted_id
+        {
+            for block in &mut message.content {
+                if let ContentBlock::ToolResult { tool_use_id, .. } = block
+                    && tool_use_id == &id
+                {
+                    *block = crate::structured_output::error_result(
+                        id,
+                        "the turn was stopped before this value was delivered",
+                    );
+                    break;
                 }
             }
-            structured_output = None;
         }
-        // Record results BEFORE checking cancellation so every tool_use has a
-        // paired tool_result and history stays legal for the next request.
+        // Persist every tool result before handing back the round's verdict.
         self.history.record(message);
         // Tool-hook stdout follows the results it commented on, as extra
         // user-message context.
         for text in std::mem::take(&mut *ctx.hook_context.lock().unwrap_or_else(|e| e.into_inner()))
         {
             self.history.record(Message::injected(Injected::Hook, text));
+        }
+        // A batch without an accepted structured value has no success receipt
+        // to reconcile and can still observe an interrupt during persistence.
+        if structured_output.is_none() && self.cancel.is_cancelled() {
+            return RoundStep::Stop(Ending::stop(EndReason::Aborted, round + 1));
         }
         if let Some(reason) = stopped {
             return RoundStep::Stop(Ending::stop(reason, round + 1));
@@ -1243,10 +1246,11 @@ async fn turn_rounds(
         // dispatch's journal, compaction, a request stub. Say so before this
         // round asks the model anything.
         report_persistence_warning(turn.history, ui.as_ref());
-        // A No answered during the last batch ends the turn here, before the
-        // model is asked for anything more: the next word is the user's. At the
-        // loop head, not in `dispatch_round`, so it also catches a No that a
-        // foreground sibling answered after this turn's own batch had ended.
+        // An interrupt or a sibling's No may land after the previous batch
+        // settled. Check both before choosing a round-limit outcome.
+        if cancel.is_cancelled() {
+            break 'turn Ending::stop(EndReason::Aborted, turn.rounds);
+        }
         if options.stop.is_cancelled() {
             break 'turn Ending::stop(EndReason::Stopped, turn.rounds);
         }

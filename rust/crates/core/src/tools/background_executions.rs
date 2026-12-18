@@ -610,7 +610,10 @@ impl BackgroundExecutions {
                 ExecutionState::CancelRequested => {
                     return Err(format!("stop already requested for {id}"));
                 }
-                ExecutionState::Finishing(status) | ExecutionState::Terminal(status) => {
+                ExecutionState::Finishing(_) => {
+                    return Err(format!("{id} is finishing and can no longer be stopped"));
+                }
+                ExecutionState::Terminal(status) => {
                     return Err(format!(
                         "{id} is not running (status: {})",
                         status_text(status)
@@ -1327,6 +1330,42 @@ mod tests {
             .unwrap();
         assert_eq!(prepared, Some((ExecutionStatus::Aborted, false)));
         assert_eq!(terminal, ExecutionStatus::Aborted);
+    }
+
+    #[test]
+    fn stop_during_publication_does_not_report_a_provisional_success() {
+        let ctx = test_ctx(0, "stop-during-publication");
+        let registry = &ctx.cfg.background_executions;
+        let id = "workflow-1";
+        registry
+            .register(
+                ExecutionKind::Workflow,
+                id,
+                "desc",
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let registration = registry.test_registration(id).unwrap();
+        let terminal = registry.finish_and_deliver(
+            &registration,
+            ExecutionStatus::Completed,
+            &ctx.ui,
+            id,
+            None,
+            crate::event::BackgroundTaskKind::Workflow,
+            "desc",
+            super::super::background_registry::status_detail,
+            |_, _| {
+                assert_eq!(
+                    registry.request_stop(ExecutionKind::Workflow, id),
+                    Err(format!("{id} is finishing and can no longer be stopped")),
+                );
+                (ExecutionStatus::Failed, None, None)
+            },
+            &ctx.cfg.inbox,
+        );
+        assert_eq!(terminal, Some(ExecutionStatus::Failed));
+        assert_eq!(registry.status(id), terminal);
     }
 
     #[test]

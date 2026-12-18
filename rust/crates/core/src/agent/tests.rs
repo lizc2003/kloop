@@ -1268,6 +1268,43 @@ async fn structured_output_does_not_override_a_stop_from_the_same_batch() {
 }
 
 #[tokio::test]
+async fn cancel_during_tool_result_persistence_wins_over_the_round_limit() {
+    let (provider, seen) = Provider::mock_recording(vec![MockTurn::Blocks(vec![tool_use_named(
+        "read",
+        "read_file",
+        json!({"path": "missing.txt"}),
+    )])]);
+    let cfg = crate::tools::testutil::TestConfig::new("cancel-during-tool-result-write")
+        .provider(provider)
+        .max_rounds(Some(1))
+        .build();
+    let cancel = CancellationToken::new();
+    let path = cfg
+        .offload_dir
+        .join(format!("cancel-in-append-{}.jsonl", std::process::id()));
+    let mut rollout =
+        crate::rollout::Rollout::new_with_initial_route(path.clone(), &cfg.provider_route).unwrap();
+    rollout.inject_cancel_on_tool_results(cancel.clone());
+    let mut history = History::new(cfg.offload_dir.clone());
+    history.attach_rollout(rollout);
+    history.record(Message::user_text("read the file"));
+    let ui: Arc<dyn Ui> = Arc::new(NullUi);
+
+    let outcome = run_turn(&cfg, &mut history, &ui, &cancel, 0).await;
+
+    assert_eq!(outcome.reason, EndReason::Aborted);
+    assert_eq!(outcome.rounds, 1);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(history.messages().iter().any(|message| {
+        message.content.iter().any(|block| {
+            matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "read")
+        })
+    }));
+    drop(history);
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
 async fn structured_turn_cancellation_never_accepts_a_late_value() {
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
