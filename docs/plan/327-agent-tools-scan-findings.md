@@ -196,3 +196,13 @@ shutdown 各条路径上加减一致；单条消息的上限（8KB）小于一�
   `Stopped`/`Aborted` 结束，不再被 `Completed`、provider 错误或截断恢复覆盖；补普通回合 gated sampling 回归。
 - 验证：core lib `agent::tests::` 与 `agent::stop_tests::` 定向集、`tools::workflow::`/`tools::codemode::` 78 项通过；
   `cargo check --workspace --all-targets`、fmt、`git diff --check` 通过；未跑 clippy、parity、真实 API 或 Windows。
+
+## 复审修订（七）
+
+- `sample_with_retry` 现在同时检查 `cancel` 与 `stop`：发请求前、可重试失败后的退避前和退避等待中都观察 stop，停止后不再发下一次
+  采样请求；`settle_sample` 对 `Terminal`/`Failed`/`Partial`/`Overflow`/`Cancelled` 统一用 `stop_reason` 收尾，避免停止被
+  provider 错误覆盖。补重试退避、不可重试失败两个回归。
+- 预测性压缩入口和返回后、响应式压缩入口都检查 `stop_reason`，停止后不再发起压缩或下一轮采样；补预测性压缩中停止和
+  reactive overflow 前停止两个回归。
+- 验证：新增 4 个回归及 core lib `agent::tests::`/`agent::stop_tests::` 过滤集 184 项、`tools::workflow::`/`tools::codemode::`
+  78 项通过；`cargo check --workspace --all-targets`、fmt、`git diff --check` 通过；未跑 clippy、parity、真实 API 或 Windows。

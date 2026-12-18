@@ -560,7 +560,10 @@ is dropped, the reply channel closes, and the TUI drops closed prompts from its
 queue on the next event. A sampled ending is classified only after the same
 stop/cancel check, so a turn whose final response lands after a stop or interrupt
 ends stopped/aborted rather than completed (a tool-use response still dispatches
-to pair every call with its not-run result). A `!cmd` injection and a scheduled
+to pair every call with its not-run result). The same token is checked before
+every retry/backoff attempt, before predictive compaction and reactive compaction
+start, and on sample failures and overflow, so a stopped turn does not issue
+another request. A `!cmd` injection and a scheduled
 check run outside any turn and read a Stop as a plain denial.
 
 **Change previews**: when a `write_file`/`edit_file`/`notebook_edit` reaches

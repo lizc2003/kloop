@@ -680,6 +680,9 @@ impl Turn<'_> {
         if self.history.compaction_breaker().is_paused() {
             return None;
         }
+        if let Some(reason) = self.options.stop_reason(self.cancel) {
+            return Some(Ending::stop(reason, round));
+        }
         self.ui.emit(&Event::Note(
             "predicted context overflow; compacting history".into(),
         ));
@@ -702,8 +705,8 @@ impl Turn<'_> {
             }
             Ok(compact::CompactionOutcome::NoOp(_)) => None,
             Err(e) => {
-                if self.cancel.is_cancelled() {
-                    return Some(Ending::stop(EndReason::Aborted, round));
+                if let Some(reason) = self.options.stop_reason(self.cancel) {
+                    return Some(Ending::stop(reason, round));
                 }
                 // Predictive failure is not fatal: fall through and let
                 // the request itself succeed or overflow reactively. But each
@@ -722,6 +725,9 @@ impl Turn<'_> {
     /// Reactive: the provider rejected the request for size. Compact once per
     /// turn and retry; a second overflow is an error.
     async fn recover_from_overflow(&mut self, round: usize, estimated: u64) -> RoundStep {
+        if let Some(reason) = self.options.stop_reason(self.cancel) {
+            return RoundStep::Stop(Ending::stop(reason, round));
+        }
         // The rejected request is the only true reading of the window this
         // session gets from the main path; record it before anything else so
         // the next predictive check stops aiming at a configured number the
@@ -823,7 +829,10 @@ impl Turn<'_> {
     ) -> std::result::Result<SampleOk, RoundStep> {
         match sampled {
             Sampled::Ok(ok) => Ok(ok),
-            Sampled::Overflow => Err(self.recover_from_overflow(round, estimated).await),
+            Sampled::Overflow => match self.options.stop_reason(self.cancel) {
+                Some(reason) => Err(RoundStep::Stop(Ending::stop(reason, round))),
+                None => Err(self.recover_from_overflow(round, estimated).await),
+            },
             Sampled::Cancelled {
                 partial,
                 produced_nothing,
@@ -839,18 +848,33 @@ impl Turn<'_> {
                 record_provider_assistant(self.history, &self.active_attempt, partial);
                 self.absorb_answer_text(&final_text);
                 Err(RoundStep::Stop(Ending {
-                    reason: EndReason::Aborted,
+                    reason: self
+                        .options
+                        .stop_reason(self.cancel)
+                        .unwrap_or(EndReason::Aborted),
                     text: Some(self.deliverable_text()),
                     rounds: round,
                     structured: None,
                 }))
             }
             Sampled::Partial { error, blocks } => {
-                Err(self.resume_after_partial(error, blocks, round))
+                if let Some(reason) = self.options.stop_reason(self.cancel) {
+                    let final_text = text_content(&blocks);
+                    record_provider_assistant(self.history, &self.active_attempt, blocks);
+                    self.absorb_answer_text(&final_text);
+                    Err(RoundStep::Stop(Ending::stop(reason, round)))
+                } else {
+                    Err(self.resume_after_partial(error, blocks, round))
+                }
             }
-            Sampled::Terminal(error) | Sampled::Failed(error) => Err(RoundStep::Stop(
-                Ending::stop(EndReason::Error(TurnError::ProviderFailure(error)), round),
-            )),
+            Sampled::Terminal(error) | Sampled::Failed(error) => {
+                Err(RoundStep::Stop(Ending::stop(
+                    self.options
+                        .stop_reason(self.cancel)
+                        .unwrap_or(EndReason::Error(TurnError::ProviderFailure(error))),
+                    round,
+                )))
+            }
         }
     }
 
@@ -1296,12 +1320,12 @@ async fn turn_rounds(
             break 'turn ending;
         }
         // Predictive compaction runs its own request and then restores files it
-        // dropped; an interrupt can land during that tail and still leave the
-        // compaction `Applied`. Stop before draining so the steer stays in the
-        // inbox for the idle delivery turn instead of being announced for a
-        // request that never goes out.
-        if cancel.is_cancelled() {
-            break 'turn Ending::stop(EndReason::Aborted, round);
+        // dropped; an interrupt or an approval No can land during that tail and
+        // still leave the compaction `Applied`. Stop before draining so the
+        // steer stays in the inbox for the idle delivery turn instead of being
+        // announced for a request that never goes out.
+        if let Some(reason) = options.stop_reason(cancel) {
+            break 'turn Ending::stop(reason, round);
         }
         remind_background_shells(cfg, turn.history);
         let mut steering = drain_inbox(&cfg.inbox, turn.history, ui.as_ref());
@@ -1334,6 +1358,7 @@ async fn turn_rounds(
                     &turn.tools,
                     ui,
                     cancel,
+                    &options.stop,
                     turn.stream_text,
                     &workspace,
                     &mut turn.item_seq,

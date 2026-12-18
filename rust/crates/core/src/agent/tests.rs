@@ -3533,6 +3533,197 @@ fn retry_delay_grows_exponentially_and_caps_at_sixty_seconds() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn stop_during_backoff_prevents_the_next_sampling_attempt() {
+    struct StopOnRetryUi(CancellationToken);
+    impl Ui for StopOnRetryUi {
+        fn emit(&self, event: &Event) {
+            if matches!(event, Event::Note(note) if note.contains("sampling failed (attempt 1/10)"))
+            {
+                self.0.cancel();
+            }
+        }
+    }
+
+    let (provider, seen) = Provider::mock_recording(vec![
+        MockTurn::Failure(ProviderFailure::http(
+            503,
+            "down",
+            Some(std::time::Duration::from_secs(60)),
+        )),
+        MockTurn::Blocks(text("must not be requested")),
+    ]);
+    let cfg = compaction_cfg(provider, 200_000, "stop-retry-backoff");
+    let stop = CancellationToken::new();
+    let ui: Arc<dyn Ui> = Arc::new(StopOnRetryUi(stop.clone()));
+    let mut history = History::new(cfg.offload_dir.clone());
+    history.record(Message::user_text("hello"));
+
+    let outcome = run_turn_with_options(
+        &cfg,
+        &mut history,
+        &ui,
+        &CancellationToken::new(),
+        0,
+        TurnOptions {
+            structured_schema: None,
+            stop,
+        },
+        None,
+    )
+    .await;
+
+    assert_eq!(outcome.reason, EndReason::Stopped);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn stop_during_failing_sample_turns_provider_error_into_stopped() {
+    struct StopOnCompleted(CancellationToken);
+    impl Ui for StopOnCompleted {
+        fn emit(&self, event: &Event) {
+            if matches!(event, Event::ItemCompleted { .. }) {
+                self.0.cancel();
+            }
+        }
+    }
+
+    let (provider, seen) = Provider::mock_recording(vec![
+        MockTurn::BlocksThenError(
+            vec![AssistantBlock::Text {
+                text: "partial answer".into(),
+            }],
+            ProviderFailure::protocol("boom"),
+        ),
+        MockTurn::Blocks(text("must not be requested")),
+    ]);
+    let cfg = compaction_cfg(provider, 200_000, "stop-terminal-failure");
+    let stop = CancellationToken::new();
+    let ui: Arc<dyn Ui> = Arc::new(StopOnCompleted(stop.clone()));
+    let mut history = History::new(cfg.offload_dir.clone());
+    history.record(Message::user_text("hello"));
+
+    let outcome = run_turn_with_options(
+        &cfg,
+        &mut history,
+        &ui,
+        &CancellationToken::new(),
+        0,
+        TurnOptions {
+            structured_schema: None,
+            stop,
+        },
+        None,
+    )
+    .await;
+
+    assert_eq!(outcome.reason, EndReason::Stopped);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn stop_before_reactive_compaction_skips_the_compaction_request() {
+    struct StopOnCompleted(CancellationToken);
+    impl Ui for StopOnCompleted {
+        fn emit(&self, event: &Event) {
+            if matches!(event, Event::ItemCompleted { .. }) {
+                self.0.cancel();
+            }
+        }
+    }
+
+    let overflow = ProviderFailure::from_recorded_terminal(
+        kloop_provider::ProviderFailureKind::ContextOverflow,
+        "context window exceeded".into(),
+        false,
+        None,
+        false,
+    );
+    let (provider, seen) = Provider::mock_recording(vec![
+        MockTurn::BlocksThenError(
+            vec![AssistantBlock::Text {
+                text: "seed".into(),
+            }],
+            overflow,
+        ),
+        MockTurn::Blocks(text("would be a summary")),
+        MockTurn::Blocks(text("must not be requested")),
+    ]);
+    let cfg = compaction_cfg(provider, 200_000, "stop-reactive-overflow");
+    let stop = CancellationToken::new();
+    let ui: Arc<dyn Ui> = Arc::new(StopOnCompleted(stop.clone()));
+    let mut history = History::new(cfg.offload_dir.clone());
+    history.record(Message::user_text("earlier context"));
+    history.record(Message::assistant(vec![ContentBlock::Text {
+        text: "earlier reply".into(),
+    }]));
+    history.record(Message::user_text("current request"));
+
+    let outcome = run_turn_with_options(
+        &cfg,
+        &mut history,
+        &ui,
+        &CancellationToken::new(),
+        0,
+        TurnOptions {
+            structured_schema: None,
+            stop,
+        },
+        None,
+    )
+    .await;
+
+    assert_eq!(outcome.reason, EndReason::Stopped);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn stop_during_predictive_compaction_skips_sampling() {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (provider, seen) = Provider::mock_recording(vec![
+        MockTurn::Gate {
+            started: started_tx,
+            release: release_rx,
+            blocks: text("summary"),
+        },
+        MockTurn::Blocks(text("must not be requested")),
+    ]);
+    let cfg = compaction_cfg(provider, 30_000, "stop-predictive-compaction");
+    let ui: Arc<dyn Ui> = Arc::new(NullUi);
+    let stop = CancellationToken::new();
+    let stop_for_turn = stop.clone();
+    let handle = tokio::spawn(async move {
+        let mut history = fat_history(&cfg);
+        run_turn_with_options(
+            &cfg,
+            &mut history,
+            &ui,
+            &CancellationToken::new(),
+            0,
+            TurnOptions {
+                structured_schema: None,
+                stop: stop_for_turn,
+            },
+            None,
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), started_rx)
+        .await
+        .expect("summary request did not start")
+        .expect("summary gate dropped");
+    stop.cancel();
+    release_tx.send(()).unwrap();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+        .await
+        .expect("turn ignored the stop")
+        .expect("turn panicked");
+
+    assert_eq!(outcome.reason, EndReason::Stopped);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn extended_retry_backoff_can_be_cancelled() {
     struct CancelOnFourthRetryUi(CancellationToken);
     impl Ui for CancelOnFourthRetryUi {

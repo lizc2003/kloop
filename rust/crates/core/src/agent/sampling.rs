@@ -101,6 +101,7 @@ pub(super) async fn sample_with_retry(
     tools: &[ToolDef],
     ui: &Arc<dyn Ui>,
     cancel: &CancellationToken,
+    stop: &CancellationToken,
     stream_text: bool,
     workspace: &EffectiveWorkspace,
     item_seq: &mut u64,
@@ -119,12 +120,13 @@ pub(super) async fn sample_with_retry(
     }
     let messages = projected.as_slice();
     let mut on_response = Some(on_response);
+    let stopped = || Sampled::Cancelled {
+        partial: Vec::new(),
+        produced_nothing: true,
+    };
     for attempt in 0..MAX_ATTEMPTS {
-        if cancel.is_cancelled() {
-            return Sampled::Cancelled {
-                partial: Vec::new(),
-                produced_nothing: true,
-            };
+        if cancel.is_cancelled() || stop.is_cancelled() {
+            return stopped();
         }
         // Reborrow: a retry within this turn keeps counting up from the same
         // sequence, so a message that only lands on the second attempt still
@@ -169,6 +171,9 @@ pub(super) async fn sample_with_retry(
                 if attempt + 1 == MAX_ATTEMPTS {
                     return Sampled::Failed(error);
                 }
+                if cancel.is_cancelled() || stop.is_cancelled() {
+                    return stopped();
+                }
                 let delay = retry_delay(attempt, &error);
                 ui.emit(&Event::Note(format!(
                     "sampling failed (attempt {}/{MAX_ATTEMPTS}), retrying in {delay:?}: {error}",
@@ -180,10 +185,8 @@ pub(super) async fn sample_with_retry(
                     // any would have come back `AfterOutput`, which never
                     // retries. So nothing has reached the conversation and the
                     // turn is still takeable-back.
-                    _ = cancel.cancelled() => return Sampled::Cancelled {
-                        partial: Vec::new(),
-                        produced_nothing: true,
-                    },
+                    _ = cancel.cancelled() => return stopped(),
+                    _ = stop.cancelled() => return stopped(),
                     _ = tokio::time::sleep(delay) => {}
                 }
             }
