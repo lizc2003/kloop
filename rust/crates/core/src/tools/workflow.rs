@@ -322,47 +322,46 @@ fn launch_workflow(
     );
 
     let worker_cancel = cancel.clone();
+    let worker_stop = stop.clone();
     let worker = tokio::spawn(async move {
-        let _lease = lease;
-
-        kloop_codemode::run_workflow(&prepared, &args, bridge, worker_cancel, limits).await
+        kloop_codemode::run_workflow_with_stop(
+            &prepared,
+            &args,
+            bridge,
+            worker_cancel,
+            worker_stop,
+            limits,
+        )
+        .await
     });
     background_executions.attach_abort_registration(&registration, worker.abort_handle());
     let execution_id_for_supervisor = registration.id().to_string();
     let supervisor_run_id = run_id_text.clone();
     let supervisor_description = description.clone();
     tokio::spawn(async move {
-        let (observed, summary, output_path) = match worker.await {
-            Ok(Ok(_)) if cancel.is_cancelled() => (
-                ExecutionStatus::Aborted,
-                String::new(),
-                run_dir.path().to_path_buf(),
-            ),
-            Ok(Ok(_)) if stop.is_cancelled() => persist_stopped(&run_dir, STOPPED_NOTE),
-            Ok(Ok(value)) => match run_dir.write_atomic(
-                "result.json",
-                &serde_json::to_vec_pretty(&value).unwrap_or_default(),
-            ) {
-                Ok(path) => (
-                    ExecutionStatus::Completed,
-                    truncate(&value.to_string(), MAX_REINJECT_CHARS),
-                    path,
-                ),
-                Err(error) => persist_error(&run_dir, format!("cannot persist result: {error:#}")),
-            },
-            Ok(Err(_)) if cancel.is_cancelled() => (
-                ExecutionStatus::Aborted,
-                String::new(),
-                run_dir.path().to_path_buf(),
-            ),
-            Ok(Err(_)) if stop.is_cancelled() => persist_stopped(&run_dir, STOPPED_NOTE),
-            Ok(Err(error)) => persist_error(&run_dir, format!("{error:#}")),
-            Err(error) if error.is_cancelled() => (
-                ExecutionStatus::Aborted,
-                String::new(),
-                run_dir.path().to_path_buf(),
-            ),
-            Err(error) => persist_error(&run_dir, format!("workflow task panicked: {error}")),
+        // The run lease must cover the terminal file publication and delivery,
+        // not just the worker: a resume must not race the supervisor's writes.
+        let _lease = lease;
+        enum WorkflowOutcome {
+            Completed(Value),
+            StoppedByUser,
+            Cancelled,
+            Failed(String),
+        }
+        let outcome = match worker.await {
+            Ok(Ok(_)) if cancel.is_cancelled() => WorkflowOutcome::Cancelled,
+            Ok(Ok(_)) if stop.is_cancelled() => WorkflowOutcome::StoppedByUser,
+            Ok(Ok(value)) => WorkflowOutcome::Completed(value),
+            Ok(Err(_)) if cancel.is_cancelled() => WorkflowOutcome::Cancelled,
+            Ok(Err(_)) if stop.is_cancelled() => WorkflowOutcome::StoppedByUser,
+            Ok(Err(error)) => WorkflowOutcome::Failed(format!("{error:#}")),
+            Err(error) if error.is_cancelled() => WorkflowOutcome::Cancelled,
+            Err(error) => WorkflowOutcome::Failed(format!("workflow task panicked: {error}")),
+        };
+        let observed = match &outcome {
+            WorkflowOutcome::Completed(_) => ExecutionStatus::Completed,
+            WorkflowOutcome::StoppedByUser | WorkflowOutcome::Cancelled => ExecutionStatus::Aborted,
+            WorkflowOutcome::Failed(_) => ExecutionStatus::Failed,
         };
         background_executions.finish_and_deliver(
             &registration,
@@ -372,15 +371,69 @@ fn launch_workflow(
             Some(&supervisor_run_id),
             BackgroundTaskKind::Workflow,
             &supervisor_description,
-            Some(output_path.to_string_lossy().to_string()),
             super::background_registry::status_detail,
-            |_actual, deliver| {
-                (deliver && !summary.is_empty()).then(|| InboxItem::WorkflowResult {
-                    task_id: execution_id_for_supervisor.clone(),
-                    run_id: supervisor_run_id.clone(),
-                    summary: summary.clone(),
-                    output_path: output_path.to_string_lossy().to_string(),
-                })
+            |actual, deliver| {
+                let finish = |terminal: ExecutionStatus,
+                              summary: String,
+                              path: &std::path::Path,
+                              deliver: bool| {
+                    let output = path.to_string_lossy().to_string();
+                    let item = if deliver && !summary.is_empty() {
+                        Some(InboxItem::WorkflowResult {
+                            task_id: execution_id_for_supervisor.clone(),
+                            run_id: supervisor_run_id.clone(),
+                            summary,
+                            output_path: output.clone(),
+                        })
+                    } else {
+                        None
+                    };
+                    (terminal, Some(output), item)
+                };
+                if actual == ExecutionStatus::Aborted {
+                    if !deliver {
+                        return (
+                            ExecutionStatus::Aborted,
+                            Some(run_dir.path().to_string_lossy().to_string()),
+                            None,
+                        );
+                    }
+                    let (terminal, summary, path) = persist_stopped(&run_dir, STOPPED_NOTE);
+                    return finish(terminal, summary, &path, deliver);
+                }
+                match outcome {
+                    WorkflowOutcome::Failed(error) => {
+                        let (terminal, summary, path) = persist_error(&run_dir, error);
+                        finish(terminal, summary, &path, deliver)
+                    }
+                    WorkflowOutcome::Completed(value) if actual == ExecutionStatus::Completed => {
+                        match run_dir.write_atomic(
+                            "result.json",
+                            &serde_json::to_vec_pretty(&value).unwrap_or_default(),
+                        ) {
+                            Ok(path) => finish(
+                                ExecutionStatus::Completed,
+                                truncate(&value.to_string(), MAX_REINJECT_CHARS),
+                                &path,
+                                deliver,
+                            ),
+                            Err(error) => {
+                                let (terminal, summary, path) = persist_error(
+                                    &run_dir,
+                                    format!("cannot persist result: {error:#}"),
+                                );
+                                finish(terminal, summary, &path, deliver)
+                            }
+                        }
+                    }
+                    _ => {
+                        let (terminal, summary, path) = persist_error(
+                            &run_dir,
+                            "workflow ended without a matching outcome".into(),
+                        );
+                        finish(terminal, summary, &path, deliver)
+                    }
+                }
             },
             &parent_inbox,
         );
@@ -1309,6 +1362,89 @@ mod tests {
             "{summary}"
         );
         assert!(output_path.ends_with("error.txt"), "{output_path}");
+        let _ = std::fs::remove_dir_all(run_dir);
+    }
+
+    /// A workflow script that suspends on a never-settling promise after its
+    /// child was stopped by a No must still end, keep its reason and release
+    /// the run lease.
+    #[tokio::test]
+    async fn workflow_stops_suspended_script_after_child_no() {
+        struct AnswersNo;
+        impl crate::permissions::Approver for AnswersNo {
+            fn confirm(
+                &self,
+                _: crate::permissions::ConfirmRequest,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = crate::permissions::Decision> + Send + '_>,
+            > {
+                Box::pin(async { crate::permissions::Decision::Stop })
+            }
+        }
+
+        let mut ctx = enabled_ctx("workflow-child-no-suspended");
+        let ui = Arc::new(RecordingUi::default());
+        ctx.ui = ui.clone();
+        let (provider, _seen) = kloop_provider::Provider::mock_recording(vec![
+            kloop_provider::MockTurn::Blocks(vec![kloop_protocol::AssistantBlock::ToolUse {
+                id: "b1".into(),
+                name: "bash".into(),
+                input: json!({"command": "printf x > one.txt"}),
+            }]),
+        ]);
+        let mut cfg = ctx.cfg.test_clone();
+        cfg.set_test_provider(provider);
+        cfg.permissions = std::sync::Arc::new(
+            crate::permissions::Permissions::new(
+                crate::permissions::Mode::Manual,
+                &Default::default(),
+                cfg.cwd.clone(),
+                Some(std::sync::Arc::new(AnswersNo)),
+            )
+            .unwrap(),
+        );
+        ctx.cfg = std::sync::Arc::new(cfg);
+        let launched = workflow_tool(
+            &json!({
+                "script": "export const meta = { name: 'stop-suspended', description: 'stop suspended' }; await agent('one'); await new Promise(() => {}); return 'never';"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let run_id = launch_value(&launched, "Run ID: ").to_string();
+        let script_path = launch_value(&launched, "Script file: ").to_string();
+        let run_dir = std::path::Path::new(&script_path)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        wait_idle(&ctx).await;
+        let events = ui.background();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.status == BackgroundTaskStatus::Cancelled)
+                .count(),
+            1,
+            "{events:?}"
+        );
+        assert!(!run_dir.join("result.json").exists());
+        let error = std::fs::read_to_string(run_dir.join("error.txt")).unwrap();
+        assert!(error.contains("workflow stopped by the user"), "{error}");
+        let store = RunStore::new(&ctx.cfg.offload_dir, RunNamespace::Workflow).unwrap();
+        let run = store.open(&RunId::parse(&run_id).unwrap()).unwrap();
+        drop(
+            run.acquire()
+                .expect("run lease must be released after stop"),
+        );
+        let items = ctx.cfg.inbox.drain();
+        let [InboxItem::WorkflowResult { summary, .. }] = items.as_slice() else {
+            panic!("expected one stopped Workflow result: {items:?}");
+        };
+        assert!(
+            summary.contains("workflow stopped by the user"),
+            "{summary}"
+        );
         let _ = std::fs::remove_dir_all(run_dir);
     }
 

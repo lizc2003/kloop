@@ -155,3 +155,18 @@ shutdown 各条路径上加减一致；单条消息的上限（8KB）小于一�
   provider_route 与 run_store 的过滤集 201 项通过；`cargo check --workspace --all-targets`、
   `cargo xwin check -p kloop-core --target x86_64-pc-windows-msvc --lib`、fmt、`git diff --check` 通过；未跑
   clippy、parity、真实 API 与 Windows 实机。
+
+## 复审修订（三）
+
+- JS 引擎接收执行自己的 stop：`run_program_with_stop` / `run_workflow_with_stop` 记录在途宿主调用数，stop 先等待这些已启动
+  调用收尾，再结束仍挂起的脚本（不再依赖 worker 返回后才发现审批 No）。前台 program 传回合 stop，后台 program/workflow
+  传各自的 stop；补引擎、workflow、后台 program 的挂起停止回归（同时验证 workflow 释放运行锁）。
+- workflow 的运行锁移入 supervisor，覆盖终态文件写入与投递；`BackgroundExecutions::finish_and_deliver` 先原子占住终态
+  裁决，再在 `prepare` 闭包里按同一次裁决落盘并构造投递/生命周期路径，取消先到时不再写出成功文件。补背景执行终态
+  准备回调观测取消裁决的回归。
+- 结构化回执的接受/拒绝与回合终态统一在异步子目录指令发现之后用同一次 stop/cancel 判定生成；扩展回归检查历史回执不再
+  出现 `Structured output accepted.`。
+- 验证：`kloop-codemode` 37 项；core `tools::workflow::` 19、`tools::codemode::` 59、
+  `tools::background_executions::`/`tools::subagent::` 62、相关 agent 过滤集通过；`cargo check --workspace --all-targets`、
+  `cargo xwin check -p kloop-core --target x86_64-pc-windows-msvc --lib`、fmt、`git diff --check`；未跑 clippy、parity、
+  真实 API 与 Windows 实机。

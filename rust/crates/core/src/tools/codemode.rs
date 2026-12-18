@@ -315,8 +315,15 @@ pub(super) async fn run_program_tool(
     // `log()` output already streamed live to the UI as it ran; only the
     // program's return value comes back to the model — keeping a program's
     // progress narration out of the context is the whole point of code-mode.
-    let outcome =
-        kloop_codemode::run_program(&source, &names, bridge, ctx.cancel.clone(), limits).await;
+    let outcome = kloop_codemode::run_program_with_stop(
+        &source,
+        &names,
+        bridge,
+        ctx.cancel.clone(),
+        ctx.stop.clone(),
+        limits,
+    )
+    .await;
     match outcome {
         Ok(out) => Ok(program_output(out)),
         Err(e) => Err(resume_hint(e, &journal, &run_id_text)),
@@ -449,10 +456,19 @@ fn spawn_background_program(
     );
 
     let worker_cancel = own_cancel.clone();
+    let worker_stop = own_stop.clone();
     let worker = tokio::spawn(async move {
         let _lease = lease;
 
-        kloop_codemode::run_program(&source, &names, bridge, worker_cancel, limits).await
+        kloop_codemode::run_program_with_stop(
+            &source,
+            &names,
+            bridge,
+            worker_cancel,
+            worker_stop,
+            limits,
+        )
+        .await
     });
     background_executions.attach_abort_registration(&registration, worker.abort_handle());
     let supervisor_run_id = run_id.clone();
@@ -485,17 +501,18 @@ fn spawn_background_program(
                 Some(&supervisor_run_id),
                 BackgroundTaskKind::Program,
                 &description,
-                None,
                 super::background_registry::status_detail,
-                |_, deliver| {
-                    if !deliver {
-                        return None;
-                    }
-                    reinject.map(|summary| InboxItem::ProgramResult {
-                        label: label.clone(),
-                        run_id: supervisor_run_id.clone(),
-                        summary,
-                    })
+                |terminal, deliver| {
+                    let item = if deliver {
+                        reinject.map(|summary| InboxItem::ProgramResult {
+                            label: label.clone(),
+                            run_id: supervisor_run_id.clone(),
+                            summary,
+                        })
+                    } else {
+                        None
+                    };
+                    (terminal, None, item)
                 },
                 &parent_inbox,
             );

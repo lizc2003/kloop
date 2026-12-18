@@ -34,7 +34,9 @@
 与 Windows 实机/交叉编译。复审修订：锁文件只加锁并按句柄拒绝坏文件、AgentCallGate 观察 stop、同批 structured_output
 先让位 stop、journal 版本升到 v4 使旧停止结果未命中、锁测试先回收子进程；详见 plan 327「复审修订」。二次复审：
 workflow/后台 program 按自身 stop 判终态并保留原因、journal v4 独立文件不占旧额度、结构化回执与停止判定一致、
-排队子代理用例改查 SubAgent ItemStarted；详见 plan 327「复审修订（二）」。
+排队子代理用例改查 SubAgent ItemStarted；详见 plan 327「复审修订（二）」。三次复审：JS 引擎感知 stop（等在途调用收尾后
+结束挂起脚本）、workflow 锁覆盖终态文件与投递、终态裁决统一到注册表占位后落盘、结构化回执在异步发现后与终态同判；
+详见 plan 327「复审修订（三）」。
 
 **Plan 325 ✅：shell 分析与只读判定（2026-12-17）**。用户定：裸 glob 拒绝、裸 `~` 保留；动态 `>&` 目标按写入硬拦；
 `--name=value` 只查 `=` 后值、`-Xvalue` 跳过；`cd` 后的相对/隐式递归搜索根降为询问；`find` 不进危险名单。

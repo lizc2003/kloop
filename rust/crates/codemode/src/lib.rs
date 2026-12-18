@@ -19,6 +19,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
@@ -34,6 +35,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -508,11 +510,33 @@ pub async fn run_program(
     cancel: CancellationToken,
     limits: Limits,
 ) -> Result<String> {
+    run_program_with_stop(
+        source,
+        tool_names,
+        bridge,
+        cancel,
+        CancellationToken::new(),
+        limits,
+    )
+    .await
+}
+
+/// Like [`run_program`], with the execution's own approval-stop token. A stop
+/// waits for already-started host calls to settle, then ends a suspended script.
+pub async fn run_program_with_stop(
+    source: &str,
+    tool_names: &[String],
+    bridge: Arc<dyn HostBridge>,
+    cancel: CancellationToken,
+    stop: CancellationToken,
+    limits: Limits,
+) -> Result<String> {
     run_js(
         wrap_source(source),
         build_prelude(tool_names, limits.max_items_per_call),
         bridge,
         cancel,
+        stop,
         limits,
         JsSurface::Program,
     )
@@ -542,6 +566,26 @@ pub async fn run_workflow(
     cancel: CancellationToken,
     limits: Limits,
 ) -> Result<Value> {
+    run_workflow_with_stop(
+        workflow,
+        args,
+        bridge,
+        cancel,
+        CancellationToken::new(),
+        limits,
+    )
+    .await
+}
+
+/// Like [`run_workflow`], with the workflow's own approval-stop token.
+pub async fn run_workflow_with_stop(
+    workflow: &PreparedWorkflow,
+    args: &Value,
+    bridge: Arc<dyn HostBridge>,
+    cancel: CancellationToken,
+    stop: CancellationToken,
+    limits: Limits,
+) -> Result<Value> {
     let args_json = prepare_workflow_args(args)?;
     let meta_json = serde_json::to_string(&workflow.meta)?;
     let raw = run_js(
@@ -549,6 +593,7 @@ pub async fn run_workflow(
         build_workflow_prelude(&args_json, &meta_json, limits.max_items_per_call),
         bridge,
         cancel,
+        stop,
         limits,
         JsSurface::Workflow,
     )
@@ -561,6 +606,7 @@ async fn run_js(
     prelude: String,
     bridge: Arc<dyn HostBridge>,
     cancel: CancellationToken,
+    stop: CancellationToken,
     limits: Limits,
     surface: JsSurface,
 ) -> Result<String> {
@@ -569,6 +615,7 @@ async fn run_js(
     rt.set_max_stack_size(limits.max_stack_bytes).await;
     let stop_reason = Arc::new(AtomicU8::new(STOP_NONE));
     let host_activity = Arc::new(AtomicBool::new(false));
+    let host_calls = Arc::new(HostCalls::new());
     install_interrupt_handler(
         &rt,
         cancel.clone(),
@@ -583,12 +630,27 @@ async fn run_js(
 
     // A program parked on a promise that never settles (or on a host future that
     // ignores cancellation) is not executing JS, so the interrupt handler never
-    // fires for it. Racing the cancellation token here is what actually ends it.
+    // fires for it. Racing cancellation here is what actually ends it. The stop
+    // token waits for already-started host calls to settle first, then ends a
+    // suspended script whose remaining calls would not run.
+    let stop_when_idle = {
+        let stop = stop.clone();
+        let host_calls = host_calls.clone();
+        async move {
+            stop.cancelled().await;
+            let mut active = host_calls.subscribe();
+            while *active.borrow() != 0 {
+                if active.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+    };
     let result = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(anyhow!("program interrupted")),
         result = ctx.async_with(async |ctx| {
-            install_host_functions(&ctx, bridge, surface, host_activity)?;
+            install_host_functions(&ctx, bridge, surface, host_activity, host_calls)?;
             ctx.eval::<(), _>(prelude.as_bytes())
                 .catch(&ctx)
                 .map_err(|e| anyhow!("codemode: prelude failed: {e}"))?;
@@ -610,8 +672,49 @@ async fn run_js(
                 _ => anyhow!("{raw}"),
             })
         }) => result,
+        _ = stop_when_idle => Err(anyhow!("program stopped by the user")),
     };
     result
+}
+
+/// Tracks host calls currently in flight so the stop token can wait for them
+/// to settle before ending a suspended script.
+struct HostCalls {
+    active: AtomicUsize,
+    changed: watch::Sender<usize>,
+}
+
+impl HostCalls {
+    fn new() -> Self {
+        let (changed, _) = watch::channel(0);
+        Self {
+            active: AtomicUsize::new(0),
+            changed,
+        }
+    }
+
+    fn subscribe(&self) -> watch::Receiver<usize> {
+        self.changed.subscribe()
+    }
+
+    fn enter(self: &Arc<Self>) -> HostCallGuard {
+        let count = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.changed.send_replace(count);
+        HostCallGuard {
+            calls: Arc::clone(self),
+        }
+    }
+}
+
+struct HostCallGuard {
+    calls: Arc<HostCalls>,
+}
+
+impl Drop for HostCallGuard {
+    fn drop(&mut self) {
+        let count = self.calls.active.fetch_sub(1, Ordering::SeqCst) - 1;
+        let _ = self.calls.changed.send_replace(count);
+    }
 }
 
 async fn install_interrupt_handler(
@@ -659,19 +762,23 @@ fn install_host_functions(
     bridge: Arc<dyn HostBridge>,
     surface: JsSurface,
     host_activity: Arc<AtomicBool>,
+    host_calls: Arc<HostCalls>,
 ) -> Result<()> {
     let globals = ctx.globals();
 
     if matches!(surface, JsSurface::Program) {
         let tool_bridge = bridge.clone();
         let tool_activity = host_activity.clone();
+        let tool_calls = host_calls.clone();
         let call_tool = Function::new(
             ctx.clone(),
             Async(move |name: String, args_json: String| {
                 let bridge = tool_bridge.clone();
                 let activity = tool_activity.clone();
+                let calls = tool_calls.clone();
                 async move {
                     let args: Value = serde_json::from_str(&args_json).unwrap_or(Value::Null);
+                    let _active = calls.enter();
                     let result = bridge.call_tool(name, args).await;
                     activity.store(true, Ordering::Relaxed);
                     envelope(result)
@@ -686,13 +793,16 @@ fn install_host_functions(
 
     let agent_bridge = bridge.clone();
     let agent_activity = host_activity;
+    let agent_calls = host_calls;
     let agent = Function::new(
         ctx.clone(),
         Async(move |call_id: String, prompt: String, opts_json: String| {
             let bridge = agent_bridge.clone();
             let activity = agent_activity.clone();
+            let calls = agent_calls.clone();
             async move {
                 let opts: Value = serde_json::from_str(&opts_json).unwrap_or(Value::Null);
+                let _active = calls.enter();
                 let result = bridge.call_agent(call_id, prompt, opts).await;
                 activity.store(true, Ordering::Relaxed);
                 envelope(result)

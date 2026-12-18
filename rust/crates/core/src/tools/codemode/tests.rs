@@ -1560,6 +1560,86 @@ async fn stopped_background_program_is_cancelled_and_keeps_reason() {
     assert!(!summary.contains("values"), "{summary}");
 }
 
+/// A background program whose script suspends on a never-settling promise
+/// after its child was stopped by a No must still end and release its slot.
+#[tokio::test]
+async fn stopped_background_program_stops_a_suspended_script() {
+    struct AnswersNo;
+    impl crate::permissions::Approver for AnswersNo {
+        fn confirm(
+            &self,
+            _: crate::permissions::ConfirmRequest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = crate::permissions::Decision> + Send + '_>,
+        > {
+            Box::pin(async { crate::permissions::Decision::Stop })
+        }
+    }
+
+    let ui = Arc::new(RecordUi::default());
+    let (provider, _seen) = kloop_provider::Provider::mock_recording(vec![
+        kloop_provider::MockTurn::Blocks(vec![kloop_protocol::AssistantBlock::ToolUse {
+            id: "b1".into(),
+            name: "bash".into(),
+            input: json!({"command": "printf x > one.txt"}),
+        }]),
+    ]);
+    let mut ctx = with_ui(test_ctx(0, "bg-prog-stopped-suspended"), ui.clone());
+    let mut cfg = ctx.cfg.test_clone();
+    cfg.set_test_provider(provider);
+    cfg.permissions = Arc::new(
+        Permissions::new(
+            Mode::Manual,
+            &PermissionRules::default(),
+            cfg.cwd.clone(),
+            Some(Arc::new(AnswersNo)),
+        )
+        .unwrap(),
+    );
+    ctx.cfg = Arc::new(cfg);
+    let (out, is_error) = run_tool(
+        "run_program",
+        json!({
+            "source": "await agent('one'); await new Promise(() => {}); return 'never';",
+            "background": true
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(!is_error, "{out}");
+    let id = out
+        .split_whitespace()
+        .find(|word| word.starts_with("program-"))
+        .unwrap()
+        .to_string();
+    for _ in 0..300 {
+        if ctx.cfg.background_executions.running_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        ctx.cfg.background_executions.running_count(),
+        0,
+        "a program suspended after its child stopped kept holding its slot"
+    );
+    assert_eq!(
+        ui.background_events(),
+        vec![
+            format!("background {id} Running"),
+            format!("background {id} Cancelled"),
+        ]
+    );
+    let items = ctx.cfg.inbox.drain();
+    let [crate::inbox::InboxItem::ProgramResult { summary, .. }] = items.as_slice() else {
+        panic!("expected one stopped Program result: {items:?}");
+    };
+    assert!(
+        summary.contains("background program stopped by the user"),
+        "{summary}"
+    );
+}
+
 #[tokio::test]
 async fn a_program_agent_call_takes_no_round_limit() {
     // The generated TypeScript is the model's only description of agent(); it

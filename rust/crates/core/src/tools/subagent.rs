@@ -958,16 +958,17 @@ async fn spawn_background(
                 None,
                 BackgroundTaskKind::Agent,
                 &description,
-                None,
                 |terminal| background_terminal_detail(terminal, cleanup_detail),
-                |_, deliver| {
-                    if !deliver {
-                        return None;
-                    }
-                    reinject.map(|summary| InboxItem::SubAgentResult {
-                        label: label.clone(),
-                        summary,
-                    })
+                |terminal, deliver| {
+                    let item = if deliver {
+                        reinject.map(|summary| InboxItem::SubAgentResult {
+                            label: label.clone(),
+                            summary,
+                        })
+                    } else {
+                        None
+                    };
+                    (terminal, None, item)
                 },
                 &parent_inbox,
             );

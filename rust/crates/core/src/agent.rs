@@ -1109,10 +1109,11 @@ impl Turn<'_> {
                 None => (
                     crate::tools::dispatch_normalized_tools(dispatch_uses, &ctx).await,
                     None,
+                    None,
                 ),
             }
         };
-        let (results, structured_output) =
+        let (results, mut structured_output, accepted_id) =
             journal_tool_calls(self.history, journal_notes, dispatch).await;
         let results = merge_invalid_results(blocks, invalid, results);
         let mut message = Message::tool_results(results);
@@ -1131,6 +1132,31 @@ impl Turn<'_> {
                 )
                 .await;
         }
+        // One verdict covers both the receipt written into history and the
+        // round ending, after any async discovery has settled.
+        let stopped = if self.cancel.is_cancelled() {
+            Some(EndReason::Aborted)
+        } else if self.options.stop.is_cancelled() {
+            Some(EndReason::Stopped)
+        } else {
+            None
+        };
+        if stopped.is_some() {
+            if let Some(id) = accepted_id {
+                for block in &mut message.content {
+                    if let ContentBlock::ToolResult { tool_use_id, .. } = block
+                        && tool_use_id == &id
+                    {
+                        *block = crate::structured_output::error_result(
+                            id.clone(),
+                            "the turn was stopped before this value was delivered",
+                        );
+                        break;
+                    }
+                }
+            }
+            structured_output = None;
+        }
         // Record results BEFORE checking cancellation so every tool_use has a
         // paired tool_result and history stays legal for the next request.
         self.history.record(message);
@@ -1140,11 +1166,8 @@ impl Turn<'_> {
         {
             self.history.record(Message::injected(Injected::Hook, text));
         }
-        if self.cancel.is_cancelled() {
-            return RoundStep::Stop(Ending::stop(EndReason::Aborted, round + 1));
-        }
-        if self.options.stop.is_cancelled() {
-            return RoundStep::Stop(Ending::stop(EndReason::Stopped, round + 1));
+        if let Some(reason) = stopped {
+            return RoundStep::Stop(Ending::stop(reason, round + 1));
         }
         if let Some(value) = structured_output {
             self.accepted_structured = Some(value);
@@ -1434,12 +1457,12 @@ async fn dispatch_structured_tools(
     tool_uses: Vec<(String, String, Value)>,
     ctx: &ToolCtx,
     schema: &Value,
-) -> (Vec<ContentBlock>, Option<Value>) {
+) -> (Vec<ContentBlock>, Option<Value>, Option<String>) {
     let mut results: Vec<Option<ContentBlock>> = (0..tool_uses.len()).map(|_| None).collect();
     let mut ordinary_positions = Vec::new();
     let mut ordinary_calls = Vec::new();
     let mut accepted = None;
-    let mut accepted_result: Option<(usize, String)> = None;
+    let mut accepted_id = None;
 
     for (position, (id, name, input)) in tool_uses.into_iter().enumerate() {
         if name == crate::structured_output::TOOL_NAME {
@@ -1454,7 +1477,7 @@ async fn dispatch_structured_tools(
                 }) {
                     Ok(value) => {
                         accepted = Some(value);
-                        accepted_result = Some((position, id.clone()));
+                        accepted_id = Some(id.clone());
                         crate::structured_output::success_result(id)
                     }
                     Err(error) => crate::structured_output::error_result(id, &error),
@@ -1473,18 +1496,6 @@ async fn dispatch_structured_tools(
     for (position, result) in ordinary_positions.into_iter().zip(ordinary_results) {
         results[position] = Some(result);
     }
-    // The batch's final verdict can be a stop/interrupt raised by an ordinary
-    // call alongside the structured one; the receipt must not claim the value
-    // was accepted when dispatch_round is about to discard it.
-    if (ctx.cancel.is_cancelled() || ctx.stop.is_cancelled())
-        && let Some((position, id)) = accepted_result
-    {
-        results[position] = Some(crate::structured_output::error_result(
-            id,
-            "the turn was stopped before this value was delivered",
-        ));
-        accepted = None;
-    }
 
     (
         results
@@ -1492,6 +1503,7 @@ async fn dispatch_structured_tools(
             .map(|result| result.expect("every tool use has one result"))
             .collect(),
         accepted,
+        accepted_id,
     )
 }
 

@@ -586,7 +586,11 @@ suspended on a promise that never settles has no tick and no host future at all,
 so the engine races the cancellation token against the whole execution — that
 race, not the handler, is what lets `stop_program` end it. Both agent bridges
 also check the token at entry and prefer it in their slot `select!`, so a stopped
-Program or Workflow cannot start one more child. Orchestration limits are:
+Program or Workflow cannot start one more child. The execution's own approval
+stop is also passed to the engine: it waits for already-started host calls to
+settle, then ends a script still suspended on a promise whose remaining calls
+would not run (foreground Program passes its turn's stop, background Program and
+Workflow pass their own). Orchestration limits are:
 
 - `max_agents` — hard cap on total live-miss `agent()` calls (default 1000); the
   next call throws instead of allowing an unbounded loop.
@@ -775,7 +779,12 @@ and observable through global `wait_for_activity`; cancellation uses
 `stop_workflow {workflow_id}` with `workflow-*`, never durable `wf_*`. A script
 that returns normally after its own stop was cancelled also ends cancelled: it
 writes `error.txt` with the stop reason instead of `result.json` and delivers
-that reason, never a completed result.
+that reason, never a completed result. The run lease is held by the supervisor
+through terminal file publication and delivery, so another attempt on the same
+`wf_*` cannot race those writes. The terminal file and lifecycle event follow
+the registry's single atomic finish decision: a cancellation that wins before
+that decision writes no result/error file and reports Aborted, while one arriving
+after a finishing decision observes the completed terminal instead of racing it.
 
 Passing `schema` in a Workflow `agent()` call activates the internal
 **`structured_output`** protocol for that child. The requested JSON Schema is
@@ -791,10 +800,11 @@ a rejected `agent()` call. The agent loop keeps the same check as a guard for a
 structured turn that reaches it another way; such a turn may already have its
 prompt recorded, and its exit still writes a `turn_terminal` so the file says
 why no answer followed. A valid value
-ends the child turn and reaches JavaScript as its native JSON type. When an
-ordinary call in the same batch stops the turn, the synthetic tool's receipt is
-rejected too, so history never claims the value was accepted when it was
-discarded. A value
+ends the child turn and reaches JavaScript as its native JSON type. The final
+verdict is taken once after the round's async subdirectory-instruction discovery;
+when an ordinary call in the same batch stopped or interrupted the turn, the
+synthetic tool's receipt is rejected in that same verdict, so history never
+claims the value was accepted when it was discarded. A value
 accepted just before late work pulls the child into another round is kept with
 the turn: if the model then ends without calling the tool again, that value is
 the result rather than a missed-delivery nudge. That final ending drains late

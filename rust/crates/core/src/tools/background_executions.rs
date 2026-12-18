@@ -411,29 +411,50 @@ impl BackgroundExecutions {
     /// `Finishing` state. A waiter awakened by `publish` cannot observe zero
     /// running executions before the delivery exists. Returns the terminal state only
     /// for the caller that won the one-shot transition.
+    #[cfg(test)]
     pub(super) fn finish_registration(
         &self,
         registration: &BackgroundExecutionRegistration,
         observed: ExecutionStatus,
         publish: impl FnOnce(&ExecutionProvenanceReceipt, ExecutionStatus, bool),
     ) -> Option<ExecutionStatus> {
+        let (terminal, deliver, receipt) = self.reserve_finish(registration, observed)?;
+        publish(&receipt, terminal, deliver);
+        self.complete_finish(registration, terminal);
+        Some(terminal)
+    }
+
+    /// Claim the terminal arbitration under the registry lock before any
+    /// caller-side publication work. A stop requested before this point wins
+    /// (Aborted, no delivery); one requested afterwards observes a finishing
+    /// execution instead of racing its file or result publication.
+    fn reserve_finish(
+        &self,
+        registration: &BackgroundExecutionRegistration,
+        observed: ExecutionStatus,
+    ) -> Option<(ExecutionStatus, bool, Arc<ExecutionProvenanceReceipt>)> {
         debug_assert!(observed != ExecutionStatus::Running);
         let id = registration.id();
-        let (terminal, deliver, receipt) = {
-            let mut registry = self.state.lock().unwrap();
-            let entry = registry.executions.get_mut(id)?;
-            if !registration.shares_receipt(&entry.receipt) {
-                return None;
-            }
-            let (terminal, deliver) = match entry.state {
-                ExecutionState::Running => (observed, true),
-                ExecutionState::CancelRequested => (ExecutionStatus::Aborted, false),
-                ExecutionState::Finishing(_) | ExecutionState::Terminal(_) => return None,
-            };
-            entry.state = ExecutionState::Finishing(terminal);
-            (terminal, deliver, Arc::clone(&entry.receipt))
+        let mut registry = self.state.lock().unwrap();
+        let entry = registry.executions.get_mut(id)?;
+        if !registration.shares_receipt(&entry.receipt) {
+            return None;
+        }
+        let (terminal, deliver) = match entry.state {
+            ExecutionState::Running => (observed, true),
+            ExecutionState::CancelRequested => (ExecutionStatus::Aborted, false),
+            ExecutionState::Finishing(_) | ExecutionState::Terminal(_) => return None,
         };
-        publish(&receipt, terminal, deliver);
+        entry.state = ExecutionState::Finishing(terminal);
+        Some((terminal, deliver, Arc::clone(&entry.receipt)))
+    }
+
+    fn complete_finish(
+        &self,
+        registration: &BackgroundExecutionRegistration,
+        terminal: ExecutionStatus,
+    ) {
+        let id = registration.id();
         {
             let mut registry = self.state.lock().unwrap();
             let entry = registry
@@ -446,12 +467,14 @@ impl BackgroundExecutions {
         }
         let next = (*self.activity.borrow()).wrapping_add(1);
         self.activity.send_replace(next);
-        Some(terminal)
     }
 
     /// Finish one background execution and publish both sides of the terminal
     /// state: the inbox delivery (or a bare activity wake-up when there is no
-    /// body) and the lifecycle row. The caller only builds its own item.
+    /// body) and the lifecycle row. `prepare` runs after the registry has
+    /// claimed the terminal decision and may adjust the final status (for
+    /// example a result-file write failure), returning the payload path and
+    /// inbox item that belong to that same decision.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn finish_and_deliver(
         &self,
@@ -462,20 +485,37 @@ impl BackgroundExecutions {
         run_id: Option<&str>,
         kind: crate::event::BackgroundTaskKind,
         description: &str,
-        output_path: Option<String>,
         detail: impl FnOnce(ExecutionStatus) -> Option<String>,
-        item: impl FnOnce(ExecutionStatus, bool) -> Option<crate::inbox::InboxItem>,
+        prepare: impl FnOnce(
+            ExecutionStatus,
+            bool,
+        ) -> (
+            ExecutionStatus,
+            Option<String>,
+            Option<crate::inbox::InboxItem>,
+        ),
         inbox: &crate::inbox::Inbox,
     ) -> Option<ExecutionStatus> {
-        let terminal =
-            self.finish_registration(registration, observed, |receipt, actual, deliver| {
-                debug_assert_eq!(receipt.execution().as_str(), id);
-                debug_assert!(deliver || actual == ExecutionStatus::Aborted);
-                match item(actual, deliver) {
-                    Some(item) => inbox.push(item),
-                    None => inbox.notify_activity(),
-                }
-            })?;
+        let (initial, deliver, receipt) = self.reserve_finish(registration, observed)?;
+        debug_assert_eq!(receipt.execution().as_str(), id);
+        debug_assert!(deliver || initial == ExecutionStatus::Aborted);
+        let (terminal, output_path, item) = prepare(initial, deliver);
+        debug_assert!(deliver || terminal == ExecutionStatus::Aborted);
+        if terminal != initial {
+            let mut registry = self.state.lock().unwrap();
+            let entry = registry
+                .executions
+                .get_mut(id)
+                .expect("finishing background execution disappeared");
+            debug_assert!(registration.shares_receipt(&entry.receipt));
+            debug_assert_eq!(entry.state, ExecutionState::Finishing(initial));
+            entry.state = ExecutionState::Finishing(terminal);
+        }
+        match item {
+            Some(item) => inbox.push(item),
+            None => inbox.notify_activity(),
+        }
+        self.complete_finish(registration, terminal);
         super::background_registry::emit(
             ui,
             id,
@@ -1249,6 +1289,44 @@ mod tests {
                 CancellationToken::new(),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn finish_prepare_observes_the_same_cancel_verdict_as_the_terminal_state() {
+        let ctx = test_ctx(0, "finish-prepare-cancel");
+        let registry = &ctx.cfg.background_executions;
+        registry
+            .register(
+                ExecutionKind::Workflow,
+                "workflow-1",
+                "desc",
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let registration = registry.test_registration("workflow-1").unwrap();
+        registry
+            .request_stop(ExecutionKind::Workflow, "workflow-1")
+            .unwrap();
+        let mut prepared = None;
+        let terminal = registry
+            .finish_and_deliver(
+                &registration,
+                ExecutionStatus::Completed,
+                &ctx.ui,
+                "workflow-1",
+                None,
+                crate::event::BackgroundTaskKind::Workflow,
+                "desc",
+                super::super::background_registry::status_detail,
+                |actual, deliver| {
+                    prepared = Some((actual, deliver));
+                    (actual, None, None)
+                },
+                &ctx.cfg.inbox,
+            )
+            .unwrap();
+        assert_eq!(prepared, Some((ExecutionStatus::Aborted, false)));
+        assert_eq!(terminal, ExecutionStatus::Aborted);
     }
 
     #[test]
