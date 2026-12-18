@@ -29,9 +29,10 @@ mod platform;
 mod platform;
 
 use platform::*;
-// The run store appends in place, so it needs the same hard-link probe the file
-// tools use before writing through an already-open handle.
+// The run store appends in place and locks through an already-open handle, so
+// it needs the same regular/single-link checks the file tools use.
 pub(super) use platform::has_multiple_hard_links;
+pub(super) use platform::validate_private_file;
 
 use super::ToolCtx;
 use super::args;

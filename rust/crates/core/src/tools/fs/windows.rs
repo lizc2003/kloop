@@ -271,6 +271,14 @@ pub(in crate::tools) fn has_multiple_hard_links(file: &std::fs::File) -> Result<
     Ok(info.NumberOfLinks > 1)
 }
 
+pub(in crate::tools) fn validate_private_file(file: &std::fs::File) -> Result<()> {
+    validate_handle(file, ExpectedKind::RegularFile)?;
+    if has_multiple_hard_links(file)? {
+        bail!("has another name outside its run directory");
+    }
+    Ok(())
+}
+
 pub(super) fn file_identity(file: &std::fs::File) -> Result<FileIdentity> {
     let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
     let success = unsafe {

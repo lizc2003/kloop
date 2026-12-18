@@ -209,34 +209,36 @@ impl RunDir {
             let fd = rustix::fs::openat(
                 &*self.dir,
                 "run.lock",
-                OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                OFlags::WRONLY
+                    | OFlags::CREATE
+                    | OFlags::CLOEXEC
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK,
                 Mode::RUSR | Mode::WUSR,
             )
             .context("cannot open run lock")?;
-            let mut file = std::fs::File::from(fd);
+            let file = std::fs::File::from(fd);
+            super::fs::validate_private_file(&file).context("run lock is unsafe")?;
             file.try_lock()
                 .with_context(|| format!("run {} is already active", self.id.as_str()))?;
-            file.set_len(0).context("cannot reset run lock")?;
-            use std::io::Write as _;
-            writeln!(file, "{}", std::process::id()).context("cannot write run lock")?;
-            file.sync_all().context("cannot sync run lock")?;
             Ok(RunLease { _file: file })
         }
         #[cfg(not(unix))]
         {
             let path = self.file_path("run.lock")?;
-            let mut file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&path)
-                .context("cannot open run lock")?;
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).write(true).create(true).truncate(false);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                options.custom_flags(
+                    windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+                );
+            }
+            let file = options.open(&path).context("cannot open run lock")?;
+            super::fs::validate_private_file(&file).context("run lock is unsafe")?;
             file.try_lock()
                 .with_context(|| format!("run {} is already active", self.id.as_str()))?;
-            file.set_len(0).context("cannot reset run lock")?;
-            use std::io::Write as _;
-            writeln!(file, "{}", std::process::id()).context("cannot write run lock")?;
             Ok(RunLease { _file: file })
         }
     }
@@ -759,6 +761,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// The lock file is never truncated or written; a hard link planted in the
+    /// run directory is rejected before locking and the other name is untouched.
+    #[cfg(unix)]
+    #[test]
+    fn run_lock_refuses_a_hard_link_to_an_outside_file() {
+        let base =
+            std::env::temp_dir().join(crate::resource_id::fresh("kloop-run-lock-link-").unwrap());
+        let store = RunStore::new(&base.join("offload"), RunNamespace::Program).unwrap();
+        let run = store
+            .create(&RunId::parse("run-lock-link").unwrap())
+            .unwrap();
+        let outside = base.join("outside.txt");
+        std::fs::write(&outside, b"outside\n").unwrap();
+        std::fs::hard_link(&outside, run.path().join("run.lock")).unwrap();
+        let error = run.acquire().err().expect("hard-linked lock was accepted");
+        let full = format!("{error:#}");
+        assert!(full.contains("another name outside"), "{full}");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// The lock is the OS file lock, not the presence of `run.lock`: a child
     /// process that dies without running its `Drop` must still release it.
     #[test]
@@ -792,13 +815,14 @@ mod tests {
                 let _ = child.wait();
                 panic!("child process never acquired the run lock");
             }
-            let error = match run.acquire() {
-                Ok(_) => panic!("parent acquired a lock held by a live child"),
-                Err(error) => error.to_string(),
+            let held = match run.acquire() {
+                Ok(_) => None,
+                Err(error) => Some(error.to_string()),
             };
-            assert!(error.contains("active"), "{error}");
             let _ = child.kill();
             let _ = child.wait();
+            let error = held.expect("parent acquired a lock held by a live child");
+            assert!(error.contains("active"), "{error}");
             let mut released = None;
             for _ in 0..500 {
                 match run.acquire() {

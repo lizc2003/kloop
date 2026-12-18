@@ -1181,6 +1181,60 @@ async fn an_accepted_structured_value_still_answers_a_late_message() {
     assert!(cfg.inbox.is_empty(), "the late message was answered");
 }
 
+/// A valid structured_output in the same batch as a tool the user stopped with
+/// a No must not win: the stop is handled before accepting the value.
+#[tokio::test]
+async fn structured_output_does_not_override_a_stop_from_the_same_batch() {
+    struct AnswersNo;
+    impl crate::permissions::Approver for AnswersNo {
+        fn confirm(
+            &self,
+            _: crate::permissions::ConfirmRequest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = crate::permissions::Decision> + Send + '_>,
+        > {
+            Box::pin(async { crate::permissions::Decision::Stop })
+        }
+    }
+
+    let schema = json!({
+        "type": "object",
+        "properties": {"count": {"type": "integer"}},
+        "required": ["count"],
+        "additionalProperties": false,
+    });
+    let (base, seen) = structured_config(vec![MockTurn::Blocks(vec![
+        tool_use_named("s1", "structured_output", json!({"count": 1})),
+        tool_use_named("b1", "bash", json!({"command": "printf x > stopped.txt"})),
+    ])]);
+    let mut cfg = base.test_clone();
+    cfg.permissions = Arc::new(
+        crate::permissions::Permissions::new(
+            crate::permissions::Mode::Manual,
+            &crate::permissions::PermissionRules::default(),
+            cfg.cwd.clone(),
+            Some(Arc::new(AnswersNo)),
+        )
+        .unwrap(),
+    );
+    let cfg = Arc::new(cfg);
+    let ui: Arc<dyn Ui> = Arc::new(NullUi);
+    let mut history = History::new(cfg.offload_dir.clone());
+    history.record(Message::user_text("return a count"));
+    let outcome = run_structured_turn(
+        &cfg,
+        &mut history,
+        &ui,
+        &CancellationToken::new(),
+        1,
+        schema,
+    )
+    .await;
+    assert_eq!(outcome.reason, EndReason::Stopped);
+    assert_eq!(outcome.structured_output, None);
+    assert_eq!(seen.lock().unwrap().len(), 1, "no extra round was sampled");
+}
+
 #[tokio::test]
 async fn structured_turn_cancellation_never_accepts_a_late_value() {
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();

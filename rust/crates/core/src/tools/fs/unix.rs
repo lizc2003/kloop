@@ -115,6 +115,17 @@ pub(in crate::tools) fn has_multiple_hard_links(file: &std::fs::File) -> Result<
     Ok(file.metadata()?.nlink() > 1)
 }
 
+pub(in crate::tools) fn validate_private_file(file: &std::fs::File) -> Result<()> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        bail!("not a regular file");
+    }
+    if has_multiple_hard_links(file)? {
+        bail!("has another name outside its run directory");
+    }
+    Ok(())
+}
+
 pub(super) fn file_identity(file: &std::fs::File) -> Result<FileIdentity> {
     use std::os::unix::fs::MetadataExt as _;
 

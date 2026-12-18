@@ -883,7 +883,7 @@ async fn resume_replays_completed_agent_calls_from_the_journal() {
     assert_eq!(attempts[0]["mailbox"]["kind"], "not_mailbox_peer");
     let journal_line = std::fs::read_to_string(jdir.join("journal.jsonl")).unwrap();
     let journal_entry: Value = serde_json::from_str(journal_line.trim()).unwrap();
-    assert_eq!(journal_entry["version"], 3);
+    assert_eq!(journal_entry["version"], 4);
     assert_eq!(journal_entry["provenance"]["execution"]["kind"], "agent");
     assert_eq!(
         journal_entry["provenance"]["parent"]["execution"],
@@ -1323,16 +1323,16 @@ fn run_program_def_renders_a_typescript_api() {
     assert!(!d.contains("run_program(args"), "{d}");
     assert!(!d.contains("background?: boolean"), "{d}");
     assert!(d.contains("Program cannot detach shell resources"), "{d}");
-    assert!(d.contains("Journal v3"), "{d}");
+    assert!(d.contains("Journal v4"), "{d}");
     assert!(
-        d.contains("v1, v2, and future-version entries are safe cache misses"),
+        d.contains("v1, v2, v3, and future-version entries are safe cache misses"),
         "{d}"
     );
     assert!(
         def.schema["properties"]["resume_from_run_id"]["description"]
             .as_str()
             .unwrap()
-            .contains("journal-v3")
+            .contains("journal-v4")
     );
 }
 
@@ -1457,6 +1457,29 @@ async fn a_stopped_program_cannot_start_a_subagent() {
         .await
         .unwrap_err();
     assert_eq!(error, "program interrupted");
+}
+
+/// A program stopped by the user's No (its own stop token) must not start a
+/// new child either, even though `cancel` is untouched.
+#[tokio::test]
+async fn a_program_stopped_by_the_user_cannot_start_a_subagent() {
+    let mut ctx = test_ctx(0, "bridge-stopped");
+    ctx.stop = CancellationToken::new();
+    ctx.stop.cancel();
+    let bridge = CoreBridge::new(
+        ctx,
+        kloop_codemode::Limits::default(),
+        None,
+        Arc::new(capture_program_tool_manifest(
+            &[],
+            &crate::shell_programs::ShellPrograms::test_fixture(),
+        )),
+    );
+    let error = bridge
+        .call_agent("root/agent/0".into(), "escape".into(), json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(error, "program stopped by the user");
 }
 
 #[tokio::test]

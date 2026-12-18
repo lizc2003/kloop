@@ -647,6 +647,7 @@ impl HostBridge for CoreBridge {
                 prompt,
                 opts,
                 "program interrupted",
+                "program stopped by the user",
                 |max| {
                     format!(
                         "program exceeds the agent cap ({max} agent() calls); it likely fans out \
@@ -790,8 +791,8 @@ this for long fan-outs/migrations; omit it for a normal synchronous run.\n\n\
 If a program fails after successful agent calls, its error names a `Durable Run ID: run-*`. The \
 next action is an explicit run_program call with the byte-identical source and that exact \
 `resume_from_run_id`; omit other optional controls, never invent or substitute an empty/placeholder \
-ID. Journal v3 reuses only calls whose stable topology ID \
-and complete structured input match; v1, v2, and future-version entries are safe cache misses. \
+ID. Journal v4 reuses only calls whose stable topology ID \
+and complete structured input match; v1, v2, v3, and future-version entries are safe cache misses. \
 This is best-effort model-call memoization, not deterministic agent text, workspace-state validation, \
 or exactly-once external side effects.\n\n\
 Available API (TypeScript):\n```ts\n{decls}```"
@@ -823,7 +824,7 @@ the program:\n",
                 "description": {"type": ["string", "null"], "minLength": 1, "maxLength": super::MAX_DISPLAY_DESCRIPTION_CHARS, "pattern": ".*\\S.*", "description": "Optional short, single-line display label. It never changes source identity, journal replay, or the result."},
                 "source": {"type": "string", "description": "The JavaScript program to run"},
                 "background": {"type": "boolean", "description": "Run detached: return a transient program-* stop ID plus a durable run-* resume ID immediately, then deliver the return value later (default false). Wait with wait_for_activity; stop only with stop_program(program-*)."},
-                "resume_from_run_id": {"type": ["string", "null"], "pattern": "^run-[A-Za-z0-9_-]+$", "description": "Resume a failed run-* ID with the byte-identical source; only matching journal-v3 agent calls are reused. Journal v1/v2/future entries are safe cache misses."}
+                "resume_from_run_id": {"type": ["string", "null"], "pattern": "^run-[A-Za-z0-9_-]+$", "description": "Resume a failed run-* ID with the byte-identical source; only matching journal-v4 agent calls are reused. Journal v1/v2/v3/future entries are safe cache misses."}
             },
             "required": ["source"],
             "additionalProperties": false

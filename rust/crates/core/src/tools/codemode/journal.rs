@@ -23,7 +23,7 @@ use serde_json::Value;
 use super::super::run_store::RunDir;
 use crate::execution_provenance::ExecutionProvenanceReceipt;
 
-const JOURNAL_VERSION: u8 = 3;
+const JOURNAL_VERSION: u8 = 4;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct AgentInput {
@@ -438,7 +438,7 @@ mod tests {
 
     #[test]
     fn old_and_future_versions_are_safe_cache_misses() {
-        let path = tmp("versions-v3");
+        let path = tmp("versions-v4");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let legacy = json!({"version": 1, "seq": 0, "key": "legacy", "result": "old"});
@@ -448,13 +448,23 @@ mod tests {
             "input": {"prompt": "v2", "opts": {}},
             "result": "v2"
         });
-        let future = json!({
-            "version": 4,
+        let version_three_stopped = json!({
+            "version": 3,
             "call_id": "root/agent/2",
+            "input": {"prompt": "v3", "opts": {}},
+            "result": "[the user declined an approval in this sub-agent and stopped the turn]"
+        });
+        let future = json!({
+            "version": 5,
+            "call_id": "root/agent/3",
             "input": {"prompt": "future", "opts": {}},
             "result": "future"
         });
-        std::fs::write(&path, format!("{legacy}\n{version_two}\n{future}\n")).unwrap();
+        std::fs::write(
+            &path,
+            format!("{legacy}\n{version_two}\n{version_three_stopped}\n{future}\n"),
+        )
+        .unwrap();
         let journal = Journal::open(path.clone());
         assert!(matches!(
             journal.claim("root/agent/0", "legacy", &json!({})),
@@ -465,7 +475,11 @@ mod tests {
             Claim::Miss
         ));
         assert!(matches!(
-            journal.claim("root/agent/2", "future", &json!({})),
+            journal.claim("root/agent/2", "v3", &json!({})),
+            Claim::Miss
+        ));
+        assert!(matches!(
+            journal.claim("root/agent/3", "future", &json!({})),
             Claim::Miss
         ));
         assert!(!journal.is_active());
@@ -473,32 +487,32 @@ mod tests {
     }
 
     #[test]
-    fn malformed_missing_oversized_or_wrong_kind_v3_receipt_keeps_hit_without_rewrite() {
-        let path = tmp("v3-unavailable-provenance");
+    fn malformed_missing_oversized_or_wrong_kind_v4_receipt_keeps_hit_without_rewrite() {
+        let path = tmp("v4-unavailable-provenance");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let missing = json!({
-            "version": 3,
+            "version": 4,
             "call_id": "root/agent/0",
             "input": {"prompt": "missing", "opts": {}},
             "result": "cached-missing"
         });
         let malformed = json!({
-            "version": 3,
+            "version": 4,
             "call_id": "root/agent/1",
             "input": {"prompt": "malformed", "opts": {}},
             "result": "cached-malformed",
             "provenance": {"execution": "not-a-receipt"}
         });
         let oversized = json!({
-            "version": 3,
+            "version": 4,
             "call_id": "root/agent/2",
             "input": {"prompt": "oversized", "opts": {}},
             "result": "cached-oversized",
             "provenance": {"padding": "x".repeat(crate::execution_provenance::MAX_RECEIPT_BYTES)}
         });
         let non_agent = json!({
-            "version": 3,
+            "version": 4,
             "call_id": "root/agent/3",
             "input": {"prompt": "wrong-kind", "opts": {}},
             "result": "cached-wrong-kind",
@@ -651,13 +665,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let complete = json!({
-            "version": 3,
+            "version": 4,
             "call_id": "root/agent/0",
             "input": {"prompt": "done", "opts": {}},
             "result": "R0"
         });
         let mut bytes = format!("{}\n", serde_json::to_string(&complete).unwrap()).into_bytes();
-        bytes.extend_from_slice(br#"{"version":3,"call_id":"root/agent/1","input":{"prompt":"do"#);
+        bytes.extend_from_slice(br#"{"version":4,"call_id":"root/agent/1","input":{"prompt":"do"#);
         bytes.extend_from_slice(&[0xe4, 0xb8]); // half a UTF-8 sequence
         std::fs::write(&path, &bytes).unwrap();
 

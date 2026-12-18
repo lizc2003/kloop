@@ -77,17 +77,30 @@ impl AgentCallGate {
         }
     }
 
-    /// Wait for a live slot, observing cancellation both before and during the
-    /// wait. A stopped Program/Workflow must not start new children.
+    /// Wait for a live slot, observing cancellation and the user's stop both
+    /// before and during the wait. A stopped Program/Workflow must not start
+    /// new children, including ones already queued for a slot.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn admit(
         &self,
         mut call: AgentCall,
         cancel: &CancellationToken,
+        stop: &CancellationToken,
         interrupted: &str,
+        stopped: &str,
         cap_error: impl FnOnce(u64) -> String,
     ) -> Result<Admission, String> {
-        if cancel.is_cancelled() {
-            return Err(interrupted.to_string());
+        let gate_error = || {
+            if cancel.is_cancelled() {
+                Some(interrupted.to_string())
+            } else if stop.is_cancelled() {
+                Some(stopped.to_string())
+            } else {
+                None
+            }
+        };
+        if let Some(error) = gate_error() {
+            return Err(error);
         }
         if let Some(Claim::Hit(value)) = call.claim.take() {
             return Ok(Admission::Hit(value));
@@ -100,13 +113,16 @@ impl AgentCallGate {
             _ = cancel.cancelled() => {
                 return Err(format!("{interrupted} while waiting for an agent slot"));
             }
+            _ = stop.cancelled() => {
+                return Err(format!("{stopped} while waiting for an agent slot"));
+            }
             permit = self.slots.clone().acquire_owned() => permit.map_err(|_| {
                 let owner = interrupted.split_whitespace().next().unwrap_or("agent");
                 format!("{owner} agent concurrency limiter closed unexpectedly")
             })?,
         };
-        if cancel.is_cancelled() {
-            return Err(interrupted.to_string());
+        if let Some(error) = gate_error() {
+            return Err(error);
         }
         Ok(Admission::Live(permit))
     }
@@ -138,6 +154,7 @@ impl AgentCallGate {
         prompt: String,
         opts: Value,
         interrupted: &str,
+        stopped: &str,
         cap_error: impl FnOnce(u64) -> String,
         run: F,
     ) -> Result<Value, String>
@@ -146,7 +163,17 @@ impl AgentCallGate {
         Fut: Future<Output = Result<Admitted<Value>, String>>,
     {
         let call = self.begin(&call_id, &prompt, &opts);
-        let _permit = match self.admit(call, &ctx.cancel, interrupted, cap_error).await {
+        let _permit = match self
+            .admit(
+                call,
+                &ctx.cancel,
+                &ctx.stop,
+                interrupted,
+                stopped,
+                cap_error,
+            )
+            .await
+        {
             Ok(Admission::Hit(value)) => return Ok(value),
             Ok(Admission::Live(permit)) => permit,
             Err(error) => return Err(error),

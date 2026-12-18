@@ -44,6 +44,13 @@ pub(in crate::tools) fn has_multiple_hard_links(_file: &std::fs::File) -> Result
     Ok(false)
 }
 
+pub(in crate::tools) fn validate_private_file(file: &std::fs::File) -> Result<()> {
+    if !file.metadata()?.is_file() {
+        bail!("not a regular file");
+    }
+    Ok(())
+}
+
 pub(super) fn file_identity(_file: &std::fs::File) -> Result<FileIdentity> {
     bail!("safe file mutation is unsupported on this platform")
 }

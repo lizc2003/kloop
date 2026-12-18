@@ -630,7 +630,7 @@ cell/observation-frontier machinery (incremental pull-based output streamed to
 the model between `yield`s) — kloop is push-based on completion and `log()`
 already streams progress to the user live.
 
-**Journal resume v3**: every new Program run atomically persists the original
+**Journal resume v4**: every new Program run atomically persists the original
 `source.js` and a versioned manifest before any worker starts. Resume first
 validates the Program namespace/run ID and requires byte-identical source; a
 changed source or a run without the source contract fails before opening the
@@ -642,7 +642,7 @@ scoped helper calls include helper/branch/item/stage and local ordinal. A hit
 requires both identity and complete input, so opposite future completion orders
 and repeated prompts cannot cross-wire results. Journal v1/v2 and future-version
 entries are safe cache misses; there is no migration or dual-write path. A
-missing or invalid receipt on an otherwise valid v3 result remains unavailable
+missing or invalid receipt on an otherwise valid v4 result remains unavailable
 audit evidence rather than becoming a cache key or execution checkpoint. Each
 record is appended as one JSONL line and fsynced, so the file grows linearly
 with completed calls instead of being rewritten (and fsynced twice) every time,
@@ -749,11 +749,11 @@ lossy decode (which could silently re-run a completed agent). Every
 launch/resume receives a fresh `workflow-*` while retaining the same durable
 `wf_*`; the Workflow itself
 is explicitly not a local mailbox peer. A later call with `resume_from_run_id`
-may use an edited managed script: journal v3 reuses only `agent()` results whose
+may use an edited managed script: journal v4 reuses only `agent()` results whose
 topology ID and complete structured input still match, including native JSON
-objects/arrays; moved or changed calls run live, and v1, v2, and future-version
+objects/arrays; moved or changed calls run live, and v1, v2, v3, and future-version
 entries are safe cache misses with no migration or dual write. A missing or
-invalid receipt in an otherwise complete v3 result means only that historical
+invalid receipt in an otherwise complete v4 result means only that historical
 audit evidence is unavailable; it does not invalidate the cache result or infer
 a live route. The sidecar follows the same 32-attempt/2 KiB-per-receipt/128 KiB
 bounds and preserve-on-invalid policy as Program. Both remain best-effort model-

@@ -85,7 +85,7 @@ pub(super) fn contract_parse(input: &Value) -> Result<()> {
 pub(super) fn workflow_def() -> ToolDef {
     ToolDef {
         name: "workflow".into(),
-        description: "Run an explicitly user-authorized multi-agent JavaScript Workflow in the background. Use Workflow only when the user asked for multi-agent orchestration; use run_agent for one open-ended delegate and bash for fixed tool/code batching. The script must begin with `export const meta = { name, description, phases }`; its body can use immutable args/meta plus agent(), log(), phase(), parallel(), and pipeline(). In concurrent callbacks call `scope.agent(...)`; pipeline provides scope as its fourth stage argument, and nested helpers use scope.parallel/scope.pipeline. Unscoped agent/helper calls inside concurrent callbacks fail closed so journal-v3 resume keeps stable topology IDs. Pipeline items advance independently without a stage barrier. Live agents are bounded and excess calls queue; total calls and helper input sizes have separate hard caps. Workflow scripts have no tools object, filesystem, network, process, imports, Date, or randomness. phase() only labels live progress; it is not a checkpoint, transaction, idempotency, or exactly-once boundary. Agent text remains model-generated. The tool returns a transient workflow-* stop ID plus a durable wf_* resume ID immediately; result.json is persisted and a bounded summary is delivered automatically later. Call wait_for_activity once only when you truly need to block for any activity, never as an output/status polling loop. Stop only workflow-* with stop_workflow. Resume may edit the managed script; journal v3 replays only calls whose stable ID and complete input still match, while v1, v2, and future-version entries are safe cache misses. Structured agent schemas use the internal structured_output protocol. Agent options preserve string model overrides, but runtime accepts only non-blank models allowlisted by the inherited frozen provider route.".into(),
+        description: "Run an explicitly user-authorized multi-agent JavaScript Workflow in the background. Use Workflow only when the user asked for multi-agent orchestration; use run_agent for one open-ended delegate and bash for fixed tool/code batching. The script must begin with `export const meta = { name, description, phases }`; its body can use immutable args/meta plus agent(), log(), phase(), parallel(), and pipeline(). In concurrent callbacks call `scope.agent(...)`; pipeline provides scope as its fourth stage argument, and nested helpers use scope.parallel/scope.pipeline. Unscoped agent/helper calls inside concurrent callbacks fail closed so journal-v4 resume keeps stable topology IDs. Pipeline items advance independently without a stage barrier. Live agents are bounded and excess calls queue; total calls and helper input sizes have separate hard caps. Workflow scripts have no tools object, filesystem, network, process, imports, Date, or randomness. phase() only labels live progress; it is not a checkpoint, transaction, idempotency, or exactly-once boundary. Agent text remains model-generated. The tool returns a transient workflow-* stop ID plus a durable wf_* resume ID immediately; result.json is persisted and a bounded summary is delivered automatically later. Call wait_for_activity once only when you truly need to block for any activity, never as an output/status polling loop. Stop only workflow-* with stop_workflow. Resume may edit the managed script; journal v4 replays only calls whose stable ID and complete input still match, while v1, v2, v3, and future-version entries are safe cache misses. Structured agent schemas use the internal structured_output protocol. Agent options preserve string model overrides, but runtime accepts only non-blank models allowlisted by the inherited frozen provider route.".into(),
         schema: json!({
             "type": "object",
             "properties": {
@@ -453,6 +453,7 @@ impl HostBridge for WorkflowBridge {
                 prompt,
                 opts,
                 "workflow interrupted",
+                "workflow stopped by the user",
                 |max| format!("workflow exceeds the agent cap of {max}"),
                 |prompt, opts| async move {
                     let schema = opts.get("schema").cloned();
@@ -628,10 +629,10 @@ mod tests {
             "Rejected: the named workflow registry is not implemented; pass script instead."
         );
         assert!(!def.description.contains("tools."));
-        assert!(def.description.contains("journal-v3"));
+        assert!(def.description.contains("journal-v4"));
         assert!(
             def.description
-                .contains("v1, v2, and future-version entries are safe cache misses")
+                .contains("v1, v2, v3, and future-version entries are safe cache misses")
         );
     }
 
@@ -1107,6 +1108,73 @@ mod tests {
         {
             let _ = std::fs::remove_dir_all(path);
         }
+    }
+
+    /// A No inside one workflow child cancels the workflow's own stop; a
+    /// sibling already queued for a concurrency slot must not start afterwards.
+    #[tokio::test]
+    async fn stopped_workflow_does_not_start_a_queued_agent() {
+        struct AnswersNo;
+        impl crate::permissions::Approver for AnswersNo {
+            fn confirm(
+                &self,
+                _: crate::permissions::ConfirmRequest,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = crate::permissions::Decision> + Send + '_>,
+            > {
+                Box::pin(async { crate::permissions::Decision::Stop })
+            }
+        }
+
+        let mut ctx = enabled_ctx("workflow-child-stop");
+        let (provider, seen) = kloop_provider::Provider::mock_recording(vec![
+            kloop_provider::MockTurn::Blocks(vec![kloop_protocol::AssistantBlock::ToolUse {
+                id: "b1".into(),
+                name: "bash".into(),
+                input: json!({"command": "printf x > one.txt"}),
+            }]),
+            kloop_provider::MockTurn::Blocks(vec![kloop_protocol::AssistantBlock::Text {
+                text: "second must not run".into(),
+            }]),
+        ]);
+        let mut cfg = ctx.cfg.test_clone();
+        cfg.program_limits.max_concurrency = 1;
+        cfg.set_test_provider(provider);
+        cfg.permissions = std::sync::Arc::new(
+            crate::permissions::Permissions::new(
+                crate::permissions::Mode::Manual,
+                &Default::default(),
+                cfg.cwd.clone(),
+                Some(std::sync::Arc::new(AnswersNo)),
+            )
+            .unwrap(),
+        );
+        ctx.cfg = std::sync::Arc::new(cfg);
+        workflow_tool(
+            &json!({
+                "script": "export const meta = { name: 'stop-paced', description: 'stop queued fanout' }; return await parallel([(scope) => scope.agent('one'), (scope) => scope.agent('two')]);"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        wait_idle(&ctx).await;
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "a queued workflow child sampled after the workflow was stopped"
+        );
+        let items = ctx.cfg.inbox.drain();
+        assert!(
+            items
+                .iter()
+                .all(|item| !format!("{item:?}").contains("second must not run")),
+            "{items:?}"
+        );
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!(
+            "kloop-workflow-test-{}-workflow-child-stop",
+            std::process::id()
+        )));
     }
 
     #[tokio::test]

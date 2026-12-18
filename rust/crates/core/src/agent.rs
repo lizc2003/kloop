@@ -1143,6 +1143,9 @@ impl Turn<'_> {
         if self.cancel.is_cancelled() {
             return RoundStep::Stop(Ending::stop(EndReason::Aborted, round + 1));
         }
+        if self.options.stop.is_cancelled() {
+            return RoundStep::Stop(Ending::stop(EndReason::Stopped, round + 1));
+        }
         if let Some(value) = structured_output {
             self.accepted_structured = Some(value);
             if let Some(step) = self.keep_going_for_late_work() {

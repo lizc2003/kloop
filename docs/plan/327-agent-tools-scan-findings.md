@@ -118,3 +118,25 @@ shutdown 各条路径上加减一致；单条消息的上限（8KB）小于一�
   `tools::run_store::` 8 项、`provider_route::` 15 项、`agent::stop_tests::` 3 项全部通过；
   `cargo check --workspace --all-targets`、`cargo fmt -p kloop-core`、`git diff --check` 通过；未跑 clippy、parity、
   真实 API 与 Windows 实机/交叉编译。
+
+## 复审修订
+
+- `RunDir::acquire` 的锁文件只用于加锁，不再截断或写入 PID；打开后经
+  `fs::validate_private_file` 按句柄拒绝非普通文件、多硬链接，Windows 打开时加
+  `FILE_FLAG_OPEN_REPARSE_POINT` 并拒绝重解析点，Unix 补 `NONBLOCK`。补硬链接锁回归
+  （拒绝且外部文件内容不变）；Windows lib 交叉编译通过，Windows 测试目标仍被既有 `bash.rs`
+  测试参数不匹配挡住。
+- `AgentCallGate::admit` 同时观察 `ctx.cancel` 与 `ctx.stop`：命中 journal 前、槽位等待
+  的 `select` 与拿到槽位后都检查，停止的 workflow/program 不再启动排队或后续的 `agent()`；
+  已启动的子 agent 仍在自己的回合里按既有语义收尾。补 workflow 排队子代理与 program
+  stop 回归。
+- `dispatch_round` 接受结构化结果前先处理同批已收到的 `stop`，避免有效的
+  `structured_output` 把审批 No 覆盖成 `Completed`；补结构化批次回归。
+- journal 版本升到 v4，旧 v3 条目（含升级前写入的停止结果）沿既有路径视为缓存未命中，
+  不写迁移；同步 code tool 描述、DESIGN `agents.md`、CAPABILITIES 与测试。
+- 锁崩溃回归测试先收集结果、回收子进程，再做断言，避免断言失败留下持锁子进程。
+- 验证：新增与相关过滤集通过（`tools::run_store::` 9、`tools::workflow::` 17、
+  `tools::codemode::` 56、`tools::subagent::` 43、`agent::tests::` 与 `agent::stop_tests::`
+  等定向集、`provider_route::` 15），`cargo check --workspace --all-targets`、
+  `cargo xwin check -p kloop-core --target x86_64-pc-windows-msvc --lib`、fmt、
+  `git diff --check`；未跑 clippy、parity、真实 API 与 Windows 实机。

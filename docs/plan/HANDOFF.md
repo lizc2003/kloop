@@ -31,7 +31,8 @@
 `same_route`、workflow 只解析脚本一次；顺带修文档注释、删 `SessionProviderState::restore`、转义 TypeScript 声明，
 并在 receipt 铸造失败时清理 worktree。同步 DESIGN `permissions.md` / `agents.md` / `tools.md`。验证：core lib 六个
 过滤集共 140 项通过、`cargo check --workspace --all-targets`、fmt 与 `git diff --check`；未跑 clippy、parity、真实 API
-与 Windows 实机/交叉编译。详见 plan 327 完成记录。
+与 Windows 实机/交叉编译。复审修订：锁文件只加锁并按句柄拒绝坏文件、AgentCallGate 观察 stop、同批 structured_output
+先让位 stop、journal 版本升到 v4 使旧停止结果未命中、锁测试先回收子进程；详见 plan 327「复审修订」。
 
 **Plan 325 ✅：shell 分析与只读判定（2026-12-17）**。用户定：裸 glob 拒绝、裸 `~` 保留；动态 `>&` 目标按写入硬拦；
 `--name=value` 只查 `=` 后值、`-Xvalue` 跳过；`cd` 后的相对/隐式递归搜索根降为询问；`find` 不进危险名单。
