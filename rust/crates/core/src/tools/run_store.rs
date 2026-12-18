@@ -214,7 +214,7 @@ impl RunDir {
             )
             .context("cannot open run lock")?;
             let mut file = std::fs::File::from(fd);
-            rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            file.try_lock()
                 .with_context(|| format!("run {} is already active", self.id.as_str()))?;
             file.set_len(0).context("cannot reset run lock")?;
             use std::io::Write as _;
@@ -226,13 +226,18 @@ impl RunDir {
         {
             let path = self.file_path("run.lock")?;
             let mut file = std::fs::OpenOptions::new()
+                .read(true)
                 .write(true)
-                .create_new(true)
+                .create(true)
+                .truncate(false)
                 .open(&path)
+                .context("cannot open run lock")?;
+            file.try_lock()
                 .with_context(|| format!("run {} is already active", self.id.as_str()))?;
+            file.set_len(0).context("cannot reset run lock")?;
             use std::io::Write as _;
             writeln!(file, "{}", std::process::id()).context("cannot write run lock")?;
-            Ok(RunLease { path })
+            Ok(RunLease { _file: file })
         }
     }
 
@@ -607,10 +612,9 @@ impl RunDir {
 }
 
 pub(super) struct RunLease {
-    #[cfg(unix)]
+    // Closing the file releases the OS lock; a crashed process releases it too,
+    // unlike the old create-new file whose presence outlived a crash on Windows.
     _file: std::fs::File,
-    #[cfg(not(unix))]
-    path: PathBuf,
 }
 
 #[cfg(unix)]
@@ -618,14 +622,7 @@ impl Drop for RunLease {
     fn drop(&mut self) {
         // A concurrent fork can briefly inherit the CLOEXEC descriptor. Unlock
         // explicitly so that inherited copies cannot extend the released lease.
-        let _ = rustix::fs::flock(&self._file, rustix::fs::FlockOperation::Unlock);
-    }
-}
-
-#[cfg(not(unix))]
-impl Drop for RunLease {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let _ = self._file.unlock();
     }
 }
 
@@ -760,6 +757,77 @@ mod tests {
             assert_eq!(run.read("journal.jsonl").unwrap(), b"safe-more");
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The lock is the OS file lock, not the presence of `run.lock`: a child
+    /// process that dies without running its `Drop` must still release it.
+    #[test]
+    fn run_lock_is_released_when_a_child_process_dies() {
+        let Some(root) = std::env::var_os("KLOOP_TEST_RUN_LOCK_ROOT") else {
+            let base = std::env::temp_dir()
+                .join(crate::resource_id::fresh("kloop-run-lock-crash-").unwrap());
+            let store = RunStore::new(&base.join("offload"), RunNamespace::Program).unwrap();
+            let run = store
+                .create(&RunId::parse("run-lock-crash").unwrap())
+                .unwrap();
+            drop(run.acquire().unwrap());
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tools::run_store::tests::run_lock_is_released_when_a_child_process_dies",
+                ])
+                .env("KLOOP_TEST_RUN_LOCK_ROOT", &base)
+                .spawn()
+                .unwrap();
+            let mut ready = false;
+            for _ in 0..500 {
+                if base.join("ready").exists() {
+                    ready = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if !ready {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("child process never acquired the run lock");
+            }
+            let error = match run.acquire() {
+                Ok(_) => panic!("parent acquired a lock held by a live child"),
+                Err(error) => error.to_string(),
+            };
+            assert!(error.contains("active"), "{error}");
+            let _ = child.kill();
+            let _ = child.wait();
+            let mut released = None;
+            for _ in 0..500 {
+                match run.acquire() {
+                    Ok(lease) => {
+                        released = Some(lease);
+                        break;
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+            }
+            let lease = released.unwrap_or_else(|| {
+                let _ = std::fs::remove_dir_all(&base);
+                panic!("lock was not released after the child died");
+            });
+            drop(lease);
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        };
+        let root = std::path::Path::new(&root);
+        let store = RunStore::new(&root.join("offload"), RunNamespace::Program).unwrap();
+        let run = store
+            .open(&RunId::parse("run-lock-crash").unwrap())
+            .unwrap();
+        let lease = run.acquire().unwrap();
+        std::mem::forget(lease);
+        std::fs::write(root.join("ready"), b"1").unwrap();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
     }
 
     /// The cap applies to appends too, so a journal that fills up stops growing

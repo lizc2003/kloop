@@ -1,6 +1,6 @@
 # Plan 327 — agent 类工具：补扫第 3 批的发现
 
-> 2026-12-17 立；待实现。来源：plan 323 第 3 批补扫（`tools/subagent.rs`、`tools/codemode.rs` 与 `codemode/journal.rs`、
+> 2026-12-17 立；✅ 2026-12-18 完成。来源：plan 323 第 3 批补扫（`tools/subagent.rs`、`tools/codemode.rs` 与 `codemode/journal.rs`、
 > `tools/workflow.rs`、`tools/catalog.rs`、`tools/tool_search.rs`、`tools/run_store.rs`、`agent_mailbox.rs`、`provider_route.rs`）。
 > 读代码确认，未运行。行号是 2026-12-17 的读数，开工先按函数定位。
 
@@ -92,3 +92,29 @@ shutdown 各条路径上加减一致；单条消息的上限（8KB）小于一�
 - 1.1 同步 DESIGN `permissions.md` 中 stop 跟随前台回合树的那段；1.2 同步 DESIGN `agents.md` 中 journal 记录哪些结果的
   说明；1.3 若 DESIGN 里有 run 锁的描述，一并改写（目前没有）。
 - 开工时先问用户 1.1 的语义。
+
+## 完成记录
+
+- 1.1 用户同意 workflow 用自己的 stop，与参考项目一致。`launch_workflow` 给 `workflow_ctx.stop` 新建 token，父回合的 stop
+  不再波及 workflow，workflow 子 agent 里的 No 也只停这个 workflow；同步 DESIGN `permissions.md`、`tools/mod.rs` 的
+  `ToolCtx::stop` 注释。回归：`workflow_children_ignore_the_launching_turn_stop` 用 UI 的 `phase('ready')` 钩子在 workflow
+  启动后取消发起回合的 stop，断言子 agent 仍真正采样。
+- 1.2 `Admitted` 增加 `memoizable`：`Stopped` 仍返回带说明的 `Ok` 文本，但标为不可记录；`AgentCallGate::invoke`
+  统一 begin → admit → 调子 agent → record，并在 record 前判断 `memoizable`。CoreBridge/WorkflowBridge 的
+  `call_agent` 改用它并透传该标记；round limit 部分结果仍记录。同步 DESIGN `agents.md`、`tools.md`。回归：
+  `stopped_agent_call_is_not_journaled_and_resume_misses` 验证 Stopped 子 agent 不写 journal、恢复时必须重新采样。
+- 1.3 `RunDir::acquire` 改用标准库 `File::try_lock`；Unix 仍走 `openat` + `NOFOLLOW`，Windows 打开既有 `run.lock`
+  后加锁，`RunLease` 不再删除锁文件（锁随句柄/进程退出释放）。回归：`run_lock_is_released_when_a_child_process_dies`
+  起子进程持锁后被杀死，父进程仍能重新拿到锁；Windows 分支未在本机验证。
+- 1.4 把 `sub_history` 的文档段落挪回其上方；删掉无调用方的 `SessionProviderState::restore`；TypeScript 声明里枚举值改由
+  `serde_json` 转义，非裸标识符的属性名加引号，并补 `ts_type_covers_common_shapes` 断言。
+- 第 2 节：`run_agent_admitted` 与 `structured_agent_admitted` 共用的 agent_type/isolation/model/worktree/receipt 准备抽成
+  `prepare_child`；`spawn_background` 复用 `register_child_with_cleanup`；`switch_with` 复用
+  `FrozenProviderRoute::same_route`；workflow 新建 run 只调用一次 `prepare_workflow`。
+- 第 3 节：`prepare_child` 在 receipt 铸造失败时收掉已建好的 worktree；`switch_with` 注释说明持 std Mutex 做 IO 是为了
+  revision 检查与落盘成为一次原子比较交换；`run_program`/workflow 经同步辅助函数做的小量文件 IO 仍不被 `make async-io`
+  脚本覆盖，记录在案、本次不改。
+- 验证：core lib 定向测试 `tools::subagent::` 43 项、`tools::codemode::` 55 项、`tools::workflow::` 16 项、
+  `tools::run_store::` 8 项、`provider_route::` 15 项、`agent::stop_tests::` 3 项全部通过；
+  `cargo check --workspace --all-targets`、`cargo fmt -p kloop-core`、`git diff --check` 通过；未跑 clippy、parity、
+  真实 API 与 Windows 实机/交叉编译。

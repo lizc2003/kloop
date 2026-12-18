@@ -875,6 +875,10 @@ impl SessionProviderState {
             .resolve(provider_id, &target_model)
             .map_err(SwitchCommitError::Switch)?;
 
+        // This std Mutex is held across `commit`'s projection and rollout
+        // append on purpose: the revision check and the persisted receipt must
+        // be one atomic compare-and-swap, or a second switch could land in
+        // between. Switches happen between turns, not per request.
         let mut state = self.state.lock().unwrap();
         if state.revision != expected_revision {
             return Err(SwitchCommitError::Switch(SwitchError::StaleRevision {
@@ -882,10 +886,17 @@ impl SessionProviderState {
                 actual: state.revision,
             }));
         }
-        let same_route = state.active.provider_id == target.provider_id
-            && state.active.model == target.model
-            && state.active.api_family == target.api_family
-            && state.active.endpoint_fingerprint == target.endpoint_fingerprint;
+        let current = FrozenProviderRoute::with_continuity(
+            state.revision,
+            state.active.clone(),
+            state.continuity,
+            state.effort,
+        );
+        let same_route = current.same_route(&FrozenProviderRoute::new(
+            state.revision,
+            target.clone(),
+            state.effort,
+        ));
         // A named level wins outright. Otherwise: staying on the same route
         // changes nothing, and crossing to another provider keeps a pinned
         // choice (once `/effort` has spoken it travels with the session) or
@@ -900,12 +911,7 @@ impl SessionProviderState {
         let pins = matches!(effort, EffortRequest::Set(_));
         if same_route && next_effort == state.effort {
             state.effort_pinned |= pins;
-            return Ok(SwitchOutcome::NoOp(FrozenProviderRoute::with_continuity(
-                state.revision,
-                state.active.clone(),
-                state.continuity,
-                state.effort,
-            )));
+            return Ok(SwitchOutcome::NoOp(current));
         }
         let Some(next_revision) = state.revision.checked_add(1) else {
             // Out of revisions is not a reason to lose the user's choice when
@@ -924,12 +930,7 @@ impl SessionProviderState {
             }
             return Err(SwitchCommitError::Switch(SwitchError::RevisionExhausted));
         };
-        let previous = FrozenProviderRoute::with_continuity(
-            state.revision,
-            state.active.clone(),
-            state.continuity,
-            state.effort,
-        );
+        let previous = current;
         let tentative = FrozenProviderRoute::new(next_revision, target.clone(), next_effort);
         let continuity = commit(&previous, &tentative).map_err(SwitchCommitError::Commit)?;
         let next = FrozenProviderRoute::with_continuity(
@@ -949,31 +950,6 @@ impl SessionProviderState {
         Ok(SwitchOutcome::Changed {
             route: next,
             continuity,
-        })
-    }
-
-    pub fn restore(
-        catalog: Arc<ProviderCatalog>,
-        revision: u64,
-        provider_id: &str,
-        model: &str,
-        remembered_models: BTreeMap<String, String>,
-    ) -> Result<Self, SwitchError> {
-        if revision == 0 {
-            return Err(SwitchError::InvalidRevision);
-        }
-        let active = catalog.resolve(provider_id, model)?;
-        let effort = catalog.default_effort(provider_id);
-        Ok(Self {
-            catalog,
-            state: Mutex::new(SessionState {
-                revision,
-                active,
-                continuity: ReasoningContinuity::Preserved,
-                remembered_models,
-                effort,
-                effort_pinned: false,
-            }),
         })
     }
 }

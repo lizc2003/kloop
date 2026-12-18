@@ -88,7 +88,6 @@ struct ProgramManifest {
 }
 
 pub(super) mod journal;
-use super::agent_gate::Admission;
 use super::agent_gate::AgentCallGate;
 use journal::Journal;
 
@@ -641,39 +640,40 @@ impl HostBridge for CoreBridge {
         let ctx = self.ctx.clone();
         let gate = self.agent_gate.clone();
         Box::pin(async move {
-            let call = gate.begin(&call_id, &prompt, &opts);
-            let _permit = match gate
-                .admit(call, &ctx.cancel, "program interrupted", |max| {
+            let call_ctx = ctx.clone();
+            gate.invoke(
+                &ctx,
+                call_id,
+                prompt,
+                opts,
+                "program interrupted",
+                |max| {
                     format!(
                         "program exceeds the agent cap ({max} agent() calls); it likely fans out \
                          sub-agents without bound — narrow the work or process items in batches"
                     )
-                })
-                .await
-            {
-                Ok(Admission::Hit(value)) => return Ok(value),
-                Ok(Admission::Live(permit)) => permit,
-                Err(error) => return Err(error),
-            };
-            let mut agent_input = json!({ "prompt": prompt.clone() });
-            for k in ["agent_type", "model"] {
-                if let Some(v) = opts.get(k) {
-                    agent_input[k] = v.clone();
-                }
-            }
-            let workspace = ctx.cfg.effective_workspace();
-            match super::subagent::run_agent_admitted(&agent_input, &ctx, &workspace).await {
-                Ok(admitted) => {
-                    let output = Value::String(admitted.value);
-                    if let Some(warning) =
-                        gate.record(call_id, prompt, opts, output.clone(), &admitted.receipt)
-                    {
-                        ctx.ui.emit(&crate::event::Event::Note(warning));
+                },
+                |prompt, opts| async move {
+                    let mut agent_input = json!({ "prompt": prompt });
+                    for k in ["agent_type", "model"] {
+                        if let Some(v) = opts.get(k) {
+                            agent_input[k] = v.clone();
+                        }
                     }
-                    Ok(output)
-                }
-                Err(error) => Err(format!("{error:#}")),
-            }
+                    let workspace = call_ctx.cfg.effective_workspace();
+                    match super::subagent::run_agent_admitted(&agent_input, &call_ctx, &workspace)
+                        .await
+                    {
+                        Ok(admitted) => Ok(super::subagent::Admitted {
+                            value: Value::String(admitted.value),
+                            receipt: admitted.receipt,
+                            memoizable: admitted.memoizable,
+                        }),
+                        Err(error) => Err(format!("{error:#}")),
+                    }
+                },
+            )
+            .await
         })
     }
 
@@ -916,13 +916,32 @@ fn ts_type(schema: &Value) -> String {
     }
 }
 
+fn ts_string_literal(value: &str) -> String {
+    Value::String(value.to_string()).to_string()
+}
+
+/// A TypeScript property name when bare, otherwise a quoted string literal:
+/// MCP schemas may carry names like `foo-bar` or `a"b` that are illegal bare.
+fn ts_property_name(name: &str) -> String {
+    let mut chars = name.chars();
+    let bare = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    if bare {
+        name.to_string()
+    } else {
+        ts_string_literal(name)
+    }
+}
+
 fn ts_type_kind(schema: &Value, kind: &str) -> String {
     match kind {
         "string" => match schema.get("enum").and_then(Value::as_array) {
             Some(variants) => variants
                 .iter()
                 .filter_map(Value::as_str)
-                .map(|v| format!("\"{v}\""))
+                .map(ts_string_literal)
                 .collect::<Vec<_>>()
                 .join(" | "),
             None => "string".into(),
@@ -958,7 +977,7 @@ fn ts_object(schema: &Value) -> String {
             } else {
                 "?"
             };
-            format!("{name}{opt}: {}", ts_type(sub))
+            format!("{}{opt}: {}", ts_property_name(name), ts_type(sub))
         })
         .collect();
     format!("{{ {} }}", fields.join("; "))

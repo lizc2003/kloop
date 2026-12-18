@@ -45,6 +45,10 @@ use kloop_protocol::Message;
 pub(crate) struct Admitted<T> {
     pub(crate) value: T,
     pub(crate) receipt: Arc<ExecutionProvenanceReceipt>,
+    /// False for a child the user stopped with a No: its framed text still goes
+    /// to the caller, but it is not a finished result and must not be replayed
+    /// from a run journal after resume.
+    pub(crate) memoizable: bool,
 }
 
 #[derive(Deserialize)]
@@ -120,69 +124,71 @@ pub(super) async fn run_agent_tool(
     Ok(run_agent_admitted(input, ctx, workspace).await?.value)
 }
 
-pub(crate) async fn run_agent_admitted(
-    input: &Value,
+struct PreparedChild {
+    agent: String,
+    agent_type_name: Option<String>,
+    sub_cfg: Arc<Config>,
+    preview: String,
+    worktree: Option<worktree::Worktree>,
+    receipt: Arc<ExecutionProvenanceReceipt>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_child(
     ctx: &ToolCtx,
     workspace: &EffectiveWorkspace,
-) -> Result<Admitted<String>> {
-    if ctx.depth >= 1 {
-        bail!("run_agent: sub-agents cannot spawn further sub-agents");
-    }
-    let parsed: RunAgentInput =
-        serde_json::from_value(input.clone()).context("run_agent: invalid input")?;
-    let description = super::optional_display_description(input, "run_agent")?;
-    let prompt = parsed.prompt;
-    let _ = parsed.description;
-    let background = parsed.background;
-    let model = match parsed.model.as_deref() {
-        Some(model) => Some(
-            InheritedProviderModelOverride::parse(model)
-                .map_err(|error| anyhow!("run_agent: {error}"))?,
-        ),
-        None => None,
-    };
+    who: &str,
+    prompt: &str,
+    description: Option<String>,
+    agent_type: Option<&str>,
+    model: Option<&str>,
+    isolation: Option<&str>,
+    max_rounds: usize,
+    origin: AdmissionOrigin,
+    terminal: TerminalRoute,
+) -> Result<PreparedChild> {
     // A custom agent type overrides the sub-agent's system prompt, model and
-    // tool set; an unknown name is an is_error result naming the available
-    // types. Omitting agent_type keeps the general-purpose inherit-everything
+    // tool set; an unknown name is an error naming the available types.
+    // Omitting agent_type keeps the general-purpose inherit-everything
     // sub-agent.
-    let agent_type = match parsed.agent_type.as_deref() {
+    let agent_type = match agent_type {
         Some(name) if !name.trim().is_empty() => Some(
-            AgentType::lookup(&ctx.cfg.agent_types, name).map_err(|e| anyhow!("run_agent: {e}"))?,
+            AgentType::lookup(&ctx.cfg.agent_types, name)
+                .map_err(|error| anyhow!("{who}: {error}"))?,
         ),
-        Some(_) => bail!("run_agent: agent_type must be a non-blank string"),
+        Some(_) => bail!("{who}: agent_type must be a non-blank string"),
         None => None,
     };
+    let agent_type_name = agent_type.as_ref().map(|at| at.name.clone());
     // `isolation: "worktree"` gives the sub-agent its own git worktree so it
     // can edit files without racing sibling sub-agents on the shared tree
     // (plan 35). Any other value is an error — an unrecognized isolation must
     // not silently degrade to the shared cwd.
-    let isolate = match parsed.isolation.as_deref() {
+    let isolate = match isolation {
         None | Some("shared") => false,
         Some("worktree") => true,
-        Some(other) => bail!("run_agent: unknown isolation '{other}' (expected \"worktree\")"),
+        Some(other) => bail!("{who}: unknown isolation '{other}' (expected \"worktree\")"),
+    };
+    let model = match model {
+        Some(model) => Some(
+            InheritedProviderModelOverride::parse(model)
+                .map_err(|error| anyhow!("{who}: {error}"))?,
+        ),
+        None => None,
     };
     let agent = crate::resource_id::fresh("agent-")?;
-    let agent_type_name = agent_type.map(|agent_type| agent_type.name.clone());
-    let mut sub = build_sub_config(
-        ctx,
-        workspace,
-        Some(SUBAGENT_MAX_ROUNDS),
-        agent.clone(),
-        agent_type,
-    )?;
+    let mut sub = build_sub_config(ctx, workspace, Some(max_rounds), agent.clone(), agent_type)?;
     if let Some(model) = model.as_ref() {
         sub.provider_route = sub
             .provider_route
             .child_route(Some(model))
-            .map_err(|error| anyhow!("run_agent: {error}"))?;
+            .map_err(|error| anyhow!("{who}: {error}"))?;
     }
-    let ui = ctx.ui.clone();
-    let depth = ctx.depth + 1;
     // A custom label improves human-facing lifecycle rows without changing the
     // task prompt. Preserve the configured agent type as a display decoration.
-    let description = description.unwrap_or_else(|| agent_preview(&prompt));
-    let preview = match agent_type {
-        Some(at) => format!("[{}] {description}", at.name),
+    let description = description.unwrap_or_else(|| agent_preview(prompt));
+    let preview = match agent_type_name.as_deref() {
+        Some(name) => format!("[{name}] {description}"),
         None => description,
     };
 
@@ -192,8 +198,8 @@ pub(crate) async fn run_agent_admitted(
     let worktree = if isolate {
         let wt = worktree::create(&workspace.cwd, &agent, &ctx.cfg.cleanup_tasks)
             .await
-            .map_err(|e| anyhow!("run_agent: {e:#}"))?;
-        Some(bind_subagent_worktree(&mut sub, wt, "run_agent").await?)
+            .map_err(|error| anyhow!("{who}: {error:#}"))?;
+        Some(bind_subagent_worktree(&mut sub, wt, who).await?)
     } else {
         None
     };
@@ -205,36 +211,86 @@ pub(crate) async fn run_agent_admitted(
     } else {
         WorkspaceProvenance::capture_current(workspace)
     };
-    let receipt = mint_agent_receipt(
-        ctx,
-        &sub,
-        &agent,
-        receipt_workspace,
-        AdmissionOrigin::RunAgent,
-        if background {
-            TerminalRoute::new(
-                TerminalOwner::BackgroundExecutions,
-                DeliveryRoute::ParentInboxBody,
-            )
-        } else {
-            TerminalRoute::new(
-                TerminalOwner::ForegroundCaller,
-                DeliveryRoute::DirectToolResult,
-            )
-        },
-    )?;
-    let sub_cfg = Arc::new(sub);
+    let receipt = match mint_agent_receipt(ctx, &sub, &agent, receipt_workspace, origin, terminal) {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            if let Some(wt) = worktree {
+                return match worktree::finish(wt).await {
+                    Ok(_) => Err(error),
+                    Err(cleanup) => Err(anyhow!(
+                        "{who}: {error:#}; worktree cleanup failed: {cleanup:#}"
+                    )),
+                };
+            }
+            return Err(error);
+        }
+    };
+    Ok(PreparedChild {
+        agent,
+        agent_type_name,
+        sub_cfg: Arc::new(sub),
+        preview,
+        worktree,
+        receipt,
+    })
+}
 
-    if background {
+pub(crate) async fn run_agent_admitted(
+    input: &Value,
+    ctx: &ToolCtx,
+    workspace: &EffectiveWorkspace,
+) -> Result<Admitted<String>> {
+    if ctx.depth >= 1 {
+        bail!("run_agent: sub-agents cannot spawn further sub-agents");
+    }
+    let parsed: RunAgentInput =
+        serde_json::from_value(input.clone()).context("run_agent: invalid input")?;
+    let description = super::optional_display_description(input, "run_agent")?;
+    let _ = parsed.description;
+    let depth = ctx.depth + 1;
+    let terminal = if parsed.background {
+        TerminalRoute::new(
+            TerminalOwner::BackgroundExecutions,
+            DeliveryRoute::ParentInboxBody,
+        )
+    } else {
+        TerminalRoute::new(
+            TerminalOwner::ForegroundCaller,
+            DeliveryRoute::DirectToolResult,
+        )
+    };
+    let PreparedChild {
+        agent,
+        agent_type_name,
+        sub_cfg,
+        preview,
+        worktree,
+        receipt,
+    } = prepare_child(
+        ctx,
+        workspace,
+        "run_agent",
+        &parsed.prompt,
+        description,
+        parsed.agent_type.as_deref(),
+        parsed.model.as_deref(),
+        parsed.isolation.as_deref(),
+        SUBAGENT_MAX_ROUNDS,
+        AdmissionOrigin::RunAgent,
+        terminal,
+    )
+    .await?;
+
+    if parsed.background {
         return spawn_background(
             ctx,
             sub_cfg,
             agent,
             &preview,
             agent_type_name,
-            prompt,
+            parsed.prompt,
             depth,
-            ui,
+            ctx.ui.clone(),
             worktree,
             receipt,
         )
@@ -247,7 +303,7 @@ pub(crate) async fn run_agent_admitted(
         agent,
         preview,
         agent_type_name,
-        prompt,
+        parsed.prompt,
         depth,
         "run_agent",
         worktree,
@@ -270,73 +326,34 @@ pub(crate) async fn structured_agent_admitted(
     if parsed.max_rounds == Some(0) {
         bail!("workflow agent: max_rounds must be a positive integer");
     }
-    let max_rounds = child_round_cap(parsed.max_rounds);
-    let agent_type = match parsed.agent_type.as_deref() {
-        Some(name) if !name.trim().is_empty() => Some(
-            AgentType::lookup(&ctx.cfg.agent_types, name)
-                .map_err(|error| anyhow!("workflow agent: {error}"))?,
-        ),
-        Some(_) => bail!("workflow agent: agent_type must be a non-blank string"),
-        None => None,
-    };
-    let agent_type_name = agent_type
-        .as_ref()
-        .map(|agent_type| agent_type.name.clone());
-    let isolate = match parsed.isolation.as_deref() {
-        None | Some("shared") => false,
-        Some("worktree") => true,
-        Some(other) => bail!("workflow agent: unknown isolation '{other}' (expected \"worktree\")"),
-    };
-    let model = match parsed.model.as_deref() {
-        Some(model) => Some(
-            InheritedProviderModelOverride::parse(model)
-                .map_err(|error| anyhow!("workflow agent: {error}"))?,
-        ),
-        None => None,
-    };
-    let agent = crate::resource_id::fresh("agent-")?;
     let workspace = ctx.cfg.effective_workspace();
-    let mut sub = build_sub_config(ctx, &workspace, Some(max_rounds), agent.clone(), agent_type)?;
-    if let Some(model) = model.as_ref() {
-        sub.provider_route = sub
-            .provider_route
-            .child_route(Some(model))
-            .map_err(|error| anyhow!("workflow agent: {error}"))?;
-    }
-    let preview = match agent_type_name.as_deref() {
-        Some(name) => format!("[{name}] {}", agent_preview(&parsed.prompt)),
-        None => agent_preview(&parsed.prompt),
-    };
-    let worktree = if isolate {
-        let worktree = worktree::create(&workspace.cwd, &agent, &ctx.cfg.cleanup_tasks)
-            .await
-            .map_err(|error| anyhow!("workflow agent: {error:#}"))?;
-        Some(bind_subagent_worktree(&mut sub, worktree, "workflow agent").await?)
-    } else {
-        None
-    };
-    let receipt_workspace = if isolate {
-        WorkspaceProvenance::capture(
-            &sub.effective_workspace(),
-            WorkspaceDisposition::IsolatedChild,
-        )
-    } else {
-        WorkspaceProvenance::capture_current(&workspace)
-    };
-    let receipt = mint_agent_receipt(
+    let PreparedChild {
+        agent,
+        agent_type_name,
+        sub_cfg,
+        preview,
+        worktree,
+        receipt,
+    } = prepare_child(
         ctx,
-        &sub,
-        &agent,
-        receipt_workspace,
+        &workspace,
+        "workflow agent",
+        &parsed.prompt,
+        None,
+        parsed.agent_type.as_deref(),
+        parsed.model.as_deref(),
+        parsed.isolation.as_deref(),
+        child_round_cap(parsed.max_rounds),
         AdmissionOrigin::StructuredAgent,
         TerminalRoute::new(
             TerminalOwner::ForegroundCaller,
             DeliveryRoute::DirectToolResult,
         ),
-    )?;
+    )
+    .await?;
     run_supervised_child(
         ctx,
-        Arc::new(sub),
+        sub_cfg,
         agent,
         preview,
         agent_type_name,
@@ -601,7 +618,8 @@ async fn run_supervised_child<T: Send + 'static>(
 ) -> Result<Admitted<T>> {
     let ui = ctx.ui.clone();
     let cancel = ctx.cancel.clone();
-    // The parent's own stop: a No inside this child ends the parent's turn too.
+    // The enclosing execution's stop: a foreground child shares its caller's,
+    // while a workflow's children share the workflow's own.
     let stop = ctx.stop.clone();
     let subagent_of = ctx.parent_rollout_id.clone();
     let (lease, worktree) = register_child_with_cleanup(
@@ -660,9 +678,12 @@ async fn run_supervised_child<T: Send + 'static>(
         let agent = agent.clone();
         let who = who_label.clone();
         async move {
-            let mut result = match worker.await {
-                Ok(outcome) => finish(outcome, &who),
-                Err(error) => Err(anyhow!("{who}: sub-agent panicked: {error}")),
+            let (mut result, memoizable) = match worker.await {
+                Ok(outcome) => {
+                    let memoizable = !matches!(outcome.reason, EndReason::Stopped);
+                    (finish(outcome, &who), memoizable)
+                }
+                Err(error) => (Err(anyhow!("{who}: sub-agent panicked: {error}")), false),
             };
             // A retained tree keeps its branch for the user; a removed tree can
             // still carry a note naming the ignored build output it discarded.
@@ -685,11 +706,15 @@ async fn run_supervised_child<T: Send + 'static>(
                 }
             }
             emit_agent_end(&ui, &agent, result.is_ok());
-            result
+            (result, memoizable)
         }
     });
     match supervisor.await {
-        Ok(result) => result.map(|value| Admitted { value, receipt }),
+        Ok((result, memoizable)) => result.map(|value| Admitted {
+            value,
+            receipt,
+            memoizable,
+        }),
         Err(error) => {
             emit_agent_end(&ui, &agent, false);
             Err(anyhow!(
@@ -809,24 +834,16 @@ async fn spawn_background(
     worktree: Option<worktree::Worktree>,
     receipt: Arc<ExecutionProvenanceReceipt>,
 ) -> Result<Admitted<String>> {
-    let lease = match sub_cfg.local_agent.register_child(
-        Arc::clone(&sub_cfg.inbox),
+    let (lease, worktree) = register_child_with_cleanup(
+        &sub_cfg,
         agent_type.as_deref(),
         preview,
-        ui.clone(),
-    ) {
-        Ok(lease) => lease,
-        Err(error) => {
-            if let Some(worktree) = worktree {
-                worktree::finish(worktree).await.map_err(|cleanup| {
-                    anyhow!(
-                        "run_agent: cannot register {agent}: {error}; worktree cleanup failed: {cleanup:#}"
-                    )
-                })?;
-            }
-            return Err(anyhow!("run_agent: cannot register {agent}: {error}"));
-        }
-    };
+        &ui,
+        &agent,
+        "run_agent",
+        worktree,
+    )
+    .await?;
     let own_cancel = CancellationToken::new();
     let registration = match ctx.cfg.background_executions.register_receipt(
         Arc::clone(&receipt),
@@ -961,16 +978,10 @@ async fn spawn_background(
             "Agent({description}) started in the background.{session_note}\nAgent ID: {agent}\nKeep working; its result will be delivered automatically as a message when it finishes. Call wait_for_activity once only if you need to block for any activity, or stop it with stop_agent {{\"agent_id\": \"{agent}\"}}."
         ),
         receipt,
+        memoizable: true,
     })
 }
 
-/// Build the sub-agent's History, persisting to its own session file when the
-/// parent runs in a persistent session (plan 17 slice 3). The child file is
-/// `{parent session_id}-{agent label}` under the shared sessions dir, and its
-/// first line records `subagent_of` = the parent turn that spawned it, so the
-/// transcript is auditable and separately resumable, yet kept out of the
-/// default resume picker. A parent with no session (mock, tests) or with a
-/// dropped rollout leaves the sub-agent in-memory, exactly as before.
 /// The opening move of every sub-agent worker: its own history, with the prompt
 /// already recorded. A route failure here ends the turn before any model call,
 /// and the `Err` is the ready-made outcome to hand back. All three spawn sites
@@ -993,6 +1004,13 @@ fn child_history(
     Ok(history)
 }
 
+/// Build the sub-agent's History, persisting to its own session file when the
+/// parent runs in a persistent session (plan 17 slice 3). The child file is
+/// `{parent session_id}-{agent label}` under the shared sessions dir, and its
+/// first line records `subagent_of` = the parent turn that spawned it, so the
+/// transcript is auditable and separately resumable, yet kept out of the
+/// default resume picker. A parent with no session (mock, tests) or with a
+/// dropped rollout leaves the sub-agent in-memory, exactly as before.
 fn sub_history(cfg: &Config, subagent_of: Option<&str>) -> Result<History> {
     let mut history = History::new(cfg.offload_dir.clone());
     if let Some(parent_line) = subagent_of

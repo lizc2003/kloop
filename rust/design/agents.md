@@ -646,8 +646,11 @@ missing or invalid receipt on an otherwise valid v3 result remains unavailable
 audit evidence rather than becoming a cache key or execution checkpoint. Each
 record is appended as one JSONL line and fsynced, so the file grows linearly
 with completed calls instead of being rewritten (and fsynced twice) every time,
-and a later line for the same topology ID wins on reopen. Only successful
-`agent()` calls are journaled. Appends share the run-file byte cap: the first
+and a later line for the same topology ID wins on reopen. Only finished
+`agent()` calls are journaled: a child the user stopped with a No still returns
+its framed text to the script, but it is not recorded, so a resume runs it live
+instead of replaying an unfinished child. A round-limit partial result is
+journaled because it is what the child produced. Appends share the run-file byte cap: the first
 one that cannot be written publishes a single Note and stops claiming resume
 coverage — `is_active()` reports what is actually on disk, so a run that
 journaled nothing no longer advertises a resume hint that would replay nothing.

@@ -24,6 +24,15 @@
 
 ## 最近完成
 
+**Plan 327 ✅：agent 类工具：补扫第 3 批（2026-12-18）**。用户同意参考项目做法：workflow 使用自己的 `stop`，
+父回合与 workflow 互不取消；`Admitted` 增加 `memoizable`，被 No 停掉的子 agent 仍把说明文本返回脚本，但不写 journal
+（恢复时重新执行），`AgentCallGate::invoke` 收拢两座桥的 begin → admit → 调子 agent → record；`run_store` 锁改用
+`File::try_lock`，崩溃进程退出后自动释放；抽取 `prepare_child`、复用 `register_child_with_cleanup`、统一
+`same_route`、workflow 只解析脚本一次；顺带修文档注释、删 `SessionProviderState::restore`、转义 TypeScript 声明，
+并在 receipt 铸造失败时清理 worktree。同步 DESIGN `permissions.md` / `agents.md` / `tools.md`。验证：core lib 六个
+过滤集共 140 项通过、`cargo check --workspace --all-targets`、fmt 与 `git diff --check`；未跑 clippy、parity、真实 API
+与 Windows 实机/交叉编译。详见 plan 327 完成记录。
+
 **Plan 325 ✅：shell 分析与只读判定（2026-12-17）**。用户定：裸 glob 拒绝、裸 `~` 保留；动态 `>&` 目标按写入硬拦；
 `--name=value` 只查 `=` 后值、`-Xvalue` 跳过；`cd` 后的相对/隐式递归搜索根降为询问；`find` 不进危险名单。
 严格分析改由 `ShellWord::strict_literal` 解码引号与转义并拒 Pattern/Variable/裸 `=cmd`，`echo $?` 例外保留；`=cmd`
@@ -285,7 +294,7 @@ sub-agent 只读；索引按 mtime 倒序、超预算整条丢最旧，`list` �
 | **324** ✅ Chat 推理回放 | 把 Chat 推理从只进 transcript 改成同路由回放（pi 模式）；319 只做宽松解析 | 中 | 已复核；由 319 拆分 |
 | **325** ✅ shell 分析与只读判定 | 严格分析把源码拼写当 argv（`find . \-delete` 判只读）；`sed -n 1p -e…`、`uniq` 误判只读；`>&FILE` 不进写目标；zsh `noglob`/`=cmd` 与 `doas` 漏过 deny；`--opt=.env` 不查 | 中 | 323 第 1 批；已完成，见 plan 325 完成记录 |
 | **326** ✅ 执行与沙箱 | macOS 沙箱整个 `~/Library/Caches` 可写，沙箱内写入可变成沙箱外执行（用户选保留默认 + 文档 + `writable_cache` 开关）；Windows 调试路径补 `_NO_DEBUG_HEAP=1` 并将进程树创建移入阻塞任务；拒绝分类去掉路径与词边界误判；stderr 截头补标记与换行；`auto_allow` 不变式 | 小中 | 323 第 2 批；已完成，见 plan 326 完成记录；Windows 未实测 |
-| **327** agent 类工具 | 后台 workflow 沿用发起回合的 stop；被 No 停掉的子 agent 结果写进 journal、恢复时重放；Windows run 锁崩溃后不释放；两份子 agent 准备逻辑重复 | 小中 | 323 第 3 批；读代码确认，未运行；1.1 语义需用户定 |
+| **327** ✅ agent 类工具 | 后台 workflow 沿用发起回合的 stop；被 No 停掉的子 agent 结果写进 journal、恢复时重放；Windows run 锁崩溃后不释放；两份子 agent 准备逻辑重复 | 小中 | 323 第 3 批；已完成，见 plan 327 完成记录；Windows 未实测 |
 | **328** 文件、项目与会话 | glob 工具把模式按空白拆开，路径带空格找不到；`edit_file` 最近匹配无种子时偏向文件开头；skill `allowed-tools` 映射缺项；rewind 的 fork 先进会话目录再拿租约；notebook 写回格式与 nbformat 不同 | 小 | 323 第 4 批；读代码确认，未运行；notebook 格式需用户定；顺带更正 327 第 1.4 节 |
 | **329** CLI | `--fork` 不校验来源、给副本盖当前格式版本，恢复失败留下孤儿文件；`app-server --mock` 每回合只回「mock exhausted」；启动只查初始 provider 的 effort；plan 172 遗留的环境变量注释；两处代码注释写了闭源坐标 | 小 | 323 第 5 批；读代码确认，未运行；1.2 意图与 1.5 文档范围需用户定；顺带更正 328 第 2 节 |
 | **330** TUI | 问答面板从不显示选项 preview；「命令等回合结束再执行」提示空闲时也出现；`@` 补全的非 ASCII/括号/空格路径 core 附不上；rewind 后 footer 上下文占用不刷新 | 小 | 323 第 6 批；读代码确认，未运行；1.3 方向需用户定；流式测量见 331 |

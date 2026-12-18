@@ -550,11 +550,11 @@ every refusal comes from a person who will speak next:
 
 The stop is a `CancellationToken` on `ToolCtx` next to `cancel`, meaning
 something else: `cancel` interrupts now, `stop` lets the batch finish. It follows
-the foreground turn tree — a foreground sub-agent, a workflow child and a
-foreground program's calls share their caller's, so a No inside them ends the
-caller's turn too (`run_agent` says the user stopped it) — while a background
-agent or program has its own: a No inside it ends that one alone, and the main
-agent hears why in its reinjected result. An approval still waiting in the
+the foreground turn tree — a foreground sub-agent and a foreground program's
+calls share their caller's, so a No inside them ends the caller's turn too
+(`run_agent` says the user stopped it) — while a background agent, a background
+program and a workflow (always background) each carry their own: a No inside one
+ends that execution alone, never the turn that started it. An approval still waiting in the
 stopped tree is withdrawn rather than asked: the wait races the token, the loser
 is dropped, the reply channel closes, and the TUI drops closed prompts from its
 queue on the next event. A `!cmd` injection and a scheduled check run outside

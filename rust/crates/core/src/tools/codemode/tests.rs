@@ -925,6 +925,76 @@ async fn resume_replays_completed_agent_calls_from_the_journal() {
     let _ = std::fs::remove_dir_all(&jdir);
 }
 
+/// A child the user stopped with a No still returns its framed text to the
+/// program, but is not journaled: a resume must run it live instead of
+/// replaying an unfinished sub-agent.
+#[tokio::test]
+async fn stopped_agent_call_is_not_journaled_and_resume_misses() {
+    struct StopApproval;
+    impl crate::permissions::Approver for StopApproval {
+        fn confirm(
+            &self,
+            _: crate::permissions::ConfirmRequest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = crate::permissions::Decision> + Send + '_>,
+        > {
+            Box::pin(async { crate::permissions::Decision::Stop })
+        }
+    }
+
+    let run_id = format!("run-{}-110", std::process::id());
+    let jdir = std::env::temp_dir().join("program-runs").join(&run_id);
+    let _ = std::fs::remove_dir_all(&jdir);
+    std::fs::create_dir_all(&jdir).unwrap();
+    let (provider, seen) = kloop_provider::Provider::mock_recording(vec![
+        kloop_provider::MockTurn::Blocks(vec![kloop_protocol::AssistantBlock::ToolUse {
+            id: "b1".into(),
+            name: "bash".into(),
+            input: json!({"command": "printf x > f.txt"}),
+        }]),
+        kloop_provider::MockTurn::Blocks(vec![kloop_protocol::AssistantBlock::Text {
+            text: "SECOND".into(),
+        }]),
+    ]);
+    let mut ctx = with_provider(test_ctx(0, "program-stopped-agent"), provider);
+    let mut cfg = ctx.cfg.test_clone();
+    cfg.permissions = Arc::new(
+        Permissions::new(
+            Mode::Manual,
+            &PermissionRules::default(),
+            cfg.cwd.clone(),
+            Some(Arc::new(StopApproval)),
+        )
+        .unwrap(),
+    );
+    ctx.cfg = Arc::new(cfg);
+    let src = r#"return await agent("needs approval");"#;
+    seed_program_source(&ctx, &run_id, src);
+    let args = json!({"source": src, "resume_from_run_id": run_id});
+
+    let (first, first_error) = run_tool("run_program", args.clone(), &ctx).await;
+    assert!(!first_error, "{first}");
+    assert!(first.contains("declined an approval"), "{first}");
+    assert!(
+        !jdir.join("journal.jsonl").exists(),
+        "a stopped child must not be journaled"
+    );
+
+    // A new turn carries a fresh stop token; the same run id now resumes.
+    ctx.stop = CancellationToken::new();
+    let (second, second_error) = run_tool("run_program", args, &ctx).await;
+    assert!(!second_error, "{second}");
+    assert_eq!(second, "SECOND");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        2,
+        "resume must run the stopped child live instead of replaying it"
+    );
+    let journal = std::fs::read_to_string(jdir.join("journal.jsonl")).unwrap();
+    assert!(journal.contains("SECOND"), "{journal}");
+    let _ = std::fs::remove_dir_all(&jdir);
+}
+
 #[tokio::test]
 async fn rejected_background_program_does_not_record_an_attempt() {
     let run_id = format!("run-{}-105", std::process::id());
@@ -1302,6 +1372,18 @@ fn ts_type_covers_common_shapes() {
             "required": ["x"]
         })),
         "{ x: string | null }"
+    );
+    assert_eq!(
+        ts_type(&json!({"type": "string", "enum": ["a\"b", "c\\d"]})),
+        r#""a\"b" | "c\\d""#
+    );
+    assert_eq!(
+        ts_type(&json!({
+            "type": "object",
+            "properties": {"foo-bar": {"type": "string"}, "x": {"type": "integer"}},
+            "required": ["foo-bar"]
+        })),
+        "{ \"foo-bar\": string; x?: number }"
     );
     // Unknown shapes degrade rather than lie.
     assert_eq!(ts_type(&json!({})), "unknown");

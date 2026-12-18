@@ -570,8 +570,8 @@ pub struct ToolCtx {
     /// The user answered an approval No (plan 216). Unlike `cancel` nothing is
     /// interrupted: calls already running finish, calls not yet started do not
     /// run, and the turn ends after this batch. Shared down the foreground turn
-    /// tree — a No inside a foreground sub-agent stops its parent too — while a
-    /// background agent or program carries its own.
+    /// tree — a No inside a foreground sub-agent or program stops its parent
+    /// too — while a background agent, program or workflow carries its own.
     pub stop: CancellationToken,
     pub depth: u8,
     /// The execution enclosing this tool call. Root turns have none; admitted

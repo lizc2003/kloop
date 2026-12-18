@@ -236,8 +236,8 @@ The shared helpers live in `tools/args.rs` rather than in each tool:
 `deny_unknown_fields` serde struct, so `isolation: 1` and misspelled options are
 errors rather than silently degrading to the default. Both `call_agent` bridges
 (`run_program` and `workflow`) share one `AgentCallGate` for the journal claim,
-the total-call cap, the live slot and cancellation re-checks; each keeps only
-its option mapping and error wording. `send_message` and the mailbox share one
+the total-call cap, the live slot, cancellation re-checks and recording a
+finished result; each keeps only its option mapping and error wording. `send_message` and the mailbox share one
 payload validator, and `is_unicode_line_separator` has one definition.
 
 `run_program`'s generated TypeScript `AgentOptions` is derived from `run_agent`'s

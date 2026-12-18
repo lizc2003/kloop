@@ -12,7 +12,6 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::ToolCtx;
-use super::agent_gate::Admission;
 use super::agent_gate::AgentCallGate;
 use super::background_executions::ExecutionStatus;
 use super::codemode::journal::Journal;
@@ -150,43 +149,44 @@ pub(super) async fn workflow_tool_in_workspace(
 
     let store = RunStore::new(&ctx.cfg.offload_dir, RunNamespace::Workflow)
         .context("workflow: cannot open run store")?;
-    let (run_id, run_dir, source, args) = if let Some(raw) = parsed.resume_from_run_id.as_deref() {
-        if !raw.starts_with("wf_") || raw.len() == 3 {
-            bail!("workflow: resume_from_run_id must start with wf_");
-        }
-        let run_id = RunId::parse(raw).context("workflow: invalid resume_from_run_id")?;
-        let run_dir = store
-            .open(&run_id)
-            .with_context(|| format!("workflow: cannot resume {raw}"))?;
-        verify_manifest(&run_dir, &run_id)?;
-        let source = match (parsed.script, parsed.script_path) {
-            (Some(script), None) => script,
-            (None, Some(path)) => read_managed_script(&run_dir, &path)?,
-            (None, None) => String::from_utf8(run_dir.read("script.js")?)
-                .context("workflow: stored script is not UTF-8")?,
-            (Some(_), Some(_)) => unreachable!("checked above"),
+    let (run_id, run_dir, source, args, prepared) =
+        if let Some(raw) = parsed.resume_from_run_id.as_deref() {
+            if !raw.starts_with("wf_") || raw.len() == 3 {
+                bail!("workflow: resume_from_run_id must start with wf_");
+            }
+            let run_id = RunId::parse(raw).context("workflow: invalid resume_from_run_id")?;
+            let run_dir = store
+                .open(&run_id)
+                .with_context(|| format!("workflow: cannot resume {raw}"))?;
+            verify_manifest(&run_dir, &run_id)?;
+            let source = match (parsed.script, parsed.script_path) {
+                (Some(script), None) => script,
+                (None, Some(path)) => read_managed_script(&run_dir, &path)?,
+                (None, None) => String::from_utf8(run_dir.read("script.js")?)
+                    .context("workflow: stored script is not UTF-8")?,
+                (Some(_), Some(_)) => unreachable!("checked above"),
+            };
+            let args = match parsed.args {
+                Some(args) => args,
+                None => serde_json::from_slice(&run_dir.read("args.json")?)
+                    .context("workflow: stored args are invalid")?,
+            };
+            kloop_codemode::prepare_workflow_args(&args)?;
+            let prepared = kloop_codemode::prepare_workflow(&source)?;
+            (run_id, run_dir, source, args, prepared)
+        } else {
+            let source = parsed
+                .script
+                .ok_or_else(|| anyhow!("workflow: a new run requires script"))?;
+            let args = parsed.args.unwrap_or(Value::Null);
+            // Validate before creating any task or durable run state.
+            let prepared = kloop_codemode::prepare_workflow(&source)?;
+            kloop_codemode::prepare_workflow_args(&args)?;
+            let run_dir = store
+                .create_fresh("wf_")
+                .context("workflow: cannot create run")?;
+            (run_dir.id().clone(), run_dir, source, args, prepared)
         };
-        let args = match parsed.args {
-            Some(args) => args,
-            None => serde_json::from_slice(&run_dir.read("args.json")?)
-                .context("workflow: stored args are invalid")?,
-        };
-        kloop_codemode::prepare_workflow_args(&args)?;
-        (run_id, run_dir, source, args)
-    } else {
-        let source = parsed
-            .script
-            .ok_or_else(|| anyhow!("workflow: a new run requires script"))?;
-        let args = parsed.args.unwrap_or(Value::Null);
-        // Validate before creating any task or durable run state.
-        kloop_codemode::prepare_workflow(&source)?;
-        kloop_codemode::prepare_workflow_args(&args)?;
-        let run_dir = store
-            .create_fresh("wf_")
-            .context("workflow: cannot create run")?;
-        (run_dir.id().clone(), run_dir, source, args)
-    };
-    let prepared = kloop_codemode::prepare_workflow(&source)?;
     let run_id_text = run_id.as_str().to_string();
     let lease = run_dir
         .acquire()
@@ -295,6 +295,9 @@ fn launch_workflow(
     let limits = ctx.cfg.program_limits;
     let mut workflow_ctx = ctx.clone();
     workflow_ctx.cancel = cancel.clone();
+    // A workflow is its own background execution: a No inside its children
+    // stops this workflow's remaining work, never the turn that launched it.
+    workflow_ctx.stop = CancellationToken::new();
     workflow_ctx.enclosing_execution = Some(receipt.as_execution_ref());
     let description = prepared.meta.description.clone();
     let bridge = Arc::new(WorkflowBridge::new(
@@ -443,59 +446,50 @@ impl HostBridge for WorkflowBridge {
         let ctx = self.ctx.clone();
         let gate = self.agent_gate.clone();
         Box::pin(async move {
-            let call = gate.begin(&call_id, &prompt, &opts);
-            let _permit = match gate
-                .admit(call, &ctx.cancel, "workflow interrupted", |max| {
-                    format!("workflow exceeds the agent cap of {max}")
-                })
-                .await
-            {
-                Ok(Admission::Hit(value)) => return Ok(value),
-                Ok(Admission::Live(permit)) => permit,
-                Err(error) => return Err(error),
-            };
-            let schema = opts.get("schema").cloned();
-            // A plain workflow agent has the same fixed round cap as run_agent, so
-            // it does not take one; a structured agent does, and may only tighten it.
-            if schema.is_none() && opts.get("max_rounds").is_some() {
-                return Err(
-                    "workflow agent: max_rounds is only accepted together with a schema".into(),
-                );
-            }
-            let mut input = json!({"prompt": prompt.clone()});
-            copy_option(&opts, &mut input, "agent_type", "agent_type");
-            copy_option(&opts, &mut input, "isolation", "isolation");
-            copy_option(&opts, &mut input, "model", "model");
-            if schema.is_some() {
-                copy_option(&opts, &mut input, "max_rounds", "max_rounds");
-            }
-            let workspace = ctx.cfg.effective_workspace();
-            let admitted = match schema {
-                Some(schema) => {
-                    super::subagent::structured_agent_admitted(&input, schema, &ctx).await
-                }
-                None => super::subagent::run_agent_admitted(&input, &ctx, &workspace)
-                    .await
-                    .map(|admitted| super::subagent::Admitted {
-                        value: Value::String(admitted.value),
-                        receipt: admitted.receipt,
-                    }),
-            };
-            match admitted {
-                Ok(admitted) => {
-                    if let Some(warning) = gate.record(
-                        call_id,
-                        prompt,
-                        opts,
-                        admitted.value.clone(),
-                        &admitted.receipt,
-                    ) {
-                        ctx.ui.emit(&Event::Note(warning));
+            let call_ctx = ctx.clone();
+            gate.invoke(
+                &ctx,
+                call_id,
+                prompt,
+                opts,
+                "workflow interrupted",
+                |max| format!("workflow exceeds the agent cap of {max}"),
+                |prompt, opts| async move {
+                    let schema = opts.get("schema").cloned();
+                    // A plain workflow agent has the same fixed round cap as run_agent, so
+                    // it does not take one; a structured agent does, and may only tighten it.
+                    if schema.is_none() && opts.get("max_rounds").is_some() {
+                        return Err(
+                            "workflow agent: max_rounds is only accepted together with a schema"
+                                .to_string(),
+                        );
                     }
-                    Ok(admitted.value)
-                }
-                Err(error) => Err(format!("{error:#}")),
-            }
+                    let mut input = json!({"prompt": prompt});
+                    copy_option(&opts, &mut input, "agent_type", "agent_type");
+                    copy_option(&opts, &mut input, "isolation", "isolation");
+                    copy_option(&opts, &mut input, "model", "model");
+                    if schema.is_some() {
+                        copy_option(&opts, &mut input, "max_rounds", "max_rounds");
+                    }
+                    let workspace = call_ctx.cfg.effective_workspace();
+                    match schema {
+                        Some(schema) => {
+                            super::subagent::structured_agent_admitted(&input, schema, &call_ctx)
+                                .await
+                                .map_err(|error| format!("{error:#}"))
+                        }
+                        None => super::subagent::run_agent_admitted(&input, &call_ctx, &workspace)
+                            .await
+                            .map(|admitted| super::subagent::Admitted {
+                                value: Value::String(admitted.value),
+                                receipt: admitted.receipt,
+                                memoizable: admitted.memoizable,
+                            })
+                            .map_err(|error| format!("{error:#}")),
+                    }
+                },
+            )
+            .await
         })
     }
 
@@ -816,6 +810,71 @@ mod tests {
             events.last().unwrap().status,
             BackgroundTaskStatus::Completed
         );
+        let _ = std::fs::remove_dir_all(run_dir);
+    }
+
+    #[tokio::test]
+    async fn workflow_children_ignore_the_launching_turn_stop() {
+        struct StopOnPhase {
+            stop: CancellationToken,
+            events: std::sync::Mutex<Vec<Event>>,
+        }
+        impl crate::agent::Ui for StopOnPhase {
+            fn emit(&self, event: &Event) {
+                if let Event::BackgroundTaskUpdated(task) = event
+                    && task.detail.as_deref() == Some("ready")
+                {
+                    self.stop.cancel();
+                }
+                self.events.lock().unwrap().push(event.clone());
+            }
+        }
+
+        let mut ctx = enabled_ctx("workflow-own-stop");
+        let (provider, seen) = kloop_provider::Provider::mock_recording(vec![
+            kloop_provider::MockTurn::Blocks(vec![kloop_protocol::AssistantBlock::Text {
+                text: "workflow ran".into(),
+            }]),
+        ]);
+        let mut cfg = ctx.cfg.test_clone();
+        cfg.set_test_provider(provider);
+        ctx.cfg = Arc::new(cfg);
+        let ui = Arc::new(StopOnPhase {
+            stop: ctx.stop.clone(),
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        ctx.ui = ui;
+        workflow_tool(
+            &json!({
+                "script": "export const meta = { name: 'own-stop', description: 'own stop' }; phase('ready'); return await agent('work');"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        wait_idle(&ctx).await;
+        assert!(
+            ctx.stop.is_cancelled(),
+            "phase hook did not cancel the launching turn's stop"
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "a workflow child must not inherit the launching turn's stop"
+        );
+        let items = ctx.cfg.inbox.drain();
+        let [
+            InboxItem::WorkflowResult {
+                summary,
+                output_path,
+                ..
+            },
+        ] = items.as_slice()
+        else {
+            panic!("expected one Workflow result: {items:?}");
+        };
+        assert!(summary.contains("workflow ran"), "{summary}");
+        let run_dir = std::path::Path::new(output_path).parent().unwrap();
         let _ = std::fs::remove_dir_all(run_dir);
     }
 
