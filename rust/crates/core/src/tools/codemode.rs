@@ -59,6 +59,8 @@ use kloop_protocol::ToolDef;
 /// catalog — see [`summary_line`].
 pub(super) const MANIFEST_SUMMARY_CHARS: usize = 120;
 
+const STOPPED_NOTE: &str = "[background program stopped by the user] The user declined an approval in it and stopped it to say what to do instead; wait for their next message rather than re-running it.";
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RunProgramInput {
@@ -300,7 +302,7 @@ pub(super) async fn run_program_tool(
         );
     }
     super::provenance_store::record_attempt(&run_dir, &receipt);
-    let journal = Arc::new(Journal::open_run(run_dir, "journal.jsonl"));
+    let journal = Arc::new(Journal::open_run(run_dir));
     let _lease = lease;
     let mut program_ctx = ctx.clone();
     program_ctx.enclosing_execution = Some(receipt.as_execution_ref());
@@ -416,7 +418,7 @@ fn spawn_background_program(
         .register_receipt(Arc::clone(&receipt), &description, own_cancel.clone())
         .map_err(|msg| anyhow!("run_program: {msg}"))?;
     super::provenance_store::record_attempt(&run_dir, &receipt);
-    let journal = Arc::new(Journal::open_run(run_dir, "journal.jsonl"));
+    let journal = Arc::new(Journal::open_run(run_dir));
     let parent_inbox = ctx.cfg.inbox.clone();
     let background_executions = ctx.cfg.background_executions.clone();
     let ui = ctx.ui.clone();
@@ -424,9 +426,10 @@ fn spawn_background_program(
     // turn's — the parent may end while the program is still going. Its own stop
     // too: a No inside it ends the program's remaining calls, never whichever
     // turn the parent is in by then.
+    let own_stop = CancellationToken::new();
     let mut bg_ctx = ctx.clone();
     bg_ctx.cancel = own_cancel.clone();
-    bg_ctx.stop = CancellationToken::new();
+    bg_ctx.stop = own_stop.clone();
     bg_ctx.enclosing_execution = Some(receipt.as_execution_ref());
     let bridge = Arc::new(CoreBridge::new(
         bg_ctx,
@@ -459,7 +462,13 @@ fn spawn_background_program(
         let description = description.clone();
         async move {
             let (status, reinject) = match worker.await {
-                Ok(outcome) => classify_program(outcome, &own_cancel, &journal, &supervisor_run_id),
+                Ok(outcome) => classify_program(
+                    outcome,
+                    &own_cancel,
+                    &own_stop,
+                    &journal,
+                    &supervisor_run_id,
+                ),
                 Err(error) if error.is_cancelled() => (ExecutionStatus::Aborted, None),
                 Err(error) => (
                     ExecutionStatus::Failed,
@@ -500,16 +509,22 @@ fn spawn_background_program(
 /// Map a background program's terminal outcome to (registry status, optional
 /// reinjection). Success reinjects the return value; a failure reinjects a
 /// framed, truncated error; a program stopped via `stop_program` reinjects
-/// nothing because the caller already knows it was stopped.
+/// nothing because the caller already knows it was stopped. A No inside the
+/// program cancels its own stop instead, ending Aborted with the stop reason
+/// even if the script swallowed the child error and returned normally.
 fn classify_program(
     outcome: Result<String>,
     own_cancel: &CancellationToken,
+    own_stop: &CancellationToken,
     journal: &Journal,
     run_id: &str,
 ) -> (ExecutionStatus, Option<String>) {
     match outcome {
+        Ok(_) if own_cancel.is_cancelled() => (ExecutionStatus::Aborted, None),
+        Ok(_) if own_stop.is_cancelled() => (ExecutionStatus::Aborted, Some(STOPPED_NOTE.into())),
         Ok(out) => (ExecutionStatus::Completed, Some(program_output(out))),
         Err(_) if own_cancel.is_cancelled() => (ExecutionStatus::Aborted, None),
+        Err(_) if own_stop.is_cancelled() => (ExecutionStatus::Aborted, Some(STOPPED_NOTE.into())),
         Err(e) => {
             let mut msg = format!(
                 "[background program failed] {}",

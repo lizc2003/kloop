@@ -1233,6 +1233,38 @@ async fn structured_output_does_not_override_a_stop_from_the_same_batch() {
     assert_eq!(outcome.reason, EndReason::Stopped);
     assert_eq!(outcome.structured_output, None);
     assert_eq!(seen.lock().unwrap().len(), 1, "no extra round was sampled");
+    let results = &history.messages().last().unwrap().content;
+    let receipt = results
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } if tool_use_id == "s1" => Some((content.as_text().into_owned(), *is_error)),
+            _ => None,
+        })
+        .expect("structured_output result recorded");
+    assert!(
+        receipt.1,
+        "stopped batch must not accept the value: {receipt:?}"
+    );
+    assert!(
+        receipt
+            .0
+            .contains("stopped before this value was delivered"),
+        "{}",
+        receipt.0
+    );
+    assert!(
+        !history.messages().iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(block, ContentBlock::ToolResult { content, .. }
+                    if content.as_text().contains("Structured output accepted."))
+            })
+        }),
+        "history must not claim the value was accepted"
+    );
 }
 
 #[tokio::test]

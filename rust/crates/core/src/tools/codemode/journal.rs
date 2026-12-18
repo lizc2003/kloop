@@ -24,6 +24,7 @@ use super::super::run_store::RunDir;
 use crate::execution_provenance::ExecutionProvenanceReceipt;
 
 const JOURNAL_VERSION: u8 = 4;
+pub(in crate::tools) const JOURNAL_FILE: &str = "journal-v4.jsonl";
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct AgentInput {
@@ -106,7 +107,7 @@ impl Storage {
 /// over-limit rewrite used to fail silently (plan 257).
 pub struct Journal {
     /// Entries loaded at open. Only current-version entries are eligible for
-    /// replay; versions 1 and 2, and unknown future versions, are cache misses.
+    /// replay; older versions and unknown future versions are cache misses.
     old: HashMap<String, Entry>,
     /// Reusable entries known to be on disk: what resumed runs can actually skip.
     persisted: AtomicUsize,
@@ -132,9 +133,11 @@ impl Journal {
         Self::from_storage(Storage::Path(path))
     }
 
-    /// Open a journal inside an already verified run directory.
-    pub(in crate::tools) fn open_run(run_dir: RunDir, name: &'static str) -> Self {
-        Self::from_storage(Storage::Run(run_dir, name))
+    /// Open the current-version journal inside an already verified run directory.
+    /// Every version owns its own file so superseded entries cannot consume the
+    /// new version's write budget.
+    pub(in crate::tools) fn open_run(run_dir: RunDir) -> Self {
+        Self::from_storage(Storage::Run(run_dir, JOURNAL_FILE))
     }
 
     fn from_storage(storage: Storage) -> Self {
@@ -289,7 +292,7 @@ mod tests {
     fn tmp(tag: &str) -> PathBuf {
         std::env::temp_dir()
             .join(format!("kloop-journal-{}-{tag}", std::process::id()))
-            .join("journal.jsonl")
+            .join(JOURNAL_FILE)
     }
 
     fn record(journal: &Journal, call_id: String, prompt: String, opts: Value, result: Value) {
@@ -576,10 +579,10 @@ mod tests {
         };
         let seeded = format!("{}\n", serde_json::to_string(&entry).unwrap());
         run_dir
-            .write_atomic("journal.jsonl", seeded.as_bytes())
+            .write_atomic(JOURNAL_FILE, seeded.as_bytes())
             .unwrap();
 
-        let journal = Journal::open_run(run_dir.clone(), "journal.jsonl");
+        let journal = Journal::open_run(run_dir.clone());
         assert!(matches!(
             journal.claim("root/agent/0", "copied", &json!({})),
             Claim::Hit(value) if value == "cached"
@@ -598,7 +601,7 @@ mod tests {
             "run-backed journal append should succeed"
         );
 
-        let raw = String::from_utf8(run_dir.read("journal.jsonl").unwrap()).unwrap();
+        let raw = String::from_utf8(run_dir.read(JOURNAL_FILE).unwrap()).unwrap();
         // The foreign receipt stays as written; it is not trusted on open, and an
         // append never rewrites what is already on disk.
         assert!(raw.starts_with(&seeded), "{raw}");
@@ -611,6 +614,64 @@ mod tests {
         drop(run_dir);
         let _ = std::fs::remove_dir_all(root);
     }
+    #[test]
+    fn legacy_journal_file_is_ignored_and_does_not_share_the_current_budget() {
+        let root =
+            std::env::temp_dir().join(format!("kloop-journal-versioned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = RunStore::new(&root.join("offload"), RunNamespace::Program).unwrap();
+        let run_id_text = format!("run-{}-92", std::process::id());
+        let run_id = RunId::parse(&run_id_text).unwrap();
+        let run_dir = store.create(&run_id).unwrap();
+        let legacy_line = json!({
+            "version": 3,
+            "call_id": "root/agent/0",
+            "input": {"prompt": "legacy", "opts": {}},
+            "result": "old stopped"
+        })
+        .to_string()
+            + "\n";
+        run_dir
+            .write_atomic("journal.jsonl", legacy_line.as_bytes())
+            .unwrap();
+
+        let journal = Journal::open_run(run_dir.clone());
+        assert!(matches!(
+            journal.claim("root/agent/0", "legacy", &json!({})),
+            Claim::Miss
+        ));
+        let receipt = ExecutionProvenanceReceipt::test_journal_agent("agent-1", &run_id_text);
+        assert!(
+            journal
+                .record(
+                    "root/agent/0".into(),
+                    "current".into(),
+                    json!({}),
+                    json!("fresh"),
+                    &receipt,
+                )
+                .is_none()
+        );
+        assert_eq!(
+            String::from_utf8(run_dir.read("journal.jsonl").unwrap()).unwrap(),
+            legacy_line,
+            "legacy journal must stay untouched"
+        );
+        let current = String::from_utf8(run_dir.read(JOURNAL_FILE).unwrap()).unwrap();
+        let entry: Value = serde_json::from_str(current.trim()).unwrap();
+        assert_eq!(entry["version"], 4);
+        assert_eq!(entry["result"], "fresh");
+        let reopened = Journal::open_run(run_dir.clone());
+        assert!(matches!(
+            reopened.claim("root/agent/0", "current", &json!({})),
+            Claim::Hit(value) if value == "fresh"
+        ));
+        drop(reopened);
+        drop(journal);
+        drop(run_dir);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn records_append_instead_of_rewriting_and_later_wins_on_replay() {
         let path = tmp("append-v3");

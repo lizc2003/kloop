@@ -482,7 +482,7 @@ async fn background_program_projects_one_description_and_durable_run_id() {
     );
     let manifest = std::fs::read_to_string(run_dir.join("manifest.json")).unwrap();
     assert!(!manifest.contains("compile release notes"), "{manifest}");
-    let journal = run_dir.join("journal.jsonl");
+    let journal = run_dir.join(super::journal::JOURNAL_FILE);
     if journal.exists() {
         let journal = std::fs::read_to_string(journal).unwrap();
         assert!(!journal.contains("compile release notes"), "{journal}");
@@ -881,7 +881,7 @@ async fn resume_replays_completed_agent_calls_from_the_journal() {
     assert_eq!(attempts[0]["execution"]["kind"], "program");
     assert!(first_program_id.starts_with("program-"));
     assert_eq!(attempts[0]["mailbox"]["kind"], "not_mailbox_peer");
-    let journal_line = std::fs::read_to_string(jdir.join("journal.jsonl")).unwrap();
+    let journal_line = std::fs::read_to_string(jdir.join(super::journal::JOURNAL_FILE)).unwrap();
     let journal_entry: Value = serde_json::from_str(journal_line.trim()).unwrap();
     assert_eq!(journal_entry["version"], 4);
     assert_eq!(journal_entry["provenance"]["execution"]["kind"], "agent");
@@ -976,7 +976,7 @@ async fn stopped_agent_call_is_not_journaled_and_resume_misses() {
     assert!(!first_error, "{first}");
     assert!(first.contains("declined an approval"), "{first}");
     assert!(
-        !jdir.join("journal.jsonl").exists(),
+        !jdir.join(super::journal::JOURNAL_FILE).exists(),
         "a stopped child must not be journaled"
     );
 
@@ -990,7 +990,7 @@ async fn stopped_agent_call_is_not_journaled_and_resume_misses() {
         2,
         "resume must run the stopped child live instead of replaying it"
     );
-    let journal = std::fs::read_to_string(jdir.join("journal.jsonl")).unwrap();
+    let journal = std::fs::read_to_string(jdir.join(super::journal::JOURNAL_FILE)).unwrap();
     assert!(journal.contains("SECOND"), "{journal}");
     let _ = std::fs::remove_dir_all(&jdir);
 }
@@ -1063,7 +1063,7 @@ async fn resume_rejects_changed_source_before_spawning_an_agent() {
     assert!(is_error, "{output}");
     assert!(output.contains("byte-identical source"), "{output}");
     assert!(
-        !run_dir.join("journal.jsonl").exists(),
+        !run_dir.join(super::journal::JOURNAL_FILE).exists(),
         "source mismatch must fail before opening or writing the journal"
     );
     let _ = std::fs::remove_dir_all(&run_dir);
@@ -1076,7 +1076,7 @@ async fn legacy_program_run_without_source_manifest_fails_closed() {
     let _ = std::fs::remove_dir_all(&run_dir);
     std::fs::create_dir_all(&run_dir).unwrap();
     std::fs::write(
-        run_dir.join("journal.jsonl"),
+        run_dir.join(super::journal::JOURNAL_FILE),
         r#"{"version":1,"seq":0,"key":"old","result":"cached"}
 "#,
     )
@@ -1480,6 +1480,84 @@ async fn a_program_stopped_by_the_user_cannot_start_a_subagent() {
         .await
         .unwrap_err();
     assert_eq!(error, "program stopped by the user");
+}
+
+/// A background program whose child was stopped by a No ends cancelled even
+/// if parallel/pipeline swallowed the error and the script returned normally,
+/// and its reinjected result keeps the stop reason.
+#[tokio::test]
+async fn stopped_background_program_is_cancelled_and_keeps_reason() {
+    struct AnswersNo;
+    impl crate::permissions::Approver for AnswersNo {
+        fn confirm(
+            &self,
+            _: crate::permissions::ConfirmRequest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = crate::permissions::Decision> + Send + '_>,
+        > {
+            Box::pin(async { crate::permissions::Decision::Stop })
+        }
+    }
+
+    let ui = Arc::new(RecordUi::default());
+    let (provider, _seen) = kloop_provider::Provider::mock_recording(vec![
+        kloop_provider::MockTurn::Blocks(vec![kloop_protocol::AssistantBlock::ToolUse {
+            id: "b1".into(),
+            name: "bash".into(),
+            input: json!({"command": "printf x > one.txt"}),
+        }]),
+    ]);
+    let mut ctx = with_ui(test_ctx(0, "bg-prog-stopped-terminal"), ui.clone());
+    let mut cfg = ctx.cfg.test_clone();
+    cfg.set_test_provider(provider);
+    cfg.permissions = Arc::new(
+        Permissions::new(
+            Mode::Manual,
+            &PermissionRules::default(),
+            cfg.cwd.clone(),
+            Some(Arc::new(AnswersNo)),
+        )
+        .unwrap(),
+    );
+    ctx.cfg = Arc::new(cfg);
+    let (out, is_error) = run_tool(
+        "run_program",
+        json!({
+            "source": "const values = await parallel([(scope) => scope.agent('one')]); return { values };",
+            "background": true
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(!is_error, "{out}");
+    let id = out
+        .split_whitespace()
+        .find(|word| word.starts_with("program-"))
+        .unwrap()
+        .to_string();
+    for _ in 0..300 {
+        if ctx.cfg.background_executions.running_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(ctx.cfg.background_executions.running_count(), 0);
+    assert_eq!(
+        ui.background_events(),
+        vec![
+            format!("background {id} Running"),
+            format!("background {id} Cancelled"),
+        ]
+    );
+    let items = ctx.cfg.inbox.drain();
+    let [crate::inbox::InboxItem::ProgramResult { summary, .. }] = items.as_slice() else {
+        panic!("expected one stopped Program result: {items:?}");
+    };
+    assert!(
+        summary.contains("background program stopped by the user"),
+        "{summary}"
+    );
+    assert!(!summary.contains("values"), "{summary}");
 }
 
 #[tokio::test]

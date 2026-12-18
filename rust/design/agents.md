@@ -617,7 +617,10 @@ different identities: transient
 `program-*` belongs to this session and is the only ID accepted by
 `stop_program`; durable `run-*` names the persisted source/journal and is the only
 ID accepted by `resume_from_run_id`. The result is delivered to the parent as a
-later message, so a long fan-out/migration does not hold up the turn. Oversized
+later message, so a long fan-out/migration does not hold up the turn. If a No
+inside the program cancels its own stop, the host ends it cancelled (even when
+the script returned normally after parallel/pipeline swallowed the child error)
+and reinjects a stop reason instead of the script's value. Oversized
 successful results use the same offload store as tool results: history receives
 a bounded head/tail preview plus the spilled file's path, not an unbounded
 user message. Background Program shares `BackgroundExecutions`, inbox activity,
@@ -637,11 +640,13 @@ changed source or a run without the source contract fails before opening the
 journal or spawning an agent. Each completed live `agent()` is stored as a
 structured record containing its topology call ID, complete prompt/options JSON,
 result, and its validated private child-execution receipt in
-`.kloop/program-runs/<run-id>/journal.jsonl`. Top-level calls use a root ordinal;
+`.kloop/program-runs/<run-id>/journal-v4.jsonl`. Top-level calls use a root ordinal;
 scoped helper calls include helper/branch/item/stage and local ordinal. A hit
 requires both identity and complete input, so opposite future completion orders
-and repeated prompts cannot cross-wire results. Journal v1/v2 and future-version
-entries are safe cache misses; there is no migration or dual-write path. A
+and repeated prompts cannot cross-wire results. Journal v1/v2/v3 and future-version
+entries are safe cache misses; there is no migration or dual-write path. Each
+journal version owns a separate file (`journal.jsonl` held v3), so superseded
+entries never consume the current version's 16 MiB write budget. A
 missing or invalid receipt on an otherwise valid v4 result remains unavailable
 audit evidence rather than becoming a cache key or execution checkpoint. Each
 record is appended as one JSONL line and fsynced, so the file grows linearly
@@ -767,7 +772,10 @@ revalidates paths but does not claim race-hard reparse-point safety until the
 future Windows backend lands. Background completion/failure is persisted as
 `result.json`/`error.txt`, delivered with a bounded summary at a step boundary,
 and observable through global `wait_for_activity`; cancellation uses
-`stop_workflow {workflow_id}` with `workflow-*`, never durable `wf_*`.
+`stop_workflow {workflow_id}` with `workflow-*`, never durable `wf_*`. A script
+that returns normally after its own stop was cancelled also ends cancelled: it
+writes `error.txt` with the stop reason instead of `result.json` and delivers
+that reason, never a completed result.
 
 Passing `schema` in a Workflow `agent()` call activates the internal
 **`structured_output`** protocol for that child. The requested JSON Schema is
@@ -783,7 +791,10 @@ a rejected `agent()` call. The agent loop keeps the same check as a guard for a
 structured turn that reaches it another way; such a turn may already have its
 prompt recorded, and its exit still writes a `turn_terminal` so the file says
 why no answer followed. A valid value
-ends the child turn and reaches JavaScript as its native JSON type. A value
+ends the child turn and reaches JavaScript as its native JSON type. When an
+ordinary call in the same batch stops the turn, the synthetic tool's receipt is
+rejected too, so history never claims the value was accepted when it was
+discarded. A value
 accepted just before late work pulls the child into another round is kept with
 the turn: if the model then ends without calling the tool again, that value is
 the result rather than a missed-delivery nudge. That final ending drains late

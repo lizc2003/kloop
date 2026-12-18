@@ -1439,6 +1439,7 @@ async fn dispatch_structured_tools(
     let mut ordinary_positions = Vec::new();
     let mut ordinary_calls = Vec::new();
     let mut accepted = None;
+    let mut accepted_result: Option<(usize, String)> = None;
 
     for (position, (id, name, input)) in tool_uses.into_iter().enumerate() {
         if name == crate::structured_output::TOOL_NAME {
@@ -1453,6 +1454,7 @@ async fn dispatch_structured_tools(
                 }) {
                     Ok(value) => {
                         accepted = Some(value);
+                        accepted_result = Some((position, id.clone()));
                         crate::structured_output::success_result(id)
                     }
                     Err(error) => crate::structured_output::error_result(id, &error),
@@ -1470,6 +1472,18 @@ async fn dispatch_structured_tools(
     let ordinary_results = crate::tools::dispatch_normalized_tools(ordinary_calls, ctx).await;
     for (position, result) in ordinary_positions.into_iter().zip(ordinary_results) {
         results[position] = Some(result);
+    }
+    // The batch's final verdict can be a stop/interrupt raised by an ordinary
+    // call alongside the structured one; the receipt must not claim the value
+    // was accepted when dispatch_round is about to discard it.
+    if (ctx.cancel.is_cancelled() || ctx.stop.is_cancelled())
+        && let Some((position, id)) = accepted_result
+    {
+        results[position] = Some(crate::structured_output::error_result(
+            id,
+            "the turn was stopped before this value was delivered",
+        ));
+        accepted = None;
     }
 
     (

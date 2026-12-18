@@ -44,6 +44,7 @@ use kloop_codemode::PreparedWorkflow;
 use kloop_protocol::ToolDef;
 
 const MAX_REINJECT_CHARS: usize = 8_000;
+const STOPPED_NOTE: &str = "[workflow stopped by the user] The user declined an approval in one of its agents and stopped it to say what to do instead; wait for their next message rather than re-running it.";
 
 /// Workflow run metadata. Version 2 starts after meta strings were decoded with
 /// JavaScript escape semantics; older journals keyed prompts by the old lossy
@@ -288,7 +289,7 @@ fn launch_workflow(
         )
         .map_err(|error| anyhow!("workflow: {error}"))?;
     super::provenance_store::record_attempt(&run_dir, &receipt);
-    let journal = Arc::new(Journal::open_run(run_dir.clone(), "journal.jsonl"));
+    let journal = Arc::new(Journal::open_run(run_dir.clone()));
     let ui = ctx.ui.clone();
     let background_executions = ctx.cfg.background_executions.clone();
     let parent_inbox = ctx.cfg.inbox.clone();
@@ -297,7 +298,8 @@ fn launch_workflow(
     workflow_ctx.cancel = cancel.clone();
     // A workflow is its own background execution: a No inside its children
     // stops this workflow's remaining work, never the turn that launched it.
-    workflow_ctx.stop = CancellationToken::new();
+    let stop = CancellationToken::new();
+    workflow_ctx.stop = stop.clone();
     workflow_ctx.enclosing_execution = Some(receipt.as_execution_ref());
     let description = prepared.meta.description.clone();
     let bridge = Arc::new(WorkflowBridge::new(
@@ -331,6 +333,12 @@ fn launch_workflow(
     let supervisor_description = description.clone();
     tokio::spawn(async move {
         let (observed, summary, output_path) = match worker.await {
+            Ok(Ok(_)) if cancel.is_cancelled() => (
+                ExecutionStatus::Aborted,
+                String::new(),
+                run_dir.path().to_path_buf(),
+            ),
+            Ok(Ok(_)) if stop.is_cancelled() => persist_stopped(&run_dir, STOPPED_NOTE),
             Ok(Ok(value)) => match run_dir.write_atomic(
                 "result.json",
                 &serde_json::to_vec_pretty(&value).unwrap_or_default(),
@@ -342,11 +350,12 @@ fn launch_workflow(
                 ),
                 Err(error) => persist_error(&run_dir, format!("cannot persist result: {error:#}")),
             },
-            Ok(Err(_error)) if cancel.is_cancelled() => (
+            Ok(Err(_)) if cancel.is_cancelled() => (
                 ExecutionStatus::Aborted,
                 String::new(),
                 run_dir.path().to_path_buf(),
             ),
+            Ok(Err(_)) if stop.is_cancelled() => persist_stopped(&run_dir, STOPPED_NOTE),
             Ok(Err(error)) => persist_error(&run_dir, format!("{error:#}")),
             Err(error) if error.is_cancelled() => (
                 ExecutionStatus::Aborted,
@@ -365,8 +374,8 @@ fn launch_workflow(
             &supervisor_description,
             Some(output_path.to_string_lossy().to_string()),
             super::background_registry::status_detail,
-            |actual, deliver| {
-                (deliver && actual != ExecutionStatus::Aborted).then(|| InboxItem::WorkflowResult {
+            |_actual, deliver| {
+                (deliver && !summary.is_empty()).then(|| InboxItem::WorkflowResult {
                     task_id: execution_id_for_supervisor.clone(),
                     run_id: supervisor_run_id.clone(),
                     summary: summary.clone(),
@@ -391,6 +400,21 @@ fn persist_error(run_dir: &RunDir, error: String) -> (ExecutionStatus, String, s
         Ok(path) => (ExecutionStatus::Failed, summary, path),
         Err(_) => (
             ExecutionStatus::Failed,
+            summary,
+            run_dir.path().to_path_buf(),
+        ),
+    }
+}
+
+fn persist_stopped(
+    run_dir: &RunDir,
+    reason: &str,
+) -> (ExecutionStatus, String, std::path::PathBuf) {
+    let summary = truncate(reason, MAX_REINJECT_CHARS);
+    match run_dir.write_atomic("error.txt", reason.as_bytes()) {
+        Ok(path) => (ExecutionStatus::Aborted, summary, path),
+        Err(_) => (
+            ExecutionStatus::Aborted,
             summary,
             run_dir.path().to_path_buf(),
         ),
@@ -1150,6 +1174,8 @@ mod tests {
             .unwrap(),
         );
         ctx.cfg = std::sync::Arc::new(cfg);
+        let ui = Arc::new(RecordingUi::default());
+        ctx.ui = ui.clone();
         workflow_tool(
             &json!({
                 "script": "export const meta = { name: 'stop-paced', description: 'stop queued fanout' }; return await parallel([(scope) => scope.agent('one'), (scope) => scope.agent('two')]);"
@@ -1164,6 +1190,25 @@ mod tests {
             1,
             "a queued workflow child sampled after the workflow was stopped"
         );
+        let subagent_starts = ui
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    Event::ItemStarted {
+                        item: crate::event::Item::SubAgent { .. },
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            subagent_starts, 1,
+            "a queued workflow child was registered after the workflow was stopped"
+        );
         let items = ctx.cfg.inbox.drain();
         assert!(
             items
@@ -1175,6 +1220,96 @@ mod tests {
             "kloop-workflow-test-{}-workflow-child-stop",
             std::process::id()
         )));
+    }
+
+    /// A No inside a workflow child can make parallel/pipeline produce null and
+    /// let the script return normally; the host must still end the workflow
+    /// cancelled, not write result.json or deliver a success, and keep the reason.
+    #[tokio::test]
+    async fn workflow_stopped_by_child_no_is_cancelled_and_keeps_reason() {
+        struct AnswersNo;
+        impl crate::permissions::Approver for AnswersNo {
+            fn confirm(
+                &self,
+                _: crate::permissions::ConfirmRequest,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = crate::permissions::Decision> + Send + '_>,
+            > {
+                Box::pin(async { crate::permissions::Decision::Stop })
+            }
+        }
+
+        let mut ctx = enabled_ctx("workflow-child-no-terminal");
+        let ui = Arc::new(RecordingUi::default());
+        ctx.ui = ui.clone();
+        let (provider, _seen) = kloop_provider::Provider::mock_recording(vec![
+            kloop_provider::MockTurn::Blocks(vec![kloop_protocol::AssistantBlock::ToolUse {
+                id: "b1".into(),
+                name: "bash".into(),
+                input: json!({"command": "printf x > one.txt"}),
+            }]),
+        ]);
+        let mut cfg = ctx.cfg.test_clone();
+        cfg.set_test_provider(provider);
+        cfg.permissions = std::sync::Arc::new(
+            crate::permissions::Permissions::new(
+                crate::permissions::Mode::Manual,
+                &Default::default(),
+                cfg.cwd.clone(),
+                Some(std::sync::Arc::new(AnswersNo)),
+            )
+            .unwrap(),
+        );
+        ctx.cfg = std::sync::Arc::new(cfg);
+        let launched = workflow_tool(
+            &json!({
+                "script": "export const meta = { name: 'stop-terminal', description: 'stop terminal' }; const values = await parallel([(scope) => scope.agent('one')]); return { values };"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let script_path = launch_value(&launched, "Script file: ").to_string();
+        let run_dir = std::path::Path::new(&script_path)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        wait_idle(&ctx).await;
+        let events = ui.background();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.status == BackgroundTaskStatus::Cancelled)
+                .count(),
+            1,
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.status == BackgroundTaskStatus::Completed),
+            "{events:?}"
+        );
+        assert!(!run_dir.join("result.json").exists());
+        let error = std::fs::read_to_string(run_dir.join("error.txt")).unwrap();
+        assert!(error.contains("workflow stopped by the user"), "{error}");
+        let items = ctx.cfg.inbox.drain();
+        let [
+            InboxItem::WorkflowResult {
+                summary,
+                output_path,
+                ..
+            },
+        ] = items.as_slice()
+        else {
+            panic!("expected one stopped Workflow result: {items:?}");
+        };
+        assert!(
+            summary.contains("workflow stopped by the user"),
+            "{summary}"
+        );
+        assert!(output_path.ends_with("error.txt"), "{output_path}");
+        let _ = std::fs::remove_dir_all(run_dir);
     }
 
     #[tokio::test]
@@ -1379,7 +1514,9 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        let journal_line = std::fs::read_to_string(run_dir.join("journal.jsonl")).unwrap();
+        let journal_line =
+            std::fs::read_to_string(run_dir.join(crate::tools::codemode::journal::JOURNAL_FILE))
+                .unwrap();
         let journal_entry: Value = serde_json::from_str(journal_line.trim()).unwrap();
         assert_eq!(journal_entry["provenance"]["execution"]["kind"], "agent");
         assert_eq!(
@@ -1512,7 +1649,9 @@ mod tests {
         };
         assert!(summary.contains("\"got\":7"), "{summary}");
         let run_dir = std::path::Path::new(output_path).parent().unwrap();
-        let journal = std::fs::read_to_string(run_dir.join("journal.jsonl")).unwrap();
+        let journal =
+            std::fs::read_to_string(run_dir.join(crate::tools::codemode::journal::JOURNAL_FILE))
+                .unwrap();
         assert!(journal.contains("\"result\":{\"count\":7}"), "{journal}");
         let _ = std::fs::remove_dir_all(run_dir);
     }

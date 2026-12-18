@@ -140,3 +140,18 @@ shutdown 各条路径上加减一致；单条消息的上限（8KB）小于一�
   等定向集、`provider_route::` 15），`cargo check --workspace --all-targets`、
   `cargo xwin check -p kloop-core --target x86_64-pc-windows-msvc --lib`、fmt、
   `git diff --check`；未跑 clippy、parity、真实 API 与 Windows 实机。
+
+## 复审修订（二）
+
+- 编排脚本正常返回时，宿主仍按执行自己的 stop 判定终态：workflow 与后台 program 若 stop 已被子代理里的 No
+  取消，终态为 Aborted/Cancelled，不写 `result.json`、不投递成功结果；原因保留在 `error.txt` 与回灌摘要里。
+  `parallel`/`pipeline` 吞错不影响该判定。补 workflow 与后台 program 的停止终态回归。
+- journal 每个版本使用独立文件（当前 `journal-v4.jsonl`），旧 `journal.jsonl` 不再被读取或追加，也不占新版本的
+  16 MiB 写入额度；`Journal::open_run` 自己决定文件名。补旧文件忽略与新文件写入回归，同步 DESIGN/CAPABILITIES。
+- 结构化批次里普通调用触发 stop/cancel 时，`structured_output` 回执改成未交付的错误结果，与批次最终 Stopped/Aborted
+  一致；扩展同批停止回归检查历史回执。
+- workflow 排队子代理回归改用 `ItemStarted::SubAgent` 计数断言，修复前第二个子代理已登记并启动时也能失败。
+- 验证：`tools::workflow::` 18 项、`tools::codemode::` 58 项、`tools::subagent::` 43 项、含 agent/stop、
+  provider_route 与 run_store 的过滤集 201 项通过；`cargo check --workspace --all-targets`、
+  `cargo xwin check -p kloop-core --target x86_64-pc-windows-msvc --lib`、fmt、`git diff --check` 通过；未跑
+  clippy、parity、真实 API 与 Windows 实机。
