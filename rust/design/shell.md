@@ -35,8 +35,10 @@ line count, so the model reads the rest instead of re-running the command (plan
 stdout's head and reserves up to 8,000 characters at the tail of stderr, so a
 failure reason written there survives a stdout that alone fills the budget; a
 seam marker separates the two parts whenever either stream is cut and is
-inserted wherever stderr's head is cut, and one newline separates a non-empty
-stdout that does not end in a newline from stderr. A
+inserted wherever stderr's head is cut, and inside that excerpt one newline
+separates a non-empty stdout that does not end in a newline from stderr. Short
+outputs keep the raw stdout-then-stderr concatenation without an added newline.
+A
 sandboxed bash run is formatted (and spilled) only when its own result is what
 the model gets: an approved escalation returns the unsandboxed re-run instead,
 so the first run's text is never saved. The sandbox-denial check reads the whole
@@ -113,10 +115,11 @@ Processes created under `DEBUG_PROCESS` would otherwise get ntdll's debug heap
 (`PEB.BeingDebugged`), which disables the low-fragmentation heap and adds
 fill/check overhead; the debug environment sets `_NO_DEBUG_HEAP=1` unless the
 user already configured that variable (plan 326, matching Visual Studio's
-default since 2015). Process-tree creation runs on a blocking task on Windows so
-a stalled `CreateProcessW` or debugger startup wait does not hold a Tokio
-worker. The debug-event round trips remain the price of admission and are
-unmeasured on Windows hardware.
+default since 2015). Process-tree creation for foreground runs uses a blocking task on Windows so a
+stalled `CreateProcessW` or debugger startup wait does not hold a Tokio worker;
+background creation stays synchronous so turn cancellation cannot detach a
+task that later starts a child. The debug-event round trips remain the price of
+admission and are unmeasured on Windows hardware.
 
 The stdio handle-list owns both its attribute storage and handle-value array until
 `CreateProcessW` completes. A workspace-wide child-creation gate serializes that

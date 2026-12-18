@@ -211,12 +211,14 @@ the network is denied) for a failure, and for a masked zero only strong
 evidence, the OS's own refusal text (EPERM, EACCES, EROFS) or a resolver's own
 failure text (`could not resolve host`, `nodename nor servname`, `getaddrinfo
 ENOTFOUND`, Go's `no such host`…), never a bare name such as `sandbox` or
-`getaddrinfo` that a passing test run prints in its own test names. Hints are
-read from the same line with quoted text and path-like tokens stripped, and
-single-word hints match as whole words: `node_modules/socket.io`,
-`src/listener.ts` and `tcp_server.go` do not turn a write denial into a network
-verdict, and a line that names both write and network hints is `unclassified`
-rather than guessed at (plan 326). Either way
+`getaddrinfo` that a passing test run prints in its own test names. Hints and
+DNS keywords are read from the same line with quoted text and path-like tokens
+stripped, and single-word keywords match as whole words:
+`node_modules/socket.io`, `src/listener.ts`, `tcp_server.go` and
+`fixtures/getaddrinfo/result` do not turn a write denial into a network verdict,
+an in-word apostrophe (`can't`) is not treated as opening a quoted span, and a
+line that names both write and network hints is `unclassified` rather than
+guessed at (plan 326). Either way
 **kloop decides whether it leaves the sandbox; the model
 cannot** (plan 283). The bash tool has no `disable_sandbox` parameter any more —
 a call still carrying it fails as an unknown field, and dispatch checks bash

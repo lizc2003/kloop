@@ -371,7 +371,6 @@ pub(in crate::tools) async fn bash_tool_with_timeout(
                 verdict,
                 facts,
             )
-            .await
             .map(|text| BashToolOutput {
                 text,
                 handoff: false,
@@ -939,10 +938,12 @@ async fn run_foreground(
     run_process_foreground_inner(spec, timeout_ms, &ctx.cancel, "bash", promotion).await
 }
 
-/// Create a process tree without blocking an async worker: on Windows
-/// `CreateProcessW` under the descendant debugger waits for startup and the
-/// process-creation gate, which can stall concurrent bash, hook, and MCP
-/// spawns (plan 326). Unix keeps the direct synchronous call.
+/// Create a foreground process tree without blocking an async worker: on
+/// Windows `CreateProcessW` under the descendant debugger waits for startup and
+/// the process-creation gate, which can stall concurrent bash, hook, and MCP
+/// spawns (plan 326). Background spawning stays synchronous so turn
+/// cancellation cannot drop a future while a detached task still starts a
+/// child; Unix keeps the direct synchronous call too.
 pub(super) async fn spawn_process_tree(
     spec: kloop_process_spawn::ProcessSpec,
 ) -> std::io::Result<kloop_process_spawn::ProcessTreeChild> {

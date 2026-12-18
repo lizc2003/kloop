@@ -402,7 +402,7 @@ impl BackgroundShells {
     /// child writes it through an inherited fd — seatbelt checks at open
     /// time, not per write (verified against the real sandbox-exec).
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn spawn_background(
+    pub(super) fn spawn_background(
         self: &Arc<Self>,
         input: &BashInput,
         cwd: &Path,
@@ -456,9 +456,11 @@ impl BackgroundShells {
         // Spawn outside the registry lock: creating a process tree can block
         // (the Windows debug path waits for a startup report), and `running_count`,
         // `snapshot`, and `wait_reminder` must not wait behind it (plan 265).
-        let child = super::spawn_process_tree(spec)
-            .await
-            .context("bash: failed to spawn sh")?;
+        // Synchronous on purpose: cancellation may drop this future, and a
+        // blocking task detached from it could still start a child after the
+        // call was reported interrupted (plan 326 review).
+        let child =
+            kloop_process_spawn::spawn_process_tree(spec).context("bash: failed to spawn sh")?;
         let killer = child.killer();
         let kill = CancellationToken::new();
         let stop_reason = Arc::new(Mutex::new(None));

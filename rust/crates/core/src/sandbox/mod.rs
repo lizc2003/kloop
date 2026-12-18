@@ -1406,14 +1406,22 @@ fn classify_lines(
     for line in output.lines() {
         let lower = line.to_lowercase();
         let denied = denied(&lower);
-        let dns = network_disabled && dns_keywords.iter().any(|k| lower.contains(k));
-        if !denied && !dns {
+        // Cheap prefilter on the raw line; the verdict below re-checks the DNS
+        // keyword against the stripped text so a path such as
+        // `fixtures/getaddrinfo/result` cannot pass as resolver wording
+        // (plan 326 review).
+        let raw_dns = network_disabled && dns_keywords.iter().any(|k| lower.contains(k));
+        if !denied && !raw_dns {
             continue;
         }
         // Paths and quoted text can contain network-looking words
         // (`node_modules/socket.io`, `src/listener.ts`, `tcp_server.go`); only
         // the message itself names the refused resource (plan 326).
         let hints = hint_text(&lower);
+        let dns = raw_dns && dns_keywords.iter().any(|k| has_hint(&hints, k));
+        if !denied && !dns {
+            continue;
+        }
         let network = dns || NETWORK_HINTS.iter().any(|hint| has_hint(&hints, hint));
         let write = WRITE_HINTS.iter().any(|hint| has_hint(&hints, hint));
         let kind = match (network, write) {
@@ -1435,16 +1443,22 @@ fn classify_lines(
 fn hint_text(line: &str) -> String {
     let mut unquoted = String::with_capacity(line.len());
     let mut quote: Option<char> = None;
+    let mut previous: Option<char> = None;
     for ch in line.chars() {
         match quote {
             Some(open) if ch == open => quote = None,
             Some(_) => {}
-            None if ch == '\'' || ch == '"' => {
+            // An apostrophe inside a word ("can't") is wording, not a quote
+            // opener; treating it as one swallowed the rest of the line.
+            None if matches!(ch, '\'' | '"')
+                && !previous.is_some_and(|previous| previous.is_alphanumeric()) =>
+            {
                 quote = Some(ch);
                 unquoted.push(' ');
             }
             None => unquoted.push(ch),
         }
+        previous = Some(ch);
     }
     unquoted
         .split_whitespace()
@@ -2496,6 +2510,22 @@ mod tests {
         assert_eq!(
             kind("open('/w/listen.sock'): bind: open: operation not permitted"),
             DenialKind::Unclassified
+        );
+        assert_eq!(
+            kind("touch: /work/fixtures/getaddrinfo/result: Permission denied"),
+            DenialKind::Unclassified
+        );
+        assert_eq!(
+            kind("mkdir: /work/fixtures/getaddrinfo/result: Permission denied"),
+            DenialKind::Write
+        );
+        assert_eq!(
+            kind("touch: 'getaddrinfo': Permission denied"),
+            DenialKind::Unclassified
+        );
+        assert_eq!(
+            kind("can't bind socket: Permission denied"),
+            DenialKind::Network
         );
     }
 

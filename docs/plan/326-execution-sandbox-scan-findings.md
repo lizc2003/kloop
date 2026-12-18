@@ -113,12 +113,15 @@
   未测构建耗时，DESIGN 已写明未实测。
 - 1.3 `classify_lines` 在提示词匹配前去掉引号内容和路径 token；单词提示按词边界匹配（`listener`/`tcp_server`/`socket.io`/`binding.gyp`
   不再命中），网络与写入同时命中归为 Unclassified；补样例回归。
-- 1.4 前台拼接在 stderr 头部被截时插入同一省略标记；stdout 非空且不以换行结尾时补换行；spill 文件仍写完整原文；
+- 1.4 前台拼接在 stderr 头部被截时插入同一省略标记；截断摘录里 stdout 非空且不以换行结尾时补换行（短输出仍按原规则直接拼接）；spill 文件仍写完整原文；
   `format_output` 只数一次字符数并传给 `inline_excerpt`/`take_tail`，`captured_text` 与 spill 共用 `joined_text`。
 - 1.5 更正 `is_likely_sandbox_denied` 注释：只排除退出码 0，未移植 codex 的 2/126/127 快速排除。
 - 第 2 节：删 `spawn_background` 的 `let _ = facts;`，`from_persisted_value` 改用 `serde_json::from_slice`。
 - 第 3 节：`ExecutionContext::sandboxed` 在策略不被平台应用时连 `auto_allow` 一起置 false；后台注册表注释写明完成条目保留
-  是为了 `bash_output` 查旧 id；Windows 上进程树创建移到 `spawn_blocking`（前后台共用 `bash::spawn_process_tree`）。
+  是为了 `bash_output` 查旧 id；前台 Windows 进程树创建移到 `spawn_blocking`，后台保持同步（复审确认：取消丢弃 future 时
+  脱离的阻塞任务不能在调用报 interrupted 后仍启动子进程）。
+- 复审追加：DNS 关键词也按去路径/引号后的词边界文本判定，路径里的 `getaddrinfo` 不再触发网络授权；词内撇号不再开启引号段；
+  DESIGN 与完成记录把补换行限定在截断摘录，短输出仍是直接拼接。
 - 验证：`cargo test -p kloop-core --lib sandbox::tests::` 32 项、`tools::bash::background::` 22 项、
   `execution_provenance::` 8 项、`shell_env::` 15 项，前台大输出/截断标记/掩码拒绝定向各 1 项，
   `kloop` 二进制 `sandbox_settings_parse_defaults_and_reject_unknown_keys` 1 项通过；Core lib 与 process-spawn 测试目标
