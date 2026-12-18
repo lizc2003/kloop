@@ -557,8 +557,11 @@ program and a workflow (always background) each carry their own: a No inside one
 ends that execution alone, never the turn that started it. An approval still waiting in the
 stopped tree is withdrawn rather than asked: the wait races the token, the loser
 is dropped, the reply channel closes, and the TUI drops closed prompts from its
-queue on the next event. A `!cmd` injection and a scheduled check run outside
-any turn and read a Stop as a plain denial.
+queue on the next event. A sampled ending is classified only after the same
+stop/cancel check, so a turn whose final response lands after a stop or interrupt
+ends stopped/aborted rather than completed (a tool-use response still dispatches
+to pair every call with its not-run result). A `!cmd` injection and a scheduled
+check run outside any turn and read a Stop as a plain denial.
 
 **Change previews**: when a `write_file`/`edit_file`/`notebook_edit` reaches
 the prompt, the request carries a line-numbered diff (`crates/core/src/diff.rs`,

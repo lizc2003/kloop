@@ -1385,6 +1385,57 @@ async fn structured_turn_observes_cancel_and_stop_during_tool_result_persistence
 }
 
 #[tokio::test]
+async fn stop_during_final_sampling_ends_an_ordinary_turn_as_stopped() {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let provider = Provider::mock_scripted(vec![MockTurn::Gate {
+        started: started_tx,
+        release: release_rx,
+        blocks: vec![AssistantBlock::Text {
+            text: "final answer".into(),
+        }],
+    }]);
+    let cfg = crate::tools::testutil::TestConfig::new("stop-during-final-sampling")
+        .provider(provider)
+        .max_rounds(Some(10))
+        .build();
+    let ui: Arc<dyn Ui> = Arc::new(NullUi);
+    let cancel = CancellationToken::new();
+    let stop = CancellationToken::new();
+    let stop_for_turn = stop.clone();
+    let handle = tokio::spawn(async move {
+        let mut history = History::new(cfg.offload_dir.clone());
+        history.record(Message::user_text("answer"));
+        run_turn_with_options(
+            &cfg,
+            &mut history,
+            &ui,
+            &cancel,
+            0,
+            TurnOptions {
+                structured_schema: None,
+                stop: stop_for_turn,
+            },
+            None,
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), started_rx)
+        .await
+        .expect("sampling did not start")
+        .expect("sampling gate dropped");
+    stop.cancel();
+    release_tx.send(()).unwrap();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+        .await
+        .expect("turn ignored the stop")
+        .expect("turn panicked");
+    assert_eq!(outcome.reason, EndReason::Stopped);
+    assert_eq!(outcome.rounds, 1);
+    assert_eq!(outcome.structured_output, None);
+}
+
+#[tokio::test]
 async fn structured_turn_cancellation_never_accepts_a_late_value() {
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();

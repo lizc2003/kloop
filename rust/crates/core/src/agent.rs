@@ -914,6 +914,16 @@ impl Turn<'_> {
         blocks: &[ContentBlock],
         round: usize,
     ) -> Option<RoundStep> {
+        // A No answered or an interrupt during the final sample still ends the
+        // turn, before ordinary text, a provider error/refusal, or truncation
+        // recovery can complete it. ToolUse still goes through dispatch so
+        // every call gets a paired result (which records the stopped call as
+        // not run).
+        if !matches!(outcome, AssistantOutcome::ToolUse)
+            && let Some(reason) = self.options.stop_reason(self.cancel)
+        {
+            return Some(RoundStep::Stop(Ending::stop(reason, round + 1)));
+        }
         match outcome {
             AssistantOutcome::Refused
             | AssistantOutcome::Filtered
@@ -965,9 +975,6 @@ impl Turn<'_> {
             }
             AssistantOutcome::EndTurn => {
                 if self.options.structured_schema.is_some() {
-                    if let Some(reason) = self.options.stop_reason(self.cancel) {
-                        return Some(RoundStep::Stop(Ending::stop(reason, round + 1)));
-                    }
                     if self.accepted_structured.is_some() {
                         // The value was validated in an earlier round. Ask the
                         // same late-work question as an ordinary ending before

@@ -189,3 +189,10 @@ shutdown 各条路径上加减一致；单条消息的上限（8KB）小于一�
   workflow 按停止收尾。引擎回归在旧实现复现提前返回，并覆盖无停止和延迟停止两种结果。workflow 回归在父脚本返回后释放子代理采样。
 - 验证：`cargo test --locked -p kloop-codemode` 41 项，core lib 定向过滤 98 项，格式、工作树与暂存差异检查通过。
   验证范围为本机局部测试，未跑 workspace 全量、clippy、parity、真实 API 或 Windows。
+
+## 复审修订（六）
+
+- 把 `stop_reason` 检查提到 `classify_outcome` 的终态分类入口（`ToolUse` 除外），普通回合最终采样期间到达的停止/取消现在也以
+  `Stopped`/`Aborted` 结束，不再被 `Completed`、provider 错误或截断恢复覆盖；补普通回合 gated sampling 回归。
+- 验证：core lib `agent::tests::` 与 `agent::stop_tests::` 定向集、`tools::workflow::`/`tools::codemode::` 78 项通过；
+  `cargo check --workspace --all-targets`、fmt、`git diff --check` 通过；未跑 clippy、parity、真实 API 或 Windows。
