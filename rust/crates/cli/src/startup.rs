@@ -614,9 +614,10 @@ fn build_permissions(
 /// `[sandbox]` in the global user config: `enabled` (default true),
 /// `allow_network` (default false), `writable_roots` (extra writable
 /// directories, default none), `trust_sandboxed` (default true: sandboxed bash
-/// skips the asking layers of the permission gate). A sandbox-denied command is
-/// always offered for an unsandboxed re-run; there is no switch for it (plan 283
-/// removed `escalate`).
+/// skips the asking layers of the permission gate), `writable_cache` (default
+/// true: the platform user cache directory stays writable, plan 326). A
+/// sandbox-denied command is always offered for an unsandboxed re-run; there is
+/// no switch for it (plan 283 removed `escalate`).
 struct SandboxSettings {
     enabled: bool,
     allow_network: bool,
@@ -625,6 +626,7 @@ struct SandboxSettings {
     /// keeps its own word for the mechanism; what the user writes says what it
     /// means — a command that already ran inside the sandbox is trusted.
     trust_sandboxed: bool,
+    writable_cache: bool,
 }
 
 impl Default for SandboxSettings {
@@ -634,6 +636,7 @@ impl Default for SandboxSettings {
             allow_network: false,
             writable_roots: Vec::new(),
             trust_sandboxed: true,
+            writable_cache: true,
         }
     }
 }
@@ -926,8 +929,13 @@ fn load_sandbox_settings(root: &toml::Table) -> Result<SandboxSettings> {
                     .as_bool()
                     .context("sandbox.trust_sandboxed must be a boolean")?;
             }
+            "writable_cache" => {
+                settings.writable_cache = value
+                    .as_bool()
+                    .context("sandbox.writable_cache must be a boolean")?;
+            }
             other => bail!(
-                "[sandbox] has unknown key '{other}' (enabled | allow_network | writable_roots | trust_sandboxed)"
+                "[sandbox] has unknown key '{other}' (enabled | allow_network | writable_roots | trust_sandboxed | writable_cache)"
             ),
         }
     }
@@ -1042,6 +1050,9 @@ fn build_sandbox_for_home(
             // output, which it was handed a preview of and a path to. Writes there
             // remain denied.
             .with_allowed_read_path(offload_dir);
+            if !settings.writable_cache {
+                policy = policy.without_toolchain_cache();
+            }
             if let Some(home) = home {
                 policy = policy.with_credential_roots(home);
             }
@@ -2215,6 +2226,7 @@ http_headers = { X-Api-Key = "SENTINEL-MCP" }
         assert!(!settings.allow_network);
         assert!(settings.writable_roots.is_empty());
         assert!(settings.trust_sandboxed);
+        assert!(settings.writable_cache);
         assert!(
             load_sandbox_settings(&config("[permissions]\nallow = []\n"))
                 .unwrap()
@@ -2239,6 +2251,11 @@ http_headers = { X-Api-Key = "SENTINEL-MCP" }
                 .unwrap()
                 .trust_sandboxed
         );
+        assert!(
+            !load_sandbox_settings(&config("[sandbox]\nwritable_cache = false\n"))
+                .unwrap()
+                .writable_cache
+        );
 
         for bad in [
             "[sandbox]\nenabled = \"yes\"\n",
@@ -2246,6 +2263,7 @@ http_headers = { X-Api-Key = "SENTINEL-MCP" }
             "[sandbox]\nwritable_roots = \"/opt\"\n",
             "[sandbox]\nwritable_roots = [1]\n",
             "[sandbox]\ntrust_sandboxed = \"on\"\n",
+            "[sandbox]\nwritable_cache = \"off\"\n",
             // Removed by plan 283: an unknown key like any other.
             "[sandbox]\nescalate = false\n",
             "[sandbox]\nnetwork = true\n",

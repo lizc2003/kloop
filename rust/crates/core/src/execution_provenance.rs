@@ -524,7 +524,7 @@ impl ExecutionProvenanceReceipt {
                 "execution provenance receipt exceeds {MAX_RECEIPT_BYTES} bytes"
             ));
         }
-        let receipt: Self = serde_json::from_value(value.clone())?;
+        let receipt: Self = serde_json::from_slice(&bytes)?;
         receipt.validate()?;
         receipt.ensure_bounded()?;
         Ok(Arc::new(receipt))

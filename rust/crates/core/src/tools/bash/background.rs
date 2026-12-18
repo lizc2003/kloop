@@ -402,7 +402,7 @@ impl BackgroundShells {
     /// child writes it through an inherited fd — seatbelt checks at open
     /// time, not per write (verified against the real sandbox-exec).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn spawn_background(
+    pub(super) async fn spawn_background(
         self: &Arc<Self>,
         input: &BashInput,
         cwd: &Path,
@@ -425,7 +425,6 @@ impl BackgroundShells {
         if closed {
             bail!("bash: the session is closing; no new background commands may start");
         }
-        let _ = facts;
         let description = input.description.as_deref().unwrap_or("");
         let offload_dir = &ctx.cfg.offload_dir;
         std::fs::create_dir_all(offload_dir)
@@ -457,8 +456,9 @@ impl BackgroundShells {
         // Spawn outside the registry lock: creating a process tree can block
         // (the Windows debug path waits for a startup report), and `running_count`,
         // `snapshot`, and `wait_reminder` must not wait behind it (plan 265).
-        let child =
-            kloop_process_spawn::spawn_process_tree(spec).context("bash: failed to spawn sh")?;
+        let child = super::spawn_process_tree(spec)
+            .await
+            .context("bash: failed to spawn sh")?;
         let killer = child.killer();
         let kill = CancellationToken::new();
         let stop_reason = Arc::new(Mutex::new(None));
@@ -683,6 +683,9 @@ impl BackgroundShells {
             })
     }
 
+    /// Completed entries stay in the registry so `bash_output` can still read
+    /// an old id's output after the command finished; the linear scans over
+    /// them are bounded by the session's background calls (plan 326).
     pub fn running_count(&self) -> usize {
         self.state
             .lock()

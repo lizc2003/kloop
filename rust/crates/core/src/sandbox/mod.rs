@@ -240,7 +240,12 @@ impl SandboxPolicy {
         // exactly this, because `escalate_sandbox` waits for a user who had
         // stepped away. Everything under a cache directory is rebuildable by
         // definition, which is what makes the write safe to allow; reads were
-        // never restricted.
+        // never restricted. The whole cache root is granted: it also holds
+        // programs that later run outside the sandbox (`ms-playwright`,
+        // `bazelisk`), so a sandboxed write there can become outside code
+        // execution. That residual risk is accepted to keep builds working
+        // without approval prompts (plan 326); `[sandbox] writable_cache =
+        // false` drops this grant.
         if let Some(cache) = user_cache_dir().filter(|dir| dir.is_dir()) {
             push_root_aliases(
                 &mut writable_roots,
@@ -280,6 +285,18 @@ impl SandboxPolicy {
             WritableRootOrigin::Workspace,
         );
         policy
+    }
+
+    /// Drop the platform user cache root (`[sandbox] writable_cache = false`,
+    /// plan 326). If the same path is also a workspace or explicit extra root,
+    /// its other origin keeps it writable.
+    pub fn without_toolchain_cache(mut self) -> Self {
+        for root in &mut self.writable_roots {
+            root.origins
+                .retain(|origin| *origin != WritableRootOrigin::ToolchainCache);
+        }
+        self.writable_roots.retain(|root| !root.origins.is_empty());
+        self
     }
 
     /// This policy widened by consents (plan 283): the network, and extra
@@ -439,13 +456,16 @@ enum ShellHome<'a> {
 
 impl<'a> ExecutionContext<'a> {
     pub(crate) fn sandboxed(policy: Option<&'a SandboxPolicy>) -> Self {
+        // A policy this platform will not apply contains nothing: `auto_allow`
+        // must not survive as a bare claim of containment (plan 326).
+        let sandbox = if cfg!(target_os = "macos") {
+            policy
+        } else {
+            None
+        };
         Self {
-            auto_allow: policy.is_some_and(|policy| policy.auto_allow),
-            sandbox: if cfg!(target_os = "macos") {
-                policy
-            } else {
-                None
-            },
+            auto_allow: sandbox.is_some_and(|policy| policy.auto_allow),
+            sandbox,
             home: ShellHome::Process,
             shell_flavor: None,
         }
@@ -1157,10 +1177,12 @@ pub fn availability() -> Result<(), String> {
 
 /// Whether a failed sandboxed command was likely stopped by the sandbox
 /// rather than failing on its own — the escalation trigger. Ported from
-/// codex's `is_likely_sandbox_denied`: keyword match wins, then exit codes
-/// 2/126/127 (usage error / not executable / not found) are quick-rejected as
-/// the command's own fault. codex's third layer — exit 128+SIGSYS — is
-/// seccomp-specific and belongs to the future Linux backend.
+/// codex's `is_likely_sandbox_denied`: a zero exit status is never a denial;
+/// otherwise a keyword in the output is evidence. codex's exit-code quick
+/// rejection (2/126/127 as the command's own fault) is not applied here — it
+/// was never ported, and it can hide a real denial behind a command's own exit
+/// code — and codex's third layer (exit 128+SIGSYS) is seccomp-specific and
+/// belongs to the future Linux backend.
 ///
 /// kloop extension over the codex port: with `network_disabled`, DNS
 /// failure shapes count as evidence too. Seatbelt blocks the resolver's mach
@@ -1388,12 +1410,17 @@ fn classify_lines(
         if !denied && !dns {
             continue;
         }
-        let kind = if dns || NETWORK_HINTS.iter().any(|h| lower.contains(h)) {
-            DenialKind::Network
-        } else if WRITE_HINTS.iter().any(|h| lower.contains(h)) {
-            DenialKind::Write
-        } else {
-            DenialKind::Unclassified
+        // Paths and quoted text can contain network-looking words
+        // (`node_modules/socket.io`, `src/listener.ts`, `tcp_server.go`); only
+        // the message itself names the refused resource (plan 326).
+        let hints = hint_text(&lower);
+        let network = dns || NETWORK_HINTS.iter().any(|hint| has_hint(&hints, hint));
+        let write = WRITE_HINTS.iter().any(|hint| has_hint(&hints, hint));
+        let kind = match (network, write) {
+            (true, true) => DenialKind::Unclassified,
+            (true, false) => DenialKind::Network,
+            (false, true) => DenialKind::Write,
+            (false, false) => DenialKind::Unclassified,
         };
         return Some(SandboxDenial {
             kind,
@@ -1402,6 +1429,57 @@ fn classify_lines(
         });
     }
     None
+}
+
+/// A line with quoted spans and path-like tokens removed, for hint matching.
+fn hint_text(line: &str) -> String {
+    let mut unquoted = String::with_capacity(line.len());
+    let mut quote: Option<char> = None;
+    for ch in line.chars() {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            Some(_) => {}
+            None if ch == '\'' || ch == '"' => {
+                quote = Some(ch);
+                unquoted.push(' ');
+            }
+            None => unquoted.push(ch),
+        }
+    }
+    unquoted
+        .split_whitespace()
+        .filter(|token| !is_path_token(token))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A token that is a filesystem path rather than error wording. URLs keep
+/// their scheme (`tcp://…` names the network); paths do not.
+fn is_path_token(token: &str) -> bool {
+    !token.contains("://") && (token.contains('/') || token.contains('\\'))
+}
+
+/// Whether `hint` appears in `text` as wording: phrases match as substrings,
+/// single words only as whole words. `listener`, `tcp_server` and `socket.io`
+/// do not match `listen`, `tcp` and `socket`.
+fn has_hint(text: &str, hint: &str) -> bool {
+    if hint.contains(' ') {
+        return text.contains(hint);
+    }
+    text.match_indices(hint).any(|(start, _)| {
+        let before = text[..start].chars().next_back();
+        let after = &text[start + hint.len()..];
+        let mut after_chars = after.chars();
+        match after_chars.next() {
+            Some(ch) if is_hint_word_char(ch) => false,
+            Some('.') if after_chars.next().is_some_and(is_hint_word_char) => false,
+            _ => !before.is_some_and(is_hint_word_char),
+        }
+    })
+}
+
+fn is_hint_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
 }
 
 fn clip_evidence(line: &str) -> String {
@@ -2389,6 +2467,38 @@ mod tests {
         );
     }
 
+    /// A path in a denial line is not the refused resource: `socket.io`,
+    /// `listener.ts`, `tcp_server.go` and `binding.gyp` must not turn a write
+    /// denial into a network one, and a line naming both stays unclassified.
+    #[test]
+    fn path_names_in_denial_lines_do_not_make_it_network() {
+        let kind = |line: &str| {
+            classify_sandbox_denial(Some(1), line, true)
+                .expect("denial-shaped")
+                .kind
+        };
+        assert_eq!(
+            kind("mkdir: /w/node_modules/socket.io/dist: Operation not permitted"),
+            DenialKind::Write
+        );
+        assert_eq!(
+            kind("touch: src/listener.ts: Operation not permitted"),
+            DenialKind::Unclassified
+        );
+        assert_eq!(
+            kind("cp: /w/tcp_server.go: Permission denied"),
+            DenialKind::Unclassified
+        );
+        assert_eq!(
+            kind("ln: binding.gyp: Operation not permitted"),
+            DenialKind::Unclassified
+        );
+        assert_eq!(
+            kind("open('/w/listen.sock'): bind: open: operation not permitted"),
+            DenialKind::Unclassified
+        );
+    }
+
     /// The escalated result keeps what had been refused: the unsandboxed run
     /// replaces the contained one, so this line is the only record left of why
     /// containment was removed.
@@ -2463,6 +2573,37 @@ mod tests {
                 && root.origins.contains(&WritableRootOrigin::ToolchainCache)),
             "a workspace switch must keep the toolchain cache writable"
         );
+    }
+
+    /// `[sandbox] writable_cache = false` drops the cache root, while a path
+    /// that is also the workspace or a configured extra keeps its other origin.
+    #[test]
+    fn without_toolchain_cache_drops_only_the_cache_origin() {
+        let cwd = std::env::temp_dir().join("kloop-sbx-cache-off");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let Some(cache) = user_cache_dir().filter(|dir| dir.is_dir()) else {
+            return;
+        };
+        let cache_policy = SandboxPolicy::workspace(&cwd, &[], false);
+        assert!(
+            cache_policy
+                .clone()
+                .without_toolchain_cache()
+                .writable_roots
+                .iter()
+                .all(|root| !root.origins.contains(&WritableRootOrigin::ToolchainCache)),
+            "the cache origin is removed"
+        );
+        let canonical = std::fs::canonicalize(&cache).unwrap_or_else(|_| cache.clone());
+        let overlap = SandboxPolicy::workspace(&cache, &[], false);
+        let kept = overlap.without_toolchain_cache();
+        let root = kept
+            .writable_roots
+            .iter()
+            .find(|root| root.root == cache || root.root == canonical)
+            .expect("the workspace origin keeps the path writable");
+        assert!(!root.origins.contains(&WritableRootOrigin::ToolchainCache));
+        assert!(root.origins.contains(&WritableRootOrigin::Workspace));
     }
 
     /// Managed worktrees live at `<repo>/.kloop/worktrees/<name>`, i.e. inside

@@ -371,6 +371,7 @@ pub(in crate::tools) async fn bash_tool_with_timeout(
                 verdict,
                 facts,
             )
+            .await
             .map(|text| BashToolOutput {
                 text,
                 handoff: false,
@@ -938,6 +939,25 @@ async fn run_foreground(
     run_process_foreground_inner(spec, timeout_ms, &ctx.cancel, "bash", promotion).await
 }
 
+/// Create a process tree without blocking an async worker: on Windows
+/// `CreateProcessW` under the descendant debugger waits for startup and the
+/// process-creation gate, which can stall concurrent bash, hook, and MCP
+/// spawns (plan 326). Unix keeps the direct synchronous call.
+pub(super) async fn spawn_process_tree(
+    spec: kloop_process_spawn::ProcessSpec,
+) -> std::io::Result<kloop_process_spawn::ProcessTreeChild> {
+    #[cfg(windows)]
+    {
+        tokio::task::spawn_blocking(move || kloop_process_spawn::spawn_process_tree(spec))
+            .await
+            .map_err(|error| std::io::Error::other(format!("process spawn task failed: {error}")))?
+    }
+    #[cfg(not(windows))]
+    {
+        kloop_process_spawn::spawn_process_tree(spec)
+    }
+}
+
 /// The non-promoting entry point: PowerShell and tests keep the old semantics,
 /// where the budget expiring kills the tree.
 pub(super) async fn run_process_foreground(
@@ -963,7 +983,8 @@ async fn run_process_foreground_inner(
     spec.stdin = ProcessStdio::Null;
     spec.stdout = ProcessStdio::Pipe;
     spec.stderr = ProcessStdio::Pipe;
-    let mut child = kloop_process_spawn::spawn_process_tree(spec)
+    let mut child = spawn_process_tree(spec)
+        .await
         .with_context(|| format!("{tool}: failed to spawn shell"))?;
     let killer = child.killer();
     let stdout = child
@@ -1268,8 +1289,16 @@ async fn read_bounded_stream(
 /// 11 次审查里 6 次如此）。内联部分大小不变，路径不额外占上下文。
 /// 捕获到的 stdout 在前、stderr 在后，两个流各自做 UTF-8 有损解码；内联截断之前的全文。
 fn captured_text(output: &ForegroundOutput) -> String {
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    joined_text(
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+    )
+}
+
+fn joined_text(stdout: &str, stderr: &str) -> String {
+    let mut text = String::with_capacity(stdout.len() + stderr.len());
+    text.push_str(stdout);
+    text.push_str(stderr);
     text
 }
 
@@ -1277,18 +1306,24 @@ fn captured_text(output: &ForegroundOutput) -> String {
 /// stdout filling the whole budget used to push a failure reason on stderr out
 /// of the result entirely; the head of stdout is still what explains most
 /// successful output, so it keeps the larger share.
-fn inline_excerpt(stdout: &str, stderr: &str) -> String {
-    let stdout_chars = stdout.chars().count();
-    let stderr_chars = stderr.chars().count();
+fn inline_excerpt(stdout: &str, stderr: &str, stdout_chars: usize, stderr_chars: usize) -> String {
     let stderr_reserved = stderr_chars.min(FOREGROUND_STDERR_TAIL_CHARS);
     let stdout_keep = stdout_chars.min(FOREGROUND_OUTPUT_CAP_CHARS.saturating_sub(stderr_reserved));
     let stderr_keep = (FOREGROUND_OUTPUT_CAP_CHARS - stdout_keep).min(stderr_chars);
     let mut text = take_head(stdout, stdout_keep).to_string();
+    if stdout_keep < stdout_chars {
+        text.push_str("\n[... output omitted ...]\n");
+    }
     if stderr_keep > 0 {
-        if stdout_keep < stdout_chars {
-            text.push_str("\n[... output omitted ...]\n");
+        if stderr_keep < stderr_chars {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str("[... output omitted ...]\n");
+        } else if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
         }
-        text.push_str(take_tail(stderr, stderr_keep));
+        text.push_str(take_tail(stderr, stderr_keep, stderr_chars));
     }
     text
 }
@@ -1300,8 +1335,8 @@ fn take_head(text: &str, chars: usize) -> &str {
     }
 }
 
-fn take_tail(text: &str, chars: usize) -> &str {
-    let skip = text.chars().count().saturating_sub(chars);
+fn take_tail(text: &str, chars: usize, total_chars: usize) -> &str {
+    let skip = total_chars.saturating_sub(chars);
     match text.char_indices().nth(skip) {
         Some((index, _)) => &text[index..],
         None => text,
@@ -1314,11 +1349,14 @@ fn take_tail(text: &str, chars: usize) -> &str {
 pub(super) fn format_output(output: &ForegroundOutput, spill_dir: Option<&Path>) -> String {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let captured_chars = stdout.chars().count() + stderr.chars().count();
+    let stdout_chars = stdout.chars().count();
+    let stderr_chars = stderr.chars().count();
+    let captured_chars = stdout_chars + stderr_chars;
     let omitted_chars = captured_chars.saturating_sub(FOREGROUND_OUTPUT_CAP_CHARS);
+    let full = omitted_chars > 0;
     let saved = match spill_dir {
-        Some(dir) if omitted_chars > 0 => {
-            let full = format!("{stdout}{stderr}");
+        Some(dir) if full => {
+            let full = joined_text(&stdout, &stderr);
             Some(
                 crate::history::write_offload_file(dir, &full)
                     .map(|path| (path, full.lines().count())),
@@ -1326,10 +1364,10 @@ pub(super) fn format_output(output: &ForegroundOutput, spill_dir: Option<&Path>)
         }
         _ => None,
     };
-    let mut text = if omitted_chars > 0 {
-        inline_excerpt(&stdout, &stderr)
+    let mut text = if full {
+        inline_excerpt(&stdout, &stderr, stdout_chars, stderr_chars)
     } else {
-        format!("{stdout}{stderr}")
+        joined_text(&stdout, &stderr)
     };
     if omitted_chars > 0 || output.omitted_bytes > 0 {
         let omitted_bytes = output.omitted_bytes;
@@ -2509,6 +2547,37 @@ mod tests {
         assert!(out.contains("BUILD FAILED: reason"), "{out}");
         assert!(out.contains("output truncated"), "{out}");
         assert!(out.contains("[exit status 1]"), "{out}");
+    }
+
+    /// stdout short, stderr over budget: the omitted stderr head gets a marker
+    /// right where it was cut, and a newline separates the streams when stdout
+    /// does not end with one (plan 326).
+    #[test]
+    fn a_truncated_stderr_head_is_marked_and_kept_apart_from_stdout() {
+        let output = |stdout: &str| super::ForegroundOutput {
+            status: None,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: format!("HEAD{}TAIL", "x".repeat(40_000)).into_bytes(),
+            omitted_bytes: 0,
+            timed_out: None,
+            promoted: None,
+            promotion_error: None,
+            pipe_stalled: false,
+        };
+        let text = super::format_output(&output("ok"), None);
+        assert!(
+            text.starts_with("ok\n[... output omitted ...]\n"),
+            "{:?}",
+            &text[..80]
+        );
+        assert!(text.contains("TAIL"));
+        assert!(!text.contains("HEAD"));
+        let text = super::format_output(&output("ok\n"), None);
+        assert!(
+            text.starts_with("ok\n[... output omitted ...]\n"),
+            "{:?}",
+            &text[..80]
+        );
     }
 
     #[test]

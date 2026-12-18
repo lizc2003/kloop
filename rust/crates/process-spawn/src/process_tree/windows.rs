@@ -551,7 +551,12 @@ fn create_suspended_root(
     let (application, mut command_line) = application_and_command_line(&executable, &args)?;
     let executable_wide = wide_nul(application.as_os_str(), "executable")?;
     let cwd_wide = wide_nul(cwd.as_os_str(), "working directory")?;
-    let environment = environment_block(env_add, env_remove, batch::is_batch_script(&executable))?;
+    let environment = environment_block(
+        env_add,
+        env_remove,
+        batch::is_batch_script(&executable),
+        debug,
+    )?;
 
     let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
@@ -1206,10 +1211,16 @@ impl PartialEq for EnvKey {
     }
 }
 
+/// `_NO_DEBUG_HEAP` keeps ntdll from turning on the debug heap for processes
+/// created under `DEBUG_PROCESS` (Microsoft's own debugger and Visual Studio
+/// set it since VS 2015); an explicitly configured value wins.
+const NO_DEBUG_HEAP: &str = "_NO_DEBUG_HEAP";
+
 fn environment_block(
     env_add: Vec<(OsString, OsString)>,
     env_remove: Vec<OsString>,
     batch_script: bool,
+    debug_descendants: bool,
 ) -> io::Result<Vec<u16>> {
     let mut environment: BTreeMap<EnvKey, OsString> = BTreeMap::new();
     for (name, value) in std::env::vars_os() {
@@ -1220,6 +1231,12 @@ fn environment_block(
     }
     for name in env_remove {
         environment.remove(&EnvKey::from(name));
+    }
+    if debug_descendants {
+        let key = EnvKey::from(OsString::from(NO_DEBUG_HEAP));
+        if !environment.contains_key(&key) {
+            environment.insert(key, OsString::from("1"));
+        }
     }
     if batch_script {
         // A batch script launched by cmd.exe would otherwise resolve the bare
@@ -1588,6 +1605,7 @@ mod tests {
                 Vec::new(),
                 vec![OsString::from(NAME)],
                 /*batch_script*/ false,
+                /*debug_descendants*/ false,
             )
             .unwrap(),
         );
@@ -1602,6 +1620,7 @@ mod tests {
                 vec![(OsString::from(NAME), OsString::from("0"))],
                 vec![OsString::from(NAME)],
                 /*batch_script*/ true,
+                /*debug_descendants*/ false,
             )
             .unwrap(),
         );
@@ -1611,6 +1630,77 @@ mod tests {
                 .find(|(name, _)| name.eq_ignore_ascii_case(NAME))
                 .map(|(_, value)| value.as_str()),
             Some("1")
+        );
+    }
+
+    #[test]
+    fn debug_descendants_disable_the_debug_heap_unless_configured() {
+        use std::os::windows::ffi::OsStringExt as _;
+
+        fn entries(block: Vec<u16>) -> Vec<(String, String)> {
+            let mut entries = Vec::new();
+            let mut current = Vec::new();
+            for unit in block {
+                if unit != 0 {
+                    current.push(unit);
+                    continue;
+                }
+                if current.is_empty() {
+                    break;
+                }
+                let entry = OsString::from_wide(&current).to_string_lossy().into_owned();
+                let (name, value) = entry.split_once('=').unwrap();
+                entries.push((name.to_owned(), value.to_owned()));
+                current.clear();
+            }
+            entries
+        }
+
+        let debug = entries(
+            environment_block(
+                Vec::new(),
+                vec![OsString::from(NO_DEBUG_HEAP)],
+                /*batch_script*/ false,
+                /*debug_descendants*/ true,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            debug
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(NO_DEBUG_HEAP))
+                .map(|(_, value)| value.as_str()),
+            Some("1")
+        );
+        let explicit = entries(
+            environment_block(
+                vec![(OsString::from(NO_DEBUG_HEAP), OsString::from("0"))],
+                Vec::new(),
+                /*batch_script*/ false,
+                /*debug_descendants*/ true,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            explicit
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(NO_DEBUG_HEAP))
+                .map(|(_, value)| value.as_str()),
+            Some("0")
+        );
+        let plain = entries(
+            environment_block(
+                Vec::new(),
+                vec![OsString::from(NO_DEBUG_HEAP)],
+                /*batch_script*/ false,
+                /*debug_descendants*/ false,
+            )
+            .unwrap(),
+        );
+        assert!(
+            plain
+                .iter()
+                .all(|(name, _)| !name.eq_ignore_ascii_case(NO_DEBUG_HEAP))
         );
     }
 }

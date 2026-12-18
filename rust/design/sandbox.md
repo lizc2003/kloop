@@ -17,7 +17,13 @@ deny-by-default SBPL profile — the shape cc and codex converged on):
   definition; denying it does not contain a review, it turns every build into an
   approval prompt. Only the conventional location is granted — a toolchain
   pointed elsewhere by an environment variable is user configuration, and an
-  explicit extra root covers it. Entering or creating a worktree
+  explicit extra root covers it. The cache root also holds programs that run
+  outside the sandbox (`ms-playwright` browsers, `bazelisk` downloads, Go
+  build-cache entries read by outside builds), so a sandboxed write there can
+  become outside code execution (plan 326). That residual risk is accepted by
+  default to keep builds working without approval prompts;
+  `[sandbox] writable_cache = false` drops the cache root from the policy (it
+  stays writable if it is also the workspace or an explicit extra). Entering or creating a worktree
   **replaces** the derived root rather than appending to the old policy; tmp and
   cache roots and explicit extras survive, and the old main checkout remains
   writable only when the user explicitly listed it as an extra. Inside a
@@ -205,7 +211,12 @@ the network is denied) for a failure, and for a masked zero only strong
 evidence, the OS's own refusal text (EPERM, EACCES, EROFS) or a resolver's own
 failure text (`could not resolve host`, `nodename nor servname`, `getaddrinfo
 ENOTFOUND`, Go's `no such host`…), never a bare name such as `sandbox` or
-`getaddrinfo` that a passing test run prints in its own test names. Either way
+`getaddrinfo` that a passing test run prints in its own test names. Hints are
+read from the same line with quoted text and path-like tokens stripped, and
+single-word hints match as whole words: `node_modules/socket.io`,
+`src/listener.ts` and `tcp_server.go` do not turn a write denial into a network
+verdict, and a line that names both write and network hints is `unclassified`
+rather than guessed at (plan 326). Either way
 **kloop decides whether it leaves the sandbox; the model
 cannot** (plan 283). The bash tool has no `disable_sandbox` parameter any more —
 a call still carrying it fails as an unknown field, and dispatch checks bash
@@ -380,6 +391,7 @@ enabled = true            # default; false turns the sandbox off
 allow_network = false     # default; true appends the network allow rules
 writable_roots = []       # extra writable directories
 trust_sandboxed = true    # default; false = ask first, then run sandboxed
+writable_cache = true     # default; false = do not grant the platform user cache dir
 ```
 
 `enabled = false` is the whole off switch; no environment variable overrides
