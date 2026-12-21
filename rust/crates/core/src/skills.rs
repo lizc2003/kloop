@@ -343,17 +343,31 @@ fn map_tool_name(name: &str) -> String {
 
 /// Split an `allowed-tools` string on commas and whitespace outside tool
 /// scope qualifiers, so `Bash(git log:*), Read` is two names rather than four.
+/// Parentheses inside a quoted scope argument (`Bash(echo '(')`) are literal
+/// and do not change the nesting depth.
 fn split_allowed_tools(raw: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut start = None;
+    let mut quote = None;
+    let mut escaped = false;
     for (index, character) in raw.char_indices() {
-        if character == '(' {
+        if escaped {
+            escaped = false;
+        } else if character == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if let Some(open) = quote {
+            if character == open {
+                quote = None;
+            }
+        } else if character == '\'' || character == '"' {
+            quote = Some(character);
+        } else if character == '(' {
             depth += 1;
         } else if character == ')' {
             depth = depth.saturating_sub(1);
         }
-        if depth == 0 && (character == ',' || character.is_whitespace()) {
+        if quote.is_none() && depth == 0 && (character == ',' || character.is_whitespace()) {
             if let Some(begin) = start.take() {
                 parts.push(&raw[begin..index]);
             }
@@ -671,6 +685,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(str_form.allowed_tools.unwrap(), vec!["bash", "read_file"]);
+        // A literal parenthesis inside a quoted scope argument is not nesting.
+        let quoted_form = Skill::parse(
+            "s",
+            "/s",
+            "---\ndescription: d\nallowed-tools: Bash(echo '('), Read\n---\nb",
+        )
+        .unwrap();
+        assert_eq!(
+            quoted_form.allowed_tools.unwrap(),
+            vec!["bash", "read_file"]
+        );
+        let double_quoted_form = Skill::parse(
+            "s",
+            "/s",
+            "---\ndescription: d\nallowed-tools: Bash(echo \")\"), Read\n---\nb",
+        )
+        .unwrap();
+        assert_eq!(
+            double_quoted_form.allowed_tools.unwrap(),
+            vec!["bash", "read_file"]
+        );
         let space_form = Skill::parse(
             "s",
             "/s",

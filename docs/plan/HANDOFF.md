@@ -34,7 +34,8 @@
 stringify 输出一致：无结尾换行、source 单字符串、键保持写入顺序）。验证：core `text_edit::` 30、`tools::fs::tests::`
 58、`skills::tests` 27、`tools::search::tests::glob` 11、`rewind::tests` 12、`rollout::sessions::tests` 49，
 CLI `args::tests` 11，server 契约 66（2 忽略），`cargo check --workspace --all-targets`、fmt、`git diff --check`；
-未跑 clippy、parity、真实 API、Windows 实机/交叉编译。
+未跑 clippy、parity、真实 API、Windows 实机/交叉编译。复审后 rewind 先发布分支再退休旧会话，`edit_file` 去掉候选
+窗口截断并预计算去缩进切片，`allowed-tools` 括号内引号里的括号不再影响拆分；见 plan 328「复审修订」。
 
 **Plan 327 ✅：agent 类工具：补扫第 3 批（2026-12-18）**。用户同意参考项目做法：workflow 使用自己的 `stop`，
 父回合与 workflow 互不取消；`Admitted` 增加 `memoizable`，被 No 停掉的子 agent 仍把说明文本返回脚本，但不写 journal

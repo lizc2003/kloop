@@ -139,3 +139,16 @@
   `tools::subagent::tests::fork_skill` 1 项；CLI `args::tests` 11 项；server 契约测试 66 项通过（2 项需真实凭据忽略）；
   `cargo check --workspace --all-targets`、`cargo fmt --all`、`git diff --check` 通过。未跑 clippy、parity、真实 API、
   Windows 实机/交叉编译；notebook 格式未改。
+
+## 复审修订
+
+- rewind 改为先构建 successor Config、写完分支摘要，再 `publish`，最后才调用从 `replace_session` 拆出的
+  `retire_session` 停旧会话；发布失败时旧会话仍在运行，准备好的新 Config 与暂存分支随作用域丢弃。新增
+  `a_failed_branch_publish_leaves_the_old_session_running`（Unix 下摘要期间把会话目录设为只读，断言发布失败、旧
+  scheduler 仍可用、目录里没有新文件）。同步 DESIGN `sessions.md`。
+- `closest.rs` 去掉候选窗口的 256 条截断，仍按长度接近程度排序，由距离预算限制实际测量数量；补
+  `a_match_after_many_equal_length_windows_is_still_found`（300 条等长无关行后的第 301 行近似匹配）。DESIGN
+  `tools.md` 同步。
+- `find_seed` 先把文件行按需要去缩进成切片只算一次，避免每个 old 行重扫长空白前缀。
+- `split_allowed_tools` 在作用域括号内跟踪单双引号与反斜杠转义，引号里的括号不改变深度；补
+  `Bash(echo '('), Read` 与双引号版本的解析用例。

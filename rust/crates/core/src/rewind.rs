@@ -122,7 +122,20 @@ async fn rewind_inner(
     let (route, route_notes) = adopt_branch_route(cfg, &mut branch)?;
     notes.extend(route_notes);
     let provider = crate::driver::provider_state_for(cfg, &branch)?;
-    let (fresh, report) = crate::commands::replace_session(cfg, session_id, ui).await?;
+    // Build the successor Config before publishing: binding its scheduler can
+    // fail, and the old session must still be running if it does.
+    let fresh = cfg.fresh_session(session_id)?;
+    if let Some(summary) = summary {
+        summary.record(&mut branch);
+    }
+    note_branch_persistence(&mut branch, &mut notes);
+    // Publish before retiring the old session: a failed rename (for example a
+    // read-only sessions directory) leaves the user on a live old session, and
+    // dropping the prepared successor and staged fork cleans up the rest.
+    branch_fork
+        .publish()
+        .context("cannot publish the rewound branch")?;
+    let report = crate::commands::retire_session(cfg, ui).await;
     // Background calls can still report approvals as they stop. Flush to the
     // old file while its History still owns the writer — and say so here when
     // it fails, because the branch is about to replace this History and no
@@ -135,15 +148,6 @@ async fn rewind_inner(
         ));
     }
     let cfg = fresh.clone_with_provider_route(route);
-    if let Some(summary) = summary {
-        summary.record(&mut branch);
-    }
-    note_branch_persistence(&mut branch, &mut notes);
-    // The branch is the live session now: publish it under the name the
-    // History already writes through, still holding its lease.
-    branch_fork
-        .publish()
-        .context("cannot publish the rewound branch")?;
     Ok(RewindOutcome::Rewound(Box::new(Rewound {
         cfg,
         history: branch,
@@ -787,6 +791,62 @@ mod tests {
         .await;
         assert!(outcome.is_err(), "the successor scheduler cannot bind");
         assert_eq!(session_files(dir.path()), before, "the fork file is gone");
+        let _ = std::fs::remove_dir_all(dir.path());
+    }
+
+    /// A publish that fails (here a read-only sessions directory) must not have
+    /// already retired the old session: its scheduler is still alive and the
+    /// prepared successor is dropped with the staged branch.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_branch_publish_leaves_the_old_session_running() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = temp_dir("publish-failure");
+        let (started, started_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        let (cfg, mut history, cut, _seen) = live_session(
+            "publish-failure",
+            dir.path(),
+            vec![MockTurn::Gate {
+                started,
+                release: release_rx,
+                blocks: vec![AssistantBlock::Text {
+                    text: "<summary>went iterative</summary>".into(),
+                }],
+            }],
+        );
+        let messages = history.messages().to_vec();
+        let files = session_files(dir.path());
+        let cancel = CancellationToken::new();
+        let ui = ui();
+
+        let (outcome, ()) = tokio::join!(
+            rewind(
+                &cfg,
+                &mut history,
+                cut,
+                AbandonedBranch::Summarize,
+                &ui,
+                &cancel,
+            ),
+            async {
+                started_rx.await.unwrap();
+                std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555))
+                    .unwrap();
+                release.send(()).unwrap();
+            }
+        );
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let error = match outcome {
+            Ok(_) => panic!("publishing into a read-only directory must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("cannot publish"), "{error:#}");
+        assert_eq!(history.messages(), messages);
+        assert_eq!(session_files(dir.path()), files);
+        assert!(cfg.scheduler.list().is_ok(), "the live session still runs");
         let _ = std::fs::remove_dir_all(dir.path());
     }
 

@@ -23,7 +23,6 @@ const MAX_QUOTED_CHARS: usize = 120;
 /// With no line of `old_string` surviving anywhere in the file, only a short
 /// block is worth a scan of every window.
 const MAX_UNSEEDED_OLD_CHARS: usize = 256;
-const MAX_CANDIDATE_WINDOWS: usize = 256;
 const MAX_DISTANCE_CELLS: usize = 30_000_000;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -187,8 +186,8 @@ pub(crate) fn closest_match(current: &str, old: &str) -> Option<ClosestMatch> {
 /// still not forgiven by the match itself, only used to aim the scan.
 ///
 /// Without any seed, every window is a candidate (for a short block). They are
-/// ranked and capped like seeded ones, so a block late in the file is still
-/// measured before the distance budget runs out.
+/// ranked by length closeness like seeded ones, so a block late in the file is
+/// still measured before the distance budget runs out.
 ///
 /// Heights one either side of the block's are tried too, with the start
 /// allowed to slip by one: a block with one line too many or too few would
@@ -233,12 +232,9 @@ fn candidate_windows(
         .collect();
     let mut seen = std::collections::HashSet::new();
     windows.retain(|window| seen.insert(*window));
-    if windows.len() > MAX_CANDIDATE_WINDOWS {
-        // The cap decides which windows are reachable at all; rank by promise
-        // so it does not quietly favour the top of the file.
-        windows.sort_by_key(|window| window_chars(*window).abs_diff(old_chars));
-        windows.truncate(MAX_CANDIDATE_WINDOWS);
-    }
+    // Rank by promise so the distance budget is spent on the likeliest windows
+    // first instead of quietly favouring the top of the file.
+    windows.sort_by_key(|window| window_chars(*window).abs_diff(old_chars));
     Some(windows)
 }
 
@@ -250,6 +246,12 @@ fn find_seed(
     folded_file: &[Vec<char>],
     ignore_leading_whitespace: bool,
 ) -> Option<(usize, Vec<usize>)> {
+    // Trim each file line once; scanning its leading whitespace per old line
+    // would multiply a long indent by the old block's line count.
+    let file_lines: Vec<&[char]> = folded_file
+        .iter()
+        .map(|line| seed_text(line, ignore_leading_whitespace))
+        .collect();
     folded_old
         .iter()
         .enumerate()
@@ -258,12 +260,10 @@ fn find_seed(
             let hits: Vec<usize> = if ignore_leading_whitespace && line.is_empty() {
                 Vec::new()
             } else {
-                folded_file
+                file_lines
                     .iter()
                     .enumerate()
-                    .filter(|(_, file_line)| {
-                        seed_text(file_line, ignore_leading_whitespace) == line
-                    })
+                    .filter(|(_, file_line)| **file_line == line)
                     .map(|(index, _)| index)
                     .collect()
             };
@@ -746,6 +746,18 @@ mod tests {
         let closest = closest_match(&file, old).expect("closest match");
         assert_eq!(closest.start_line, 2500);
         assert_eq!(closest.window_lines, 5);
+    }
+
+    /// Equal-length unrelated windows must not push a later near-match out of
+    /// reach: the scan does not cap the candidate list before measuring.
+    #[test]
+    fn a_match_after_many_equal_length_windows_is_still_found() {
+        let mut file_lines = vec!["let filler = 01;".to_string(); 300];
+        file_lines.push("let target = 11;".to_string());
+        let file = file_lines.join("\n");
+        let closest = closest_match(&file, "let target = 10;").expect("closest match");
+        assert_eq!(closest.start_line, 301);
+        assert_eq!(closest.window_lines, 1);
     }
 
     /// When no line matches even after trimming, the unseeded scan still ranks

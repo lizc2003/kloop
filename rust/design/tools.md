@@ -101,8 +101,7 @@ file observations (`core/src/file_state.rs`) rather than trusting a path forever
   tab-vs-spaces drift still aims the scan without the match itself forgiving
   indentation; with neither seed only a short block is scanned, across every
   window. Candidate windows are ranked by length closeness to the block before
-  the window cap and distance budget, so a deep match is as reachable as one near
-  the top. Up to three
+  the distance budget, so a deep match is as reachable as one near the top. Up to three
   differing lines are listed as the file's line beside the model's, with the first
   differing character after folding, plus any whole-line surplus on either side
   (blank lines called out, since an extra blank line is the commonest drift). More

@@ -23,6 +23,7 @@ use crate::history::History;
 
 pub use clear::FreshSession;
 pub use clear::replace_session;
+pub(crate) use clear::retire_session;
 pub use clear::start_fresh_session;
 
 mod clear;

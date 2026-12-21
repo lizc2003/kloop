@@ -66,6 +66,15 @@ pub async fn replace_session(
     ui: &Arc<dyn Ui>,
 ) -> anyhow::Result<(Config, Vec<String>)> {
     let fresh = old.fresh_session(session_id)?;
+    let report = retire_session(old, ui).await;
+    Ok((fresh, report))
+}
+
+/// Stop everything `old` still runs (see [`replace_session`]) and return one
+/// line per thing the user should hear about. Splitting this out lets a caller
+/// with a fallible step still ahead (rewind's branch publication) finish that
+/// step before retiring the old session.
+pub(crate) async fn retire_session(old: &Config, ui: &Arc<dyn Ui>) -> Vec<String> {
     let shutdown = crate::driver::shutdown_session(old, ui).await;
     let mut report = Vec::new();
     let running = shutdown.running;
@@ -81,7 +90,7 @@ pub async fn replace_session(
     if let Some(note) = shutdown.worktree {
         report.push(note);
     }
-    Ok((fresh, report))
+    report
 }
 
 #[cfg(test)]

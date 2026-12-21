@@ -534,8 +534,10 @@ mean a file read before the cut must be read again before it is edited. The
 next message continues the new branch; the old one stays on disk,
 forkable/resumable, and holds the abandoned turns in full. Esc cancels. The
 picker's points are exactly the cuts a fork accepts, so a selection can
-never be rejected. The branch file is staged and published only after the
-rewind commits, so a cancelled or failed rewind leaves nothing behind. Rewind is idle-only — a running turn owns History (Ctrl+C
+never be rejected. The branch and its successor Config are prepared before the
+old session is touched; the staged branch is published before the old session
+is retired, so a cancelled rewind or a failed prepare/publish leaves the old
+session running and nothing published. Rewind is idle-only — a running turn owns History (Ctrl+C
 first). The orchestration lives in core (`rewind::rewind`) and the TUI swaps
 in the Config and History it hands back — the split `/clear` has. The live
 route is carried onto the branch as one `reopened` revision; if that write
