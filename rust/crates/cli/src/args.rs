@@ -22,11 +22,11 @@ use kloop_core::rollout::SessionOrigin;
 use kloop_core::rollout::checked_session_path;
 use kloop_core::rollout::claim_new_session;
 use kloop_core::rollout::fork_origin;
-use kloop_core::rollout::fork_session;
 use kloop_core::rollout::resume_session;
 use kloop_core::rollout::session_digest;
 use kloop_core::rollout::session_id_of;
 use kloop_core::rollout::sessions_by_recency;
+use kloop_core::rollout::stage_fork_for_writing;
 use kloop_core::session_store::ProjectBucket;
 use kloop_core::session_store::SessionDirs;
 use kloop_core::session_store::SessionStore;
@@ -625,18 +625,33 @@ pub(crate) fn open_history(
         },
         SessionChoice::Fork { id, cut } => {
             let src = session_in_this_project(store, dirs, id)?;
-            let path = fork_session(&src, *cut, sessions_dir)
-                .with_context(|| format!("cannot fork session '{id}'"))?;
+            let (staged, read) =
+                stage_fork_for_writing(&src, *cut, sessions_dir, /*source_is_live*/ false)
+                    .with_context(|| format!("cannot fork session '{id}'"))?;
+            let fork_path = staged.destination().to_path_buf();
+            let fork_id = session_id_of(&fork_path);
+            // Recover before publishing so a fork that cannot open leaves no
+            // file in the session directory.
+            let resumed = read
+                .recover_for_writing()
+                .with_context(|| format!("cannot resume fork of session '{id}'"))?;
+            staged
+                .publish()
+                .with_context(|| format!("cannot publish fork of session '{id}'"))?;
             // stderr: `--headless` owns stdout for the answer / NDJSON stream,
             // and this line runs before the front-end does.
             eprintln!(
                 "[forked {id}#{cut} → {fork_id}]",
-                cut = fork_origin(&path)
+                cut = fork_origin(&fork_path)
                     .and_then(|origin| origin.rsplit('#').next().map(str::to_string))
                     .unwrap_or_default(),
-                fork_id = session_id_of(&path),
             );
-            path
+            eprintln!(
+                "[resumed session {fork_id}: {} message(s)]",
+                resumed.messages().len()
+            );
+            let history = History::resume(offload_dir, resumed);
+            return Ok(Some((history, fork_id)));
         }
     };
     let id = session_id_of(&resume_path);
@@ -1169,6 +1184,64 @@ mod tests {
         assert!(line.contains("[sub-agent of parent#1]"), "{line}");
         assert!(line.contains("spawned task"), "{line}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--fork` validates the source before it publishes anything: a source
+    /// written in an unsupported format must not be copied under the current
+    /// version as a new session.
+    #[test]
+    fn forking_an_unsupported_format_fails_and_leaves_no_file() {
+        let root =
+            std::env::temp_dir().join(format!("kloop-args-fork-version-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sessions = root.join("sessions");
+        let offload = root.join("offload");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let src = sessions.join("20260101-000001.jsonl");
+        std::fs::write(
+            &src,
+            concat!(
+                r#"{"type":"session","id":"20260101-000001#1","ts":0,"format_version":999,"runtime":{"cwd":"/work"}}"#,
+                "\n",
+                r#"{"type":"message","id":"20260101-000001#2","parent":"20260101-000001#1","ts":0,"role":"user","content":[{"type":"text","text":"hi"}]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let store = SessionStore::global(root.clone());
+        let dirs = SessionDirs {
+            sessions: sessions.clone(),
+            offload,
+        };
+        let (_, route) = kloop_core::provider_route::ProviderCatalog::from_provider(
+            "mock",
+            kloop_provider::Provider::mock(Vec::new()),
+            "mock",
+            vec!["mock".into()],
+        )
+        .unwrap();
+        let error = match open_history(
+            &store,
+            &dirs,
+            &SessionChoice::Fork {
+                id: "20260101-000001".into(),
+                cut: None,
+            },
+            &route,
+        ) {
+            Ok(_) => panic!("an unsupported source format must be refused"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("unsupported session format version"),
+            "{error:#}"
+        );
+        let files: Vec<PathBuf> = std::fs::read_dir(&sessions)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files, vec![src]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

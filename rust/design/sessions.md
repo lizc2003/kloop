@@ -355,10 +355,10 @@ Session ids are UTC timestamps (`YYYYMMDD-HHMMSS`, no chrono
 dependency; a second session in the same second gets `-2`, then `-3`);
 `--resume` picks the most recently modified session, `--resume
 <id>` a specific one, `--list-sessions` shows this project's sessions and
-`--list-sessions --all` every project's. The server's `thread/fork` derives its
-id from the temporary file so it can keep the session out of listings until
-the build succeeds; those ids are `YYYYMMDD-HHMMSS-fork-<token>` with a random
-token.
+`--list-sessions --all` every project's. Every fork — CLI `--fork`, rewind, and the
+server's `thread/fork` — derives its id from the temporary staged file so it
+stays out of listings until publication; those ids are
+`YYYYMMDD-HHMMSS-fork-<token>` with a random token.
 
 `--resume` with no id opens the full-screen picker (plan 162): one card per
 session — the first user prompt, then how long ago it was last written and how
@@ -394,9 +394,11 @@ no pairing repair. That scan runs on the blocking pool (see **Transport and read
 loop**), so it cannot stall the read loop; the CLI picker never pays for it.
 Native-protocol
 sessions additionally restore the exact canonical cwd and resolved model that
-were pinned at `thread/start`; a legacy rollout without this metadata remains
-readable but requires its original `cwd` once on `thread/resume` before it is
-migrated and safely resumable.
+were pinned at `thread/start`; a rollout without this metadata is refused on
+`thread/resume` rather than migrated. The lifecycle methods accept only the
+parameters they read — `thread/start`: `cwd`, `model`, `provider_id`;
+`thread/resume`: `thread_id`; `thread/fork`: `thread_id`, `cut` — and refuse an
+unknown key like the query methods do.
 
 A session that is opened again — `--continue`, `--resume`, `--fork`,
 `thread/resume`, `thread/fork` — starts on the route a brand-new session would
@@ -498,6 +500,18 @@ codex's `thread/fork` both copy, neither replays across files):
   records after the cut remain only on the source; the branches then accumulate
   independently. Context anchors still reset and re-anchor after the fork.
 
+Every fork copies through one staged path: the source's format version,
+envelope chain and provider timeline are validated before rewriting envelopes;
+the copy is written under a temporary name with the new writer's lease already
+held, recovered there, and only then published under its session id. A dormant
+source is read under its own lease during the copy; a live source is read
+through the lease its caller already holds (rewind) or gated so its turn cannot
+interleave (server). A failure anywhere before publication leaves no file in
+the sessions directory for `--continue` or `thread/list` to pick up, and no
+other process can claim the fork in the gap between writing and opening it.
+`--fork` is refused for a source in an unsupported format version rather than
+copying it under the current version.
+
 Server mode exposes the same mechanism as `thread/fork {thread_id, cut?}`
 (omit `cut` to fork at the end): it copies the prefix, restores the source's
 pinned cwd/model, spawns the fork as a live thread, and returns
@@ -519,8 +533,9 @@ before plan 205 a rewind left them on the parent. The fresh file observations
 mean a file read before the cut must be read again before it is edited. The
 next message continues the new branch; the old one stays on disk,
 forkable/resumable, and holds the abandoned turns in full. Esc cancels. The
-picker's points are exactly the cuts `fork_session` accepts, so a selection can
-never be rejected. Rewind is idle-only — a running turn owns History (Ctrl+C
+picker's points are exactly the cuts a fork accepts, so a selection can
+never be rejected. The branch file is staged and published only after the
+rewind commits, so a cancelled or failed rewind leaves nothing behind. Rewind is idle-only — a running turn owns History (Ctrl+C
 first). The orchestration lives in core (`rewind::rewind`) and the TUI swaps
 in the Config and History it hands back — the split `/clear` has. The live
 route is carried onto the branch as one `reopened` revision; if that write
@@ -550,7 +565,7 @@ transcript pointer, and records it on the branch as one
 not listed: the branch has to read them again anyway. The summary is not a
 turn, so the branch's next rewind point is the user's next message and
 rewinding there keeps it. The wait is busy like a slash command: Esc cancels
-the whole rewind (the branch file just forked is deleted, nothing else
+the whole rewind (the staged branch is dropped, nothing else
 changed; Enter is the way to rewind without a summary), and Enter keeps the
 draft rather than steering it into the session being left. A failed summary
 does not stop the rewind: it lands without one, and a note names the old

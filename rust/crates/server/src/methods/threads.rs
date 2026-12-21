@@ -1,7 +1,6 @@
 //! 线程持久化、恢复、fork、公开快照与工作者启动。
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -47,6 +46,7 @@ use crate::events::EventsSyncParams;
 use crate::events::RecoverySource;
 use crate::events::ThreadProjection;
 use crate::params::MethodResult;
+use crate::params::ensure_known_params;
 use crate::params::fork_origin_json;
 use crate::params::fork_origin_value;
 use crate::params::parse_thread_start_options;
@@ -64,6 +64,7 @@ pub(crate) type DeferredResult = std::result::Result<Option<Value>, (i64, String
 
 impl Server {
     pub(crate) fn thread_start(&mut self, request_id: RequestId, params: &Value) -> DeferredResult {
+        ensure_known_params(params, "thread/start", &["cwd", "model", "provider_id"])?;
         let options = parse_thread_start_options(params, &self.default_cwd)?;
         let dirs = self.paths.store.ensure(&options.cwd).map_err(|e| {
             (
@@ -139,6 +140,7 @@ impl Server {
         request_id: RequestId,
         params: &Value,
     ) -> DeferredResult {
+        ensure_known_params(params, "thread/resume", &["thread_id"])?;
         let thread_id = str_param(params, "thread_id")?;
         // A resume id becomes a pending-map key, and a fork's key is
         // `fork:<seq>`. Refuse an id no session path could name before it can
@@ -162,10 +164,8 @@ impl Server {
         );
         let default_dirs = self.default_dirs.clone();
         let store = self.paths.store.clone();
-        let default_cwd = self.default_cwd.clone();
-        let params = params.clone();
         spawn_preparation(self.builds.clone(), thread_id.clone(), None, move || {
-            prepare_resume(&thread_id, &params, &default_dirs, &store, &default_cwd)
+            prepare_resume(&thread_id, &default_dirs, &store)
         });
         Ok(None)
     }
@@ -180,6 +180,7 @@ impl Server {
     /// only known once the copy lands, so its pending entry uses a build-only
     /// key until then.
     pub(crate) fn thread_fork(&mut self, request_id: RequestId, params: &Value) -> DeferredResult {
+        ensure_known_params(params, "thread/fork", &["thread_id", "cut"])?;
         let src_id = str_param(params, "thread_id")?;
         let cut = match params.get("cut") {
             None | Some(Value::Null) => None,
@@ -227,20 +228,10 @@ impl Server {
             },
         );
         let src_id = src_id.to_string();
-        let params = params.clone();
         let default_dirs = self.default_dirs.clone();
         let store = self.paths.store.clone();
-        let default_cwd = self.default_cwd.clone();
         spawn_preparation(self.builds.clone(), pending_key, source_gate, move || {
-            prepare_fork(
-                &src_id,
-                cut,
-                &params,
-                &default_dirs,
-                &store,
-                &default_cwd,
-                live_dirs,
-            )
+            prepare_fork(&src_id, cut, &default_dirs, &store, live_dirs)
         });
         Ok(None)
     }
@@ -388,15 +379,13 @@ fn spawn_preparation<F>(
 
 fn prepare_resume(
     thread_id: &str,
-    params: &Value,
     default_dirs: &SessionDirs,
     store: &kloop_core::session_store::SessionStore,
-    default_cwd: &Path,
 ) -> Result<PreparedThread, (i64, String)> {
     let (path, dirs) = locate_thread_in(thread_id, default_dirs, store)?;
     let inspected = rollout::inspect_session_for_writing(&path)
         .map_err(|e| (wire::SERVER_ERROR, format!("cannot read session: {e}")))?;
-    let options = resume_options(inspected.snapshot(), params, default_cwd)?;
+    let options = resume_options(inspected.snapshot())?;
     let resumed = inspected
         .recover_for_writing()
         .map_err(|e| (wire::SERVER_ERROR, format!("cannot resume: {e}")))?;
@@ -412,10 +401,8 @@ fn prepare_resume(
 fn prepare_fork(
     src_id: &str,
     cut: Option<u64>,
-    params: &Value,
     default_dirs: &SessionDirs,
     store: &kloop_core::session_store::SessionStore,
-    default_cwd: &Path,
     live_dirs: Option<SessionDirs>,
 ) -> Result<PreparedThread, (i64, String)> {
     // A fork stays in its source's project: same repository, new branch.
@@ -435,7 +422,7 @@ fn prepare_fork(
     let resumed = new_read
         .recover_for_writing()
         .map_err(|error| (wire::SERVER_ERROR, format!("cannot resume fork: {error}")))?;
-    let options = resume_options(&resumed.snapshot, params, default_cwd)?;
+    let options = resume_options(&resumed.snapshot)?;
     Ok(prepared_thread(
         new_id,
         dirs,

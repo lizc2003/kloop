@@ -460,10 +460,10 @@ A skill runs one of two ways (its `context` frontmatter field):
   machinery), and only its final result comes back — the skill's intermediate
   work (tool calls, scratch output) stays out of the delegating model's context.
   A `model` frontmatter field overrides the sub-agent's model, and
-  `allowed-tools` restricts its tool set (a YAML list or space/comma string; cc
-  tool names like `Read`/`Bash` are mapped to kloop's, kloop-native and MCP
-  names pass through) — a capability limit, not a permission grant, so the tools
-  still face the gate. 名字没有对应工具时（cc 独有的工具、拼写错误）启动 fork 会
+  `allowed-tools` restricts its tool set (a YAML list or space/comma string whose
+  scope qualifiers such as `Bash(git log:*)` stay whole; cc tool names like
+  `Read`/`Bash` are mapped to kloop's, kloop-native and MCP names pass through)
+  — a capability limit, not a permission grant, so the tools still face the gate. 名字没有对应工具时（cc 独有的工具、拼写错误）启动 fork 会
   用一条 note 点出来：这是收窄而不是授权，全是这样的名字时子代理几乎无工具可用，
   作者不该靠调试猜。 A sub-agent can't spawn one, so a fork skill triggered at
   depth ≥ 1 degrades to inline.

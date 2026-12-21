@@ -23,7 +23,7 @@ const MAX_QUOTED_CHARS: usize = 120;
 /// With no line of `old_string` surviving anywhere in the file, only a short
 /// block is worth a scan of every window.
 const MAX_UNSEEDED_OLD_CHARS: usize = 256;
-const MAX_SEEDED_WINDOWS: usize = 256;
+const MAX_CANDIDATE_WINDOWS: usize = 256;
 const MAX_DISTANCE_CELLS: usize = 30_000_000;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -182,7 +182,13 @@ pub(crate) fn closest_match(current: &str, old: &str) -> Option<ClosestMatch> {
 /// of `old_string` found verbatim (folded) in the file is a seed, and the
 /// rarest seed pins the fewest windows — so the cost follows the file's
 /// repetition, not its length, and a match deep in the file is found as
-/// readily as one near the top.
+/// readily as one near the top. With no verbatim line, a seed that ignores
+/// leading whitespace catches the common tab-vs-spaces drift; indentation is
+/// still not forgiven by the match itself, only used to aim the scan.
+///
+/// Without any seed, every window is a candidate (for a short block). They are
+/// ranked and capped like seeded ones, so a block late in the file is still
+/// measured before the distance budget runs out.
 ///
 /// Heights one either side of the block's are tried too, with the start
 /// allowed to slip by one: a block with one line too many or too few would
@@ -199,21 +205,18 @@ fn candidate_windows(
         .into_iter()
         .filter(|lines| (1..=folded_file.len()).contains(lines))
         .collect();
-    let seed = folded_old
-        .iter()
-        .enumerate()
-        .map(|(offset, line)| {
-            let hits: Vec<usize> = folded_file
-                .iter()
-                .enumerate()
-                .filter(|(_, file_line)| *file_line == line)
-                .map(|(index, _)| index)
-                .collect();
-            (offset, hits)
-        })
-        .filter(|(_, hits)| !hits.is_empty())
-        .min_by_key(|(_, hits)| hits.len());
-    let seeded = seed.is_some();
+    let seed = find_seed(
+        folded_old,
+        folded_file,
+        /*ignore_leading_whitespace*/ false,
+    )
+    .or_else(|| {
+        find_seed(
+            folded_old,
+            folded_file,
+            /*ignore_leading_whitespace*/ true,
+        )
+    });
     let starts: Vec<usize> = match seed {
         Some((offset, hits)) => hits
             .into_iter()
@@ -230,13 +233,55 @@ fn candidate_windows(
         .collect();
     let mut seen = std::collections::HashSet::new();
     windows.retain(|window| seen.insert(*window));
-    if seeded && windows.len() > MAX_SEEDED_WINDOWS {
+    if windows.len() > MAX_CANDIDATE_WINDOWS {
         // The cap decides which windows are reachable at all; rank by promise
         // so it does not quietly favour the top of the file.
         windows.sort_by_key(|window| window_chars(*window).abs_diff(old_chars));
-        windows.truncate(MAX_SEEDED_WINDOWS);
+        windows.truncate(MAX_CANDIDATE_WINDOWS);
     }
     Some(windows)
+}
+
+/// The rarest line of `old_string` found in the file, paired with every file
+/// line it matches. With `ignore_leading_whitespace`, blank lines are not
+/// seeds — they would match every line of a trimmed file and pin nothing.
+fn find_seed(
+    folded_old: &[Vec<char>],
+    folded_file: &[Vec<char>],
+    ignore_leading_whitespace: bool,
+) -> Option<(usize, Vec<usize>)> {
+    folded_old
+        .iter()
+        .enumerate()
+        .map(|(offset, line)| {
+            let line = seed_text(line, ignore_leading_whitespace);
+            let hits: Vec<usize> = if ignore_leading_whitespace && line.is_empty() {
+                Vec::new()
+            } else {
+                folded_file
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, file_line)| {
+                        seed_text(file_line, ignore_leading_whitespace) == line
+                    })
+                    .map(|(index, _)| index)
+                    .collect()
+            };
+            (offset, hits)
+        })
+        .filter(|(_, hits)| !hits.is_empty())
+        .min_by_key(|(_, hits)| hits.len())
+}
+
+fn seed_text(line: &[char], ignore_leading_whitespace: bool) -> &[char] {
+    if !ignore_leading_whitespace {
+        return line;
+    }
+    let start = line
+        .iter()
+        .position(|character| !character.is_whitespace())
+        .unwrap_or(line.len());
+    &line[start..]
 }
 
 /// Lines of a logical-LF text, without the empty lines a trailing newline
@@ -676,6 +721,53 @@ mod tests {
                 file: Some('d'),
             }
         );
+    }
+
+    /// Indentation drift (spaces vs tabs) is the commonest reason no line
+    /// survives verbatim; a deep block must still be found, not run out of
+    /// budget near the top of the file.
+    #[test]
+    fn a_deep_block_is_found_despite_leading_whitespace_drift() {
+        let mut file_lines: Vec<String> = (1..=3000)
+            .map(|n| format!("\tlet filler_{n} = compute({n});"))
+            .collect();
+        let target = [
+            "\tfn target() {",
+            "\t    let x = 1;",
+            "\t    let y = 2;",
+            "\t    x + y",
+            "\t}",
+        ];
+        for (offset, line) in target.iter().enumerate() {
+            file_lines[2499 + offset] = (*line).to_string();
+        }
+        let file = file_lines.join("\n");
+        let old = "    fn target() {\n        let x = 1;\n        let y = 2;\n        x + y\n    }";
+        let closest = closest_match(&file, old).expect("closest match");
+        assert_eq!(closest.start_line, 2500);
+        assert_eq!(closest.window_lines, 5);
+    }
+
+    /// When no line matches even after trimming, the unseeded scan still ranks
+    /// windows by length before spending its distance budget, so a block at
+    /// line 2500 is reachable instead of stopping around line 900.
+    #[test]
+    fn an_unseeded_scan_ranks_windows_by_length_before_budget() {
+        let target: Vec<String> = (1..=5)
+            .map(|n| format!("let value_{n} = compute({n});"))
+            .collect();
+        let old: String = (1..=5)
+            .map(|n| format!("let value_{n} = compute({n}0);"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut file_lines = vec!["let f = 1;".to_string(); 3000];
+        for (offset, line) in target.iter().enumerate() {
+            file_lines[2499 + offset] = line.clone();
+        }
+        let file = file_lines.join("\n");
+        let closest = closest_match(&file, &old).expect("closest match");
+        assert_eq!(closest.start_line, 2500);
+        assert_eq!(closest.window_lines, 5);
     }
 
     #[test]

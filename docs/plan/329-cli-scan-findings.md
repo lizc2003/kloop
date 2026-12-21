@@ -14,7 +14,7 @@
 
 ## 1. 错漏
 
-### 1.1 `--fork` 不校验来源会话，还给副本盖上当前格式版本（中低；把握高）
+### 1.1 `--fork` 不校验来源会话，还给副本盖上当前格式版本（中低；把握高；✅ 2026-12-21 随 plan 328 完成）
 
 - 位置：`args.rs` 的 `open_history`，`SessionChoice::Fork` 分支（约 626–640 行），调用 core `rollout/sessions.rs` 的
   `fork_session`（约 258–271 行）。后者只做 `intact_lines` 和 `checked_fork_cut`，不调用 `validate_session_lines`；
@@ -28,7 +28,8 @@
 - 建议：CLI 的 `--fork` 改用 `stage_fork_for_writing(src, cut, dir, /*source_is_live*/ false)`，接着
   `recover_for_writing`，确认一切就绪后再 `publish`，和 server 走同一条路。**和 plan 328 第 2、3 节（rewind 改走
   暂存路径）放在一个会话里做**；两处都改完后，`fork_session` 只剩测试在用，删掉或改成 `#[cfg(test)]`。
-- 回归：来源会话第一行标着不受支持的版本号，`--fork` 报错，会话目录里不出现新文件。
+- 回归：来源会话第一行标着不受支持的版本号，`--fork` 报错，会话目录里不出现新文件（已实现：CLI
+  `args::tests::forking_an_unsupported_format_fails_and_leaves_no_file`，见 plan 328 完成记录）。
 
 ### 1.2 `app-server --mock` 的每个回合都只回「mock exhausted」（低；把握高；意图开工时确认）
 

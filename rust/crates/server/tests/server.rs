@@ -2338,20 +2338,17 @@ async fn legacy_session_without_route_timeline_is_rejected_without_migration() {
         &dirs,
     );
     client.initialize().await;
-    for request in [
-        json!({"thread_id": thread_id}),
-        json!({"thread_id": thread_id, "cwd": dirs.root}),
-    ] {
-        client.request("thread/resume", request).await;
-        let error = client.recv().await;
-        assert!(
-            error["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("provider route timeline"),
-            "{error}"
-        );
-    }
+    client
+        .request("thread/resume", json!({"thread_id": thread_id}))
+        .await;
+    let error = client.recv().await;
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("provider route timeline"),
+        "{error}"
+    );
     client.shutdown().await;
     let _ = std::fs::remove_dir_all(&dirs.root);
 }
@@ -2436,6 +2433,40 @@ async fn client_thread_ids_cannot_escape_sessions_dir() {
         assert_eq!(response["error"]["code"], -32602, "{method}: {response}");
     }
     assert_eq!(std::fs::read(&outside).unwrap(), b"external bytes");
+    client.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dirs.root);
+}
+
+/// The thread lifecycle methods name their accepted parameters, like the
+/// query methods do: a client that sends one they ignore gets a refusal rather
+/// than a silently dropped request.
+#[tokio::test]
+async fn thread_methods_reject_unknown_parameters() {
+    let dirs = test_dirs("thread-unknown-params");
+    let mut client = start_server(factory(Vec::new(), dirs.offload.clone(), false), &dirs);
+    client.initialize().await;
+    for (method, params) in [
+        ("thread/start", json!({"cwd": dirs.root, "resume": true})),
+        (
+            "thread/resume",
+            json!({"thread_id": "missing", "cwd": dirs.root}),
+        ),
+        (
+            "thread/fork",
+            json!({"thread_id": "missing", "model": "mock"}),
+        ),
+    ] {
+        client.request(method, params).await;
+        let response = client.recv().await;
+        assert_eq!(response["error"]["code"], -32602, "{method}: {response}");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("does not accept parameter"),
+            "{method}: {response}"
+        );
+    }
     client.shutdown().await;
     let _ = std::fs::remove_dir_all(&dirs.root);
 }

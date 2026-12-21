@@ -95,8 +95,14 @@ file observations (`core/src/file_state.rs`) rather than trusting a path forever
   closest-match line ceiling is checked before the text is copied into LF form.
   When all three miss, the refusal is built to stop the one reaction it used to
   invite — retyping `old_string` from memory. It searches the file (line windows of
-  the block's height ±1, seeded by the block's rarest line that survives verbatim,
-  banded edit distance) for the nearest block at ≥ 60% similarity. Up to three
+  the block's height ±1, banded edit distance) for the nearest block at ≥ 60%
+  similarity. A verbatim line of the block seeds the search; with none, a line
+  that matches once leading whitespace is ignored seeds it instead, so
+  tab-vs-spaces drift still aims the scan without the match itself forgiving
+  indentation; with neither seed only a short block is scanned, across every
+  window. Candidate windows are ranked by length closeness to the block before
+  the window cap and distance budget, so a deep match is as reachable as one near
+  the top. Up to three
   differing lines are listed as the file's line beside the model's, with the first
   differing character after folding, plus any whole-line surplus on either side
   (blank lines called out, since an extra blank line is the commonest drift). More
@@ -296,12 +302,11 @@ so cancellation still runs `worktree::finish` and emits the agent-end event;
 session shutdown closes the tracker and waits for it under the same 2 s bound
 as the other background workers.
 
-Session forks follow the same rule from the other direction: the fresh branch
-file is guarded from the moment `fork_session` creates it and disarmed only
-after the history or thread that owns it takes over — a failure in
-`recover_for_writing`, `replace_session`, or `resume_options` removes it
-instead of leaving a newer-mtime file for `--continue` or `thread/list` to
-pick up.
+Session forks take the opposite approach: the fresh branch is staged under a
+temporary name with the new writer's lease already held and is published under
+its session id only after recovery and, for a thread, its config build succeed.
+A failure before publication drops the staged file instead of leaving a
+newer-mtime file for `--continue` or `thread/list` to pick up.
 
 ### Notebook cells (Plan 57)
 
@@ -370,7 +375,9 @@ Grep/Glob:
   20s budget with a partial-results note.
 - **glob**: gitignore-style `pattern` under `path` (an empty pattern lists the
   tree), newest-first, capped at exactly 100 paths with an explicit count of
-  paths actually shown after the character cap. Code-mode callers receive the
+  paths actually shown after the character cap. The pattern is one pattern:
+  unlike grep's `glob` filter it is not split on whitespace or commas, so those
+  stay path characters. Code-mode callers receive the
   count-capped array. 搜索根用 `metadata` 校验并跟随目录符号链接。路径不存在、目标或
   中间分量类型错误、其他 I/O 错误分别报告，后者带原始错误原因。正式遍历正常结束且无
   可见匹配时，诊断遍历关闭 `.ignore`、Git 忽略文件、全局规则与 `info/exclude`，沿用同一

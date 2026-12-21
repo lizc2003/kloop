@@ -226,8 +226,6 @@ pub(super) fn options_from_runtime(
 
 pub(super) fn resume_options(
     snapshot: &SessionSnapshot,
-    _params: &Value,
-    _default_cwd: &Path,
 ) -> Result<ThreadStartOptions, (i64, String)> {
     let runtime = snapshot.runtime.as_ref().ok_or((
         wire::SERVER_ERROR,

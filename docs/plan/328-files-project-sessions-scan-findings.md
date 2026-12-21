@@ -1,6 +1,6 @@
 # Plan 328 — 文件、项目与会话：补扫第 4 批的发现
 
-> 2026-12-17 立；待实现。来源：plan 323 第 4 批补扫（`tools/notebook.rs`、`tools/search.rs`、`file_state.rs`、`text_edit.rs` 与
+> 2026-12-17 立；✅ 2026-12-21 完成。来源：plan 323 第 4 批补扫（`tools/notebook.rs`、`tools/search.rs`、`file_state.rs`、`text_edit.rs` 与
 > `text_edit/closest.rs`、`skills.rs`、`git.rs`、`project.rs`、`rollout/sessions.rs`、`rollout/validate.rs`，server 的 `thread_ui.rs`、
 > `params.rs`、`dto.rs`）。读代码确认，未运行。行号是 2026-12-17 的读数，开工先按函数定位。
 
@@ -107,3 +107,35 @@
 - rewind 改用暂存路径时，同步 DESIGN `sessions.md` 里 rewind 与 fork 的那一段；notebook 格式如果改，同步 DESIGN
   `tools.md` 的 notebook 段落。
 - 开工时先问用户 notebook 格式的取舍。
+
+## 完成记录
+
+- 1.1 `tools/search.rs` 新增 `GlobFilter::{Filters, Pattern}`：grep 的 `glob` 参数仍按空白/逗号拆成多条过滤，glob 工具的
+  `pattern` 整条作为一条 override；`glob_has_ignored_match` 与 `build_walk` 跟着收窄类型。回归
+  `glob_keeps_spaces_and_commas_in_the_pattern` 覆盖带空格的目录和带逗号的文件名；同时把 `output_path` 的文档注释挪回
+  其上方（1.4 第一条）。
+- 1.2 `text_edit/closest.rs` 抽出 `find_seed`：先找原样（fold 后）种子，没有时再找忽略行首空白的种子（空行不作种子），
+  缩进不一致走有种子的窗口路径；没有任何种子时全量扫描也先按长度接近程度排序再截断（`MAX_CANDIDATE_WINDOWS` 现对两条
+  路径都生效）。回归 `a_deep_block_is_found_despite_leading_whitespace_drift` 与
+  `an_unseeded_scan_ranks_windows_by_length_before_budget`；同步 DESIGN `tools.md` 的最近匹配段落。
+- 1.3 `skills.rs` 补齐 `TodoWrite`、`ToolSearch`、`EnterPlanMode`、`EnterWorktree`/`ExitWorktree`、`CronCreate`/
+  `CronDelete`/`CronList`、`ScheduleWakeup` 与 `Agent`（与 `Task` 同为 `run_agent`）；字符串形式改由
+  `split_allowed_tools` 只在括号外按逗号/空白拆，`Bash(git log:*), Read` 解析成 `["bash", "read_file"]`。映射测试改为
+  逐项列出全部 cc 对应工具；同步 DESIGN `skills-commands-hooks.md`。
+- 1.4 `search.rs` 文档注释归位；`resume_options` 删掉两个未用参数，`prepare_resume`/`prepare_fork` 及其调用链同步收窄；
+  `thread/start`、`thread/resume`、`thread/fork` 加 `ensure_known_params`（分别接受 `cwd`/`model`/`provider_id`、
+  `thread_id`、`thread_id`/`cut`）。回归 `thread_methods_reject_unknown_parameters`；既有
+  `legacy_session_without_route_timeline_is_rejected_without_migration` 不再发送会被拒绝的 `cwd`，DESIGN `sessions.md`
+  同步旧会话说明与三个方法的参数表。
+- 第 2 节：`rewind` 的 `fork_here` 改用 `stage_fork_for_writing(..., source_is_live = true)`，在分支提交前才
+  `publish`；CLI `--fork` 同样先暂存、`recover_for_writing`，成功后再 `publish` 并打印，和 server 走同一条路径（即
+  plan 329 第 1.1 节，见该处）。`fork_session` 因此只剩测试在用，改为 `#[cfg(test)] pub(crate)` 并只在测试构建中重导出。
+  `session_digest` 与 `session_summary` 共用 `DigestFold` 累积 origin/title/has_content/messages；同步 DESIGN
+  `sessions.md` 的 fork/rewind 与 DESIGN `tools.md` 的 fork 暂存段落。
+- 第 3 节 notebook：用户要求参考项目怎么做后再定；对照产品的 NotebookEdit 用缩进 1 的 `JSON.stringify` 写回（无结尾换行、
+  `source` 是单字符串、新 cell 键保持插入顺序），与 kloop 现有输出一致，因此保持现状，不改代码与 DESIGN。
+- 验证：core lib `text_edit::` 30 项（含 closest 12）、`tools::fs::tests::` 58 项、`skills::tests` 27 项、
+  `tools::search::tests::glob` 11 项、`rewind::tests` 12 项、`rollout::sessions::tests` 49 项、
+  `tools::subagent::tests::fork_skill` 1 项；CLI `args::tests` 11 项；server 契约测试 66 项通过（2 项需真实凭据忽略）；
+  `cargo check --workspace --all-targets`、`cargo fmt --all`、`git diff --check` 通过。未跑 clippy、parity、真实 API、
+  Windows 实机/交叉编译；notebook 格式未改。

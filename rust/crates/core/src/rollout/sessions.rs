@@ -243,21 +243,17 @@ pub fn resume_session(path: &Path) -> io::Result<ResumedSession> {
     inspect_session_for_writing(path)?.recover_for_writing()
 }
 
-/// Fork a session: copy lines `#1..=#{cut}` of `src` into a brand-new
-/// session file whose first line's `parent` points across files at
-/// `{src stem}#{cut}`. The pointer is lineage metadata only — the prefix is
-/// physically copied (re-enveloped under the new stem, timestamps
-/// preserved), so replay stays single-file and [`resume_session`] works on
-/// a fork unchanged. The source file is never touched.
-///
-/// A cut is legal when the kept prefix ends a complete exchange: the next
-/// line — if any — must open a fresh user turn (a user message with no
-/// tool_result blocks). This whitelist (cc's /rewind rule) makes splitting
-/// a tool_use/tool_result pair impossible by construction. A cut just
-/// before a compacted marker is therefore illegal, but a cut at any legal
-/// point BEFORE one forks the raw pre-compaction history — the lines are
-/// still in the file. `None` forks at the end.
-pub fn fork_session(src: &Path, cut: Option<u64>, sessions_dir: &Path) -> io::Result<PathBuf> {
+/// Test-only direct fork used to build fixtures: production callers go
+/// through [`stage_fork_for_writing`] so the fork stays invisible until it is
+/// recovered and published under its lease. It copies lines `#1..=#{cut}` of
+/// `src` into a brand-new session file whose first line's `parent` points
+/// across files at `{src stem}#{cut}`.
+#[cfg(test)]
+pub(crate) fn fork_session(
+    src: &Path,
+    cut: Option<u64>,
+    sessions_dir: &Path,
+) -> io::Result<PathBuf> {
     let raw = std::fs::read(src)?;
     let (lines, _) = intact_lines(&raw)?;
     let cut = checked_fork_cut(&lines, cut)?;
@@ -480,7 +476,7 @@ fn fork_lines(lines: Vec<RolloutLine>, cut: u64, src: &Path, path: &Path) -> io:
 /// A line that begins a fresh user turn: a plain user message (a tool_result
 /// carrier is the tail of the previous turn, not a new one). This is the cut
 /// boundary both `legal_cut_seqs` and `fork_points` key off, so a fork point
-/// the picker offers is always one `fork_session` will accept.
+/// the picker offers is always one a fork will accept.
 ///
 /// A rewind's branch summary is not one: it opens the branch, and the user's
 /// next message is the turn. Rewinding to that turn keeps the summary, and
@@ -547,7 +543,7 @@ pub struct ForkPoint {
 /// next line starts a user turn, paired with that turn's opening message — so the
 /// caller picks by content, never by raw seq. Excludes the tip (rewinding to the
 /// current end is a no-op) and the first turn (nothing precedes it). The seqs are
-/// exactly the non-tip entries of `legal_cut_seqs`, so `fork_session` accepts any
+/// exactly the non-tip entries of `legal_cut_seqs`, so a fork accepts any
 /// of them. Reads the whole file.
 pub fn fork_points(path: &Path) -> io::Result<Vec<ForkPoint>> {
     let raw = std::fs::read(path)?;
@@ -655,18 +651,63 @@ pub struct SessionDigest {
     pub has_content: bool,
 }
 
+/// The list-row fields accumulated line by line, shared by the streaming
+/// [`session_digest`] and the whole-file [`session_summary`].
+#[derive(Default)]
+struct DigestFold {
+    title: String,
+    origin: Option<SessionOrigin>,
+    has_content: bool,
+    messages: usize,
+}
+
+impl DigestFold {
+    /// Fold one parsed line in; `first` marks the file's first line, whose
+    /// envelope carries lineage.
+    fn observe(&mut self, line: &RolloutLine, first: bool) {
+        if first {
+            self.origin = origin_of(line.meta());
+        }
+        match line {
+            RolloutLine::Message { message, .. } => {
+                self.has_content = true;
+                self.messages = self.messages.saturating_add(1);
+                if self.title.is_empty() {
+                    // Wide enough for any terminal the picker will draw in; it
+                    // truncates to the real width itself.
+                    self.title = user_snippet(std::slice::from_ref(message), 200);
+                }
+            }
+            RolloutLine::Compacted { replacement, .. }
+            | RolloutLine::Repaired { replacement, .. } => {
+                self.has_content = true;
+                self.messages = replacement.len();
+            }
+            _ => {}
+        }
+    }
+
+    fn has_row(&self) -> bool {
+        self.has_content && !self.title.is_empty()
+    }
+
+    fn into_digest(self, id: String, modified: SystemTime, bytes: u64) -> SessionDigest {
+        SessionDigest {
+            id,
+            title: self.title,
+            origin: self.origin,
+            modified,
+            bytes,
+            has_content: self.has_content,
+        }
+    }
+}
+
 pub fn session_digest(path: &Path) -> io::Result<SessionDigest> {
     use std::io::BufRead as _;
     let file = std::fs::File::open(path)?;
     let metadata = file.metadata()?;
-    let mut digest = SessionDigest {
-        id: session_id_of(path),
-        title: String::new(),
-        origin: None,
-        modified: metadata.modified()?,
-        bytes: metadata.len(),
-        has_content: false,
-    };
+    let mut fold = DigestFold::default();
     let mut reader = std::io::BufReader::new(file);
     let mut raw = Vec::new();
     let mut at_first_line = true;
@@ -687,28 +728,12 @@ pub fn session_digest(path: &Path) -> io::Result<SessionDigest> {
         let Ok(line) = serde_json::from_str::<RolloutLine>(text.trim()) else {
             continue;
         };
-        if first {
-            digest.origin = origin_of(line.meta());
-        }
-        match &line {
-            RolloutLine::Message { message, .. } => {
-                digest.has_content = true;
-                if digest.title.is_empty() {
-                    // Wide enough for any terminal the picker will draw in; it
-                    // truncates to the real width itself.
-                    digest.title = user_snippet(std::slice::from_ref(message), 200);
-                }
-            }
-            RolloutLine::Compacted { .. } | RolloutLine::Repaired { .. } => {
-                digest.has_content = true;
-            }
-            _ => {}
-        }
-        if digest.has_content && !digest.title.is_empty() {
+        fold.observe(&line, first);
+        if fold.has_row() {
             break;
         }
     }
-    Ok(digest)
+    Ok(fold.into_digest(session_id_of(path), metadata.modified()?, metadata.len()))
 }
 
 /// The listing view: the same row as [`SessionDigest`] plus what `thread/list`
@@ -736,41 +761,23 @@ pub fn session_summary(path: &Path) -> io::Result<SessionSummary> {
     }
     super::validate::validate_session_lines(&lines)?;
 
-    let mut digest = SessionDigest {
-        id: session_id_of(path),
-        title: String::new(),
-        origin: lines.first().and_then(|line| origin_of(line.meta())),
-        modified: metadata.modified()?,
-        bytes: metadata.len(),
-        has_content: false,
-    };
-    let mut messages: usize = 0;
+    let mut fold = DigestFold::default();
     let mut runtime = None;
     let mut route = None;
-    for line in &lines {
+    for (index, line) in lines.iter().enumerate() {
+        fold.observe(line, index == 0);
         match line {
             RolloutLine::Session { runtime: found, .. } => runtime = Some(found.clone()),
             RolloutLine::ProviderRouteInitial { receipt, .. }
             | RolloutLine::ProviderRouteChanged { receipt, .. } => {
                 route = Some(receipt.clone());
             }
-            RolloutLine::Message { message, .. } => {
-                digest.has_content = true;
-                messages = messages.saturating_add(1);
-                if digest.title.is_empty() {
-                    digest.title = user_snippet(std::slice::from_ref(message), 200);
-                }
-            }
-            RolloutLine::Compacted { replacement, .. }
-            | RolloutLine::Repaired { replacement, .. } => {
-                digest.has_content = true;
-                messages = replacement.len();
-            }
             _ => {}
         }
     }
+    let messages = fold.messages;
     Ok(SessionSummary {
-        digest,
+        digest: fold.into_digest(session_id_of(path), metadata.modified()?, metadata.len()),
         messages,
         runtime,
         route,
@@ -1714,7 +1721,7 @@ mod tests {
                 preview: "two".into(),
             }]
         );
-        // Every offered seq is one fork_session accepts.
+        // Every offered seq is one fork accepts.
         for point in fork_points(&path).unwrap() {
             let dir = path.parent().unwrap();
             assert!(fork_session(&path, Some(point.seq), dir).is_ok());

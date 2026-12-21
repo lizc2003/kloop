@@ -17,9 +17,8 @@ use crate::compact::summarize_abandoned_branch;
 use crate::config::Config;
 use crate::history::History;
 use crate::rollout::ResumedSession;
-use crate::rollout::fork_session;
-use crate::rollout::inspect_session_for_writing;
 use crate::rollout::session_id_of;
+use crate::rollout::stage_fork_for_writing;
 
 /// What a rewind does with the turns it drops. Either way they stay in the old
 /// session file; only a summary puts anything onto the branch.
@@ -81,7 +80,7 @@ async fn rewind_inner(
     ui: &Arc<dyn Ui>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<RewindOutcome> {
-    let (session_id, resumed, mut fork_guard) = fork_here(history, seq)?;
+    let (session_id, resumed, branch_fork) = fork_here(history, seq)?;
     // Summarized from the live session, before anything is swapped: the
     // abandoned turns are what it has past the branch, and the transcript
     // pointer has to name this session's file, not the branch's.
@@ -93,8 +92,8 @@ async fn rewind_inner(
                 Ok(summary) => summary,
                 // Cancelling takes the whole rewind back, not just the summary:
                 // rewinding without one is a different key. The branch file is
-                // this rewind's own and nothing points at it yet; `fork_guard`
-                // removes it on the way out.
+                // this rewind's own and nothing points at it yet; dropping the
+                // staged fork on the way out removes it.
                 Err(_) if cancel.is_cancelled() => return Ok(RewindOutcome::Cancelled),
                 // The rewind is what the user asked for; the summary rode
                 // along, and its failure does not get to stop the rewind.
@@ -140,8 +139,11 @@ async fn rewind_inner(
         summary.record(&mut branch);
     }
     note_branch_persistence(&mut branch, &mut notes);
-    // The branch is the live session now: the guard must not remove it.
-    fork_guard.disarm();
+    // The branch is the live session now: publish it under the name the
+    // History already writes through, still holding its lease.
+    branch_fork
+        .publish()
+        .context("cannot publish the rewound branch")?;
     Ok(RewindOutcome::Rewound(Box::new(Rewound {
         cfg,
         history: branch,
@@ -165,33 +167,25 @@ fn note_branch_persistence(branch: &mut History, notes: &mut Vec<String>) {
 }
 
 /// Fork the live session at `seq` and load the branch: the new id, its messages,
-/// and a rollout writer pointed at the fork file. The session's own directory is
-/// the sessions dir (branches are siblings). Errors if the history isn't backed
-/// by a file or the fork/reload fails.
+/// and a staged rollout writer pointed at the eventual fork file. The fork stays
+/// out of the session namespace until the rewind publishes it. The session's
+/// own directory is the sessions dir (branches are siblings). Errors if the
+/// history isn't backed by a file or the fork/reload fails.
 fn fork_here(
     history: &History,
     seq: u64,
-) -> anyhow::Result<(String, ResumedSession, crate::cleanup::RemoveFileOnDrop)> {
+) -> anyhow::Result<(String, ResumedSession, crate::rollout::StagedFork)> {
     let src = history
         .rollout_path()
         .context("this session is not being saved, so it cannot be rewound")?;
     let sessions_dir = src
         .parent()
         .context("session file has no parent directory")?;
-    let fork_path = fork_session(src, Some(seq), sessions_dir)?;
-    let (resumed, guard) = open_fork(fork_path.clone())?;
-    Ok((session_id_of(&fork_path), resumed, guard))
-}
-
-/// Open a fresh fork for writing while holding its removal guard. The guard
-/// outlives this call because `replace_session` in the caller can still fail;
-/// every exit before that commit leaves the guard to remove the file.
-fn open_fork(
-    path: std::path::PathBuf,
-) -> anyhow::Result<(ResumedSession, crate::cleanup::RemoveFileOnDrop)> {
-    let guard = crate::cleanup::RemoveFileOnDrop::new(path.clone());
-    let resumed = inspect_session_for_writing(&path)?.recover_for_writing()?;
-    Ok((resumed, guard))
+    let (staged, read) =
+        stage_fork_for_writing(src, Some(seq), sessions_dir, /*source_is_live*/ true)?;
+    let session_id = session_id_of(staged.destination());
+    let resumed = read.recover_for_writing()?;
+    Ok((session_id, resumed, staged))
 }
 
 /// Put the live route onto the branch and return the Config the branch will
@@ -266,6 +260,8 @@ mod tests {
     use crate::event::Event;
     use crate::rollout::Rollout;
     use crate::rollout::fork_points;
+    use crate::rollout::fork_session;
+    use crate::rollout::inspect_session_for_writing;
     use crate::rollout::session_path;
     use crate::test_support::temp_dir;
     use crate::tools::testutil::SilentUi;
@@ -760,19 +756,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir.path());
     }
 
-    /// A fork that cannot be opened for writing is not a session: the guard
-    /// removes it so `--continue` cannot pick a half-finished file.
-    #[test]
-    fn a_fork_that_cannot_be_opened_is_removed() {
-        let dir = temp_dir("open-failure");
-        let path = dir.path().join("20260101-000000.jsonl");
-        std::fs::write(&path, b"not a session\n").unwrap();
-
-        assert!(open_fork(path.clone()).is_err());
-        assert!(!path.exists(), "the unreadable fork was removed");
-        let _ = std::fs::remove_dir_all(dir.path());
-    }
-
     /// `replace_session` failing after the fork succeeded is the other exit the
     /// guard has to cover: `fresh_session` binds the successor scheduler, and a
     /// store that cannot be read fails that bind.
@@ -871,7 +854,8 @@ mod tests {
 
     /// Fork the live session's file at a cut, derive the sessions dir from the
     /// rollout path, and hand back the branch's id and truncated messages
-    /// (which `rebase` then installs).
+    /// (which `rebase` then installs). The branch stays invisible until it is
+    /// published.
     #[test]
     fn fork_here_branches_the_live_session_at_a_cut() {
         let dir = temp_dir("forkhere");
@@ -884,12 +868,14 @@ mod tests {
         history.record(text("bye"));
 
         // Route receipt + two messages keeps the first turn only.
-        let (id, resumed, mut guard) = fork_here(&history, 3).unwrap();
-        guard.disarm();
+        let (id, resumed, staged) = fork_here(&history, 3).unwrap();
         assert_ne!(id, "session");
+        assert!(!session_path(dir.path(), &id).exists());
         assert_eq!(
             resumed.messages(),
             vec![Message::user_text("one"), text("done")]
         );
+        staged.publish().unwrap();
+        assert!(session_path(dir.path(), &id).exists());
     }
 }

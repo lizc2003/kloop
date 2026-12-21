@@ -196,7 +196,11 @@ fn run_grep_with_hook(
     let mut hard_links = 0usize;
     let mut unreadable = 0usize;
 
-    for entry in build_walk(&args.root, args.glob.as_deref(), args.file_type.as_deref())? {
+    for entry in build_walk(
+        &args.root,
+        args.glob.as_deref().map(GlobFilter::Filters),
+        args.file_type.as_deref(),
+    )? {
         if started.elapsed() > SEARCH_BUDGET {
             timed_out = true;
             break;
@@ -429,7 +433,7 @@ fn run_glob(
     let mut walk_error = false;
     let mut hidden = 0usize;
     let mut files: Vec<(PathBuf, String)> = Vec::new();
-    let glob = (!pattern.is_empty()).then_some(pattern);
+    let glob = (!pattern.is_empty()).then_some(GlobFilter::Pattern(pattern));
     for entry in build_walk(root, glob, None)? {
         if started.elapsed() > SEARCH_BUDGET {
             timed_out = true;
@@ -490,7 +494,7 @@ fn run_glob(
 
 fn glob_has_ignored_match(
     root: &Path,
-    glob: Option<&str>,
+    glob: Option<GlobFilter<'_>>,
     perms: &Permissions,
     started: Instant,
     entry_limit: usize,
@@ -574,7 +578,11 @@ fn build_searcher(args: &GrepArgs) -> Searcher {
 /// into VCS internals (cc passes the same `--hidden --glob !.git` set to rg).
 /// `glob` is an rg-style whitelist filter; `file_type` selects one of the
 /// ignore crate's built-in type definitions.
-fn build_walk(root: &Path, glob: Option<&str>, file_type: Option<&str>) -> Result<ignore::Walk> {
+fn build_walk(
+    root: &Path,
+    glob: Option<GlobFilter<'_>>,
+    file_type: Option<&str>,
+) -> Result<ignore::Walk> {
     let mut walk = WalkBuilder::new(root);
     walk.hidden(/*skip_hidden*/ false)
         .filter_entry(|entry| !is_vcs_entry(entry))
@@ -598,19 +606,33 @@ fn is_vcs_entry(entry: &ignore::DirEntry) -> bool {
     )
 }
 
-fn glob_overrides(root: &Path, glob: Option<&str>) -> Result<Override> {
+/// How a walker's glob is spelled: grep's `glob` filter allows several
+/// filters separated by whitespace or commas, while the glob tool's pattern is
+/// one gitignore-style pattern in which spaces and commas are path characters.
+#[derive(Clone, Copy)]
+enum GlobFilter<'a> {
+    Filters(&'a str),
+    Pattern(&'a str),
+}
+
+fn glob_overrides(root: &Path, glob: Option<GlobFilter<'_>>) -> Result<Override> {
     let mut over = OverrideBuilder::new(root);
-    if let Some(glob) = glob {
-        for glob in expand_glob_filters(glob) {
-            over.add(glob)
-                .with_context(|| format!("invalid glob pattern '{glob}'"))?;
+    match glob {
+        Some(GlobFilter::Filters(filters)) => {
+            for glob in expand_glob_filters(filters) {
+                over.add(glob)
+                    .with_context(|| format!("invalid glob pattern '{glob}'"))?;
+            }
         }
+        Some(GlobFilter::Pattern(pattern)) => {
+            over.add(pattern)
+                .with_context(|| format!("invalid glob pattern '{pattern}'"))?;
+        }
+        None => {}
     }
     over.build().context("building glob filter")
 }
 
-/// Match rg's path presentation: an explicitly absolute search path yields
-/// absolute results; omitted or relative paths stay relative to the agent cwd.
 fn expand_glob_filters(glob: &str) -> Vec<&str> {
     glob.split_whitespace()
         .flat_map(|part| {
@@ -623,6 +645,8 @@ fn expand_glob_filters(glob: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Match rg's path presentation: an explicitly absolute search path yields
+/// absolute results; omitted or relative paths stay relative to the agent cwd.
 fn output_path(display_base: &Path, absolute_paths: bool, path: &Path) -> String {
     if absolute_paths {
         return path.to_string_lossy().to_string();
@@ -1274,6 +1298,33 @@ mod tests {
         assert!(out.contains("new.rs") && out.contains("skip.txt") && out.contains("sub/mid.rs"));
     }
 
+    /// The glob tool's pattern is one pattern, not grep's whitespace/comma
+    /// filter list: `My Notes/...` is a directory with a space, and a comma is
+    /// a filename character.
+    #[tokio::test]
+    async fn glob_keeps_spaces_and_commas_in_the_pattern() {
+        let t = Tree::new(
+            "glob-space",
+            &[
+                ("My Notes/a.md", "x"),
+                ("My Notes/b,c.md", "y"),
+                ("other.md", "z"),
+            ],
+        );
+        let out = glob(json!({"pattern": "My Notes/*.md", "path": t.path()}))
+            .await
+            .unwrap();
+        let out = rel(&out, &t);
+        let mut lines: Vec<&str> = out.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(lines, vec!["My Notes/a.md", "My Notes/b,c.md"]);
+
+        let out = glob(json!({"pattern": "My Notes/b,c.md", "path": t.path()}))
+            .await
+            .unwrap();
+        assert_eq!(rel(&out, &t), "My Notes/b,c.md");
+    }
+
     #[tokio::test]
     async fn glob_respects_gitignore_and_reports_empty() {
         let t = Tree::new("glob-ignore", &[("kept.rs", "x")]);
@@ -1458,7 +1509,7 @@ mod tests {
         );
         let root = Path::new(t.path());
         let perms = Permissions::allow_all();
-        let pattern = Some("client.go");
+        let pattern = Some(GlobFilter::Pattern("client.go"));
         assert!(
             !glob_has_ignored_match(root, pattern, &perms, Instant::now() - SEARCH_BUDGET, 20)
                 .unwrap()

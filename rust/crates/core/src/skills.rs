@@ -147,8 +147,12 @@ impl Frontmatter {
             let raw = match at {
                 AllowedTools::List(v) => v,
                 // Split on comma or whitespace: `"Read, Bash"` and `"Read Bash"`
-                // both occur.
-                AllowedTools::Str(s) => s.split([',', ' ']).map(str::to_string).collect(),
+                // both occur. A scope qualifier's spaces (`Bash(git log:*)`) stay
+                // inside its parentheses.
+                AllowedTools::Str(s) => split_allowed_tools(&s)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
             };
             let mapped: Vec<String> = raw
                 .iter()
@@ -320,12 +324,47 @@ fn map_tool_name(name: &str) -> String {
         "WebSearch" => "web_search",
         "NotebookEdit" => "notebook_edit",
         "AskUserQuestion" => "ask_user_question",
+        "EnterPlanMode" => "enter_plan_mode",
         "ExitPlanMode" => "exit_plan_mode",
-        "Task" => "run_agent",
+        "EnterWorktree" => "enter_worktree",
+        "ExitWorktree" => "exit_worktree",
+        "CronCreate" => "cron_create",
+        "CronDelete" => "cron_delete",
+        "CronList" => "cron_list",
+        "ScheduleWakeup" => "schedule_wakeup",
+        "Task" | "Agent" => "run_agent",
+        "TodoWrite" => "todo_write",
+        "ToolSearch" => "tool_search",
         "Skill" => "skill",
         other => other,
     }
     .to_string()
+}
+
+/// Split an `allowed-tools` string on commas and whitespace outside tool
+/// scope qualifiers, so `Bash(git log:*), Read` is two names rather than four.
+fn split_allowed_tools(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = None;
+    for (index, character) in raw.char_indices() {
+        if character == '(' {
+            depth += 1;
+        } else if character == ')' {
+            depth = depth.saturating_sub(1);
+        }
+        if depth == 0 && (character == ',' || character.is_whitespace()) {
+            if let Some(begin) = start.take() {
+                parts.push(&raw[begin..index]);
+            }
+        } else if start.is_none() {
+            start = Some(index);
+        }
+    }
+    if let Some(begin) = start {
+        parts.push(&raw[begin..]);
+    }
+    parts
 }
 
 /// Split `content` into (frontmatter YAML, body) at the leading `---` fence.
@@ -623,15 +662,23 @@ mod tests {
                 "read_file",
             ]
         );
-        // String form: comma- or space-separated.
+        // String form: comma- or space-separated, except inside a scope
+        // qualifier, whose spaces belong to the one tool name.
         let str_form = Skill::parse(
+            "s",
+            "/s",
+            "---\ndescription: d\nallowed-tools: Bash(git log:*), Read\n---\nb",
+        )
+        .unwrap();
+        assert_eq!(str_form.allowed_tools.unwrap(), vec!["bash", "read_file"]);
+        let space_form = Skill::parse(
             "s",
             "/s",
             "---\ndescription: d\nallowed-tools: Read, Grep Bash\n---\nb",
         )
         .unwrap();
         assert_eq!(
-            str_form.allowed_tools.unwrap(),
+            space_form.allowed_tools.unwrap(),
             vec!["read_file", "grep", "bash"]
         );
         // Absent → None.
@@ -660,10 +707,37 @@ mod tests {
             .unwrap()
             .remove(0)
         };
-        // The three that used to fall through to their cc spelling.
-        assert_eq!(mapped("NotebookEdit"), "notebook_edit");
-        assert_eq!(mapped("AskUserQuestion"), "ask_user_question");
-        assert_eq!(mapped("ExitPlanMode"), "exit_plan_mode");
+        for (name, kloop_name) in [
+            ("Read", "read_file"),
+            ("Write", "write_file"),
+            ("Edit", "edit_file"),
+            ("Bash", "bash"),
+            ("PowerShell", "powershell"),
+            ("BashOutput", "bash_output"),
+            ("KillShell", "stop_bash"),
+            ("KillBash", "stop_bash"),
+            ("Grep", "grep"),
+            ("Glob", "glob"),
+            ("WebFetch", "web_fetch"),
+            ("WebSearch", "web_search"),
+            ("NotebookEdit", "notebook_edit"),
+            ("AskUserQuestion", "ask_user_question"),
+            ("EnterPlanMode", "enter_plan_mode"),
+            ("ExitPlanMode", "exit_plan_mode"),
+            ("Task", "run_agent"),
+            ("Agent", "run_agent"),
+            ("EnterWorktree", "enter_worktree"),
+            ("ExitWorktree", "exit_worktree"),
+            ("CronCreate", "cron_create"),
+            ("CronDelete", "cron_delete"),
+            ("CronList", "cron_list"),
+            ("ScheduleWakeup", "schedule_wakeup"),
+            ("TodoWrite", "todo_write"),
+            ("ToolSearch", "tool_search"),
+            ("Skill", "skill"),
+        ] {
+            assert_eq!(mapped(name), kloop_name, "{name}");
+        }
         // A name kloop genuinely does not have still passes through.
         assert_eq!(mapped("MultiEdit"), "MultiEdit");
     }
