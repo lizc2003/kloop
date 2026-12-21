@@ -206,3 +206,12 @@ shutdown 各条路径上加减一致；单条消息的上限（8KB）小于一�
   reactive overflow 前停止两个回归。
 - 验证：新增 4 个回归及 core lib `agent::tests::`/`agent::stop_tests::` 过滤集 184 项、`tools::workflow::`/`tools::codemode::`
   78 项通过；`cargo check --workspace --all-targets`、fmt、`git diff --check` 通过；未跑 clippy、parity、真实 API 或 Windows。
+
+## 复审修订（八）
+
+- 自动压缩在每次发送摘要请求前检查 `stop`，遇到错误后再次检查，并在退避中等待停止信号。已发出的摘要请求可以收尾。
+  响应式压缩返回后按 `stop_reason` 裁定终态，覆盖摘要失败和无变更。
+- 用门闩控制 provider 在无输出时失败，分别覆盖普通采样的不可重试错误、超窗，以及响应式摘要的 503 退避、超窗和不可重试失败。
+  503 用例用暂停时钟确认停止无需等完退避，三个摘要用例均断言只发出一次摘要请求。
+- 验证：core lib 压缩、分支摘要和相关停止路径定向 82 项通过，格式和工作树、暂存差异检查通过。验证范围为本机局部测试，
+  未跑 workspace 全量、clippy、parity、真实 API 或 Windows。

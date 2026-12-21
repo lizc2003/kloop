@@ -477,6 +477,7 @@ pub(crate) async fn compact_once(
     focus: Option<&str>,
     history: &mut History,
     cancel: &CancellationToken,
+    stop: Option<&CancellationToken>,
 ) -> Result<CompactionOutcome> {
     history.ensure_initial_provider_route(&cfg.provider_route)?;
     let messages = history.messages().to_vec();
@@ -500,6 +501,7 @@ pub(crate) async fn compact_once(
         cfg.cache_key(),
         &mut request_plan.request,
         cancel,
+        stop,
     )
     .await?;
     request_plan.summarized = request_plan.summarized.saturating_sub(dropped);
@@ -581,14 +583,21 @@ pub(crate) async fn sample_shrinking(
     cache_key: Option<&str>,
     request: &mut Vec<Message>,
     cancel: &CancellationToken,
+    stop: Option<&CancellationToken>,
 ) -> Result<SampledSummary> {
     let mut dropped = 0usize;
     let response = loop {
         let projected_request = history
             .provider_request_view_for(request, provider_attempt)
             .map_err(anyhow::Error::new)?;
-        match sample_summary_with_retry(provider_attempt, cache_key, &projected_request, cancel)
-            .await
+        match sample_summary_with_retry(
+            provider_attempt,
+            cache_key,
+            &projected_request,
+            cancel,
+            stop,
+        )
+        .await
         {
             Ok(ok) => break ok,
             Err(error) if is_overflow(&error) && request.len() > 2 => {
@@ -660,6 +669,7 @@ pub(crate) async fn run_compaction(
         /*focus*/ None,
         history,
         cancel,
+        None,
     )
     .await?
     {
@@ -753,13 +763,16 @@ async fn sample_summary_with_retry(
     cache_key: Option<&str>,
     request: &[Message],
     cancel: &CancellationToken,
+    stop: Option<&CancellationToken>,
 ) -> Result<SummaryResponse> {
     let mut attempt = 0;
     loop {
+        check_summary_stop(cancel, stop)?;
         let error = match sample_summary(provider_attempt, cache_key, request, cancel).await {
             Ok(ok) => return Ok(ok),
             Err(error) => error,
         };
+        check_summary_stop(cancel, stop)?;
         let Some(delay) = transient_failure(&error)
             .filter(|_| attempt + 1 < MAX_SUMMARY_ATTEMPTS)
             .map(|failure| crate::agent::retry_delay(attempt, failure))
@@ -769,9 +782,25 @@ async fn sample_summary_with_retry(
         attempt += 1;
         tokio::select! {
             _ = cancel.cancelled() => bail!("compaction interrupted"),
+            _ = async {
+                match stop {
+                    Some(stop) => stop.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => bail!("compaction stopped by the user"),
             _ = tokio::time::sleep(delay) => {}
         }
     }
+}
+
+fn check_summary_stop(cancel: &CancellationToken, stop: Option<&CancellationToken>) -> Result<()> {
+    if cancel.is_cancelled() {
+        bail!("compaction interrupted");
+    }
+    if stop.is_some_and(CancellationToken::is_cancelled) {
+        bail!("compaction stopped by the user");
+    }
+    Ok(())
 }
 
 fn transient_failure(error: &anyhow::Error) -> Option<&kloop_provider::ProviderFailure> {
@@ -1079,6 +1108,7 @@ mod tests {
             /*focus*/ None,
             &mut history,
             &CancellationToken::new(),
+            None,
         )
         .await
         .expect("shrinking must rescue the turn, not end it");
@@ -1147,6 +1177,7 @@ mod tests {
             /*focus*/ None,
             &mut history,
             &CancellationToken::new(),
+            None,
         )
         .await
         .expect_err("a transport failure must surface, not shrink");
@@ -1192,6 +1223,7 @@ mod tests {
             /*focus*/ None,
             &mut history,
             &CancellationToken::new(),
+            None,
         )
         .await
         .expect("a single 503 must not fail the compaction");
@@ -1226,6 +1258,7 @@ mod tests {
             /*focus*/ None,
             &mut history,
             &CancellationToken::new(),
+            None,
         )
         .await
         .expect_err("a protocol failure surfaces");
@@ -1288,6 +1321,7 @@ mod tests {
             /*focus*/ None,
             &mut history,
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -1465,6 +1499,7 @@ compactions]\n\nOriginal request:\n  old request",
             None,
             &mut history,
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -1497,6 +1532,7 @@ compactions]\n\nOriginal request:\n  old request",
             None,
             &mut history,
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -1549,6 +1585,7 @@ compactions]\n\nOriginal request:\n  old request",
             None,
             &mut history,
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -1908,6 +1945,7 @@ compactions]\n\nOriginal request:\n  old request",
             /*focus*/ None,
             &mut history,
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -1994,6 +2032,7 @@ compactions]\n\nOriginal request:\n  old request",
             /*focus*/ None,
             &mut history,
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -2049,6 +2088,7 @@ compactions]\n\nOriginal request:\n  old request",
             /*focus*/ None,
             &mut history,
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -2063,6 +2103,7 @@ compactions]\n\nOriginal request:\n  old request",
             /*focus*/ None,
             &mut history,
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -2101,6 +2142,7 @@ compactions]\n\nOriginal request:\n  old request",
                 focus,
                 &mut history,
                 &CancellationToken::new(),
+                None,
             )
             .await
             .unwrap();
@@ -2154,6 +2196,7 @@ cause\n</focus>"
             Some("the turn 7 numbers"),
             &mut history,
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();

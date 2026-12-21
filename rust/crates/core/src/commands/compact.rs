@@ -73,6 +73,7 @@ pub async fn run(
         focus,
         history,
         cancel,
+        None,
     )
     .await
     {

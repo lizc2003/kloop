@@ -122,6 +122,7 @@ pub async fn summarize_abandoned_branch(
         cfg.cache_key(),
         &mut request,
         cancel,
+        None,
     )
     .await?;
     let text = branch_summary_text(

@@ -96,6 +96,12 @@ pub enum MockTurn {
         release: tokio::sync::oneshot::Receiver<()>,
         blocks: Vec<AssistantBlock>,
     },
+    /// Wait for an explicit release, then fail without emitting content.
+    GatedFailure {
+        started: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+        failure: ProviderFailure,
+    },
     /// Stream these blocks as deltas, then wait for release before completing
     /// them. Where [`MockTurn::Gate`] holds a request that has said nothing,
     /// this one holds a request that has already shown the user output — the
@@ -1067,6 +1073,15 @@ async fn run_mock_turn(
             let _ = release.await;
             let outcome = mock_outcome(&blocks);
             (blocks, outcome, None, true)
+        }
+        MockTurn::GatedFailure {
+            started,
+            release,
+            failure,
+        } => {
+            let _ = started.send(());
+            let _ = release.await;
+            return Err(failure);
         }
         MockTurn::DeltasThenGate { release, deltas } => {
             emit_deltas(&deltas, sink).await?;

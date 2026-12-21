@@ -693,6 +693,7 @@ impl Turn<'_> {
             /*focus*/ None,
             self.history,
             self.cancel,
+            Some(&self.options.stop),
         )
         .await;
         match compaction {
@@ -752,9 +753,10 @@ impl Turn<'_> {
             /*focus*/ None,
             self.history,
             self.cancel,
+            Some(&self.options.stop),
         )
         .await;
-        match compaction {
+        let step = match compaction {
             Ok(compact::CompactionOutcome::Applied(receipt)) => {
                 self.ui.emit(&Event::Note(compact::describe(&receipt)));
                 RoundStep::Retry
@@ -764,13 +766,13 @@ impl Turn<'_> {
                 round,
             )),
             Err(e) => RoundStep::Stop(Ending::stop(
-                if self.cancel.is_cancelled() {
-                    EndReason::Aborted
-                } else {
-                    EndReason::Error(format!("reactive compaction failed: {e:#}").into())
-                },
+                EndReason::Error(format!("reactive compaction failed: {e:#}").into()),
                 round,
             )),
+        };
+        match self.options.stop_reason(self.cancel) {
+            Some(reason) => RoundStep::Stop(Ending::stop(reason, round)),
+            None => step,
         }
     }
 
@@ -829,10 +831,7 @@ impl Turn<'_> {
     ) -> std::result::Result<SampleOk, RoundStep> {
         match sampled {
             Sampled::Ok(ok) => Ok(ok),
-            Sampled::Overflow => match self.options.stop_reason(self.cancel) {
-                Some(reason) => Err(RoundStep::Stop(Ending::stop(reason, round))),
-                None => Err(self.recover_from_overflow(round, estimated).await),
-            },
+            Sampled::Overflow => Err(self.recover_from_overflow(round, estimated).await),
             Sampled::Cancelled {
                 partial,
                 produced_nothing,

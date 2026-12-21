@@ -384,6 +384,7 @@ async fn responses_reasoning_removals_survive_an_incomplete_compaction_response(
         None,
         &mut vec![input.clone()],
         &CancellationToken::new(),
+        None,
     )
     .await;
     server.await.unwrap();
