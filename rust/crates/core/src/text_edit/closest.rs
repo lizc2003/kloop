@@ -239,8 +239,9 @@ fn candidate_windows(
 }
 
 /// The rarest line of `old_string` found in the file, paired with every file
-/// line it matches. With `ignore_leading_whitespace`, blank lines are not
-/// seeds — they would match every line of a trimmed file and pin nothing.
+/// line it matches. Blank and whitespace-only lines are not seeds in either
+/// mode: an empty line elsewhere would pin windows around that unrelated
+/// spot and hide the trimmed seed that locates the real block.
 fn find_seed(
     folded_old: &[Vec<char>],
     folded_file: &[Vec<char>],
@@ -257,7 +258,7 @@ fn find_seed(
         .enumerate()
         .map(|(offset, line)| {
             let line = seed_text(line, ignore_leading_whitespace);
-            let hits: Vec<usize> = if ignore_leading_whitespace && line.is_empty() {
+            let hits: Vec<usize> = if line.iter().all(|character| character.is_whitespace()) {
                 Vec::new()
             } else {
                 file_lines
@@ -746,6 +747,22 @@ mod tests {
         let closest = closest_match(&file, old).expect("closest match");
         assert_eq!(closest.start_line, 2500);
         assert_eq!(closest.window_lines, 5);
+    }
+
+    /// A blank line in `old_string` must not pin the search around a stray
+    /// exact blank line elsewhere when the real block has a tab-only blank.
+    #[test]
+    fn a_stray_blank_line_does_not_hide_the_trimmed_seed() {
+        let mut lines: Vec<String> = (0..60).map(|n| format!("let filler_{n} = {n};")).collect();
+        lines[2] = String::new();
+        lines[40] = "\tlet alpha = 1;".into();
+        lines[41] = "\t".into();
+        lines[42] = "\tlet beta = 2;".into();
+        let file = lines.join("\n");
+        let old = "let alpha = 1;\n\nlet beta = 2;";
+        let closest = closest_match(&file, old).expect("closest match");
+        assert_eq!(closest.start_line, 41);
+        assert_eq!(closest.window_lines, 3);
     }
 
     /// Equal-length unrelated windows must not push a later near-match out of

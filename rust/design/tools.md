@@ -96,11 +96,12 @@ file observations (`core/src/file_state.rs`) rather than trusting a path forever
   When all three miss, the refusal is built to stop the one reaction it used to
   invite — retyping `old_string` from memory. It searches the file (line windows of
   the block's height ±1, banded edit distance) for the nearest block at ≥ 60%
-  similarity. A verbatim line of the block seeds the search; with none, a line
-  that matches once leading whitespace is ignored seeds it instead, so
-  tab-vs-spaces drift still aims the scan without the match itself forgiving
-  indentation; with neither seed only a short block is scanned, across every
-  window. Candidate windows are ranked by length closeness to the block before
+  similarity. A non-blank verbatim line of the block seeds the search; with
+  none, a non-blank line that matches once leading whitespace is ignored seeds
+  it instead, so tab-vs-spaces drift still aims the scan without the match
+  itself forgiving indentation; blank lines never seed either pass, so a stray
+  empty line elsewhere cannot hide the trimmed seed. With neither seed only a
+  short block is scanned, across every window. Candidate windows are ranked by length closeness to the block before
   the distance budget, so a deep match is as reachable as one near the top. Up to three
   differing lines are listed as the file's line beside the model's, with the first
   differing character after folding, plus any whole-line surplus on either side

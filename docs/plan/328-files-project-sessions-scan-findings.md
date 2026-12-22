@@ -152,3 +152,22 @@
 - `find_seed` 先把文件行按需要去缩进成切片只算一次，避免每个 old 行重扫长空白前缀。
 - `split_allowed_tools` 在作用域括号内跟踪单双引号与反斜杠转义，引号里的括号不改变深度；补
   `Bash(echo '('), Read` 与双引号版本的解析用例。
+
+## 复审修订（二）
+
+- 原 scheduler 的 worker 持有 `Arc<Self>`，丢弃未 shutdown 的 Config 会留下 worker 直到运行时退出；`run_worker`
+  改为只持 `Weak<Self>`，每轮循环/等待前升级，最后一个强引用消失后经 watch sender 关闭退出（`shutdown` 仍立即中止）。
+  新增 `dropping_the_last_handle_stops_the_worker_cycle`；rewind 发布失败时仍显式 `shutdown` 准备好的 successor，
+  失败路径不再留下 worker。
+- rewind 仅在分支仍持有 writer/lease（`rollout_path().is_some()`）时调用发布闭包；分支写入失败后丢掉暂存 fork 而
+  不发布，保留「running in memory only」的提示与切换。新增发布闭包注入点 `rewind_with_publish` 与
+  `publish_branch` 回归 `a_branch_that_lost_its_lease_is_not_published`。
+- 发布失败回归改为注入失败且目录可写，断言会话目录中的全部条目（含 `.tmp`，只过滤 Windows `.lock`）与失败前一致，
+  不再只枚举 `.jsonl`；同时验证旧 scheduler 仍可用。
+- `allowed-tools` 的引号只在词边界（开头、空白或 `(` 之后）开启，`Read(./O'Reilly.md), Grep` 不再被当引号吞掉；
+  补路径引号回归，保留 `Bash(echo '(')` 与双引号版本。
+- `find_seed` 在两种模式下都跳过空白行做种子，避免 `old_string` 中间的空行被文件别处的原样空行选为种子而遮住去缩进
+  搜索；补 `a_stray_blank_line_does_not_hide_the_trimmed_seed`，同步 DESIGN `tools.md` 与 `sessions.md`。
+- 验证：core lib `scheduler::tests` 22、`rewind::tests` 14、`text_edit::closest` 14、`skills::tests` 27、
+  `commands::clear::tests` 5 通过；`cargo fmt --all -- --check`、`git diff --check` 通过；未跑 clippy、parity、
+  真实 API 与 Windows 实机/交叉编译。

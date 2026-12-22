@@ -63,7 +63,22 @@ pub async fn rewind(
     ui: &Arc<dyn Ui>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<RewindOutcome> {
-    let outcome = rewind_inner(cfg, history, seq, abandoned, ui, cancel).await;
+    rewind_with_publish(cfg, history, seq, abandoned, ui, cancel, |fork| {
+        fork.publish()
+    })
+    .await
+}
+
+async fn rewind_with_publish(
+    cfg: &Config,
+    history: &mut History,
+    seq: u64,
+    abandoned: AbandonedBranch,
+    ui: &Arc<dyn Ui>,
+    cancel: &CancellationToken,
+    publish: impl FnOnce(crate::rollout::StagedFork) -> std::io::Result<()>,
+) -> anyhow::Result<RewindOutcome> {
+    let outcome = rewind_inner(cfg, history, seq, abandoned, ui, cancel, publish).await;
     // A failed rewind or a cancelled summary leaves the user on the old
     // session, where they may quit before any turn runs.
     if !matches!(&outcome, Ok(RewindOutcome::Rewound(_))) {
@@ -79,6 +94,7 @@ async fn rewind_inner(
     abandoned: AbandonedBranch,
     ui: &Arc<dyn Ui>,
     cancel: &CancellationToken,
+    publish: impl FnOnce(crate::rollout::StagedFork) -> std::io::Result<()>,
 ) -> anyhow::Result<RewindOutcome> {
     let (session_id, resumed, branch_fork) = fork_here(history, seq)?;
     // Summarized from the live session, before anything is swapped: the
@@ -129,12 +145,15 @@ async fn rewind_inner(
         summary.record(&mut branch);
     }
     note_branch_persistence(&mut branch, &mut notes);
-    // Publish before retiring the old session: a failed rename (for example a
-    // read-only sessions directory) leaves the user on a live old session, and
-    // dropping the prepared successor and staged fork cleans up the rest.
-    branch_fork
-        .publish()
-        .context("cannot publish the rewound branch")?;
+    // A failed branch write drops the writer and its lease; publishing then
+    // would let another process open the branch while this one kept the same
+    // session id in memory. Drop the staged fork instead.
+    if let Err(error) = publish_branch(&branch, branch_fork, publish) {
+        // The successor's scheduler worker holds it alive until told to stop;
+        // dropping Config alone would leak the worker on every failed publish.
+        fresh.scheduler.shutdown().await;
+        return Err(error).context("cannot publish the rewound branch");
+    }
     let report = crate::commands::retire_session(cfg, ui).await;
     // Background calls can still report approvals as they stop. Flush to the
     // old file while its History still owns the writer — and say so here when
@@ -167,6 +186,22 @@ fn note_branch_persistence(branch: &mut History, notes: &mut Vec<String>) {
             "rewind: the branch file could not be updated ({failure}); \
              this session is running in memory only"
         ));
+    }
+}
+
+/// Publish only while the branch still owns its writer and lease. A branch
+/// that lost them must not put its file on disk under the session id this
+/// process keeps using in memory.
+fn publish_branch(
+    branch: &History,
+    fork: crate::rollout::StagedFork,
+    publish: impl FnOnce(crate::rollout::StagedFork) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if branch.rollout_path().is_some() {
+        publish(fork)
+    } else {
+        drop(fork);
+        Ok(())
     }
 }
 
@@ -603,6 +638,18 @@ mod tests {
         files
     }
 
+    /// Every entry the sessions directory holds, staged `.tmp` files included
+    /// (Windows lease sidecars are the only entries filtered out).
+    fn dir_entries(dir: &Path) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| !path.extension().is_some_and(|ext| ext == "lock"))
+            .collect();
+        files.sort();
+        files
+    }
+
     fn rewound(outcome: RewindOutcome) -> Rewound {
         match outcome {
             RewindOutcome::Rewound(rewound) => *rewound,
@@ -794,59 +841,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir.path());
     }
 
-    /// A publish that fails (here a read-only sessions directory) must not have
-    /// already retired the old session: its scheduler is still alive and the
-    /// prepared successor is dropped with the staged branch.
-    #[cfg(unix)]
+    /// A publish that fails must not have already retired the old session: its
+    /// scheduler is still alive, the prepared successor is dropped, and the
+    /// staged temp file is gone (no `.jsonl` or `.tmp` left behind).
     #[tokio::test]
     async fn a_failed_branch_publish_leaves_the_old_session_running() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = temp_dir("publish-failure");
-        let (started, started_rx) = tokio::sync::oneshot::channel();
-        let (release, release_rx) = tokio::sync::oneshot::channel();
-        let (cfg, mut history, cut, _seen) = live_session(
-            "publish-failure",
-            dir.path(),
-            vec![MockTurn::Gate {
-                started,
-                release: release_rx,
-                blocks: vec![AssistantBlock::Text {
-                    text: "<summary>went iterative</summary>".into(),
-                }],
-            }],
-        );
+        let (cfg, mut history, cut, _seen) =
+            live_session("publish-failure", dir.path(), Vec::new());
         let messages = history.messages().to_vec();
-        let files = session_files(dir.path());
+        let entries = dir_entries(dir.path());
         let cancel = CancellationToken::new();
         let ui = ui();
 
-        let (outcome, ()) = tokio::join!(
-            rewind(
-                &cfg,
-                &mut history,
-                cut,
-                AbandonedBranch::Summarize,
-                &ui,
-                &cancel,
-            ),
-            async {
-                started_rx.await.unwrap();
-                std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555))
-                    .unwrap();
-                release.send(()).unwrap();
-            }
-        );
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let outcome = rewind_with_publish(
+            &cfg,
+            &mut history,
+            cut,
+            AbandonedBranch::Drop,
+            &ui,
+            &cancel,
+            |fork| {
+                drop(fork);
+                Err(std::io::Error::other("injected publish failure"))
+            },
+        )
+        .await;
 
         let error = match outcome {
-            Ok(_) => panic!("publishing into a read-only directory must fail"),
+            Ok(_) => panic!("a failed publish must fail the rewind"),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("cannot publish"), "{error:#}");
+        assert!(format!("{error:#}").contains("cannot publish"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("injected publish failure"),
+            "{error:#}"
+        );
         assert_eq!(history.messages(), messages);
-        assert_eq!(session_files(dir.path()), files);
+        assert_eq!(dir_entries(dir.path()), entries);
         assert!(cfg.scheduler.list().is_ok(), "the live session still runs");
+        let _ = std::fs::remove_dir_all(dir.path());
+    }
+
+    /// A branch whose write failed no longer holds its writer (and lease);
+    /// publishing it would expose the file under an id this process is still
+    /// using only in memory.
+    #[test]
+    fn a_branch_that_lost_its_lease_is_not_published() {
+        let dir = temp_dir("branch-no-lease");
+        let cfg = TestConfig::new("branch-no-lease")
+            .dirs(dir.path())
+            .build()
+            .test_clone();
+        let source = session_path(dir.path(), "20260101-000001");
+        let mut seed = History::new(dir.path().to_path_buf());
+        seed.attach_rollout(
+            Rollout::new_with_initial_route(source.clone(), &cfg.provider_route).unwrap(),
+        );
+        seed.record(Message::user_text("one"));
+        drop(seed);
+
+        let (staged, read) =
+            stage_fork_for_writing(&source, None, dir.path(), /*source_is_live*/ false).unwrap();
+        let destination = staged.destination().to_path_buf();
+        let resumed = read.recover_for_writing().unwrap();
+        let mut branch = History::new(dir.path().to_path_buf());
+        branch.attach_rollout(resumed.rollout);
+        branch.record(Message::user_text("recorded"));
+        branch.inject_append_failure();
+        branch.record(Message::user_text("lost"));
+        assert!(branch.rollout_path().is_none());
+
+        publish_branch(&branch, staged, |_| {
+            panic!("a branch without a lease must not be published")
+        })
+        .unwrap();
+        assert!(!destination.exists());
+        assert_eq!(dir_entries(dir.path()), vec![source]);
         let _ = std::fs::remove_dir_all(dir.path());
     }
 

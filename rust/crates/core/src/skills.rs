@@ -351,6 +351,7 @@ fn split_allowed_tools(raw: &str) -> Vec<&str> {
     let mut start = None;
     let mut quote = None;
     let mut escaped = false;
+    let mut previous = None;
     for (index, character) in raw.char_indices() {
         if escaped {
             escaped = false;
@@ -360,7 +361,9 @@ fn split_allowed_tools(raw: &str) -> Vec<&str> {
             if character == open {
                 quote = None;
             }
-        } else if character == '\'' || character == '"' {
+        } else if (character == '\'' || character == '"')
+            && previous.is_none_or(|previous: char| previous.is_whitespace() || previous == '(')
+        {
             quote = Some(character);
         } else if character == '(' {
             depth += 1;
@@ -374,6 +377,7 @@ fn split_allowed_tools(raw: &str) -> Vec<&str> {
         } else if start.is_none() {
             start = Some(index);
         }
+        previous = Some(character);
     }
     if let Some(begin) = start {
         parts.push(&raw[begin..]);
@@ -706,6 +710,14 @@ mod tests {
             double_quoted_form.allowed_tools.unwrap(),
             vec!["bash", "read_file"]
         );
+        // An apostrophe inside a word is a path character, not a quote start.
+        let path_quote = Skill::parse(
+            "s",
+            "/s",
+            "---\ndescription: d\nallowed-tools: Read(./O'Reilly.md), Grep\n---\nb",
+        )
+        .unwrap();
+        assert_eq!(path_quote.allowed_tools.unwrap(), vec!["read_file", "grep"]);
         let space_form = Skill::parse(
             "s",
             "/s",

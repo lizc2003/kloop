@@ -537,7 +537,10 @@ picker's points are exactly the cuts a fork accepts, so a selection can
 never be rejected. The branch and its successor Config are prepared before the
 old session is touched; the staged branch is published before the old session
 is retired, so a cancelled rewind or a failed prepare/publish leaves the old
-session running and nothing published. Rewind is idle-only — a running turn owns History (Ctrl+C
+session running and nothing published (a failed publish also shuts down the
+prepared successor's scheduler). A branch whose write failed has lost its
+writer and lease and is kept in memory only rather than published, so no other
+process can claim its session id while this one continues under it. Rewind is idle-only — a running turn owns History (Ctrl+C
 first). The orchestration lives in core (`rewind::rewind`) and the TUI swaps
 in the Config and History it hands back — the split `/clear` has. The live
 route is carried onto the branch as one `reopened` revision; if that write

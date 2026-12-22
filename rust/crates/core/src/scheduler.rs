@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
@@ -359,8 +359,10 @@ impl Scheduler {
         state.owner = Some(owner);
         state.closed = false;
         if tokio::runtime::Handle::try_current().is_ok() {
-            let scheduler = Arc::clone(self);
-            state.worker = Some(tokio::spawn(async move { scheduler.run_worker().await }));
+            let scheduler = Arc::downgrade(self);
+            state.worker = Some(tokio::spawn(
+                async move { Self::run_worker(scheduler).await },
+            ));
         }
         drop(state);
         self.notify_change();
@@ -638,15 +640,25 @@ impl Scheduler {
         self.changes.send_replace(next);
     }
 
-    async fn run_worker(self: Arc<Self>) {
-        let mut changes = self.changes.subscribe();
+    /// Holds only a weak reference between ticks: a Config dropped without
+    /// shutdown (a prepared successor whose rewind failed to publish) must not
+    /// leave this worker alive until the runtime exits.
+    async fn run_worker(weak: Weak<Self>) {
+        let Some(first) = weak.upgrade() else {
+            return;
+        };
+        let mut changes = first.changes.subscribe();
+        drop(first);
         let mut last_failure: Option<String> = None;
         loop {
-            if self.state.lock().unwrap().closed {
+            let Some(scheduler) = weak.upgrade() else {
+                return;
+            };
+            if scheduler.state.lock().unwrap().closed {
                 return;
             }
-            let now = self.clock.now_ms();
-            let (due, mut failure) = match self.claim_due(now) {
+            let now = scheduler.clock.now_ms();
+            let (due, mut failure) = match scheduler.claim_due(now) {
                 Ok(result) => result,
                 Err(error) => (
                     Vec::new(),
@@ -656,11 +668,11 @@ impl Scheduler {
             for job in due {
                 let missed = requires_missed_confirmation(&job, now);
                 match job.check.clone() {
-                    None => self.deliver(job, missed, None),
-                    Some(command) => self.start_check(job, missed, command),
+                    None => scheduler.deliver(job, missed, None),
+                    Some(command) => scheduler.start_check(job, missed, command),
                 }
             }
-            let (horizon, horizon_failure) = self.horizon(now);
+            let (horizon, horizon_failure) = scheduler.horizon(now);
             if let Some(next) = horizon_failure {
                 match &mut failure {
                     Some(summary) => {
@@ -672,7 +684,7 @@ impl Scheduler {
             }
             if failure != last_failure {
                 if let Some(summary) = &failure {
-                    self.inbox.push(InboxItem::SchedulerFailure {
+                    scheduler.inbox.push(InboxItem::SchedulerFailure {
                         summary: summary.clone(),
                     });
                 }
@@ -692,6 +704,8 @@ impl Scheduler {
             } else {
                 horizon.deadline
             };
+            let clock = Arc::clone(&scheduler.clock);
+            drop(scheduler);
             let Some(deadline) = deadline else {
                 if changes.changed().await.is_err() {
                     return;
@@ -699,7 +713,7 @@ impl Scheduler {
                 continue;
             };
             tokio::select! {
-                _ = self.clock.sleep_until(deadline) => {}
+                _ = clock.sleep_until(deadline) => {}
                 changed = changes.changed() => {
                     if changed.is_err() {
                         return;
@@ -1233,6 +1247,22 @@ mod tests {
         assert_eq!(runner.calls(), 2);
         assert!(inbox.drain().is_empty());
         scheduler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_handle_stops_the_worker_cycle() {
+        let scheduler = Scheduler::with_clock(
+            Arc::new(Inbox::default()),
+            None,
+            ManualClock::new(utc_ms(2026, 8, 3, 12, 0)),
+            SchedulerTimeZone::Named(Tz::UTC),
+        );
+        let weak = Arc::downgrade(&scheduler);
+        scheduler.bind_owner("owner-a").unwrap();
+        drop(scheduler);
+        settle().await;
+        assert_eq!(weak.strong_count(), 0);
+        assert!(weak.upgrade().is_none());
     }
 
     #[tokio::test]
