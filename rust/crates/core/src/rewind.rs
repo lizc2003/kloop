@@ -868,6 +868,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir.path());
     }
 
+    /// Cancelling a rewind drops the staged fork; if another file now occupies
+    /// the temp path, that file must survive the drop.
+    #[tokio::test]
+    async fn cancelling_a_rewind_does_not_delete_a_file_at_the_staged_path() {
+        let dir = temp_dir("cancel-replaced-temp");
+        let (started, started_rx) = tokio::sync::oneshot::channel();
+        let (_release, release_rx) = tokio::sync::oneshot::channel();
+        let (cfg, mut history, cut, _seen) = live_session(
+            "cancel-replaced-temp",
+            dir.path(),
+            vec![MockTurn::Gate {
+                started,
+                release: release_rx,
+                blocks: Vec::new(),
+            }],
+        );
+        let cancel = CancellationToken::new();
+        let ui = ui();
+        let cancel_for_task = cancel.clone();
+        let mut replacement = None;
+
+        let (outcome, ()) = tokio::join!(
+            rewind(
+                &cfg,
+                &mut history,
+                cut,
+                AbandonedBranch::Summarize,
+                &ui,
+                &cancel,
+            ),
+            async {
+                started_rx.await.unwrap();
+                let staged = dir_entries(dir.path())
+                    .into_iter()
+                    .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("tmp"))
+                    .expect("a staged fork temp file is present during the summary");
+                let moved = dir.path().join("moved-during-cancel.tmp");
+                std::fs::rename(&staged, &moved).unwrap();
+                std::fs::write(&staged, b"innocent replacement").unwrap();
+                replacement = Some(staged);
+                cancel_for_task.cancel();
+            }
+        );
+
+        assert!(matches!(outcome.unwrap(), RewindOutcome::Cancelled));
+        let replacement = replacement.expect("replacement was written");
+        assert_eq!(
+            std::fs::read(&replacement).unwrap(),
+            b"innocent replacement"
+        );
+        let _ = std::fs::remove_dir_all(dir.path());
+    }
+
     /// A publish that fails must not have already retired the old session: its
     /// scheduler is still alive, the prepared successor is dropped, and the
     /// staged temp file is gone (no `.jsonl` or `.tmp` left behind).

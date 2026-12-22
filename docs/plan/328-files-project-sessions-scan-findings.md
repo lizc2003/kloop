@@ -208,3 +208,16 @@
 - 验证：core lib `rollout::sessions::tests` 50、`rewind::tests` 16、`text_edit::closest` 16、`skills::tests` 27、
   `scheduler::tests` 22、`fresh_session` 过滤 6 项、`commands::clear::tests` 5 通过；fmt 与 `git diff --check` 通过；
   未跑 clippy、parity、真实 API 与 Windows 实机/交叉编译。
+
+## 复审修订（五）
+
+- `StagedFork::publish` 在改名之前先确认暂存路径仍指向暂存句柄的同一普通文件（Unix dev/ino，Windows
+  `FILE_FLAG_OPEN_REPARSE_POINT` + `FILE_ID_INFO`），被替换时拒绝发布并保持替换文件不动；`StagedFork` 改为
+  `Option<TempPath>` 并实现 `Drop`，取消/纯内存等直接丢弃路径也在路径身份不符时 `disable_cleanup(true)`，不再按路径删掉
+  别人的文件。回归：替换路径后发布失败且未发布、丢弃时不删替换文件、取消 rewind 期间替换临时路径不删它。同步 DESIGN
+  `sessions.md`。
+- `allowed-tools` 的 Bash/PowerShell 引号作用域改为大小写不敏感，补 kloop 原生小写 `bash(echo '('), read_file`
+  用例；同步 DESIGN `skills-commands-hooks.md`。
+- 验证：core lib `rollout::sessions::tests` 52、`rewind::tests` 17、`skills::tests` 27 通过；
+  `cargo xwin check -p kloop-core --lib --target x86_64-pc-windows-msvc`、fmt 与 `git diff --check` 通过；未跑
+  workspace 全量检查、clippy、parity、真实 API 与 Windows 实机。

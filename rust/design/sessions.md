@@ -508,11 +508,13 @@ source is read under its own lease during the copy; a live source is read
 through the lease its caller already holds (rewind) or gated so its turn cannot
 interleave (server). A failure anywhere before publication leaves no file in
 the sessions directory for `--continue` or `thread/list` to pick up, and no
-other process can claim the fork in the gap between writing and opening it. If
-publication fails in a read-only directory where the `.tmp` cannot be
-unlinked, its contents are cleared through the handle kept from staging (never
-by re-opening the path) and the temp path is not unlinked, so neither a
-replaced path nor a complete staged transcript is touched or left behind.
+other process can claim the fork in the gap between writing and opening it. The staged inode's handle is kept from staging: publication verifies the temp
+path still names that same regular file before renaming, and a mismatch fails
+instead of publishing whatever now sits at the path. If publication fails, or
+an unpublised fork is dropped (cancel or a memory-only branch), cleanup goes
+through that handle and never unlinks a temp path that may now name another
+file; in a read-only directory where the `.tmp` cannot be unlinked, its
+contents are cleared instead so no complete staged transcript remains.
 `--fork` is refused for a source in an unsupported format version rather than
 copying it under the current version.
 

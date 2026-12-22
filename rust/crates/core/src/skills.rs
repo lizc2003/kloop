@@ -370,7 +370,8 @@ fn split_allowed_tools(raw: &str) -> Vec<&str> {
             depth += 1;
             if depth == 1 {
                 let base = start.map_or("", |begin| raw[begin..index].trim());
-                quote_aware = matches!(base, "Bash" | "PowerShell");
+                quote_aware =
+                    base.eq_ignore_ascii_case("bash") || base.eq_ignore_ascii_case("powershell");
             }
         } else if character == ')' {
             depth = depth.saturating_sub(1);
@@ -395,8 +396,9 @@ fn split_allowed_tools(raw: &str) -> Vec<&str> {
 
 /// Whether a quote starting at `index` has a matching close before the end of
 /// the string, respecting backslash escapes (outside single quotes).
-/// Quote syntax is only consulted inside Bash/PowerShell scopes; an apostrophe
-/// in a path like `Read(./O'Reilly.md)` is always literal.
+/// Quote syntax is only consulted inside Bash/PowerShell scopes (case
+/// insensitive, so kloop-native `bash` too); an apostrophe in a path like
+/// `Read(./O'Reilly.md)` is always literal.
 fn closes_later(raw: &str, index: usize, quote: char) -> bool {
     let mut chars = raw[index..].chars();
     while let Some(character) = chars.next() {
@@ -763,6 +765,17 @@ mod tests {
         .unwrap();
         assert_eq!(
             prefixed_quote.allowed_tools.unwrap(),
+            vec!["bash", "read_file"]
+        );
+        // kloop-native lowercase shell tool names get the same quote parsing.
+        let native_shell = Skill::parse(
+            "s",
+            "/s",
+            "---\ndescription: d\nallowed-tools: bash(echo '('), read_file\n---\nb",
+        )
+        .unwrap();
+        assert_eq!(
+            native_shell.allowed_tools.unwrap(),
             vec!["bash", "read_file"]
         );
         let space_form = Skill::parse(

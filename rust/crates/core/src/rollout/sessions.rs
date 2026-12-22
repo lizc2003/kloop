@@ -272,7 +272,7 @@ pub(crate) fn fork_session(
 /// caller is ready to register the new writer.
 pub struct StagedFork {
     destination: PathBuf,
-    temporary: tempfile::TempPath,
+    temporary: Option<tempfile::TempPath>,
     /// A handle to the staged inode, held so failure cleanup clears *this*
     /// file even if the temp path was replaced by another one.
     cleanup: std::fs::File,
@@ -283,26 +283,111 @@ impl StagedFork {
         &self.destination
     }
 
-    pub fn publish(self) -> io::Result<()> {
-        let StagedFork {
-            destination,
-            temporary,
-            cleanup,
-        } = self;
-        temporary.persist_noclobber(destination).map_err(|error| {
-            // A read-only directory can reject both the rename and the
-            // TempPath cleanup. Clear the staged transcript through the
-            // handle kept from staging, never by re-opening the temp path,
-            // and do not unlink a temp path that may now name another file.
-            let tempfile::PathPersistError {
-                error: io_error,
-                mut path,
-            } = error;
-            path.disable_cleanup(true);
-            let _ = cleanup.set_len(0);
-            io_error
-        })
+    pub fn publish(mut self) -> io::Result<()> {
+        let mut temporary = self
+            .temporary
+            .take()
+            .expect("StagedFork keeps its temp path until publish or drop");
+        if !path_is_same_file(&self.cleanup, temporary.as_ref()) {
+            // The temp path no longer names the staged inode: renaming it
+            // would publish a different file while the writer keeps writing
+            // this one. Keep the replacement untouched and fail.
+            temporary.disable_cleanup(true);
+            let _ = self.cleanup.set_len(0);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staged fork temp path was replaced before publication",
+            ));
+        }
+        temporary
+            .persist_noclobber(&self.destination)
+            .map_err(|error| {
+                // A read-only directory can reject both the rename and the
+                // TempPath cleanup. Clear the staged transcript through the
+                // handle kept from staging, never by re-opening the temp path,
+                // and do not unlink a temp path that may now name another file.
+                let tempfile::PathPersistError {
+                    error: io_error,
+                    mut path,
+                } = error;
+                path.disable_cleanup(true);
+                let _ = self.cleanup.set_len(0);
+                io_error
+            })
     }
+}
+
+impl Drop for StagedFork {
+    fn drop(&mut self) {
+        if let Some(temporary) = self.temporary.as_mut() {
+            if !path_is_same_file(&self.cleanup, temporary.as_ref()) {
+                // Never delete whatever now occupies the temp path.
+                temporary.disable_cleanup(true);
+            }
+        }
+    }
+}
+
+/// Whether `path` still names the same regular file `handle` is open on. A
+/// symlink at the path never matches, even if it points at the staged inode.
+fn path_is_same_file(handle: &std::fs::File, path: &Path) -> bool {
+    let Ok(path_metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !path_metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let Ok(handle_metadata) = handle.metadata() else {
+            return false;
+        };
+        handle_metadata.dev() == path_metadata.dev() && handle_metadata.ino() == path_metadata.ino()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let Ok(handle_id) = windows_file_id(handle) else {
+            return false;
+        };
+        let Ok(path_file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        else {
+            return false;
+        };
+        windows_file_id(&path_file).is_ok_and(|path_id| path_id == handle_id)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (handle, path_metadata);
+        true
+    }
+}
+
+#[cfg(windows)]
+fn windows_file_id(file: &std::fs::File) -> io::Result<(u64, [u8; 16])> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ID_INFO;
+    use windows_sys::Win32::Storage::FileSystem::FileIdInfo;
+    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
+
+    let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    let success = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as _,
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if success == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
 }
 
 /// Validate the source before rewriting envelopes, then stage the copy under
@@ -353,7 +438,7 @@ pub fn stage_fork_for_writing(
     Ok((
         StagedFork {
             destination,
-            temporary,
+            temporary: Some(temporary),
             cleanup,
         },
         read,
@@ -2588,7 +2673,7 @@ mod tests {
         let dir = path.parent().unwrap();
         let (staged, _read) = stage_fork_for_writing(&path, None, dir, false).unwrap();
         let destination = staged.destination().to_path_buf();
-        let temporary = staged.temporary.to_path_buf();
+        let temporary = staged.temporary.as_ref().unwrap().to_path_buf();
         let moved = dir.join("moved-fork.tmp");
         std::fs::rename(&temporary, &moved).unwrap();
         std::fs::write(&temporary, b"unrelated replacement").unwrap();
@@ -2604,6 +2689,56 @@ mod tests {
         let _ = std::fs::remove_file(&temporary);
         let _ = std::fs::remove_file(&moved);
         let _ = std::fs::remove_file(&destination);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn publishing_refuses_a_staged_path_replaced_after_staging() {
+        let path = temp_file("publish-replaced-source");
+        seed_forkable(&path);
+        let dir = path.parent().unwrap();
+        let (staged, _read) = stage_fork_for_writing(&path, None, dir, false).unwrap();
+        let destination = staged.destination().to_path_buf();
+        let temporary = staged.temporary.as_ref().unwrap().to_path_buf();
+        let moved = dir.join("moved-replaced.tmp");
+        std::fs::rename(&temporary, &moved).unwrap();
+        std::fs::write(&temporary, b"replaced contents").unwrap();
+
+        let error = staged.publish().unwrap_err();
+        assert!(
+            error.to_string().contains("replaced before publication"),
+            "{error}"
+        );
+        assert!(
+            !destination.exists(),
+            "the replacement must not be published"
+        );
+        assert_eq!(std::fs::read(&temporary).unwrap(), b"replaced contents");
+        assert_eq!(std::fs::metadata(&moved).unwrap().len(), 0);
+        let _ = std::fs::remove_file(&temporary);
+        let _ = std::fs::remove_file(&moved);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn dropping_a_staged_fork_does_not_delete_a_replacement_at_its_path() {
+        let path = temp_file("drop-replaced-source");
+        seed_forkable(&path);
+        let dir = path.parent().unwrap();
+        let (staged, _read) = stage_fork_for_writing(&path, None, dir, false).unwrap();
+        let temporary = staged.temporary.as_ref().unwrap().to_path_buf();
+        let moved = dir.join("moved-dropped.tmp");
+        std::fs::rename(&temporary, &moved).unwrap();
+        std::fs::write(&temporary, b"innocent replacement").unwrap();
+
+        drop(staged);
+        assert_eq!(std::fs::read(&temporary).unwrap(), b"innocent replacement");
+        assert!(
+            moved.exists(),
+            "the original staged file is not removed by path"
+        );
+        let _ = std::fs::remove_file(&temporary);
+        let _ = std::fs::remove_file(&moved);
         cleanup(&path);
     }
 

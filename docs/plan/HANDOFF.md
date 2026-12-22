@@ -41,7 +41,8 @@ CLI `args::tests` 11，server 契约 66（2 忽略），`cargo check --workspace
 不接 durable store、只读发布失败时清空残留 `.tmp`、`allowed-tools` 引号按配对闭合判断、空白行只作非空白种子都找不到
 时的后备；见 plan 328「复审修订（三）」。四次复审改为经暂存时保留的句柄清理且不删被替换的临时路径、纯内存分支保留
 store 但禁用 durable 且 `/clear` 后恢复、引号语法只在 Bash/PowerShell 作用域启用、短块跳过空白种子直接全扫描；见
-plan 328「复审修订（四）」。
+plan 328「复审修订（四）」。五次复审在发布前校验暂存路径与保留句柄身份、丢弃暂存 fork 也按身份决定是否删路径，且
+Bash/PowerShell 作用域大小写不敏感；见 plan 328「复审修订（五）」。Windows core lib 交叉编译通过。
 
 **Plan 327 ✅：agent 类工具：补扫第 3 批（2026-12-18）**。用户同意参考项目做法：workflow 使用自己的 `stop`，
 父回合与 workflow 互不取消；`Admitted` 增加 `memoizable`，被 No 停掉的子 agent 仍把说明文本返回脚本，但不写 journal
