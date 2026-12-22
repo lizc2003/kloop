@@ -37,7 +37,9 @@ CLI `args::tests` 11，server 契约 66（2 忽略），`cargo check --workspace
 未跑 clippy、parity、真实 API、Windows 实机/交叉编译。复审后 rewind 先发布分支再退休旧会话，`edit_file` 去掉候选
 窗口截断并预计算去缩进切片，`allowed-tools` 括号内引号里的括号不再影响拆分；见 plan 328「复审修订」。
 二次复审让 scheduler worker 改持弱引用并在发布失败时显式 shutdown、分支失去租约后不发布、发布失败回归检查全部目录
-条目、引号只在词边界开启、空白行不作种子；见 plan 328「复审修订（二）」。
+条目、引号只在词边界开启、空白行不作种子；见 plan 328「复审修订（二）」。三次复审让纯内存 rewind 分支的 scheduler
+不接 durable store、只读发布失败时清空残留 `.tmp`、`allowed-tools` 引号按配对闭合判断、空白行只作非空白种子都找不到
+时的后备；见 plan 328「复审修订（三）」。
 
 **Plan 327 ✅：agent 类工具：补扫第 3 批（2026-12-18）**。用户同意参考项目做法：workflow 使用自己的 `stop`，
 父回合与 workflow 互不取消；`Admitted` 增加 `memoizable`，被 No 停掉的子 agent 仍把说明文本返回脚本，但不写 journal

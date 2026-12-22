@@ -576,6 +576,21 @@ impl Config {
     /// included — a new session is not a new user. Stopping the old session's
     /// work is the caller's job ([`crate::commands::start_fresh_session`]).
     pub fn fresh_session(&self, session_id: String) -> anyhow::Result<Self> {
+        self.fresh_session_with_scheduler(session_id, /*memory_only_scheduler*/ false)
+    }
+
+    /// A fresh Config for a branch with no transcript file. Its scheduler keeps
+    /// no durable store, so a durable job cannot be created for a session that
+    /// will never be resumable.
+    pub(crate) fn fresh_memory_only_session(&self, session_id: String) -> anyhow::Result<Self> {
+        self.fresh_session_with_scheduler(session_id, /*memory_only_scheduler*/ true)
+    }
+
+    fn fresh_session_with_scheduler(
+        &self,
+        session_id: String,
+        memory_only_scheduler: bool,
+    ) -> anyhow::Result<Self> {
         let Self {
             // Process-level: shared with the old session as they are.
             provider_catalog,
@@ -622,6 +637,11 @@ impl Config {
             active_worktree: _,
         } = self;
         let inbox = Arc::new(Inbox::default());
+        let successor = if memory_only_scheduler {
+            scheduler.memory_only_successor(Arc::clone(&inbox))
+        } else {
+            scheduler.successor(Arc::clone(&inbox))
+        };
         let mut fresh = Self {
             provider_catalog: Arc::clone(provider_catalog),
             provider_route: provider_route.clone(),
@@ -657,7 +677,7 @@ impl Config {
             background_shells: BackgroundShells::new(),
             unlocked_tools: Arc::new(DeferredToolUnlocks::default()),
             todos: Arc::new(crate::tools::TodoRegistry::default()),
-            scheduler: scheduler.successor(Arc::clone(&inbox)),
+            scheduler: successor,
             inbox,
             background_executions: BackgroundExecutions::new(),
             // A new session starts with no cleanup work; the old session's

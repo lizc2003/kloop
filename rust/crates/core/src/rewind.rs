@@ -63,9 +63,16 @@ pub async fn rewind(
     ui: &Arc<dyn Ui>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<RewindOutcome> {
-    rewind_with_publish(cfg, history, seq, abandoned, ui, cancel, |fork| {
-        fork.publish()
-    })
+    rewind_with_publish(
+        cfg,
+        history,
+        seq,
+        abandoned,
+        ui,
+        cancel,
+        |_| {},
+        |fork| fork.publish(),
+    )
     .await
 }
 
@@ -76,9 +83,20 @@ async fn rewind_with_publish(
     abandoned: AbandonedBranch,
     ui: &Arc<dyn Ui>,
     cancel: &CancellationToken,
+    tamper_branch: impl FnOnce(&mut History),
     publish: impl FnOnce(crate::rollout::StagedFork) -> std::io::Result<()>,
 ) -> anyhow::Result<RewindOutcome> {
-    let outcome = rewind_inner(cfg, history, seq, abandoned, ui, cancel, publish).await;
+    let outcome = rewind_inner(
+        cfg,
+        history,
+        seq,
+        abandoned,
+        ui,
+        cancel,
+        tamper_branch,
+        publish,
+    )
+    .await;
     // A failed rewind or a cancelled summary leaves the user on the old
     // session, where they may quit before any turn runs.
     if !matches!(&outcome, Ok(RewindOutcome::Rewound(_))) {
@@ -94,6 +112,7 @@ async fn rewind_inner(
     abandoned: AbandonedBranch,
     ui: &Arc<dyn Ui>,
     cancel: &CancellationToken,
+    tamper_branch: impl FnOnce(&mut History),
     publish: impl FnOnce(crate::rollout::StagedFork) -> std::io::Result<()>,
 ) -> anyhow::Result<RewindOutcome> {
     let (session_id, resumed, branch_fork) = fork_here(history, seq)?;
@@ -131,6 +150,7 @@ async fn rewind_inner(
     // before retiring the old session: a branch whose route cannot be made
     // runnable is not a rewind, and the live session must survive the refusal.
     let mut branch = history.branch(resumed);
+    tamper_branch(&mut branch);
     // A rewind does not change who is using the session, so the route it is
     // running on right now — `/provider` included — carries onto the branch,
     // and the cut's own route is not restored. Adopting writes to the forked
@@ -138,13 +158,20 @@ async fn rewind_inner(
     let (route, route_notes) = adopt_branch_route(cfg, &mut branch)?;
     notes.extend(route_notes);
     let provider = crate::driver::provider_state_for(cfg, &branch)?;
-    // Build the successor Config before publishing: binding its scheduler can
-    // fail, and the old session must still be running if it does.
-    let fresh = cfg.fresh_session(session_id)?;
     if let Some(summary) = summary {
         summary.record(&mut branch);
     }
+    let memory_only = branch.rollout_path().is_none();
     note_branch_persistence(&mut branch, &mut notes);
+    // Build the successor Config before publishing: binding its scheduler can
+    // fail, and the old session must still be running if it does. A memory-only
+    // branch gets no durable scheduler store: there is no transcript to resume
+    // durable jobs from.
+    let fresh = if memory_only {
+        cfg.fresh_memory_only_session(session_id)?
+    } else {
+        cfg.fresh_session(session_id)?
+    };
     // A failed branch write drops the writer and its lease; publishing then
     // would let another process open the branch while this one kept the same
     // session id in memory. Drop the staged fork instead.
@@ -861,6 +888,7 @@ mod tests {
             AbandonedBranch::Drop,
             &ui,
             &cancel,
+            |_| {},
             |fork| {
                 drop(fork);
                 Err(std::io::Error::other("injected publish failure"))
@@ -880,6 +908,141 @@ mod tests {
         assert_eq!(history.messages(), messages);
         assert_eq!(dir_entries(dir.path()), entries);
         assert!(cfg.scheduler.list().is_ok(), "the live session still runs");
+        let _ = std::fs::remove_dir_all(dir.path());
+    }
+
+    /// The real read-only-directory failure path: the branch write still
+    /// succeeds through its open handle, publication fails, the staged file's
+    /// contents are cleared when it cannot be unlinked, and the old session
+    /// stays alive.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_read_only_publish_failure_leaves_no_complete_staged_branch() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = temp_dir("read-only-publish");
+        let (started, started_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        let (cfg, mut history, cut, _seen) = live_session(
+            "read-only-publish",
+            dir.path(),
+            vec![MockTurn::Gate {
+                started,
+                release: release_rx,
+                blocks: vec![AssistantBlock::Text {
+                    text: "<summary>went iterative</summary>".into(),
+                }],
+            }],
+        );
+        let live_path = history.rollout_path().unwrap().to_path_buf();
+        let messages = history.messages().to_vec();
+        let files = session_files(dir.path());
+        let cancel = CancellationToken::new();
+        let ui = ui();
+
+        let (outcome, ()) = tokio::join!(
+            rewind(
+                &cfg,
+                &mut history,
+                cut,
+                AbandonedBranch::Summarize,
+                &ui,
+                &cancel,
+            ),
+            async {
+                started_rx.await.unwrap();
+                std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555))
+                    .unwrap();
+                release.send(()).unwrap();
+            }
+        );
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let error = match outcome {
+            Ok(_) => panic!("publishing into a read-only directory must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("cannot publish"), "{error:#}");
+        assert_eq!(history.messages(), messages);
+        assert_eq!(session_files(dir.path()), files);
+        assert!(cfg.scheduler.list().is_ok(), "the live session still runs");
+        let leftovers: Vec<PathBuf> = dir_entries(dir.path())
+            .into_iter()
+            .filter(|path| *path != live_path)
+            .collect();
+        assert_eq!(leftovers.len(), 1, "{leftovers:?}");
+        assert_eq!(
+            leftovers[0].extension().and_then(|ext| ext.to_str()),
+            Some("tmp")
+        );
+        assert_eq!(
+            std::fs::metadata(&leftovers[0]).unwrap().len(),
+            0,
+            "an undeletable temp file must not keep the staged transcript"
+        );
+        let _ = std::fs::remove_dir_all(dir.path());
+    }
+
+    /// A memory-only branch has no transcript to resume from; its scheduler
+    /// must not accept durable jobs that would become unreachable orphans.
+    #[tokio::test]
+    async fn a_memory_only_rewind_branch_cannot_create_durable_jobs() {
+        let dir = temp_dir("memory-only-scheduler");
+        let (mut cfg, mut history, cut, _seen) = live_session(
+            "memory-only-scheduler",
+            dir.path(),
+            vec![MockTurn::Blocks(vec![AssistantBlock::Text {
+                text: "<summary>went iterative</summary>".into(),
+            }])],
+        );
+        let timezone = cfg.scheduler.timezone();
+        let store_path = dir.path().join("scheduled_tasks.json");
+        cfg.scheduler = crate::scheduler::Scheduler::persistent(
+            Arc::clone(&cfg.inbox),
+            crate::scheduler::DurableStore::new(store_path.clone(), "test".into()),
+            timezone,
+        );
+        cfg.scheduler.bind_owner(LIVE_ID).unwrap();
+
+        let outcome = rewind_with_publish(
+            &cfg,
+            &mut history,
+            cut,
+            AbandonedBranch::Summarize,
+            &ui(),
+            &CancellationToken::new(),
+            |branch| branch.inject_append_failure(),
+            |_| panic!("a memory-only branch must not be published"),
+        )
+        .await
+        .unwrap();
+        let rewound = rewound(outcome);
+        assert!(rewound.history.rollout_path().is_none());
+        assert!(
+            rewound
+                .notes
+                .iter()
+                .any(|note| note.contains("running in memory only")),
+            "{:?}",
+            rewound.notes
+        );
+        let error = rewound
+            .cfg
+            .scheduler
+            .create("0 9 * * *", "stand-up", true, /*durable*/ true, None)
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("durable scheduler storage is unavailable"),
+            "{error:#}"
+        );
+        assert!(
+            rewound
+                .cfg
+                .scheduler
+                .create("0 9 * * *", "later", true, /*durable*/ false, None)
+                .is_ok()
+        );
+        drop(rewound);
         let _ = std::fs::remove_dir_all(dir.path());
     }
 

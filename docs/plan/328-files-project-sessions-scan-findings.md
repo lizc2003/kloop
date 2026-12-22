@@ -171,3 +171,21 @@
 - 验证：core lib `scheduler::tests` 22、`rewind::tests` 14、`text_edit::closest` 14、`skills::tests` 27、
   `commands::clear::tests` 5 通过；`cargo fmt --all -- --check`、`git diff --check` 通过；未跑 clippy、parity、
   真实 API 与 Windows 实机/交叉编译。
+
+## 复审修订（三）
+
+- 纯内存 rewind 分支的 scheduler 不再保留 durable store：`Scheduler::memory_only_successor` 与
+  `Config::fresh_memory_only_session` 在分支丢失 writer 时使用，`cron_create(durable=true)` 被拒，会话内定时任务仍可用；
+  rewind 先把摘要写入分支再决定 successor 类型。用内部 `rewind_with_publish` 的 tamper 闭包端到端回归
+  `a_memory_only_rewind_branch_cannot_create_durable_jobs`。
+- `StagedFork::publish` 失败时若目录只读、`TempPath` 删不掉，就先通过新打开的句柄把暂存文件截为 0，避免留下完整分支；
+  恢复 Unix 只读目录回归 `a_read_only_publish_failure_leaves_no_complete_staged_branch`，断言旧会话仍活、无新 `.jsonl`、
+  唯一残留 `.tmp` 长度为 0。
+- `allowed-tools` 的引号改为「后面存在配对的闭合引号才开启引用」，既支持 `Bash(echo prefix'('), Read` 这类引号片段
+  接在词中的合法 Bash 作用域，又让 `Read(./O'Reilly.md)` 的未配对撇号保持路径字符；补对应解析用例。
+- 空白行种子改为非空白种子（两种模式）都找不到时的后备（先原样/去缩进非空白，再原样/去缩进空白），恢复长块靠空行定位
+  的旧行为同时保留去缩进种子不被别处空行遮蔽；补 `a_long_block_uses_a_blank_line_as_a_fallback_seed`。同步 DESIGN
+  `tools.md`、`sessions.md`、`skills-commands-hooks.md`。
+- 验证：core lib `rewind::tests` 16、`text_edit::closest` 15、`skills::tests` 27、`scheduler::tests` 22、
+  `rollout::sessions::tests` 49、`fresh_session` 过滤 6 项通过；fmt 与 `git diff --check` 通过；未跑 clippy、parity、
+  真实 API 与 Windows 实机/交叉编译。

@@ -99,9 +99,11 @@ file observations (`core/src/file_state.rs`) rather than trusting a path forever
   similarity. A non-blank verbatim line of the block seeds the search; with
   none, a non-blank line that matches once leading whitespace is ignored seeds
   it instead, so tab-vs-spaces drift still aims the scan without the match
-  itself forgiving indentation; blank lines never seed either pass, so a stray
-  empty line elsewhere cannot hide the trimmed seed. With neither seed only a
-  short block is scanned, across every window. Candidate windows are ranked by length closeness to the block before
+  itself forgiving indentation. Blank lines never take priority over a
+  non-blank seed in either pass — they are only a fallback after both
+  non-blank passes — so a stray empty line cannot hide the trimmed seed while
+  a long drifted block with a blank line still gets an anchor. With neither
+  seed only a short block is scanned, across every window. Candidate windows are ranked by length closeness to the block before
   the distance budget, so a deep match is as reachable as one near the top. Up to three
   differing lines are listed as the file's line beside the model's, with the first
   differing character after folding, plus any whole-line surplus on either side

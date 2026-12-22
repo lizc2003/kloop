@@ -311,14 +311,19 @@ impl Scheduler {
     /// refuses to change owners, so a new session never reuses the old one;
     /// the old session's durable tasks stay under its id.
     pub fn successor(&self, inbox: Arc<Inbox>) -> Arc<Self> {
+        self.successor_with_store(inbox, self.store.clone())
+    }
+
+    /// A successor without durable storage, for a session with no transcript
+    /// file: a durable job there could never be resumed, listed, or deleted.
+    pub fn memory_only_successor(&self, inbox: Arc<Inbox>) -> Arc<Self> {
+        self.successor_with_store(inbox, None)
+    }
+
+    fn successor_with_store(&self, inbox: Arc<Inbox>, store: Option<DurableStore>) -> Arc<Self> {
         let missed_confirmation_available =
             self.state.lock().unwrap().missed_confirmation_available;
-        let successor = Self::with_parts(
-            inbox,
-            self.store.clone(),
-            Arc::clone(&self.clock),
-            self.timezone,
-        );
+        let successor = Self::with_parts(inbox, store, Arc::clone(&self.clock), self.timezone);
         successor
             .state
             .lock()

@@ -508,7 +508,9 @@ source is read under its own lease during the copy; a live source is read
 through the lease its caller already holds (rewind) or gated so its turn cannot
 interleave (server). A failure anywhere before publication leaves no file in
 the sessions directory for `--continue` or `thread/list` to pick up, and no
-other process can claim the fork in the gap between writing and opening it.
+other process can claim the fork in the gap between writing and opening it. If
+publication fails in a read-only directory where the `.tmp` cannot be
+unlinked, its contents are cleared so no complete staged transcript remains.
 `--fork` is refused for a source in an unsupported format version rather than
 copying it under the current version.
 
@@ -540,7 +542,9 @@ is retired, so a cancelled rewind or a failed prepare/publish leaves the old
 session running and nothing published (a failed publish also shuts down the
 prepared successor's scheduler). A branch whose write failed has lost its
 writer and lease and is kept in memory only rather than published, so no other
-process can claim its session id while this one continues under it. Rewind is idle-only — a running turn owns History (Ctrl+C
+process can claim its session id while this one continues under it; its
+successor scheduler keeps no durable store, so it cannot create durable jobs
+that would be unreachable without a transcript. Rewind is idle-only — a running turn owns History (Ctrl+C
 first). The orchestration lives in core (`rewind::rewind`) and the TUI swaps
 in the Config and History it hands back — the split `/clear` has. The live
 route is carried onto the branch as one `reopened` revision; if that write

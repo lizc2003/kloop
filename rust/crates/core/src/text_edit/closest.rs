@@ -208,12 +208,30 @@ fn candidate_windows(
         folded_old,
         folded_file,
         /*ignore_leading_whitespace*/ false,
+        /*include_blank*/ false,
     )
     .or_else(|| {
         find_seed(
             folded_old,
             folded_file,
             /*ignore_leading_whitespace*/ true,
+            /*include_blank*/ false,
+        )
+    })
+    .or_else(|| {
+        find_seed(
+            folded_old,
+            folded_file,
+            /*ignore_leading_whitespace*/ false,
+            /*include_blank*/ true,
+        )
+    })
+    .or_else(|| {
+        find_seed(
+            folded_old,
+            folded_file,
+            /*ignore_leading_whitespace*/ true,
+            /*include_blank*/ true,
         )
     });
     let starts: Vec<usize> = match seed {
@@ -239,13 +257,16 @@ fn candidate_windows(
 }
 
 /// The rarest line of `old_string` found in the file, paired with every file
-/// line it matches. Blank and whitespace-only lines are not seeds in either
-/// mode: an empty line elsewhere would pin windows around that unrelated
-/// spot and hide the trimmed seed that locates the real block.
+/// line it matches. Blank and whitespace-only lines are only consulted when
+/// `include_blank` is set — as a fallback after both non-blank passes — so an
+/// empty line elsewhere cannot hide the trimmed seed that locates the block,
+/// while a long block with a blank line still gets a seed when its code lines
+/// drifted too far.
 fn find_seed(
     folded_old: &[Vec<char>],
     folded_file: &[Vec<char>],
     ignore_leading_whitespace: bool,
+    include_blank: bool,
 ) -> Option<(usize, Vec<usize>)> {
     // Trim each file line once; scanning its leading whitespace per old line
     // would multiply a long indent by the old block's line count.
@@ -258,7 +279,8 @@ fn find_seed(
         .enumerate()
         .map(|(offset, line)| {
             let line = seed_text(line, ignore_leading_whitespace);
-            let hits: Vec<usize> = if line.iter().all(|character| character.is_whitespace()) {
+            let blank = line.iter().all(|character| character.is_whitespace());
+            let hits: Vec<usize> = if blank && !include_blank {
                 Vec::new()
             } else {
                 file_lines
@@ -762,6 +784,24 @@ mod tests {
         let old = "let alpha = 1;\n\nlet beta = 2;";
         let closest = closest_match(&file, old).expect("closest match");
         assert_eq!(closest.start_line, 41);
+        assert_eq!(closest.window_lines, 3);
+    }
+
+    /// A long block (over the unseeded scan limit) whose code lines each drifted
+    /// one character still uses its blank line as a fallback seed.
+    #[test]
+    fn a_long_block_uses_a_blank_line_as_a_fallback_seed() {
+        let head = format!("{}A{}", "x".repeat(64), "y".repeat(64));
+        let tail = format!("{}B{}", "x".repeat(64), "z".repeat(64));
+        let old = format!("{head}\n\n{tail}");
+        assert!(old.chars().count() > MAX_UNSEEDED_OLD_CHARS);
+        let mut lines: Vec<String> = (0..30).map(|n| format!("let filler_{n} = {n};")).collect();
+        lines[9] = head.replacen('A', "Q", 1);
+        lines[10] = String::new();
+        lines[11] = tail.replacen('B', "R", 1);
+        let file = lines.join("\n");
+        let closest = closest_match(&file, &old).expect("closest match");
+        assert_eq!(closest.start_line, 10);
         assert_eq!(closest.window_lines, 3);
     }
 

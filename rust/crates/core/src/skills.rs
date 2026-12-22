@@ -351,7 +351,6 @@ fn split_allowed_tools(raw: &str) -> Vec<&str> {
     let mut start = None;
     let mut quote = None;
     let mut escaped = false;
-    let mut previous = None;
     for (index, character) in raw.char_indices() {
         if escaped {
             escaped = false;
@@ -362,7 +361,7 @@ fn split_allowed_tools(raw: &str) -> Vec<&str> {
                 quote = None;
             }
         } else if (character == '\'' || character == '"')
-            && previous.is_none_or(|previous: char| previous.is_whitespace() || previous == '(')
+            && closes_later(raw, index + character.len_utf8(), character)
         {
             quote = Some(character);
         } else if character == '(' {
@@ -377,12 +376,26 @@ fn split_allowed_tools(raw: &str) -> Vec<&str> {
         } else if start.is_none() {
             start = Some(index);
         }
-        previous = Some(character);
     }
     if let Some(begin) = start {
         parts.push(&raw[begin..]);
     }
     parts
+}
+
+/// Whether a quote starting at `index` has a matching close before the end of
+/// the string, respecting backslash escapes (outside single quotes). An
+/// unmatched apostrophe in a path like `Read(./O'Reilly.md)` is literal.
+fn closes_later(raw: &str, index: usize, quote: char) -> bool {
+    let mut chars = raw[index..].chars();
+    while let Some(character) = chars.next() {
+        if character == '\\' && quote != '\'' {
+            chars.next();
+        } else if character == quote {
+            return true;
+        }
+    }
+    false
 }
 
 /// Split `content` into (frontmatter YAML, body) at the leading `---` fence.
@@ -718,6 +731,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(path_quote.allowed_tools.unwrap(), vec!["read_file", "grep"]);
+        // A quoted fragment can attach to a word in a Bash scope and still
+        // hide a literal parenthesis from the splitter.
+        let prefixed_quote = Skill::parse(
+            "s",
+            "/s",
+            "---\ndescription: d\nallowed-tools: Bash(echo prefix'('), Read\n---\nb",
+        )
+        .unwrap();
+        assert_eq!(
+            prefixed_quote.allowed_tools.unwrap(),
+            vec!["bash", "read_file"]
+        );
         let space_form = Skill::parse(
             "s",
             "/s",

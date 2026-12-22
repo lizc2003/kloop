@@ -283,7 +283,15 @@ impl StagedFork {
     pub fn publish(self) -> io::Result<()> {
         self.temporary
             .persist_noclobber(self.destination)
-            .map_err(|error| error.error)
+            .map_err(|error| {
+                // A read-only directory can reject both the rename and the
+                // TempPath cleanup. Clear the staged transcript through a
+                // fresh handle so an undeletable .tmp holds no fork contents.
+                if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&*error.path) {
+                    let _ = file.set_len(0);
+                }
+                error.error
+            })
     }
 }
 
