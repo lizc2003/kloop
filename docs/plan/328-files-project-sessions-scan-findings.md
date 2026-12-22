@@ -189,3 +189,22 @@
 - 验证：core lib `rewind::tests` 16、`text_edit::closest` 15、`skills::tests` 27、`scheduler::tests` 22、
   `rollout::sessions::tests` 49、`fresh_session` 过滤 6 项通过；fmt 与 `git diff --check` 通过；未跑 clippy、parity、
   真实 API 与 Windows 实机/交叉编译。
+
+## 复审修订（四）
+
+- `StagedFork` 在暂存时保留原文件的 `try_clone` 句柄，发布失败时经该句柄 `set_len(0)`，不按路径重新打开；同时用
+  `PathPersistError` 解构禁用 TempPath 的析构删除，避免删掉被替换到同一路径的别的文件。回归
+  `a_failed_publish_clears_the_original_staged_file_not_a_replacement_path` 在发布前把临时路径换成诱饵文件，断言诱饵
+  内容保持、原 inode 被清零。
+- 纯内存 rewind 分支的 scheduler 改为保留 store 但 `durable_enabled = false`（`Scheduler::memory_only_successor`），
+  普通 `successor`（`/clear` 走 `fresh_session`）重新启用；`durable_store()` 统一门控 bind/create/list/delete/claim。
+  内存分支仍拒绝 `cron_create(durable=true)`，`/clear` 后新会话可创建。端到端回归扩展现有 memory-only 测试。
+- `allowed-tools` 的引号解析只在 Bash/PowerShell 作用域内启用（按 `(` 前的基础工具名判断），普通路径作用域里的撇号
+  永远当字面字符，多个路径不再跨作用域配对；补
+  `Read(./O'Reilly.md), Grep, Read(./D'Angelo.md), Glob` 用例。
+- 短块（≤ 无种子扫描上限）不再使用空白种子后备，直接做全部窗口扫描；空白后备仅限长块。补
+  `a_stray_blank_line_does_not_replace_a_short_blocks_full_scan`；同步 DESIGN `tools.md`、`sessions.md`、
+  `skills-commands-hooks.md`。
+- 验证：core lib `rollout::sessions::tests` 50、`rewind::tests` 16、`text_edit::closest` 16、`skills::tests` 27、
+  `scheduler::tests` 22、`fresh_session` 过滤 6 项、`commands::clear::tests` 5 通过；fmt 与 `git diff --check` 通过；
+  未跑 clippy、parity、真实 API 与 Windows 实机/交叉编译。

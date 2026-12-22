@@ -351,6 +351,7 @@ fn split_allowed_tools(raw: &str) -> Vec<&str> {
     let mut start = None;
     let mut quote = None;
     let mut escaped = false;
+    let mut quote_aware = false;
     for (index, character) in raw.char_indices() {
         if escaped {
             escaped = false;
@@ -361,18 +362,27 @@ fn split_allowed_tools(raw: &str) -> Vec<&str> {
                 quote = None;
             }
         } else if (character == '\'' || character == '"')
+            && quote_aware
             && closes_later(raw, index + character.len_utf8(), character)
         {
             quote = Some(character);
         } else if character == '(' {
             depth += 1;
+            if depth == 1 {
+                let base = start.map_or("", |begin| raw[begin..index].trim());
+                quote_aware = matches!(base, "Bash" | "PowerShell");
+            }
         } else if character == ')' {
             depth = depth.saturating_sub(1);
+            if depth == 0 {
+                quote_aware = false;
+            }
         }
         if quote.is_none() && depth == 0 && (character == ',' || character.is_whitespace()) {
             if let Some(begin) = start.take() {
                 parts.push(&raw[begin..index]);
             }
+            quote_aware = false;
         } else if start.is_none() {
             start = Some(index);
         }
@@ -384,8 +394,9 @@ fn split_allowed_tools(raw: &str) -> Vec<&str> {
 }
 
 /// Whether a quote starting at `index` has a matching close before the end of
-/// the string, respecting backslash escapes (outside single quotes). An
-/// unmatched apostrophe in a path like `Read(./O'Reilly.md)` is literal.
+/// the string, respecting backslash escapes (outside single quotes).
+/// Quote syntax is only consulted inside Bash/PowerShell scopes; an apostrophe
+/// in a path like `Read(./O'Reilly.md)` is always literal.
 fn closes_later(raw: &str, index: usize, quote: char) -> bool {
     let mut chars = raw[index..].chars();
     while let Some(character) = chars.next() {
@@ -731,6 +742,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(path_quote.allowed_tools.unwrap(), vec!["read_file", "grep"]);
+        // Apostrophes in separate path scopes stay unpaired with each other.
+        let two_paths = Skill::parse(
+            "s",
+            "/s",
+            "---\ndescription: d\nallowed-tools: Read(./O'Reilly.md), Grep, Read(./D'Angelo.md), Glob\n---\nb",
+        )
+        .unwrap();
+        assert_eq!(
+            two_paths.allowed_tools.unwrap(),
+            vec!["read_file", "grep", "read_file", "glob"]
+        );
         // A quoted fragment can attach to a word in a Bash scope and still
         // hide a literal parenthesis from the splitter.
         let prefixed_quote = Skill::parse(

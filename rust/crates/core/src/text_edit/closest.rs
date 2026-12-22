@@ -219,20 +219,26 @@ fn candidate_windows(
         )
     })
     .or_else(|| {
+        // A short block still gets the exhaustive unseeded scan below; a
+        // blank line elsewhere must not pin it to the wrong place. A long
+        // block has no such scan, so a blank line is its last seed.
+        if old_chars <= MAX_UNSEEDED_OLD_CHARS {
+            return None;
+        }
         find_seed(
             folded_old,
             folded_file,
             /*ignore_leading_whitespace*/ false,
             /*include_blank*/ true,
         )
-    })
-    .or_else(|| {
-        find_seed(
-            folded_old,
-            folded_file,
-            /*ignore_leading_whitespace*/ true,
-            /*include_blank*/ true,
-        )
+        .or_else(|| {
+            find_seed(
+                folded_old,
+                folded_file,
+                /*ignore_leading_whitespace*/ true,
+                /*include_blank*/ true,
+            )
+        })
     });
     let starts: Vec<usize> = match seed {
         Some((offset, hits)) => hits
@@ -258,10 +264,10 @@ fn candidate_windows(
 
 /// The rarest line of `old_string` found in the file, paired with every file
 /// line it matches. Blank and whitespace-only lines are only consulted when
-/// `include_blank` is set — as a fallback after both non-blank passes — so an
-/// empty line elsewhere cannot hide the trimmed seed that locates the block,
-/// while a long block with a blank line still gets a seed when its code lines
-/// drifted too far.
+/// `include_blank` is set — for long blocks, as a fallback after both
+/// non-blank passes — so an empty line elsewhere cannot hide the trimmed seed
+/// or replace a short block's exhaustive scan, while a long block with a blank
+/// line still gets a seed when its code lines drifted too far.
 fn find_seed(
     folded_old: &[Vec<char>],
     folded_file: &[Vec<char>],
@@ -802,6 +808,22 @@ mod tests {
         let file = lines.join("\n");
         let closest = closest_match(&file, &old).expect("closest match");
         assert_eq!(closest.start_line, 10);
+        assert_eq!(closest.window_lines, 3);
+    }
+
+    /// For a short block, a stray exact blank line must not replace the
+    /// exhaustive unseeded scan that finds the real block nearby.
+    #[test]
+    fn a_stray_blank_line_does_not_replace_a_short_blocks_full_scan() {
+        let mut lines: Vec<String> = (0..50).map(|n| format!("let filler_{n} = {n};")).collect();
+        lines[2] = String::new();
+        lines[30] = "\tlet alpha = 11;".into();
+        lines[31] = "\t".into();
+        lines[32] = "\tlet beta = 22;".into();
+        let file = lines.join("\n");
+        let old = "let alpha = 1;\n\nlet beta = 2;";
+        let closest = closest_match(&file, old).expect("closest match");
+        assert_eq!(closest.start_line, 31);
         assert_eq!(closest.window_lines, 3);
     }
 

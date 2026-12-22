@@ -1042,6 +1042,24 @@ mod tests {
                 .create("0 9 * * *", "later", true, /*durable*/ false, None)
                 .is_ok()
         );
+        // `/clear` writes a real transcript, so the new session can use the
+        // retained durable store again.
+        let cleared = crate::commands::start_fresh_session(&rewound.cfg, &ui())
+            .await
+            .unwrap();
+        assert!(cleared.history.rollout_path().is_some());
+        cleared
+            .cfg
+            .scheduler
+            .create(
+                "0 10 * * *",
+                "stand-up after clear",
+                true,
+                /*durable*/ true,
+                None,
+            )
+            .unwrap();
+        drop(cleared);
         drop(rewound);
         let _ = std::fs::remove_dir_all(dir.path());
     }

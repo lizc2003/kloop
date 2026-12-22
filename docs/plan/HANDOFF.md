@@ -39,7 +39,9 @@ CLI `args::tests` 11，server 契约 66（2 忽略），`cargo check --workspace
 二次复审让 scheduler worker 改持弱引用并在发布失败时显式 shutdown、分支失去租约后不发布、发布失败回归检查全部目录
 条目、引号只在词边界开启、空白行不作种子；见 plan 328「复审修订（二）」。三次复审让纯内存 rewind 分支的 scheduler
 不接 durable store、只读发布失败时清空残留 `.tmp`、`allowed-tools` 引号按配对闭合判断、空白行只作非空白种子都找不到
-时的后备；见 plan 328「复审修订（三）」。
+时的后备；见 plan 328「复审修订（三）」。四次复审改为经暂存时保留的句柄清理且不删被替换的临时路径、纯内存分支保留
+store 但禁用 durable 且 `/clear` 后恢复、引号语法只在 Bash/PowerShell 作用域启用、短块跳过空白种子直接全扫描；见
+plan 328「复审修订（四）」。
 
 **Plan 327 ✅：agent 类工具：补扫第 3 批（2026-12-18）**。用户同意参考项目做法：workflow 使用自己的 `stop`，
 父回合与 workflow 互不取消；`Admitted` 增加 `memoizable`，被 No 停掉的子 agent 仍把说明文本返回脚本，但不写 journal

@@ -248,6 +248,9 @@ pub struct Scheduler {
     state: Mutex<SchedulerState>,
     inbox: Arc<Inbox>,
     store: Option<DurableStore>,
+    /// False for a memory-only branch's scheduler: the store is retained for a
+    /// later `/clear`, but durable jobs cannot be created or claimed here.
+    durable_enabled: bool,
     clock: Arc<dyn Clock>,
     timezone: SchedulerTimeZone,
     changes: watch::Sender<u64>,
@@ -286,6 +289,17 @@ impl Scheduler {
         clock: Arc<dyn Clock>,
         timezone: SchedulerTimeZone,
     ) -> Arc<Self> {
+        let durable_enabled = store.is_some();
+        Self::with_parts_and_durability(inbox, store, durable_enabled, clock, timezone)
+    }
+
+    fn with_parts_and_durability(
+        inbox: Arc<Inbox>,
+        store: Option<DurableStore>,
+        durable_enabled: bool,
+        clock: Arc<dyn Clock>,
+        timezone: SchedulerTimeZone,
+    ) -> Arc<Self> {
         let (changes, _) = watch::channel(0);
         Arc::new(Self {
             state: Mutex::new(SchedulerState {
@@ -299,10 +313,19 @@ impl Scheduler {
             }),
             inbox,
             store,
+            durable_enabled,
             clock,
             timezone,
             changes,
         })
+    }
+
+    fn durable_store(&self) -> Option<&DurableStore> {
+        if self.durable_enabled {
+            self.store.as_ref()
+        } else {
+            None
+        }
     }
 
     /// The scheduler for a session that replaces this one (`/clear`, rewind):
@@ -311,19 +334,34 @@ impl Scheduler {
     /// refuses to change owners, so a new session never reuses the old one;
     /// the old session's durable tasks stay under its id.
     pub fn successor(&self, inbox: Arc<Inbox>) -> Arc<Self> {
-        self.successor_with_store(inbox, self.store.clone())
+        self.successor_with(
+            inbox,
+            self.store.clone(),
+            /*durable_enabled*/ self.store.is_some(),
+        )
     }
 
-    /// A successor without durable storage, for a session with no transcript
-    /// file: a durable job there could never be resumed, listed, or deleted.
+    /// A successor for a session with no transcript file: it keeps the store
+    /// for a later `/clear`, but cannot create or claim durable jobs here.
     pub fn memory_only_successor(&self, inbox: Arc<Inbox>) -> Arc<Self> {
-        self.successor_with_store(inbox, None)
+        self.successor_with(inbox, self.store.clone(), /*durable_enabled*/ false)
     }
 
-    fn successor_with_store(&self, inbox: Arc<Inbox>, store: Option<DurableStore>) -> Arc<Self> {
+    fn successor_with(
+        &self,
+        inbox: Arc<Inbox>,
+        store: Option<DurableStore>,
+        durable_enabled: bool,
+    ) -> Arc<Self> {
         let missed_confirmation_available =
             self.state.lock().unwrap().missed_confirmation_available;
-        let successor = Self::with_parts(inbox, store, Arc::clone(&self.clock), self.timezone);
+        let successor = Self::with_parts_and_durability(
+            inbox,
+            store,
+            durable_enabled,
+            Arc::clone(&self.clock),
+            self.timezone,
+        );
         successor
             .state
             .lock()
@@ -351,7 +389,7 @@ impl Scheduler {
         if owner.trim().is_empty() {
             bail!("scheduler owner session is empty");
         }
-        if let Some(store) = &self.store {
+        if let Some(store) = self.durable_store() {
             store.load()?;
         }
         let mut state = self.state.lock().unwrap();
@@ -398,7 +436,7 @@ impl Scheduler {
         if self.list()?.len() >= MAX_JOBS {
             bail!("Too many scheduled jobs (max 50). Cancel one first.");
         }
-        if durable && self.store.is_none() {
+        if durable && self.durable_store().is_none() {
             bail!("durable scheduler storage is unavailable for this session");
         }
         let id = self.fresh_id()?;
@@ -429,7 +467,7 @@ impl Scheduler {
             check: check.map(str::to_string),
         };
         if durable {
-            self.store.as_ref().unwrap().transaction(|jobs| {
+            self.durable_store().unwrap().transaction(|jobs| {
                 while jobs.iter().any(|existing| existing.id == job.id) {
                     job.id = crate::resource_id::fresh("job-")?;
                     job.next_fire_at_ms = fire_at(&job.id)?;
@@ -458,7 +496,7 @@ impl Scheduler {
 
     pub fn list(&self) -> Result<Vec<ScheduledJob>> {
         let owner = self.owner()?;
-        let mut jobs = if let Some(store) = &self.store {
+        let mut jobs = if let Some(store) = self.durable_store() {
             store
                 .load()?
                 .into_iter()
@@ -488,7 +526,7 @@ impl Scheduler {
 
     pub fn delete(&self, id: &str) -> Result<()> {
         let owner = self.owner()?;
-        let mut removed = if let Some(store) = &self.store {
+        let mut removed = if let Some(store) = self.durable_store() {
             store.transaction_if_changed(|jobs| {
                 let before = jobs.len();
                 jobs.retain(|job| !(job.id == id && job.owner == owner));
@@ -838,7 +876,7 @@ impl Scheduler {
             }
             state.session_jobs = retained;
         }
-        if let Some(store) = &self.store {
+        if let Some(store) = self.durable_store() {
             match store.transaction_if_changed(|jobs| {
                 let mut due = Vec::new();
                 let mut retained = Vec::with_capacity(jobs.len());

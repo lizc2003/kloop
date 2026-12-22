@@ -273,6 +273,9 @@ pub(crate) fn fork_session(
 pub struct StagedFork {
     destination: PathBuf,
     temporary: tempfile::TempPath,
+    /// A handle to the staged inode, held so failure cleanup clears *this*
+    /// file even if the temp path was replaced by another one.
+    cleanup: std::fs::File,
 }
 
 impl StagedFork {
@@ -281,17 +284,24 @@ impl StagedFork {
     }
 
     pub fn publish(self) -> io::Result<()> {
-        self.temporary
-            .persist_noclobber(self.destination)
-            .map_err(|error| {
-                // A read-only directory can reject both the rename and the
-                // TempPath cleanup. Clear the staged transcript through a
-                // fresh handle so an undeletable .tmp holds no fork contents.
-                if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&*error.path) {
-                    let _ = file.set_len(0);
-                }
-                error.error
-            })
+        let StagedFork {
+            destination,
+            temporary,
+            cleanup,
+        } = self;
+        temporary.persist_noclobber(destination).map_err(|error| {
+            // A read-only directory can reject both the rename and the
+            // TempPath cleanup. Clear the staged transcript through the
+            // handle kept from staging, never by re-opening the temp path,
+            // and do not unlink a temp path that may now name another file.
+            let tempfile::PathPersistError {
+                error: io_error,
+                mut path,
+            } = error;
+            path.disable_cleanup(true);
+            let _ = cleanup.set_len(0);
+            io_error
+        })
     }
 }
 
@@ -334,6 +344,7 @@ pub fn stage_fork_for_writing(
         .tempfile_in(sessions_dir)?;
     let destination = session_path(sessions_dir, &session_id_of(staged.path()));
     let (file, temporary) = staged.into_parts();
+    let cleanup = file.try_clone()?;
     let mut lease = SessionLease::for_staged_fork(file, &destination)?;
     let out = fork_lines(lines, cut, src, &destination)?;
     lease.transcript_mut().write_all(out.as_bytes())?;
@@ -343,6 +354,7 @@ pub fn stage_fork_for_writing(
         StagedFork {
             destination,
             temporary,
+            cleanup,
         },
         read,
     ))
@@ -2566,6 +2578,32 @@ mod tests {
             "{error}"
         );
         assert!(sessions_by_recency(sessions.path()).is_empty());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_failed_publish_clears_the_original_staged_file_not_a_replacement_path() {
+        let path = temp_file("publish-swap-source");
+        seed_forkable(&path);
+        let dir = path.parent().unwrap();
+        let (staged, _read) = stage_fork_for_writing(&path, None, dir, false).unwrap();
+        let destination = staged.destination().to_path_buf();
+        let temporary = staged.temporary.to_path_buf();
+        let moved = dir.join("moved-fork.tmp");
+        std::fs::rename(&temporary, &moved).unwrap();
+        std::fs::write(&temporary, b"unrelated replacement").unwrap();
+        std::fs::write(&destination, b"existing destination").unwrap();
+
+        assert!(staged.publish().is_err());
+        assert_eq!(
+            std::fs::read(&temporary).unwrap(),
+            b"unrelated replacement",
+            "the replacement path must not be truncated"
+        );
+        assert_eq!(std::fs::metadata(&moved).unwrap().len(), 0);
+        let _ = std::fs::remove_file(&temporary);
+        let _ = std::fs::remove_file(&moved);
+        let _ = std::fs::remove_file(&destination);
         cleanup(&path);
     }
 
