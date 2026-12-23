@@ -10,7 +10,10 @@ classify it, else a frozen executable POSIX `sh`; WSL validates `/bin/bash`;
 native Windows uses only a validated Git for Windows `bin\bash.exe`). With a
 captured login environment the command runs non-login (`-c`) carrying it; without
 one it runs `-lc`, whose `/etc/profile` re-initialization is then the login
-behavior the user's own profile expects. Unix discovery skips non-executable
+behavior the user's own profile expects. `--mock` is the non-login exception
+without a capture: its runtime supplies an isolated login environment so the
+scripted round runs `-c` and strips `BASH_ENV`/`ENV` instead of depending on the
+machine's shell configuration. Unix discovery skips non-executable
 `sh` candidates and validates the fallback/symlink target; Windows never
 substitutes PowerShell,
 `cmd.exe`, WSL, Cygwin, BusyBox, or an arbitrary PATH `sh.exe`. stdin is closed

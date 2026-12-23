@@ -83,11 +83,14 @@ pub struct ShellLoginEnv {
     removed: BTreeSet<String>,
     replay_dir: PathBuf,
     replay_file: Arc<Mutex<Option<ReplayFile>>>,
+    /// Hermetic mode (`--mock`): never read login startup files, but have no
+    /// captured environment to replay either.
+    isolated: bool,
 }
 
 impl PartialEq for ShellLoginEnv {
     fn eq(&self, other: &Self) -> bool {
-        self.vars == other.vars && self.removed == other.removed
+        self.vars == other.vars && self.removed == other.removed && self.isolated == other.isolated
     }
 }
 
@@ -108,6 +111,18 @@ impl ShellLoginEnv {
     /// No capture: commands keep the login `-lc` form.
     pub fn none() -> Self {
         Self::default()
+    }
+
+    /// Hermetic mode: skip login startup files without replaying a capture.
+    pub fn isolated() -> Self {
+        Self {
+            isolated: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_isolated(&self) -> bool {
+        self.isolated
     }
 
     /// 是否已捕获登录环境；临时回放文件不可用时，命令仍可暂用登录 shell。
@@ -194,6 +209,14 @@ impl ShellLoginEnv {
     /// Removals are written before the additions, and the process spec applies
     /// `env_remove` last, so a name cannot survive by being inherited.
     pub(crate) fn apply(&self, spec: &mut ProcessSpec) {
+        if self.isolated {
+            // Non-login shells still read BASH_ENV/ENV when they are set;
+            // hermetic mode must not run either.
+            for name in SHELL_STARTUP_HOOKS {
+                spec.env_remove(*name);
+            }
+            return;
+        }
         if !self.is_active() {
             // No capture: the login `-lc` form keeps its own startup behavior,
             // so nothing beyond the credential scrub is touched.

@@ -124,3 +124,12 @@ plan 172 规定 provider 相关的设置只能来自 `~/.kloop/config.toml`，�
   `cargo test --locked -p kloop --test mock_hermetic`、
   `cargo test --locked -p kloop-core --lib switching_provider_re_derives_the_budget_unless_it_was_pinned` 通过；
   `cargo fmt --all -- --check`、`git diff --check` 通过；未跑 clippy、parity、真实 API 与 Windows。
+
+## 复审修订（2026-12-22）
+
+- `--mock` 的演示脚本会调真实 bash，原先 `ShellLoginEnv::none()` 让它走 `-lc` 并读本机登录配置。新增
+  `ShellLoginEnv::isolated()`：非登录 `-c`（zsh 加 `-f`）、无回放、移除 `BASH_ENV`/`ENV`；mock 运行时使用它。
+  `mock_hermetic` 写入带哨兵的 `~/.profile` 并设 `BASH_ENV`，断言它们不出现在输出。同步 DESIGN `shell.md`。
+- `mock_hermetic` 在同一 server 进程里开两个线程，各自跑完演示脚本，防回退到进程级共享脚本。
+- MCP 重试测试给每条 `tools/list` 与 refresh 任务等待加 5 秒超时，少一次重试会失败而不是挂起。
+- 更正 DESIGN `running.md`：`efforts` 与 `thinking_budget` 互斥，后者接受预算键加 `none` 作为允许集合。

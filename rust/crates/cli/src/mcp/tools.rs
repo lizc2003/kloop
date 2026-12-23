@@ -1450,7 +1450,9 @@ mod tests {
                 .await
         });
         for attempt in 0..3 {
-            let request = wire.recv().await;
+            let request = tokio::time::timeout(Duration::from_secs(5), wire.recv())
+                .await
+                .unwrap_or_else(|_| panic!("refresh stopped before attempt {attempt}"));
             assert_eq!(request["method"], "tools/list");
             if attempt < 2 {
                 wire.respond_error(&request["id"], -32000, "transient failure")
@@ -1469,7 +1471,10 @@ mod tests {
                 .await;
             }
         }
-        refresh.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), refresh)
+            .await
+            .expect("refresh did not finish")
+            .unwrap();
 
         let receipt = source.receipt();
         assert_eq!(receipt.lifecycle, McpLifecycleState::Ready);

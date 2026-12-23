@@ -240,6 +240,15 @@ fn shell_args(
     login_env: &ShellLoginEnv,
     ui: &dyn Ui,
 ) -> Vec<OsString> {
+    if login_env.is_isolated() {
+        let mut args: Vec<OsString> = Vec::with_capacity(3);
+        if bash.flavor == ShellFlavor::Zsh {
+            args.push("-f".into());
+        }
+        args.push("-c".into());
+        args.push(command.into());
+        return args;
+    }
     let replay_path = match login_env.replay_path_for_use() {
         Ok(Some(path)) => path,
         Ok(None) => return vec!["-lc".into(), command.into()],
@@ -1935,6 +1944,51 @@ mod tests {
                 .env_add
                 .iter()
                 .any(|(name, _)| name == std::ffi::OsStr::new("PATH"))
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_isolated_login_env_runs_non_login_without_replay() {
+        let shell = crate::shell_programs::ShellPrograms::test_fixture()
+            .bash
+            .expect("test shell is available");
+        let cwd = std::env::current_dir().unwrap();
+        let isolated = ShellLoginEnv::isolated();
+        let spec = super::shell_spec(
+            "true",
+            &cwd,
+            None,
+            &shell,
+            &isolated,
+            &RecordingUi::default(),
+        );
+        assert_eq!(
+            spec.args,
+            vec![
+                std::ffi::OsString::from("-c"),
+                std::ffi::OsString::from("true")
+            ]
+        );
+        for hook in ["BASH_ENV", "ENV"] {
+            assert!(
+                spec.env_remove
+                    .iter()
+                    .any(|name| name == std::ffi::OsStr::new(hook)),
+                "{hook} must not run in an isolated shell"
+            );
+        }
+        let zsh = crate::shell_programs::ShellProgram {
+            flavor: ShellFlavor::Zsh,
+            ..shell.clone()
+        };
+        assert_eq!(
+            super::shell_spec("true", &cwd, None, &zsh, &isolated, &RecordingUi::default()).args,
+            vec![
+                std::ffi::OsString::from("-f"),
+                std::ffi::OsString::from("-c"),
+                std::ffi::OsString::from("true")
+            ]
         );
     }
 

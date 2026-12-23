@@ -92,7 +92,7 @@ impl RuntimeSettings {
                 defer_threshold: kloop_core::tools::TOOL_DEFER_THRESHOLD,
                 tui: kloop_tui::TuiSettings::default(),
                 shell_programs: Arc::new(shell_programs),
-                shell_login_env: Arc::new(ShellLoginEnv::none()),
+                shell_login_env: Arc::new(ShellLoginEnv::isolated()),
                 shell_warnings,
             });
         }
@@ -1439,6 +1439,7 @@ powershell = 'C:\Program Files\PowerShell\7\pwsh.exe'
             runtime.shell_programs().as_ref(),
             &ShellPrograms::test_fixture()
         );
+        assert!(runtime.shell_login_env.is_isolated());
         assert!(runtime.shell_warnings().is_empty());
     }
 

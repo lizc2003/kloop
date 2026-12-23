@@ -59,12 +59,83 @@ fn recv_until(
     }
 }
 
+fn start_thread(
+    stdin: &mut impl Write,
+    receiver: &mpsc::Receiver<String>,
+    seen: &mut Vec<Value>,
+    request_id: u64,
+) -> String {
+    send(
+        stdin,
+        &json!({"jsonrpc": "2.0", "id": request_id, "method": "thread/start", "params": {}}),
+    );
+    let response = recv_until(receiver, seen, |m| m["id"] == request_id);
+    assert!(
+        response.get("error").is_none(),
+        "thread/start failed: {response}"
+    );
+    response["result"]["thread"]["id"]
+        .as_str()
+        .expect("thread/start must return a thread id")
+        .to_string()
+}
+
+fn run_demo_turn(
+    stdin: &mut impl Write,
+    receiver: &mpsc::Receiver<String>,
+    seen: &mut Vec<Value>,
+    request_id: u64,
+    thread_id: &str,
+) {
+    let start = seen.len();
+    send(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": request_id, "method": "turn/start",
+            "params": {"thread_id": thread_id, "input": "run the demo"}
+        }),
+    );
+    let mut answered = false;
+    let mut completed = None;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !answered || completed.is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "mock turn did not finish: {seen:?}"
+        );
+        let message = recv(receiver, seen);
+        if message["id"] == request_id {
+            assert!(
+                message.get("error").is_none(),
+                "turn/start failed: {message}"
+            );
+            answered = true;
+        }
+        if message["method"] == "turn/completed" {
+            completed = Some(message);
+        }
+    }
+    let completed = completed.unwrap();
+    assert_eq!(completed["params"]["turn"]["status"], "completed");
+    let wire = serde_json::to_string(&seen[start..]).unwrap();
+    assert!(
+        wire.contains("Demo complete:"),
+        "mock turn did not run the demo script: {wire}"
+    );
+    assert!(!wire.contains("mock exhausted"), "{wire}");
+}
+
 #[test]
 fn mock_ignores_home_config_and_runtime_environment() {
     let root = TestDir::new();
     std::fs::write(
         root.0.join("home/.kloop/config.toml"),
         "this is intentionally invalid = [\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.0.join("home/.profile"),
+        "echo SENTINEL-LOGIN-PROFILE\n",
     )
     .unwrap();
 
@@ -75,6 +146,7 @@ fn mock_ignores_home_config_and_runtime_environment() {
         .env("HOME", root.0.join("home"))
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("KLOOP_PROVIDER", "invalid-provider")
+        .env("BASH_ENV", root.0.join("home/.profile"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -117,55 +189,14 @@ fn mock_ignores_home_config_and_runtime_environment() {
         "config/read failed: {response}"
     );
 
-    send(
-        &mut stdin,
-        &json!({"jsonrpc": "2.0", "id": 3, "method": "thread/start", "params": {}}),
-    );
-    let response = recv_until(&receiver, &mut seen, |m| m["id"] == 3);
-    assert!(
-        response.get("error").is_none(),
-        "thread/start failed: {response}"
-    );
-    let thread_id = response["result"]["thread"]["id"]
-        .as_str()
-        .expect("thread/start must return a thread id")
-        .to_string();
+    let first = start_thread(&mut stdin, &receiver, &mut seen, 3);
+    run_demo_turn(&mut stdin, &receiver, &mut seen, 4, &first);
+    let second = start_thread(&mut stdin, &receiver, &mut seen, 5);
+    assert_ne!(first, second);
+    run_demo_turn(&mut stdin, &receiver, &mut seen, 6, &second);
 
-    send(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0", "id": 4, "method": "turn/start",
-            "params": {"thread_id": thread_id, "input": "run the demo"}
-        }),
-    );
-    let mut answered = false;
-    let mut completed = None;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !answered || completed.is_none() {
-        assert!(
-            Instant::now() < deadline,
-            "mock turn did not finish: {seen:?}"
-        );
-        let message = recv(&receiver, &mut seen);
-        if message["id"] == 4 {
-            assert!(
-                message.get("error").is_none(),
-                "turn/start failed: {message}"
-            );
-            answered = true;
-        }
-        if message["method"] == "turn/completed" {
-            completed = Some(message);
-        }
-    }
-    let completed = completed.unwrap();
-    assert_eq!(completed["params"]["turn"]["status"], "completed");
     let wire = serde_json::to_string(&seen).unwrap();
-    assert!(
-        wire.contains("Demo complete:"),
-        "mock turn did not run the demo script: {wire}"
-    );
-    assert!(!wire.contains("mock exhausted"), "{wire}");
+    assert!(!wire.contains("SENTINEL-LOGIN-PROFILE"), "{wire}");
     assert!(!wire.contains("SENTINEL-FALLBACK"), "{wire}");
 
     drop(stdin);
