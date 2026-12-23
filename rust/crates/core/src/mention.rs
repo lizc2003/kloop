@@ -79,16 +79,17 @@ fn is_path_char(character: char) -> bool {
 ///
 /// The end rule is shared by prompt injection and the TUI completion menu:
 /// whitespace, CJK sentence marks, unmatched closing brackets, a quote equal to
-/// the character before `@`, prose connectors after an ASCII word, and any
-/// character outside path syntax end the mention. Balanced brackets and inner
-/// apostrophes stay in the path, so `(@app/(auth)/login.tsx)` extracts
-/// `app/(auth)/login.tsx` and `@docs/O'Brien.md` keeps its apostrophe.
+/// the character before `@`, prose connectors after an ASCII word, a prose run
+/// that leads into the next mention, and any character outside path syntax end
+/// the mention. Balanced brackets and inner apostrophes stay in the path, so
+/// `(@app/(auth)/login.tsx)` extracts `app/(auth)/login.tsx` and
+/// `@docs/O'Brien.md` keeps its apostrophe.
 pub fn mention_path_end(text: &str, at: usize) -> usize {
     if text.as_bytes().get(at) != Some(&b'@') {
         return at;
     }
     let opening = text[..at].chars().next_back();
-    at + 1 + path_len(&text[at + 1..], opening)
+    path_len(text, at + 1, opening, /*virtual_at*/ false)
 }
 
 /// Whether the cursor has moved past the end of the mention starting at `at`.
@@ -96,18 +97,24 @@ pub fn mention_closed(text: &str, at: usize, cursor: usize) -> bool {
     mention_path_end(text, at) < cursor
 }
 
-/// Whether `path` written as `@path` extracts as exactly that path. The TUI
-/// menu drops entries this rejects, so accepting one can never send the model a
-/// different file than the one the user picked.
-pub fn path_is_mentionable(path: &str) -> bool {
-    !path.is_empty() && path_len(path, None) == path.len()
+/// Whether `@path` extracts as exactly `path` when the `@` follows `opening`
+/// (the character immediately before it). The TUI menu and the file search
+/// drop entries this rejects, so accepting one can never send the model a
+/// different file than the one the user picked — `'@docs/O'Brien.md` would
+/// otherwise stop at the apostrophe and read `docs/O`.
+pub fn path_is_mentionable(path: &str, opening: Option<char>) -> bool {
+    !path.is_empty() && path_len(path, 0, opening, /*virtual_at*/ true) == path.len()
 }
 
-fn path_len(rest: &str, opening: Option<char>) -> usize {
+fn path_len(text: &str, start: usize, opening: Option<char>, virtual_at: bool) -> usize {
     let mut expected: Vec<char> = Vec::new();
-    let mut chars = rest.char_indices().peekable();
-    let mut end = 0;
-    while let Some((index, character)) = chars.next() {
+    let mut index = start;
+    let mut end = start;
+    while index < text.len() {
+        let character = text[index..]
+            .chars()
+            .next()
+            .expect("index is a char boundary");
         let next = index + character.len_utf8();
         if character.is_whitespace() || is_sentence_mark(character) {
             break;
@@ -116,12 +123,14 @@ fn path_len(rest: &str, opening: Option<char>) -> usize {
             Some(Delimiter::Open(counterpart)) => {
                 expected.push(counterpart);
                 end = next;
+                index = next;
                 continue;
             }
             Some(Delimiter::Close) => {
                 if expected.last() == Some(&character) {
                     expected.pop();
                     end = next;
+                    index = next;
                     continue;
                 }
                 break;
@@ -133,57 +142,58 @@ fn path_len(rest: &str, opening: Option<char>) -> usize {
                 break;
             }
             end = next;
+            index = next;
             continue;
         }
         if !character.is_ascii() && character.is_alphanumeric() {
-            let previous = rest[..index].chars().next_back();
-            if previous.is_some_and(|character| character.is_ascii_alphanumeric()) {
-                // 连接词/「的」紧跟在 ASCII 词后按正文分隔，与 starts_mention
-                // 的回看规则一致：`@docs/README和@b.rs` 取到 `docs/README`。
-                let run_start = index;
-                let mut run_end = next;
-                while let Some(&(next_index, next_character)) = chars.peek() {
-                    if !next_character.is_ascii() && next_character.is_alphanumeric() {
-                        run_end = next_index + next_character.len_utf8();
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                let run = &rest[run_start..run_end];
-                if matches!(run, "和" | "与" | "與" | "及" | "或" | "と" | "や")
-                    || run.ends_with('的')
-                {
+            let mut run_end = next;
+            for (offset, next_character) in text[next..].char_indices() {
+                if !next_character.is_ascii() && next_character.is_alphanumeric() {
+                    run_end = next + offset + next_character.len_utf8();
+                } else {
                     break;
                 }
-                end = run_end;
-            } else {
-                end = next;
             }
+            let run = &text[index..run_end];
+            let previous = text[..index].chars().next_back();
+            let connector_after_ascii = previous
+                .is_some_and(|character| character.is_ascii_alphanumeric())
+                && (matches!(run, "和" | "与" | "與" | "及" | "或" | "と" | "や")
+                    || run.ends_with('的'));
+            // 中文正文紧跟路径并引出下一个提及（`@a.rs并参考@b.rs`）时，按
+            // `starts_mention` 的判定在正文前截断，避免把两个提及并成一个。
+            let leads_to_next_mention = text.as_bytes().get(run_end) == Some(&b'@')
+                && starts_mention_prefix(&text[..run_end], virtual_at);
+            if connector_after_ascii || leads_to_next_mention {
+                break;
+            }
+            end = run_end;
+            index = run_end;
             continue;
         }
         // 路径开头的第二个 `@`（`@@src`）是转义/普通文本，不构成路径。
-        if index == 0 && character == '@' {
+        if index == start && character == '@' {
             break;
         }
         if !is_path_char(character) {
             break;
         }
+        if character == '@' && starts_mention_prefix(&text[..index], virtual_at) {
+            break;
+        }
         end = next;
+        index = next;
     }
     end
 }
 
-/// Whether the `@` at byte `index` in `text` starts a mention.
-///
-/// 文本开头、空白、ASCII 开括号或引号、非 ASCII 非字母数字字符都能分隔提及。
-/// 紧邻 `@` 的非 ASCII 字母数字需要回看前缀，因为它也可能是文件名的一部分。
-pub fn starts_mention(text: &str, index: usize) -> bool {
-    if text.as_bytes().get(index) != Some(&b'@') {
-        return false;
-    }
-    let Some(previous) = text[..index].chars().next_back() else {
-        return true;
+/// Whether the byte at `index` starts a mention when the text before it is
+/// `prefix`. `virtual_at` emulates the leading `@` of a standalone `@path`
+/// token, so a file-search path and the text after completion take the same
+/// branch without allocating the joined token.
+fn starts_mention_prefix(prefix: &str, virtual_at: bool) -> bool {
+    let Some(previous) = prefix.chars().next_back() else {
+        return !virtual_at;
     };
     if previous.is_whitespace() {
         return true;
@@ -194,7 +204,6 @@ pub fn starts_mention(text: &str, index: usize) -> bool {
     if !previous.is_alphanumeric() {
         return true;
     }
-    let prefix = &text[..index];
     let before_prose = prefix
         .trim_end_matches(|character: char| !character.is_ascii() && character.is_alphanumeric());
     let prose = &prefix[before_prose.len()..];
@@ -209,7 +218,21 @@ pub fn starts_mention(text: &str, index: usize) -> bool {
     let before_stem = before_prose.trim_end_matches(|character: char| {
         character.is_alphanumeric() || matches!(character, '-' | '_' | '+')
     });
+    if before_stem.is_empty() && virtual_at {
+        return false;
+    }
     !before_stem.ends_with(['/', '\\', '@'])
+}
+
+/// Whether the `@` at byte `index` in `text` starts a mention.
+///
+/// 文本开头、空白、ASCII 开括号或引号、非 ASCII 非字母数字字符都能分隔提及。
+/// 紧邻 `@` 的非 ASCII 字母数字需要回看前缀，因为它也可能是文件名的一部分。
+pub fn starts_mention(text: &str, index: usize) -> bool {
+    if text.as_bytes().get(index) != Some(&b'@') {
+        return false;
+    }
+    starts_mention_prefix(&text[..index], /*virtual_at*/ false)
 }
 
 #[cfg(test)]

@@ -17,9 +17,12 @@ use ignore::WalkBuilder;
 /// cwd-relative path; an empty query lists the shallowest files. Directories are
 /// omitted — a mention resolves to a file to read.
 ///
-/// The walk is bounded by `SCAN_CAP` visited files so a giant tree can't stall
-/// the keystroke that triggered it; the ranking then trims to `cap`.
-pub fn complete_files(root: &Path, query: &str, cap: usize) -> Vec<String> {
+/// Paths the injector cannot read back in the current `opening` context are
+/// discarded before scoring and the `cap`, so uninsertable candidates cannot
+/// crowd out a valid one. The walk is bounded by `SCAN_CAP` matched files so a
+/// giant tree can't stall the keystroke that triggered it; the ranking then
+/// trims to `cap`.
+pub fn complete_files(root: &Path, query: &str, cap: usize, opening: Option<char>) -> Vec<String> {
     /// Stop collecting candidates past this many matched files — enough to rank
     /// well without walking an unbounded tree on every keystroke.
     const SCAN_CAP: usize = 4000;
@@ -42,7 +45,7 @@ pub fn complete_files(root: &Path, query: &str, cap: usize) -> Vec<String> {
             Ok(p) => p.to_string_lossy().replace('\\', "/"),
             Err(_) => continue,
         };
-        if rel.is_empty() {
+        if rel.is_empty() || !crate::mention::path_is_mentionable(&rel, opening) {
             continue;
         }
         if let Some(rank) = score(&rel, &needle) {
@@ -131,7 +134,7 @@ mod tests {
         t.write(".gitignore", "target/\n");
         t.write("target/main.o", "");
 
-        let got = complete_files(&t.0, "main", 10);
+        let got = complete_files(&t.0, "main", 10, None);
         // gitignored file excluded; the shortest basename-prefix match wins.
         assert!(
             !got.iter().any(|p| p.contains("target/")),
@@ -159,7 +162,7 @@ mod tests {
         for vcs in [".hg", ".svn", ".jj"] {
             t.write(&format!("{vcs}/store/data"), "");
         }
-        let got = complete_files(&t.0, "", 100);
+        let got = complete_files(&t.0, "", 100, None);
         assert_eq!(got.first().map(String::as_str), Some("a.txt"));
         for internal in [".git", ".hg", ".svn", ".jj"] {
             assert!(
@@ -173,24 +176,20 @@ mod tests {
     fn case_insensitive_and_path_substring() {
         let t = Tree::new("case");
         t.write("src/Config.rs", "");
-        let got = complete_files(&t.0, "src/config", 10);
+        let got = complete_files(&t.0, "src/config", 10, None);
         assert_eq!(got, vec!["src/Config.rs".to_string()]);
     }
 
     #[test]
-    fn query_can_omit_sentence_marks_inside_filenames() {
+    fn sentence_mark_paths_are_not_offered() {
         let tree = Tree::new("punctuation");
         tree.write("docs/你好，世界.md", "");
         tree.write("docs/部署、说明", "");
 
-        assert_eq!(
-            complete_files(&tree.0, "docs/你好世界", 10),
-            vec!["docs/你好，世界.md"]
-        );
-        assert_eq!(
-            complete_files(&tree.0, "docs/部署说明", 10),
-            vec!["docs/部署、说明"]
-        );
+        // CJK sentence marks end a mention in the injector, so the menu must
+        // not offer these names even when the query omits the punctuation.
+        assert!(complete_files(&tree.0, "docs/你好世界", 10, None).is_empty());
+        assert!(complete_files(&tree.0, "docs/部署说明", 10, None).is_empty());
     }
 
     #[test]
@@ -199,6 +198,27 @@ mod tests {
         for i in 0..20 {
             t.write(&format!("f{i}.txt"), "");
         }
-        assert_eq!(complete_files(&t.0, "", 5).len(), 5);
+        assert_eq!(complete_files(&t.0, "", 5, None).len(), 5);
+    }
+
+    #[test]
+    fn uninsertable_paths_are_filtered_before_the_cap() {
+        let t = Tree::new("uninsertable-cap");
+        for i in 0..8 {
+            t.write(&format!("notes {i}.md"), "");
+        }
+        t.write("notes_implementation.md", "");
+        t.write("docs/O'Brien.md", "");
+
+        let got = complete_files(&t.0, "notes", 2, None);
+        assert_eq!(got, vec!["notes_implementation.md".to_string()]);
+        // A single-quote context closes at the apostrophe, so that candidate
+        // must not be offered before the cap either.
+        let got = complete_files(&t.0, "O'Brien", 5, Some('\''));
+        assert!(got.is_empty(), "{got:?}");
+        assert_eq!(
+            complete_files(&t.0, "O'Brien", 5, None),
+            vec!["docs/O'Brien.md".to_string()]
+        );
     }
 }

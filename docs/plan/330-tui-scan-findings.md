@@ -139,3 +139,21 @@ plan 323 附带的流式帧耗时测量这次没做：要实际运行程序，�
   （8 项）、`cargo test -p kloop-core --lib inject::tests`（5 项）、`cargo test -p kloop-tui --lib`（417 项）、
   `cargo fmt -p kloop-core -p kloop-tui`、`git diff --check` 通过；未跑 workspace 全量、clippy、parity、
   真实 API 与流式帧耗时测量（移到 plan 331）。
+
+## 复审修订（2026-12-23）
+
+- 单引号里的 `@`：`path_is_mentionable` 增加 `opening: Option<char>`，按 `@` 前字符校验；TUI 在搜索前
+  把它交给 `complete_files`，在 `set_file_results` 重新过滤，并在接受补全时再校验一次，`'@docs/O` 不再
+  提供 `docs/O'Brien.md`。
+- 中文正文夹在两个提及之间：路径扫描遇到非 ASCII 字母数字段后紧跟一个 `starts_mention` 为真的 `@` 时，
+  在正文前截断，内部 `@` 若自身是新的提及起点也截断；`请看@a.rs并参考@b.rs` 两边都取出 `a.rs` 与 `b.rs`，
+  core 注入与 TUI 菜单回归均补齐。
+- 问答预览被挤到 0 行：面板有 body 且有空余预算时优先省掉空白分隔行，至少留一行预览；body 没有可见行
+  时不追加 `PgUp/PgDn scroll`。渲染回归 `question_panel_preview_survives_a_full_panel` 断言布局后的行与翻页。
+- 搜索名额：`complete_files` 在计分和截断到 `cap` 前用 `path_is_mentionable` 过滤，含空格/句读/引号冲突
+  的文件不再挤掉可插入候选；`sentence_mark_paths_are_not_offered` 与 `uninsertable_paths_are_filtered_before_the_cap`
+  覆盖。
+- 验证：core `mention` 8 项、`inject::tests` 5 项、`fs_complete` 6 项、tui lib 418 项通过（跳过
+  `a_pasted_unix_socket_is_rejected_as_non_regular`，该用例在沙箱内 `UnixListener::bind` 报
+  `Operation not permitted`）、`cargo check -p kloop-core -p kloop-tui --all-targets`、fmt、
+  `git diff --check`；未跑 clippy、parity、真实 API。

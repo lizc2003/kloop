@@ -2994,6 +2994,61 @@ mod tests {
         assert_eq!(body(&app), vec!["preview of the second"]);
     }
 
+    /// 四个带两行说明的选项会把面板撑满到最大高度；预览仍必须至少露出一行并
+    /// 真的能用 PgUp/PgDn 翻动，不能只在 Panel.body 里有内容。
+    #[test]
+    fn question_panel_preview_survives_a_full_panel() {
+        use kloop_core::interaction::Question;
+        use kloop_core::interaction::QuestionOption;
+        use kloop_core::interaction::QuestionRequest;
+
+        let mut app = App::new("s".into());
+        let (reply, _rx) = tokio::sync::oneshot::channel();
+        app.apply(crate::events::AgentEvent::Question {
+            req: QuestionRequest {
+                questions: vec![Question {
+                    question: "Which way?".into(),
+                    header: "Next step".into(),
+                    options: (1..=4)
+                        .map(|index| QuestionOption {
+                            label: format!("Option {index}"),
+                            description: "long enough description to wrap onto a second row \
+                                because this sentence keeps going past the option text width"
+                                .into(),
+                            preview: Some(
+                                (1..=10)
+                                    .map(|line| format!("preview {index}.{line}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            ),
+                        })
+                        .collect(),
+                    multi_select: false,
+                }],
+                metadata: None,
+            },
+            reply,
+        });
+
+        let panel = active_panel(&app, 60).expect("a question owns the keyboard");
+        let layout = choice::panel_lines(&panel, 60, 20, 0);
+        let rows: Vec<String> = layout.lines.iter().map(line_text).collect();
+        assert!(
+            rows.iter().any(|row| row == "preview 1.1"),
+            "the preview is visible in the laid-out panel: {rows:?}"
+        );
+        assert!(
+            rows.last().unwrap().contains("PgUp/PgDn"),
+            "the preview really scrolls: {rows:?}"
+        );
+        let scrolled = choice::panel_lines(&panel, 60, 20, 2);
+        let rows: Vec<String> = scrolled.lines.iter().map(line_text).collect();
+        assert!(
+            rows.iter().any(|row| row == "preview 1.3"),
+            "paging moves the preview: {rows:?}"
+        );
+    }
+
     #[test]
     fn question_panel_keeps_progress_visible_with_long_titles() {
         use kloop_core::interaction::Question;

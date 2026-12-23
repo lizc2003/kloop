@@ -505,6 +505,12 @@ mod tests {
         assert_eq!(find_mentions("看看@src/c++/a.cc"), vec!["src/c++/a.cc"]);
         assert_eq!(find_mentions("看@docs/O'Brien.md"), vec!["docs/O'Brien.md"]);
         assert_eq!(find_mentions("@图标@2x.png"), vec!["图标@2x.png"]);
+        // A Chinese prose run between two files must not merge the mentions.
+        assert_eq!(find_mentions("请看@a.rs并参考@b.rs"), vec!["a.rs", "b.rs"]);
+        assert_eq!(
+            find_mentions("请看@docs/设计.md并参考@b.rs"),
+            vec!["docs/设计.md", "b.rs"]
+        );
         for text in [
             "https://example.org/@docs/index.md",
             "packages/@README.md",

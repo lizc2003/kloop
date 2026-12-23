@@ -1902,6 +1902,13 @@ impl App {
         (!self.composer.range_touches_atom(target.range)).then_some(target)
     }
 
+    /// 补全写回时 `@` 前的字符：同形引号会提前闭合提及，候选校验要按它来。
+    pub(crate) fn file_mention_opening(&self, target: &menu::CompletionTarget) -> Option<char> {
+        let text = self.composer.text();
+        text.get(..target.range.start().get())
+            .and_then(|prefix| prefix.chars().next_back())
+    }
+
     /// A key while a completion popup is open. `Some(cmd)` when the popup consumed
     /// it (navigation / accept / cancel); `None` to let it fall through to
     /// composer editing (which then re-syncs via [`App::after_edit`]).
@@ -1948,6 +1955,14 @@ impl App {
                 return;
             }
             if let Some(item) = popup.selected() {
+                if popup.target.kind == menu::PopupKind::File
+                    && !kloop_core::mention::path_is_mentionable(
+                        &item.label,
+                        self.file_mention_opening(&popup.target),
+                    )
+                {
+                    return;
+                }
                 self.composer
                     .replace_range(popup.target.range, popup.target.cursor, &item.insert);
             }
@@ -1961,7 +1976,8 @@ impl App {
         if self.detect_trigger().as_ref() != Some(&target) || target.kind != menu::PopupKind::File {
             return;
         }
-        let items = menu::file_items(paths);
+        let opening = self.file_mention_opening(&target);
+        let items = menu::file_items(paths, opening);
         self.popup = (!items.is_empty()).then_some(menu::Popup {
             target,
             items,
@@ -5993,6 +6009,26 @@ mod tests {
             assert_eq!(app.on_key(80, key(KeyCode::Enter)), Command::None);
             assert_eq!(app.composer.text(), format!("@{path} "));
         }
+    }
+
+    #[test]
+    fn quote_context_drops_paths_the_injector_cannot_read_back() {
+        let mut app = app_with_commands();
+        let Command::SearchFiles(target) = app.paste_text("'@docs/O") else {
+            panic!("expected file search");
+        };
+        app.set_file_results(target, vec!["docs/O'Brien.md".into()]);
+        assert!(
+            app.popup.is_none(),
+            "a single-quoted mention ends at the apostrophe"
+        );
+
+        let mut app = app_with_commands();
+        let Command::SearchFiles(target) = app.paste_text("\"@docs/O") else {
+            panic!("expected file search");
+        };
+        app.set_file_results(target, vec!["docs/O'Brien.md".into()]);
+        assert!(app.popup.is_some(), "a double quote does not close on '");
     }
 
     #[test]

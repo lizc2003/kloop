@@ -121,12 +121,13 @@ pub fn slash_items(commands: &[CommandInfo], query: &str) -> Vec<MenuItem> {
         .collect()
 }
 
-pub fn file_items(paths: Vec<String>) -> Vec<MenuItem> {
+pub fn file_items(paths: Vec<String>, opening: Option<char>) -> Vec<MenuItem> {
     paths
         .into_iter()
         // 与 core 的 `@file` 文件注入共用一条结束规则：菜单不提供 core 取不全的
-        // 路径（含空白、句读或 `@@` 开头等），否则用户以为文件发出去了。
-        .filter(|path| kloop_core::mention::path_is_mentionable(path))
+        // 路径（含空白、句读、`@@` 开头，或被 `opening` 引号提前闭合等），否则
+        // 用户以为文件发出去了。
+        .filter(|path| kloop_core::mention::path_is_mentionable(path, opening))
         .map(|path| MenuItem {
             insert: format!("@{path}"),
             detail: String::new(),
@@ -368,6 +369,7 @@ mod tests {
                 "请看@docs/README和".len(),
                 "b.rs",
             ),
+            ("请看@a.rs并参考@b.rs", "请看@a.rs并参考".len(), "b.rs"),
             (
                 "请对比@Makefile和@Dockerfile",
                 "请对比@Makefile和".len(),
@@ -474,7 +476,7 @@ mod tests {
     #[test]
     fn file_items_preserve_path_and_add_trigger() {
         assert_eq!(
-            file_items(vec!["src/main.rs".into()]),
+            file_items(vec!["src/main.rs".into()], None),
             vec![MenuItem {
                 label: "src/main.rs".into(),
                 detail: String::new(),
@@ -485,16 +487,19 @@ mod tests {
 
     #[test]
     fn file_items_drop_paths_the_injector_cannot_read_back() {
-        let items = file_items(vec![
-            "src/main.rs".into(),
-            "docs/设计.md".into(),
-            "app/(auth)/login.tsx".into(),
-            "docs/O'Brien.md".into(),
-            "My Notes/a.md".into(),
-            "docs/你好，世界.md".into(),
-            "@scope/pkg.ts".into(),
-            "src/plain".into(),
-        ]);
+        let items = file_items(
+            vec![
+                "src/main.rs".into(),
+                "docs/设计.md".into(),
+                "app/(auth)/login.tsx".into(),
+                "docs/O'Brien.md".into(),
+                "My Notes/a.md".into(),
+                "docs/你好，世界.md".into(),
+                "@scope/pkg.ts".into(),
+                "src/plain".into(),
+            ],
+            None,
+        );
         let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
         assert_eq!(
             labels,
@@ -505,6 +510,13 @@ mod tests {
                 "docs/O'Brien.md",
                 "src/plain",
             ]
+        );
+        // Inside a single-quoted mention the apostrophe closes the path early:
+        // `docs/O'Brien.md` would only read back as `docs/O`.
+        assert!(file_items(vec!["docs/O'Brien.md".into()], Some('\'')).is_empty());
+        assert_eq!(
+            file_items(vec!["docs/O'Brien.md".into()], Some('"')).len(),
+            1
         );
     }
 

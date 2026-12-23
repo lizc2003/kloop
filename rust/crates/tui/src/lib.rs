@@ -1546,6 +1546,7 @@ where
 fn spawn_file_search(
     cwd: std::path::PathBuf,
     target: menu::CompletionTarget,
+    opening: Option<char>,
     seq: u64,
     popup_generation: u64,
     latest: Arc<std::sync::atomic::AtomicU64>,
@@ -1558,7 +1559,7 @@ fn spawn_file_search(
             return;
         }
         let paths = tokio::task::spawn_blocking(move || {
-            kloop_core::fs_complete::complete_files(&cwd, &query, menu::FILE_MENU_MAX)
+            kloop_core::fs_complete::complete_files(&cwd, &query, menu::FILE_MENU_MAX, opening)
         })
         .await
         .unwrap_or_default();
@@ -1781,9 +1782,11 @@ impl UiState {
     /// [`UiTask`] and is dropped if the query moved on.
     fn search_files(&mut self, target: menu::CompletionTarget) {
         let seq = self.file_search_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let opening = self.app.file_mention_opening(&target);
         spawn_file_search(
             self.cwd.clone(),
             target,
+            opening,
             seq,
             self.app.popup_generation(),
             Arc::clone(&self.file_search_seq),
@@ -3025,6 +3028,7 @@ mod tests {
         spawn_file_search(
             root.clone(),
             target("alpha"),
+            None,
             1,
             0,
             Arc::clone(&latest),
@@ -3034,6 +3038,7 @@ mod tests {
         spawn_file_search(
             root.clone(),
             target("beta"),
+            None,
             2,
             0,
             Arc::clone(&latest),

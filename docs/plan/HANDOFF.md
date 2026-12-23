@@ -24,7 +24,7 @@
 
 ## 最近完成
 
-**Plan 330 ✅：TUI：补扫第 6 批的发现（2026-12-23）**。单选问答面板的 body 跟随光标显示选项 preview，
+**Plan 330 ✅：TUI：补扫第 6 批的发现（2026-12-23，含复审修订）**。单选问答面板的 body 跟随光标显示选项 preview，
 换项、进入自由输入或推进到下一题时滚动归零；「命令等回合结束再执行」提示只在 `running` 时出现；
 `@` 提及结束判定收进 `kloop_core::mention::mention_path_end`，正文注入与 TUI 菜单共用（Unicode 路径、
 成对括号、内部 `@` 取完整，空白/句读/未配对闭合符结束），菜单用 `path_is_mentionable` 过滤 core 取不全的
@@ -33,7 +33,9 @@
 记模型逻辑、路由冻结、后台/排队状态行（`TrackedRows`）、note 追加与面板覆盖层判定各收成一份。同步 DESIGN
 `tui.md` 和 `skills-commands-hooks.md`。验证：core `mention` 8 项、`inject::tests` 5 项、tui lib 417 项、
 `cargo check -p kloop-core -p kloop-tui --all-targets`、fmt、`git diff --check`；未跑 workspace 全量、clippy、
-parity、真实 API。流式帧耗时测量留给 plan 331。
+parity、真实 API。流式帧耗时测量留给 plan 331。复审修订：`@` 候选按 `@` 前引号上下文校验，中文正文夹在
+两个提及间按 `starts_mention` 截断（`@a.rs并参考@b.rs` 取两个），`complete_files` 在截断名额前过滤不可插入
+路径，问答预览在满面板时优先于空白分隔行且无可见 body 行时不显示 `PgUp/PgDn`。
 
 **Plan 328 ✅：文件、项目与会话：补扫第 4 批（2026-12-21）**。glob 工具把完整 `pattern` 当作一条 override，grep 的
 `glob` 过滤仍按空白/逗号拆分；`edit_file` 最近匹配在无原样种子时先按去行首空白找种子（缩进不一致也能命中），彻底

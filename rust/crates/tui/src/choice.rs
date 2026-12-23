@@ -24,6 +24,9 @@ use crate::text_layout::wrap;
 /// push the rest of the list off screen.
 const DETAIL_ROWS: usize = 2;
 
+/// 有 body 时至少让它露出一行：压缩到 0 行再挂 `PgUp/PgDn scroll` 是假的。
+const BODY_MIN_ROWS: usize = 1;
+
 pub(crate) const QUESTION_PREFIX: &str = "Your answer > ";
 
 /// One selectable row: a label, plus an optional dim explanation under it.
@@ -153,12 +156,20 @@ pub fn panel_lines(panel: &Panel, width: usize, max_rows: usize, scroll: usize) 
         + usize::from(choice_height > 0)
         + hint_rows;
     let gaps = blocks.saturating_sub(1);
-    let body_rows = if panel.body.is_empty() {
-        0
+    let (body_rows, separate) = if panel.body.is_empty() {
+        (0, budget >= gaps)
     } else {
-        budget.saturating_sub(gaps + 1)
+        let with_gaps = budget.saturating_sub(gaps + 1);
+        if with_gaps >= BODY_MIN_ROWS {
+            (with_gaps, true)
+        } else if budget >= BODY_MIN_ROWS {
+            // 预览比空白分隔更值钱：先省掉分隔行，把剩余预算留给 body，
+            // 否则选项列表会把 preview 挤到 0 行却仍提示可以翻页。
+            (budget, false)
+        } else {
+            (with_gaps, budget >= gaps)
+        }
     };
-    let separate = if body_rows > 0 { true } else { budget >= gaps };
     let (body, scroll, more_above, more_below) = window_lines(&panel.body, scroll, body_rows);
 
     let mut sections: Vec<Vec<Line<'static>>> = Vec::new();
@@ -181,7 +192,7 @@ pub fn panel_lines(panel: &Panel, width: usize, max_rows: usize, scroll: usize) 
     if hint_rows == 1 {
         // 通用面板的防御性契约：即使调用方组合 editor 与 body，也不能在
         // 不绑定 PgUp/PgDn 的编辑阶段因 body 裁剪而宣告翻页键。
-        let hint = if panel.editor.is_none() && (more_above || more_below) {
+        let hint = if panel.editor.is_none() && body_rows > 0 && (more_above || more_below) {
             format!("{} · PgUp/PgDn scroll", panel.hint)
         } else {
             panel.hint.clone()
@@ -465,7 +476,7 @@ mod tests {
         assert!(!rows.iter().any(|row| row.starts_with("line ")));
         assert!(rows.iter().any(|row| row == "> 1. Yes"));
         assert!(rows.iter().any(|row| row == "  3. No"));
-        assert_eq!(rows.last().unwrap(), "Enter select · PgUp/PgDn scroll");
+        assert_eq!(rows.last().unwrap(), "Enter select");
     }
 
     /// The body scrolls under a fixed frame, and an offset past the end
@@ -632,7 +643,7 @@ mod tests {
     #[test]
     fn a_degenerate_panel_keeps_the_hint() {
         let layout = panel_lines(&panel(), 40, 1, 0);
-        assert_eq!(texts(&layout), vec!["Enter select · PgUp/PgDn scroll"]);
+        assert_eq!(texts(&layout), vec!["Enter select"]);
         assert!(panel_lines(&panel(), 0, 30, 0).lines.is_empty());
         assert!(panel_lines(&panel(), 40, 0, 0).lines.is_empty());
     }
