@@ -233,14 +233,13 @@ cargo run -- --mock
 # There is no scope above the profile for
 # either model or effort: both belong to the provider that has to send them,
 # and the profile's own `effort` seeds the session effort that /effort then
-# owns. Its spelling is checked at load, and so is every [models."<id>"]
-# declaration it can reach. `efforts` and `thinking_budget` are mutually
+# owns. Its spelling is checked at load. `efforts` and `thinking_budget` are mutually
 # exclusive — declaring both is a parse error. A model with `efforts` accepts
 # exactly that list; a model with `thinking_budget` accepts its budget keys
-# plus `none` (which renders as disabled thinking). A profile's `effort` that
-# contradicts the declared set of its default or allowlisted models is a
-# startup error naming the profile and model; a model declaring neither leaves
-# the answer to the provider's own error.
+# plus `none` (which renders as disabled thinking on Messages). At startup,
+# each profile's `effort` is checked against the declared levels of its default
+# model. Other models in the allowlist can declare their own levels. A model
+# declaring neither leaves the answer to the provider's own error.
 # Provider/search keys are stripped from model-controlled shell environments.
 #
 # Reasoning is one knob: `effort` (profile key or /effort). How it

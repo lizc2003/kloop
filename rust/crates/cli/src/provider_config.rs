@@ -172,14 +172,11 @@ fn resolve_table(table: Option<&toml::Table>) -> Result<ResolvedProviderSettings
     // `parse_profile` already refused a `model` outside `models`, and the
     // initial model is now exactly that field — nothing left to re-check.
     let initial_model = profile.model.clone();
-    let mut effort_checks = Vec::new();
-    for (id, profile) in &file.profiles {
-        if let Some(effort) = profile.effort {
-            for model in &profile.models {
-                effort_checks.push((id.clone(), model.clone(), effort));
-            }
-        }
-    }
+    let default_efforts: Vec<_> = file
+        .profiles
+        .iter()
+        .filter_map(|(id, profile)| Some((id.clone(), profile.model.clone(), profile.effort?)))
+        .collect();
     let mut entries = Vec::with_capacity(file.profiles.len());
     for (id, profile) in file.profiles {
         let base = profile.base_url.clone();
@@ -239,11 +236,8 @@ fn resolve_table(table: Option<&toml::Table>) -> Result<ResolvedProviderSettings
     catalog
         .check_thinking_budgets()
         .map_err(anyhow::Error::msg)?;
-    // A declared effort set is a claim the user made after testing; contradicting
-    // it is a config mistake, and finding it at startup beats finding it in a 400
-    // halfway through the first turn. A profile's effort applies to every model
-    // in its allowlist, so each declared model is checked, not just the default.
-    for (profile_id, model, effort) in effort_checks {
+    // 白名单可以包含推理档位不同的模型。启动时只校验 profile 的默认配对。
+    for (profile_id, model, effort) in default_efforts {
         if catalog.effort_supported(&model, effort) {
             continue;
         }
@@ -1284,10 +1278,8 @@ auth_header = { Authorization = "Bearer key" }
         assert!(with_effort("none", "[models.m]\nefforts = [\"none\", \"low\"]\n").is_ok());
     }
 
-    /// A non-initial profile's effort is checked too, including every model in
-    /// its allowlist that declared an effort set — not just its default model.
     #[test]
-    fn declared_efforts_gate_every_profile_and_allowlisted_model() {
+    fn declared_efforts_gate_each_profile_default_model_only() {
         let raw = r#"
 provider = "a"
 
@@ -1301,28 +1293,28 @@ wire_api = "responses"
 auth_header = { Authorization = "Bearer k" }
 model = "m2"
 models = ["m2", "m3"]
-effort = "max"
+effort = "xhigh"
 
 [models.m2]
-efforts = ["low", "high"]
-"#;
-        assert_eq!(
-            resolve(Some(raw)).map(|_| ()).unwrap_err().to_string(),
-            "providers.b.effort 'max' is not among the efforts declared for model 'm2' \
-             (declared: low, high)"
-        );
+efforts = ["high", "xhigh"]
 
-        let allowlisted = raw.replace(
-            "[models.m2]\nefforts = [\"low\", \"high\"]",
-            "[models.m3]\nefforts = [\"low\"]",
-        );
+[models.m3]
+efforts = ["low", "high", "max"]
+"#;
+        // 同一 profile 可提供档位集不同的备用模型。
+        let active = raw.replace("provider = \"a\"", "provider = \"b\"");
+        let route = resolve(Some(&active)).unwrap().initial_route();
+        assert_eq!(route.model(), "m2");
+        assert_eq!(route.effort(), Some(ReasoningEffort::XHigh));
+
+        let incompatible_default = raw.replace("model = \"m2\"", "model = \"m3\"");
         assert_eq!(
-            resolve(Some(&allowlisted))
+            resolve(Some(&incompatible_default))
                 .map(|_| ())
                 .unwrap_err()
                 .to_string(),
-            "providers.b.effort 'max' is not among the efforts declared for model 'm3' \
-             (declared: low)"
+            "providers.b.effort 'xhigh' is not among the efforts declared for model 'm3' \
+             (declared: low, high, max)"
         );
     }
 

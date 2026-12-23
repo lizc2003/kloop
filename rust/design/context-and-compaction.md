@@ -110,10 +110,11 @@ refused rather than the pre-compaction estimate.
 
 `[models."<id>"]` may also declare `efforts`, the reasoning levels that model
 accepts. Omitting the key declares nothing and every level is allowed — the
-provider still gets to refuse. Declaring it makes the check local: a configured
-`effort` outside the list fails at startup, and `/effort` refuses on the spot
-instead of spending a request to find out. An empty array is rejected rather than
-read as "supports nothing" — write `["none"]` for that. **A declared list means
+provider still gets to refuse. At startup, each profile's configured `effort`
+is checked against its default model's list. Other models in the allowlist can
+declare their own levels. `/effort` checks the model selected for the session.
+An empty array is rejected rather than read as "supports nothing" — write
+`["none"]` for that. **A declared list means
 exactly that list, `none` included**: on the two OpenAI rails `none` leaves kloop
 as an ordinary wire value (`"effort": "none"`) that a model can reject like any
 other, so exempting it would wave through the one value the list was written to

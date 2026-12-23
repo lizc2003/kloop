@@ -133,3 +133,9 @@ plan 172 规定 provider 相关的设置只能来自 `~/.kloop/config.toml`，�
 - `mock_hermetic` 在同一 server 进程里开两个线程，各自跑完演示脚本，防回退到进程级共享脚本。
 - MCP 重试测试给每条 `tools/list` 与 refresh 任务等待加 5 秒超时，少一次重试会失败而不是挂起。
 - 更正 DESIGN `running.md`：`efforts` 与 `thinking_budget` 互斥，后者接受预算键加 `none` 作为允许集合。
+
+## 收窄启动校验（2026-12-23）
+
+实际配置中同一 profile 可以列出接受不同推理档位的模型。第 1.3 节的启动校验收回到每个 profile 的默认模型，已有的显式档位
+选择仍按目标模型校验。回归覆盖默认模型接受 `xhigh`、备用模型档位集不含 `xhigh` 时启动成功，以及未选中 profile 的默认模型
+确实不接受其配置档位时仍报错。
