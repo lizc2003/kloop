@@ -1268,8 +1268,7 @@ pub(crate) fn config_from_settings(
             .initial_context_window()
             .or(Some(DEFAULT_CONTEXT_WINDOW)),
         // Always derived per (provider, model) and re-derived on every
-        // `/provider` switch. `Pinned` is what `/context` sets at runtime;
-        // configuration no longer produces it.
+        // `/provider` switch; only test fixtures pin a fixed window.
         context_budget: kloop_core::config::ContextBudgetSource::Catalog {
             fallback: Some(DEFAULT_CONTEXT_WINDOW),
         },

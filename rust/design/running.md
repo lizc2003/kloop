@@ -206,7 +206,7 @@ cargo run -- --mock
 # Every configured profile declares a stable id, API family, default model, and
 # ordered model allowlist. Unselected profiles may be unavailable because their
 # credential is absent; they remain visible with a bounded availability code and
-# are checked only when selected. No model discovery or credential editing occurs
+# connect lazily when selected. No model discovery or credential editing occurs
 # at runtime. kloop appends /v1/messages, /chat/completions, or /responses.
 
 # The file is the whole of it (plan 172). No environment variable names a
@@ -233,8 +233,11 @@ cargo run -- --mock
 # There is no scope above the profile for
 # either model or effort: both belong to the provider that has to send them,
 # and the profile's own `effort` seeds the session effort that /effort then
-# owns. Only the spelling is checked at load: which levels a model takes is
-# the model's own contract, stated in its own error.
+# owns. Its spelling is checked at load, and so is every [models."<id>"]
+# declaration it can reach: a profile's effort (or a model's thinking_budget
+# keys) that contradicts the declared `efforts` of the profile's default or
+# allowlisted models is a startup error naming the profile and model. A model
+# that declares no `efforts` leaves the answer to the provider's own error.
 # Provider/search keys are stripped from model-controlled shell environments.
 #
 # Reasoning is one knob: `effort` (profile key or /effort). How it
@@ -432,7 +435,7 @@ cargo run -- --image screenshot.png
 
 # native agent protocol server on stdio (see Native agent protocol)
 cargo run -- app-server            # alias: cargo run -- --serve
-cargo run -- app-server --mock     # keyless: scripted provider behind the protocol
+cargo run -- app-server --mock     # keyless: scripted provider per thread behind the protocol
 
 # sessions (-c = --continue, -r = --resume, mirroring cc)
 cargo run -- --list-sessions   # this project's sessions, most recent first

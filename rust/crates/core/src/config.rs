@@ -267,10 +267,11 @@ pub struct EffectiveWorkspace {
 /// selection) is the caller's concern — see the CLI crate.
 /// Where the session's context budget comes from. A `/provider` switch may
 /// re-derive a catalog-derived budget for the new (provider, model) pair, but
-/// must leave a number the environment named alone.
+/// must leave a pinned fixed window alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContextBudgetSource {
-    /// `KLOOP_CONTEXT_WINDOW` named it, including `off`.
+    /// A fixed window pinned by tests; production always derives the budget
+    /// from the catalog.
     Pinned,
     /// Derived from the catalog; `fallback` applies when neither the model nor
     /// the gateway declares a window.
@@ -1148,7 +1149,7 @@ mod context_budget_tests {
     }
 
     #[test]
-    fn switching_provider_re_derives_the_budget_unless_the_env_pinned_it() {
+    fn switching_provider_re_derives_the_budget_unless_it_was_pinned() {
         let catalog = catalog();
         let route = |id: &str| catalog.initial_route(id, None).unwrap();
 
@@ -1176,7 +1177,7 @@ mod context_budget_tests {
             cfg.clone_with_provider_route(route("bare")).context_window,
             Some(200_000)
         );
-        // A number the environment named survives the switch untouched.
+        // A pinned window survives the switch untouched.
         cfg.context_budget = ContextBudgetSource::Pinned;
         assert_eq!(
             cfg.clone_with_provider_route(route("narrow"))

@@ -40,9 +40,9 @@ use kloop_core::permissions::Decision;
 use kloop_protocol::AssistantBlock;
 
 /// Combine the positional prompt and piped stdin into the turn's user message.
-/// Either source alone is fine; both present are joined with a newline (cc's
-/// shape, `main.tsx:1030-1061`). Neither present is an error — headless has
-/// nothing to run.
+/// Either source alone is fine; both present are joined with a newline, the
+/// same shape as the reference product's non-interactive entry. Neither
+/// present is an error — headless has nothing to run.
 pub(crate) fn assemble_prompt(positional: Option<&str>, stdin: Option<&str>) -> Result<String> {
     let positional = positional.map(str::trim).filter(|s| !s.is_empty());
     let stdin = stdin.map(str::trim).filter(|s| !s.is_empty());

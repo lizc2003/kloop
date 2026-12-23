@@ -83,8 +83,7 @@ impl HookEvent {
     /// config error; None on the events that have no such subject, where a
     /// matcher is a config error rather than a filter that quietly never
     /// applies. Tool events match the tool name and sub-agent events match the
-    /// agent type — the split cc (`hooks.ts:1779`), codex
-    /// (`HOOK_EVENT_NAMES_WITH_MATCHERS`) and grok (`match_value`) all make.
+    /// agent type — the split the reference products all make.
     pub fn matcher_subject(self) -> Option<&'static str> {
         match self {
             HookEvent::PreTool | HookEvent::PostTool => Some("tool name"),

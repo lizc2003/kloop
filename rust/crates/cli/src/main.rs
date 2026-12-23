@@ -251,10 +251,10 @@ impl SessionState {
             return Ok(None);
         };
         // Every session — fresh, resumed or forked — opens on the route a new
-        // session would open on: `model_provider`/`model` (and their env overrides)
-        // as they read right now. A `/provider` switch belongs to the conversation
-        // that ran it, not to the file it left behind, so reopening re-asserts the
-        // configured default and records the hop when it differs.
+        // session would open on: `provider`/`model` as configured right now.
+        // A `/provider` switch belongs to the conversation that ran it, not to
+        // the file it left behind, so reopening re-asserts the configured
+        // default and records the hop when it differs.
         let (session_route, reopened) = history
             .adopt_or_initialize_provider_route(&process.provider.initial_route())
             .map_err(anyhow::Error::new)?;
@@ -536,7 +536,15 @@ fn serve_config_factory(
         )?;
         let current_provider = cfg.provider_route.provider_id().to_string();
         let current_model = cfg.provider_route.model().to_string();
-        cfg.provider_catalog = Arc::clone(&catalog);
+        // `--mock` builds a fresh scripted provider in `config_from_settings`;
+        // the process catalog's mock entry has an empty script, so keep the
+        // thread's own catalog instead of overwriting it.
+        let catalog = if args.mock {
+            Arc::clone(&cfg.provider_catalog)
+        } else {
+            cfg.provider_catalog = Arc::clone(&catalog);
+            Arc::clone(&catalog)
+        };
         if options.provider_id.is_some() || options.model.is_some() {
             let provider_id = options
                 .provider_id

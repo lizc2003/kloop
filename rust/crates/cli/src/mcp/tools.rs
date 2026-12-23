@@ -802,25 +802,6 @@ fn advertised(def: ToolDef) -> McpToolDefinition {
     }
 }
 
-#[cfg(test)]
-async fn retry_tool_refresh_with_delays<F, Fut>(delays: &[Duration], mut refresh: F) -> Result<()>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<()>>,
-{
-    let mut last_error = None;
-    for attempt in 0..=delays.len() {
-        match refresh().await {
-            Ok(()) => return Ok(()),
-            Err(error) => last_error = Some(error),
-        }
-        if let Some(delay) = delays.get(attempt) {
-            tokio::time::sleep(*delay).await;
-        }
-    }
-    Err(last_error.expect("refresh loop always attempts at least once"))
-}
-
 pub(super) fn spawn_tool_refresh(
     lifecycle: &McpLifecycleOwner,
     source: Arc<McpToolSource>,
@@ -1432,35 +1413,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_refresh_retries_transient_failures_with_a_bound() {
-        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen = attempts.clone();
-        retry_tool_refresh_with_delays(&[Duration::ZERO, Duration::ZERO], move || {
-            let seen = seen.clone();
-            async move {
-                let attempt = seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if attempt < 2 {
-                    bail!("transient refresh failure");
-                }
-                Ok(())
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 3);
+    async fn refresh_succeeds_when_a_retry_reaches_the_server() {
+        let (resource_server, mut wire) = resource_pair("fixture");
+        let client = resource_server
+            .source
+            .state
+            .read()
+            .unwrap()
+            .client
+            .clone()
+            .unwrap();
+        let server = McpServerConfig {
+            name: "fixture".into(),
+            transport: McpTransport::Stdio {
+                command: vec!["unused".into()],
+                env: BTreeMap::new(),
+            },
+            readonly_tools: Vec::new(),
+            trust_readonly_hint: false,
+        };
+        let source = build_source(
+            &server,
+            client,
+            vec![advertised(ToolDef {
+                name: "echo".into(),
+                description: "old".into(),
+                schema: json!({"type": "object"}),
+            })],
+            &|_| {},
+        );
 
-        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen = attempts.clone();
-        let error = retry_tool_refresh_with_delays(&[Duration::ZERO], move || {
-            let seen = seen.clone();
-            async move {
-                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                bail!("permanent refresh failure")
+        let refresh_source = source.clone();
+        let refresh = tokio::spawn(async move {
+            refresh_source
+                .refresh_with_delays(&[Duration::ZERO, Duration::ZERO])
+                .await
+        });
+        for attempt in 0..3 {
+            let request = wire.recv().await;
+            assert_eq!(request["method"], "tools/list");
+            if attempt < 2 {
+                wire.respond_error(&request["id"], -32000, "transient failure")
+                    .await;
+            } else {
+                wire.respond(
+                    &request["id"],
+                    json!({
+                        "tools": [{
+                            "name": "echo",
+                            "description": "new",
+                            "inputSchema": {"type": "object"}
+                        }]
+                    }),
+                )
+                .await;
             }
-        })
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("permanent refresh failure"));
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
+        }
+        refresh.await.unwrap();
+
+        let receipt = source.receipt();
+        assert_eq!(receipt.lifecycle, McpLifecycleState::Ready);
+        assert_eq!(receipt.refresh, McpRefreshState::StartupFixed);
+        assert_eq!(receipt.catalog_generation, 1);
+        assert_eq!(source.defs()[0].description, "new");
     }
 }

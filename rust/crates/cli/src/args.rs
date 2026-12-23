@@ -226,7 +226,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CliArgs> {
             // A leading dash is an unknown flag; anything else is the headless
             // positional prompt (only one is allowed).
             other if other.starts_with('-') => bail!(
-                "unknown argument '{other}' (-h/--help | -V/--version | --headless | --json | --max-rounds <n> | --mock | --permission-mode <mode> | --plain | --serve | --image <path> | -c/--continue | -r/--resume [id] | --fork <id>[#<seq>] | --list-sessions [--all] | --check-permissions [project-id])"
+                "unknown argument '{other}' (-h/--help | -V/--version | --headless | --json | --max-rounds <n> | --mock | --permission-mode <mode> | --plain | --serve | --worktree[=<name>] | --image <path> | -c/--continue | -r/--resume [id] | --fork <id>[#<seq>] | --list-sessions [--all] | --check-permissions [project-id])"
             ),
             prompt => {
                 if parsed.prompt.is_some() {
@@ -254,6 +254,12 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CliArgs> {
     }
     if parsed.headless && parsed.serve {
         bail!("--headless and --serve are different modes; pick one");
+    }
+    if parsed.serve && parsed.plain {
+        bail!("--serve and --plain are different modes; pick one");
+    }
+    if parsed.headless && parsed.plain {
+        bail!("--headless and --plain are different modes; pick one");
     }
     // Headless stdin is the prompt; a numbered picker would read it as an
     // answer. `-c` and `--fork` still work.
@@ -335,21 +341,14 @@ fn session_line(path: &Path) -> String {
     let id = session_id_of(path);
     match session_digest(path) {
         Ok(digest) => {
-            let origin = match digest.origin {
-                Some(SessionOrigin::Fork(o)) => format!("  [forked from {o}]"),
-                Some(SessionOrigin::SubAgent(o)) => format!("  [sub-agent of {o}]"),
-                None => String::new(),
-            };
-            let title = if digest.title.is_empty() {
-                "(no messages yet)"
-            } else {
-                &digest.title
-            };
-            format!("{id}  {title}{origin}")
+            let badge = session_badge(digest.origin.as_ref())
+                .map(|badge| format!("  [{badge}]"))
+                .unwrap_or_default();
+            format!("{id}  {}{badge}", session_title(&digest.title, None))
         }
         // The digest opens the file; this is the metadata/open failure it
         // cannot describe. Lineage is unavailable for the same reason.
-        Err(e) => format!("{id}  (unreadable: {e})"),
+        Err(e) => format!("{id}  {}", session_title("", Some(&e.to_string()))),
     }
 }
 
@@ -504,17 +503,18 @@ fn resumable_sessions(sessions_dir: &Path) -> Vec<Resumable> {
     .collect()
 }
 
-/// The row text for one session, shared by the picker and the stdio fallback.
-fn session_title(session: &Resumable) -> String {
-    match (&session.error, session.digest.title.as_str()) {
+/// The row text for one session, shared by `--list-sessions`, the picker and
+/// the stdio fallback.
+fn session_title(title: &str, error: Option<&str>) -> String {
+    match (error, title) {
         (Some(error), _) => format!("(unreadable: {error})"),
         (None, "") => "(no prompt yet)".to_string(),
         (None, title) => title.to_string(),
     }
 }
 
-fn session_badge(session: &Resumable) -> Option<String> {
-    match &session.digest.origin {
+fn session_badge(origin: Option<&SessionOrigin>) -> Option<String> {
+    match origin {
         Some(SessionOrigin::Fork(origin)) => Some(format!("forked from {origin}")),
         Some(SessionOrigin::SubAgent(origin)) => Some(format!("sub-agent of {origin}")),
         None => None,
@@ -538,12 +538,12 @@ fn pick_session(sessions_dir: &Path) -> Result<Option<PathBuf>> {
             .iter()
             .map(|session| kloop_tui::SessionEntry {
                 id: session.digest.id.clone(),
-                title: session_title(session),
+                title: session_title(&session.digest.title, session.error.as_deref()),
                 age: now
                     .duration_since(session.digest.modified)
                     .unwrap_or_default(),
                 bytes: session.digest.bytes,
-                badge: session_badge(session),
+                badge: session_badge(session.digest.origin.as_ref()),
             })
             .collect();
         let project = std::env::current_dir()
@@ -563,8 +563,8 @@ fn pick_session(sessions_dir: &Path) -> Result<Option<PathBuf>> {
             "{:>3}. {}  {}{}",
             i + 1,
             session.digest.id,
-            session_title(session),
-            session_badge(session)
+            session_title(&session.digest.title, session.error.as_deref()),
+            session_badge(session.digest.origin.as_ref())
                 .map(|badge| format!("  [{badge}]"))
                 .unwrap_or_default()
         );
@@ -854,7 +854,8 @@ mod tests {
             parse_args(&strings(&["--fork", "id#notanumber"])).is_err(),
             "seq must parse"
         );
-        assert!(parse_args(&strings(&["--bogus"])).is_err());
+        let unknown = parse_args(&strings(&["--bogus"])).unwrap_err().to_string();
+        assert!(unknown.contains("--worktree"), "{unknown}");
     }
 
     #[test]
@@ -940,6 +941,14 @@ mod tests {
         assert!(
             parse_args(&strings(&["--headless", "--serve"])).is_err(),
             "headless and serve conflict"
+        );
+        assert!(
+            parse_args(&strings(&["--serve", "--plain"])).is_err(),
+            "serve and plain conflict"
+        );
+        assert!(
+            parse_args(&strings(&["--headless", "--plain"])).is_err(),
+            "headless and plain conflict"
         );
         // Headless has one stdin: a numbered picker would read the prompt as
         // the selection, so a bare --resume is rejected; -c stays valid.

@@ -1,8 +1,9 @@
 //! Immutable process-wide provider catalog resolution.
 //!
 //! The user config declares every logical provider and its ordered model
-//! allowlist. Environment variables may select a new session's initial route,
-//! but never add an undeclared provider or model.
+//! allowlist. Provider settings come only from that file — never from
+//! environment variables — so environment variables cannot add an undeclared
+//! provider or model either.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -105,8 +106,8 @@ struct Profile {
     wire: Rail,
     base_url: String,
     /// The one credential this profile declared, with the header spelling that
-    /// carries it. `None` is a profile whose secret can only come from the
-    /// environment — it stays visible but bounded-unavailable until it does.
+    /// carries it. `None` is a profile that declared no credential: it stays
+    /// visible but unavailable, because the config file is the only source.
     auth: Option<Credential>,
     model: String,
     models: Vec<String>,
@@ -171,6 +172,14 @@ fn resolve_table(table: Option<&toml::Table>) -> Result<ResolvedProviderSettings
     // `parse_profile` already refused a `model` outside `models`, and the
     // initial model is now exactly that field — nothing left to re-check.
     let initial_model = profile.model.clone();
+    let mut effort_checks = Vec::new();
+    for (id, profile) in &file.profiles {
+        if let Some(effort) = profile.effort {
+            for model in &profile.models {
+                effort_checks.push((id.clone(), model.clone(), effort));
+            }
+        }
+    }
     let mut entries = Vec::with_capacity(file.profiles.len());
     for (id, profile) in file.profiles {
         let base = profile.base_url.clone();
@@ -232,20 +241,22 @@ fn resolve_table(table: Option<&toml::Table>) -> Result<ResolvedProviderSettings
         .map_err(anyhow::Error::msg)?;
     // A declared effort set is a claim the user made after testing; contradicting
     // it is a config mistake, and finding it at startup beats finding it in a 400
-    // halfway through the first turn.
-    if let Some(effort) = catalog.default_effort(&initial_provider)
-        && !catalog.effort_supported(&initial_model, effort)
-    {
+    // halfway through the first turn. A profile's effort applies to every model
+    // in its allowlist, so each declared model is checked, not just the default.
+    for (profile_id, model, effort) in effort_checks {
+        if catalog.effort_supported(&model, effort) {
+            continue;
+        }
         let declared = catalog
-            .declared_efforts(&initial_model)
+            .declared_efforts(&model)
             .unwrap_or_default()
             .iter()
             .map(|level| level.as_str())
             .collect::<Vec<_>>()
             .join(", ");
         bail!(
-            "effort '{}' is not among the efforts declared for model '{initial_model}' \
-             (declared: {declared})",
+            "providers.{profile_id}.effort '{}' is not among the efforts declared \
+             for model '{model}' (declared: {declared})",
             effort.as_str()
         );
     }
@@ -661,8 +672,8 @@ fn optional_string(table: &toml::Table, key: &str, field: &str) -> Result<Option
 }
 
 /// A positive token count. Zero is rejected rather than read as "unbounded":
-/// `KLOOP_CONTEXT_WINDOW=0` means off, but a config file saying `0` is far more
-/// likely a mistake than a request to disable the guard.
+/// a config file saying `0` is far more likely a mistake than a request to
+/// disable the guard.
 fn optional_integer(table: &toml::Table, key: &str, field: &str) -> Result<Option<u64>> {
     table
         .get(key)
@@ -1258,7 +1269,8 @@ auth_header = { Authorization = "Bearer key" }
 
         assert_eq!(
             with_effort("max", narrow).unwrap_err().to_string(),
-            "effort 'max' is not among the efforts declared for model 'm' (declared: low, high)"
+            "providers.g.effort 'max' is not among the efforts declared for model 'm' \
+             (declared: low, high)"
         );
         assert!(with_effort("high", narrow).is_ok());
         // Undeclared model: nothing to check against, the provider still refuses.
@@ -1266,9 +1278,52 @@ auth_header = { Authorization = "Bearer key" }
         // `none` gets no exemption: a list that leaves it out leaves it out.
         assert_eq!(
             with_effort("none", narrow).unwrap_err().to_string(),
-            "effort 'none' is not among the efforts declared for model 'm' (declared: low, high)"
+            "providers.g.effort 'none' is not among the efforts declared for model 'm' \
+             (declared: low, high)"
         );
         assert!(with_effort("none", "[models.m]\nefforts = [\"none\", \"low\"]\n").is_ok());
+    }
+
+    /// A non-initial profile's effort is checked too, including every model in
+    /// its allowlist that declared an effort set — not just its default model.
+    #[test]
+    fn declared_efforts_gate_every_profile_and_allowlisted_model() {
+        let raw = r#"
+provider = "a"
+
+[providers.a]
+wire_api = "responses"
+auth_header = { Authorization = "Bearer k" }
+model = "m"
+
+[providers.b]
+wire_api = "responses"
+auth_header = { Authorization = "Bearer k" }
+model = "m2"
+models = ["m2", "m3"]
+effort = "max"
+
+[models.m2]
+efforts = ["low", "high"]
+"#;
+        assert_eq!(
+            resolve(Some(raw)).map(|_| ()).unwrap_err().to_string(),
+            "providers.b.effort 'max' is not among the efforts declared for model 'm2' \
+             (declared: low, high)"
+        );
+
+        let allowlisted = raw.replace(
+            "[models.m2]\nefforts = [\"low\", \"high\"]",
+            "[models.m3]\nefforts = [\"low\"]",
+        );
+        assert_eq!(
+            resolve(Some(&allowlisted))
+                .map(|_| ())
+                .unwrap_err()
+                .to_string(),
+            "providers.b.effort 'max' is not among the efforts declared for model 'm3' \
+             (declared: low)"
+        );
     }
 
     #[test]

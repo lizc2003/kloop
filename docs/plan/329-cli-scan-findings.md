@@ -1,6 +1,6 @@
 # Plan 329 — CLI：补扫第 5 批的发现
 
-> 2026-12-17 立；待实现。来源：plan 323 第 5 批补扫（cli 的 `main.rs`、`args.rs`、`provider_config.rs`、`user_config.rs`、
+> 2026-12-17 立；✅ 2026-12-22 完成。来源：plan 323 第 5 批补扫（cli 的 `main.rs`、`args.rs`、`provider_config.rs`、`user_config.rs`、
 > `headless.rs`、`plain.rs`、`ui.rs`、`web.rs`、`mcp.rs`、`mcp/lifecycle.rs`、`mcp/tools.rs`、`mcp/resources.rs`）。读代码确认，未运行。
 > 行号是 2026-12-17 的读数，开工先按函数定位。
 
@@ -103,3 +103,24 @@ plan 172 规定 provider 相关的设置只能来自 `~/.kloop/config.toml`，�
 - 1.2 按确认的意图改代码或改 DESIGN `running.md`。
 - 1.4、1.5 只改注释，不改行为；1.5 的文档清理范围先问用户。
 - 开工时先确认 1.2 的意图和 1.5 的范围。
+
+## 完成记录（2026-12-22）
+
+- 1.2：server `--mock` 确认应跑演示脚本。`serve_config_factory` 的 mock 分支保留 `config_from_settings` 为每个线程新建的
+  带 `mock_demo_turns()` 的 catalog/provider，不再被进程级空脚本 catalog 覆盖；`mock_hermetic` 补 `turn/start`，断言
+  回合完成、跑出演示脚本输出且没有「mock exhausted」。同步 DESIGN `running.md` 注明每线程独立脚本。
+- 1.3：`resolve_table` 对每个 profile 的 `effort` 校验其白名单里所有声明过 `efforts` 的模型（含默认模型），错误点出
+  `providers.<id>.effort` 与模型；只读本地 `[models]` 声明，不连 API。补
+  `declared_efforts_gate_every_profile_and_allowlisted_model`，同步 `running.md` 的启动校验说明。
+- 1.4：改写 `provider_config.rs` 模块、`Profile::auth`、`optional_integer` 注释、`main.rs` 路由注释；`core/config.rs` 的
+  `ContextBudgetSource`/`Pinned` 改为固定窗口测试夹具的说明并更新测试名/注释；顺带修正 `startup.rs` 的 budget 注释。
+- 1.5：`headless.rs`、`hooks.rs` 两处闭源坐标改为中性描述；历史 `docs/` 坐标按用户决定保留。
+- 1.6：未知参数提示补 `--worktree[=<name>]`；`--serve --plain`、`--headless --plain` 与 `--headless --serve` 一样报错，补
+  解析测试与未知参数提示断言。
+- 2：`args.rs` 的 `session_title`/`session_badge` 收成一套，`--list-sessions` 与选择器共用，空标题统一为
+  `(no prompt yet)`；删除 `mcp/tools.rs` 的测试专用 `retry_tool_refresh_with_delays` 及对应测试，改由生产
+  `refresh_with_delays` 覆盖「两次瞬时失败后第三次成功」。
+- 验证：`cargo test --locked -p kloop --bin kloop`（186 项）、
+  `cargo test --locked -p kloop --test mock_hermetic`、
+  `cargo test --locked -p kloop-core --lib switching_provider_re_derives_the_budget_unless_it_was_pinned` 通过；
+  `cargo fmt --all -- --check`、`git diff --check` 通过；未跑 clippy、parity、真实 API 与 Windows。
