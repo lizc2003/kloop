@@ -83,7 +83,7 @@ pub fn detect_trigger(
         .rev()
         .find(|&at| kloop_core::mention::starts_mention(text, at));
     if let Some(at) = mention
-        && !mention_closed(text, at, cursor.get())
+        && !kloop_core::mention::mention_closed(text, at, cursor.get())
     {
         // The range starts at `@`, so completing never rewrites CJK text
         // immediately before it.
@@ -108,87 +108,6 @@ pub fn detect_trigger(
     None
 }
 
-/// Whether the cursor has moved past the end of the mention starting at `at`.
-///
-/// CJK 句读结束提及。括号和方向引号按栈配对，路径中的成对符号仍可参与查询。
-/// 普通引号只闭合同种引号开头的提及，以保留 `O'Brien.md` 中的撇号。
-fn mention_closed(text: &str, at: usize, cursor: usize) -> bool {
-    let opening = text[..at].chars().next_back();
-    let mut expected: Vec<char> = Vec::new();
-    for character in text[at + 1..cursor].chars() {
-        if is_sentence_mark(character) {
-            return true;
-        }
-        match delimiter(character) {
-            Some(Delimiter::Open(counterpart)) => expected.push(counterpart),
-            Some(Delimiter::Close) => {
-                if expected.last() == Some(&character) {
-                    expected.pop();
-                } else {
-                    return true;
-                }
-            }
-            None => {
-                if is_quote(character) && opening == Some(character) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn is_sentence_mark(character: char) -> bool {
-    "。，、；：！？…～".contains(character)
-}
-
-/// Quotes whose opening and closing glyph is the same character.
-fn is_quote(character: char) -> bool {
-    matches!(character, '"' | '\'')
-}
-
-enum Delimiter {
-    Open(char),
-    Close,
-}
-
-/// Directional bracket or quote. Symmetric quotes are handled by [`is_quote`].
-fn delimiter(character: char) -> Option<Delimiter> {
-    match character {
-        '(' => Some(Delimiter::Open(')')),
-        ')' => Some(Delimiter::Close),
-        '[' => Some(Delimiter::Open(']')),
-        ']' => Some(Delimiter::Close),
-        '{' => Some(Delimiter::Open('}')),
-        '}' => Some(Delimiter::Close),
-        '<' => Some(Delimiter::Open('>')),
-        '>' => Some(Delimiter::Close),
-        '（' => Some(Delimiter::Open('）')),
-        '）' => Some(Delimiter::Close),
-        '［' => Some(Delimiter::Open('］')),
-        '］' => Some(Delimiter::Close),
-        '｛' => Some(Delimiter::Open('｝')),
-        '｝' => Some(Delimiter::Close),
-        '“' => Some(Delimiter::Open('”')),
-        '”' => Some(Delimiter::Close),
-        '‘' => Some(Delimiter::Open('’')),
-        '’' => Some(Delimiter::Close),
-        '「' => Some(Delimiter::Open('」')),
-        '」' => Some(Delimiter::Close),
-        '『' => Some(Delimiter::Open('』')),
-        '』' => Some(Delimiter::Close),
-        '《' => Some(Delimiter::Open('》')),
-        '》' => Some(Delimiter::Close),
-        '〈' => Some(Delimiter::Open('〉')),
-        '〉' => Some(Delimiter::Close),
-        '【' => Some(Delimiter::Open('】')),
-        '】' => Some(Delimiter::Close),
-        '〔' => Some(Delimiter::Open('〕')),
-        '〕' => Some(Delimiter::Close),
-        _ => None,
-    }
-}
-
 pub fn slash_items(commands: &[CommandInfo], query: &str) -> Vec<MenuItem> {
     let query = query.to_lowercase();
     commands
@@ -205,6 +124,9 @@ pub fn slash_items(commands: &[CommandInfo], query: &str) -> Vec<MenuItem> {
 pub fn file_items(paths: Vec<String>) -> Vec<MenuItem> {
     paths
         .into_iter()
+        // 与 core 的 `@file` 文件注入共用一条结束规则：菜单不提供 core 取不全的
+        // 路径（含空白、句读或 `@@` 开头等），否则用户以为文件发出去了。
+        .filter(|path| kloop_core::mention::path_is_mentionable(path))
         .map(|path| MenuItem {
             insert: format!("@{path}"),
             detail: String::new(),
@@ -504,11 +426,9 @@ mod tests {
     }
 
     #[test]
-    fn double_at_keeps_the_second_at_in_the_query() {
-        assert_eq!(
-            detect_trigger("@@src", ByteOffset::new(5), true),
-            Some(target(PopupKind::File, "@src", 0, 5))
-        );
+    fn double_at_is_plain_text_like_the_injector() {
+        // core 把路径开头的第二个 `@` 当普通文本（`@@src` 不是提及），菜单跟着不开启。
+        assert_eq!(detect_trigger("@@src", ByteOffset::new(5), true), None);
     }
 
     #[test]
@@ -560,6 +480,31 @@ mod tests {
                 detail: String::new(),
                 insert: "@src/main.rs".into(),
             }]
+        );
+    }
+
+    #[test]
+    fn file_items_drop_paths_the_injector_cannot_read_back() {
+        let items = file_items(vec![
+            "src/main.rs".into(),
+            "docs/设计.md".into(),
+            "app/(auth)/login.tsx".into(),
+            "docs/O'Brien.md".into(),
+            "My Notes/a.md".into(),
+            "docs/你好，世界.md".into(),
+            "@scope/pkg.ts".into(),
+            "src/plain".into(),
+        ]);
+        let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "src/main.rs",
+                "docs/设计.md",
+                "app/(auth)/login.tsx",
+                "docs/O'Brien.md",
+                "src/plain",
+            ]
         );
     }
 

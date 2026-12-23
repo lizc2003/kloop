@@ -111,23 +111,22 @@ impl LiveChromeLayout {
 /// conversation that led to the prompt off screen.
 const PANEL_MAX_ROWS: usize = 20;
 
-fn todo_panel_allowed(app: &App) -> bool {
-    app.show_todos
-        && app.interactions.is_empty()
+/// 面板、选择器与补全菜单占键盘时，todo 与待发区都让位。
+fn no_overlay(app: &App) -> bool {
+    app.interactions.is_empty()
         && app.fork_picker.is_none()
         && app.provider_picker.is_none()
         && app.popup.is_none()
-        && app.live_todos().is_some()
+}
+
+fn todo_panel_allowed(app: &App) -> bool {
+    app.show_todos && no_overlay(app) && app.live_todos().is_some()
 }
 
 /// The queued area yields to exactly the overlays the todo panel does. It is
 /// only shown while a message is waiting, so it needs no `show_*` preference.
 fn queued_panel_allowed(app: &App) -> bool {
-    !app.pending_steers.is_empty()
-        && app.interactions.is_empty()
-        && app.fork_picker.is_none()
-        && app.provider_picker.is_none()
-        && app.popup.is_none()
+    !app.pending_steers.is_empty() && no_overlay(app)
 }
 
 /// Esc reaches the running turn only from an empty composer; that is when the
@@ -801,7 +800,7 @@ pub enum Leave {
     Never,
     /// Nothing about it can change any more — or what can, its in-place status
     /// rows, is written as a row of its own once it has left
-    /// (`frozen_background_tasks` / `frozen_agent_messages`).
+    /// (their `frozen` set in `TrackedRows`).
     Whole,
     /// A running tool or sub-agent row: it holds its place until the tail from
     /// it on is [`HARD_CAP_SCREENS`] screens tall, then goes so it cannot pin an
@@ -1150,7 +1149,7 @@ pub fn has_activity_line(app: &App) -> bool {
 /// [`live_chrome_layout`] must agree with the draw site, exactly as for the
 /// activity line above.
 pub fn has_held_command_line(app: &App) -> bool {
-    !app.interaction_active() && app.held_command().is_some()
+    app.running && !app.interaction_active() && app.held_command().is_some()
 }
 
 /// A known slash command sitting in the composer while a turn runs. It cannot
@@ -1299,22 +1298,18 @@ pub fn footer_line(app: &App, width: usize) -> Line<'static> {
 /// context gauge. During an operation it deliberately reads the frozen route;
 /// only after terminal settlement does it return to the idle selection.
 fn system_status(app: &App) -> String {
-    let route = app.display_route();
-    let identity = route.map(|route| {
-        // Effort only earns footer width when it is actually being sent.
-        let effort = route
-            .effort
-            .map(|effort| format!(" · {effort}"))
-            .unwrap_or_default();
-        format!(
-            "{} / {} · r{}{effort}",
-            route.provider_id, route.model, route.revision
-        )
-    });
-    if identity.is_none() && app.model.is_empty() {
+    let Some(route) = app.display_route() else {
         return String::new();
-    }
-    let identity = identity.unwrap_or_else(|| app.model.clone());
+    };
+    // Effort only earns footer width when it is actually being sent.
+    let effort = route
+        .effort
+        .map(|effort| format!(" · {effort}"))
+        .unwrap_or_default();
+    let identity = format!(
+        "{} / {} · r{}{effort}",
+        route.provider_id, route.model, route.revision
+    );
     match app.display_context_window() {
         Some(window) if window > 0 => {
             let pct = (app.context_used as f64 / window as f64 * 100.0).round() as u64;
@@ -1747,9 +1742,20 @@ fn fork_panel(picker: &ForkPicker) -> choice::Panel {
     }
 }
 
+/// core's preview truncation marker: `… (N more line(s))`.
+fn preview_truncated(preview: &str) -> bool {
+    preview.lines().any(|line| {
+        line.strip_prefix("… (")
+            .and_then(|rest| rest.strip_suffix(" more line(s))"))
+            .is_some_and(|count| !count.is_empty() && count.chars().all(|c| c.is_ascii_digit()))
+    })
+}
+
 /// The `+N -M` change summary for a diff preview: additions green, deletions
 /// red. `None` when the preview has no +/- lines (e.g. an oversized-overwrite
-/// note), so no summary row is shown.
+/// note), so no summary row is shown. A preview core capped at
+/// `MAX_PREVIEW_LINES` only shows part of the change, so both numbers are
+/// marked as lower bounds rather than understating the change silently.
 fn diff_stats_line(preview: &str) -> Option<Line<'static>> {
     let mut added = 0usize;
     let mut removed = 0usize;
@@ -1763,10 +1769,15 @@ fn diff_stats_line(preview: &str) -> Option<Line<'static>> {
     if added == 0 && removed == 0 {
         return None;
     }
+    let bound = if preview_truncated(preview) {
+        "≥"
+    } else {
+        ""
+    };
     Some(Line::from(vec![
-        Span::styled(format!("+{added}"), Style::new().fg(Color::Green)),
+        Span::styled(format!("{bound}+{added}"), Style::new().fg(Color::Green)),
         Span::raw(" "),
-        Span::styled(format!("-{removed}"), Style::new().fg(Color::Red)),
+        Span::styled(format!("{bound}-{removed}"), Style::new().fg(Color::Red)),
     ]))
 }
 
@@ -2088,6 +2099,15 @@ mod tests {
         assert!(chrome.held_command_visible);
         // The activity line (1) + its spacer (1) + the hint (1).
         assert_eq!(chrome.reserved_rows(), 3);
+
+        // Idle, nobody is waiting for a turn to end, so the row is not drawn
+        // and the layout gives its space back too.
+        app.running = false;
+        assert!(!has_held_command_line(&app));
+        let chrome = live_chrome_layout(&app, viewport);
+        assert!(!chrome.held_command_visible);
+        assert_eq!(chrome.reserved_rows(), 0);
+        app.running = true;
 
         // Editing the `/` away drops the row and gives the space back.
         app.composer.home();
@@ -2916,6 +2936,64 @@ mod tests {
         );
     }
 
+    /// 单选问答的预览跟着光标：停在哪一项就显示哪一项的 preview，移到自由输入行
+    /// 后 body 清空（多选由 core 校验禁止带 preview）。
+    #[test]
+    fn question_panel_preview_follows_the_cursor() {
+        use crossterm::event::KeyCode;
+        use crossterm::event::KeyEvent;
+        use crossterm::event::KeyModifiers;
+        use kloop_core::interaction::Question;
+        use kloop_core::interaction::QuestionOption;
+        use kloop_core::interaction::QuestionRequest;
+
+        let mut app = App::new("s".into());
+        let (reply, _rx) = tokio::sync::oneshot::channel();
+        app.apply(crate::events::AgentEvent::Question {
+            req: QuestionRequest {
+                questions: vec![Question {
+                    question: "Which way?".into(),
+                    header: "Next step".into(),
+                    options: vec![
+                        QuestionOption {
+                            label: "First".into(),
+                            description: "first option".into(),
+                            preview: Some("preview of the first".into()),
+                        },
+                        QuestionOption {
+                            label: "Second".into(),
+                            description: "second option".into(),
+                            preview: Some("preview of the second".into()),
+                        },
+                    ],
+                    multi_select: false,
+                }],
+                metadata: None,
+            },
+            reply,
+        });
+
+        let body = |app: &App| -> Vec<String> {
+            active_panel(app, 60)
+                .expect("a question owns the keyboard")
+                .body
+                .iter()
+                .map(line_text)
+                .collect()
+        };
+        assert_eq!(body(&app), vec!["preview of the first"]);
+
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        app.on_key(80, down);
+        assert_eq!(body(&app), vec!["preview of the second"]);
+
+        app.on_key(80, down);
+        assert!(body(&app).is_empty(), "the free-input row has no preview");
+
+        app.on_key(80, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(body(&app), vec!["preview of the second"]);
+    }
+
     #[test]
     fn question_panel_keeps_progress_visible_with_long_titles() {
         use kloop_core::interaction::Question;
@@ -3186,6 +3264,16 @@ mod tests {
         assert_eq!(spans[0], ("+2".to_string(), Some(Color::Green)));
         assert_eq!(spans[2], ("-1".to_string(), Some(Color::Red)));
         assert!(diff_stats_line("(overwriting existing file, 999 bytes)").is_none());
+
+        // A capped preview marks both counts as lower bounds.
+        let truncated = diff_stats_line("+2  new\n… (100 more line(s))").unwrap();
+        let spans: Vec<(String, Option<Color>)> = truncated
+            .spans
+            .iter()
+            .map(|s| (s.content.to_string(), s.style.fg))
+            .collect();
+        assert_eq!(spans[0], ("≥+1".to_string(), Some(Color::Green)));
+        assert_eq!(spans[2], ("≥-0".to_string(), Some(Color::Red)));
     }
 
     /// End-to-end (TestBackend): the session banner inserted as the first cell
@@ -3419,7 +3507,16 @@ mod tests {
     /// seeded them; it is dropped on a narrow row so the hints survive.
     #[test]
     fn footer_shows_context_gauge_on_the_right() {
-        let app = App::new("s".into()).with_context("sonnet-5".into(), Some(200_000), 40_000);
+        let app = App::new("s".into())
+            .with_context(Some(200_000), 40_000)
+            .with_route(kloop_protocol::ActiveProviderRoute {
+                revision: 1,
+                provider_id: "mock".into(),
+                api_family: kloop_protocol::ProviderApiFamily::Mock,
+                model: "sonnet-5".into(),
+                continuity: kloop_protocol::ReasoningContinuity::Preserved,
+                effort: None,
+            });
         let footer = line_text(&footer_line(&app, 100));
         assert!(footer.contains("sonnet-5"), "{footer}");
         assert!(footer.contains("20% ctx"), "{footer}"); // 40k / 200k
@@ -3440,7 +3537,7 @@ mod tests {
             effort: None,
         };
         let mut app = App::new("s".into())
-            .with_context("a".into(), Some(1_000_000), 222_648)
+            .with_context(Some(1_000_000), 222_648)
             .with_route(initial.clone());
         assert_eq!(system_status(&app), "wide / a · r1 · 22% ctx");
 
@@ -3485,7 +3582,7 @@ mod tests {
             effort: None,
         };
         let mut app = App::new("s".into())
-            .with_context("legacy-model".into(), Some(100), 25)
+            .with_context(Some(100), 25)
             .with_route(old.clone());
         assert_eq!(system_status(&app), "alpha / a-model · r4 · 25% ctx");
 

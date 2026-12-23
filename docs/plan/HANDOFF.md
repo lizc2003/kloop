@@ -24,6 +24,17 @@
 
 ## 最近完成
 
+**Plan 330 ✅：TUI：补扫第 6 批的发现（2026-12-23）**。单选问答面板的 body 跟随光标显示选项 preview，
+换项、进入自由输入或推进到下一题时滚动归零；「命令等回合结束再执行」提示只在 `running` 时出现；
+`@` 提及结束判定收进 `kloop_core::mention::mention_path_end`，正文注入与 TUI 菜单共用（Unicode 路径、
+成对括号、内部 `@` 取完整，空白/句读/未配对闭合符结束），菜单用 `path_is_mentionable` 过滤 core 取不全的
+路径；rewind 成功后补发 `Usage` 刷新 footer 占用。顺带补回 `Command` 文档首句，删除 `choice::Layout` 未用
+的溢出字段与 `App::model` 镜像（`with_context` 不再带 model），diff 统计在预览截断时标 `≥` 下限；provider
+记模型逻辑、路由冻结、后台/排队状态行（`TrackedRows`）、note 追加与面板覆盖层判定各收成一份。同步 DESIGN
+`tui.md` 和 `skills-commands-hooks.md`。验证：core `mention` 8 项、`inject::tests` 5 项、tui lib 417 项、
+`cargo check -p kloop-core -p kloop-tui --all-targets`、fmt、`git diff --check`；未跑 workspace 全量、clippy、
+parity、真实 API。流式帧耗时测量留给 plan 331。
+
 **Plan 328 ✅：文件、项目与会话：补扫第 4 批（2026-12-21）**。glob 工具把完整 `pattern` 当作一条 override，grep 的
 `glob` 过滤仍按空白/逗号拆分；`edit_file` 最近匹配在无原样种子时先按去行首空白找种子（缩进不一致也能命中），彻底
 无种子时的全量扫描也按长度接近程度排序再截断；skill `allowed-tools` 补齐 TodoWrite/ToolSearch/计划模式/worktree/定时
@@ -326,7 +337,7 @@ sub-agent 只读；索引按 mtime 倒序、超预算整条丢最旧，`list` �
 | **327** ✅ agent 类工具 | 后台 workflow 沿用发起回合的 stop；被 No 停掉的子 agent 结果写进 journal、恢复时重放；Windows run 锁崩溃后不释放；两份子 agent 准备逻辑重复 | 小中 | 323 第 3 批；已完成，见 plan 327 完成记录；Windows 未实测 |
 | **328** ✅ 文件、项目与会话 | glob 工具把模式按空白拆开，路径带空格找不到；`edit_file` 最近匹配无种子时偏向文件开头；skill `allowed-tools` 映射缺项；rewind 的 fork 先进会话目录再拿租约；notebook 写回格式与 nbformat 不同 | 小 | 323 第 4 批；已完成，见 plan 328 完成记录；notebook 按参考产品保持现状；顺带更正 327 第 1.4 节 |
 | **329** ✅ CLI | `--fork` 不校验来源、给副本盖当前格式版本，恢复失败留下孤儿文件；`app-server --mock` 每回合只回「mock exhausted」；启动只查初始 provider 的 effort；plan 172 遗留的环境变量注释；两处代码注释写了闭源坐标 | 小 | 323 第 5 批；已完成，见 plan 329 完成记录；1.1 随 328 完成，1.2 定每线程跑演示脚本，1.5 历史 docs 保留；顺带更正 328 第 2 节 |
-| **330** TUI | 问答面板从不显示选项 preview；「命令等回合结束再执行」提示空闲时也出现；`@` 补全的非 ASCII/括号/空格路径 core 附不上；rewind 后 footer 上下文占用不刷新 | 小 | 323 第 6 批；读代码确认，未运行；1.3 方向需用户定；流式测量见 331 |
+| **330** ✅ TUI | 问答面板从不显示选项 preview；「命令等回合结束再执行」提示空闲时也出现；`@` 补全的非 ASCII/括号/空格路径 core 附不上；rewind 后 footer 上下文占用不刷新 | 小 | 323 第 6 批；已完成，1.3 共用结束规则并过滤菜单，1.5 与第 2 节整理一并落地；流式测量见 331 |
 | **331** TUI 流式帧耗时 | 流式回答每帧对全文重新解析（停在未闭合代码块时一帧最多 4 遍）；先在本机 release 下测帧耗时，越线才按 split 位置缓存 | 小 | 由 323 的附带项拆出；读代码确认，未测量；测量方式与触发线开工时和用户确认 |
 
 - **建议顺序**：先做错漏 310、311、313、315、320，再做 312、314、316、317、318；319 已定按 pi 宽松解析，

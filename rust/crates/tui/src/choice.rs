@@ -74,15 +74,12 @@ pub struct Panel {
     pub editor: Option<View>,
 }
 
-/// A laid-out panel: the rows to draw, the clamped body scroll offset (written
-/// back so over-scrolling self-corrects), and whether body content lies out of
-/// view in either direction.
+/// A laid-out panel: the rows to draw and the clamped body scroll offset
+/// (written back so over-scrolling self-corrects).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
     pub lines: Vec<Line<'static>>,
     pub scroll: usize,
-    pub more_above: bool,
-    pub more_below: bool,
     /// Where the text cursor belongs when the panel is an editor: the row offset
     /// from the panel's first line and the column, both in display cells. None
     /// when the panel is a list (the terminal cursor stays hidden in the input).
@@ -100,8 +97,6 @@ pub fn panel_lines(panel: &Panel, width: usize, max_rows: usize, scroll: usize) 
         return Layout {
             lines: Vec::new(),
             scroll: 0,
-            more_above: false,
-            more_below: false,
             editor_cursor: None,
         };
     }
@@ -124,7 +119,7 @@ pub fn panel_lines(panel: &Panel, width: usize, max_rows: usize, scroll: usize) 
     let reserved = (usize::from(!panel.header.is_empty()) + usize::from(!panel.subject.is_empty()))
         .min(budget);
     let choice_budget = budget - reserved;
-    let (choices, choices_clipped, editor_position) = if let Some(editor) = &panel.editor {
+    let (choices, editor_position) = if let Some(editor) = &panel.editor {
         let cursor_row = usize::from(editor.cursor_row);
         let start = cursor_row.saturating_sub(choice_budget.saturating_sub(1));
         let (rows, start, ..) = window_lines(&editor.rows, start, choice_budget);
@@ -132,11 +127,12 @@ pub fn panel_lines(panel: &Panel, width: usize, max_rows: usize, scroll: usize) 
             (!rows.is_empty()).then_some((cursor_row - start, usize::from(editor.cursor_col)));
         // Editor rows are not the body: the window follows the cursor, and the
         // Other phase binds no page keys, so their clipping is not a scroll cue.
-        (vec![rows], false, position)
+        (vec![rows], position)
     } else {
-        let (choices, clipped) =
-            window_choices(&choice_rows(panel, width), panel.cursor, choice_budget);
-        (choices, clipped, None)
+        (
+            window_choices(&choice_rows(panel, width), panel.cursor, choice_budget),
+            None,
+        )
     };
     let choice_height: usize = choices.iter().map(Vec::len).sum();
     budget -= choice_height;
@@ -209,8 +205,6 @@ pub fn panel_lines(panel: &Panel, width: usize, max_rows: usize, scroll: usize) 
     Layout {
         lines,
         scroll,
-        more_above,
-        more_below: more_below || choices_clipped,
         editor_cursor,
     }
 }
@@ -290,18 +284,17 @@ fn item_rows(panel: &Panel, index: usize, item: &Item, width: usize) -> Vec<Line
 }
 
 /// Window the option groups so the cursor's group is always fully visible.
-/// Returns the visible groups and whether any were dropped.
 fn window_choices(
     groups: &[Vec<Line<'static>>],
     cursor: usize,
     budget: usize,
-) -> (Vec<Vec<Line<'static>>>, bool) {
+) -> Vec<Vec<Line<'static>>> {
     let total: usize = groups.iter().map(Vec::len).sum();
     if groups.is_empty() || budget == 0 {
-        return (Vec::new(), !groups.is_empty());
+        return Vec::new();
     }
     if total <= budget {
-        return (groups.to_vec(), false);
+        return groups.to_vec();
     }
     // Grow a window outward from the cursor, taking the next row below before
     // the one above so the list reads as scrolling down through the options.
@@ -333,7 +326,7 @@ fn window_choices(
     {
         first.truncate(budget);
     }
-    (window, true)
+    window
 }
 
 /// Window `lines` to `height` rows at offset `scroll`, clamped to a valid range.
@@ -422,7 +415,6 @@ mod tests {
                 "Enter select",
             ]
         );
-        assert_eq!((layout.more_above, layout.more_below), (false, false));
         assert_eq!(layout.editor_cursor, None);
     }
 
@@ -456,7 +448,6 @@ mod tests {
             ]
         );
         // Nothing scrolls, so the hint carries no scroll affordance.
-        assert_eq!((layout.more_above, layout.more_below), (false, false));
         // The same panel in a 10-row terminal is the same panel: it never
         // needed the other ten.
         assert_eq!(texts(&panel_lines(&bodyless, 40, 10, 0)), texts(&layout));
@@ -475,8 +466,6 @@ mod tests {
         assert!(rows.iter().any(|row| row == "> 1. Yes"));
         assert!(rows.iter().any(|row| row == "  3. No"));
         assert_eq!(rows.last().unwrap(), "Enter select · PgUp/PgDn scroll");
-        // Nothing was shown of the body, so all of it is still below.
-        assert!(layout.more_below);
     }
 
     /// The body scrolls under a fixed frame, and an offset past the end
@@ -487,7 +476,6 @@ mod tests {
         let rows = texts(&scrolled);
         assert!(rows.contains(&"line 3".to_string()));
         assert!(!rows.contains(&"line 1".to_string()));
-        assert_eq!((scrolled.more_above, scrolled.more_below), (true, true));
 
         let over = panel_lines(&panel(), 40, 18, 999);
         assert_eq!(
@@ -496,7 +484,6 @@ mod tests {
             "clamped to the last window"
         );
         assert!(texts(&over).contains(&"line 8".to_string()));
-        assert!(!over.more_below);
     }
 
     /// A list longer than the panel windows around the cursor, keeping the
@@ -520,7 +507,10 @@ mod tests {
             !rows.iter().any(|row| row == "  1. option 1"),
             "the far end of the list is windowed out: {rows:?}"
         );
-        assert!(layout.more_below, "the panel says the list is clipped");
+        assert!(
+            !rows.iter().any(|row| row.contains("PgUp/PgDn")),
+            "the option window follows the cursor without page hints: {rows:?}"
+        );
         assert!(layout.lines.len() <= 9);
     }
 
@@ -634,7 +624,6 @@ mod tests {
         // 合法问答不会在编辑阶段留下预览；此处直接构造 body，单测只约束渲染层。
         panel.body = (1..=20).map(|i| Line::from(format!("line {i}"))).collect();
         let layout = panel_lines(&panel, 40, 20, 0);
-        assert_eq!((layout.more_above, layout.more_below), (false, true));
         let rows = texts(&layout);
         assert_eq!(rows.last().map(String::as_str), Some(panel.hint.as_str()));
     }

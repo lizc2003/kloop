@@ -59,7 +59,10 @@ picks a row directly, Enter takes the cursor row, and Esc is
 always the last row — No (which ends the turn), or cancel. Approvals keep their `y`/`a`/`p`/`n`
 letters for fingers that know them. The diff keeps its GitHub-style `+N -M`
 summary (green/red) above the line-numbered body (plan 38 slice 6) and scrolls
-with PgUp/PgDn, while the header, subject, options and key hint stay put. The
+with PgUp/PgDn, while the header, subject, options and key hint stay put. A
+preview core capped at 500 lines carries its `… (N more line(s))` marker, and
+both counts are shown as lower bounds (`≥+N ≥-M`) instead of silently
+understating the change. The
 panel is live chrome, counted in the same frozen-height budget as the activity,
 todo, and queued-steer rows, so a scrollback commit can never scroll it away —
 and so the commit does not pause for it: what an open panel pushes off the top of the tail
@@ -71,13 +74,16 @@ concurrent tool batch queue and are answered in order; a No stops the turn tree
 that asked (see Permissions), and that tree's prompts still in the queue are
 withdrawn by core and leave it unasked.
 
-问答面板进入 `Type something else` 后，用独立的 `Composer` 维护自由回答与字素光标。
+单选问答的 body 跟着光标：光标停在选项行时显示该项的 `preview`（没有就为空），移到
+`Type something else` / `Chat about this` 行时 body 为空。换到另一项、进入自由输入或推进到下一题时
+把 body 滚动归零。多选按 core 校验禁止搭配 preview。问答面板进入 `Type something else` 后，用独立的
+`Composer` 维护自由回答与字素光标。
 左右、Home/End、Ctrl+A/E/B/F 和按词移动沿用主输入框键位，Backspace/Delete 在光标处
 按完整字素删除；普通 Enter 提交，Shift+Enter、Alt+Enter、Ctrl+J 换行，Esc 取消。
 渲染和上下移动共用扣除 `Your answer > ` 前缀后的视觉行宽；长回答软折行，先按八行
 窗口跟随光标，再按面板剩余高度围绕光标裁剪，不能只截取开头或把光标落到提示行。
 该阶段没有绑定翻页键，编辑窗口的裁剪不追加 `PgUp/PgDn scroll`。合法问答禁止
-多选搭配 preview，单选进入自由输入时没有已选预览，因此正常入口不会组合编辑器与
+多选搭配 preview，单选进入自由输入时光标不在选项行、没有已选预览，因此正常入口不会组合编辑器与
 预览 body。通用 `Panel` 仍防御性地保证：即使调用方组合 editor 与被裁剪的 body，
 也不追加翻页提示；滚动提示只属于真正响应 PgUp/PgDn 的选项阶段。
 粘贴插在当前光标处，长粘贴也保留可编辑正文；换行归一化沿用入口规则。提交仍去掉
@@ -502,19 +508,22 @@ and `@` lists files, searched from the project cwd off-thread with the same
 honors .gitignore and prunes `.git`/`.hg`/`.svn`/`.jj` — one predicate over all
 four, whether each is a directory or a worktree pointer file; otherwise an empty
 query in a git repo fills the scan cap with `.git/objects`).
-提及起点与正文注入共用 `kloop_core::mention::starts_mention`。文本开头、空白、ASCII 开括号或引号
-（`( [ { < " '`）和非 ASCII 非字母数字字符直接提供边界。紧邻 `@` 的是非 ASCII 字母数字时才回扫。
-紧接 ASCII 字母数字的「和」「与」「與」「及」「或」「と」「や」和以「的」结尾的文字段按正文分隔，
-例如 `请看@Makefile和@b.rs` 和 `macOS/Linux的@a.rs`。其余字母数字段连同 `-`、`_`、`+` 一起回看，
-段前遇到 `/`、`\` 或 `@` 时保留为原路径，例如 `assets/logo-图标@2x` 和 `@logo图标@2x`。
-TUI 从光标前最后一个合法 `@` 开始替换，闭合后直接结束查询。CJK 句读（`。，、；：！？…～`）结束当前提及。
-例如 `请看@a.rs。详见v1.2` 会保持菜单关闭；新的合法 `@` 仍能开启补全，例如 `@a.rs，@b.rs` 的第二个。
-这些句读结束当前查询，同一查询的后续字符不会让它重开。补全含这些句读的文件名时，在模糊查询里跳过它们，
-例如 `@docs/你好世界` 可选中 `docs/你好，世界.md` 并插入完整路径。连接词/「的」规则与路径同形时
-按正文优先，例如 `assets/Makefile和@2x.md`、`@logo和@2x` 可能被拆成提及；彻底区分需要显式转义，当前
-规则不提供。
-括号和方向引号按栈配对，`(@app/(auth)/login.tsx)` 到最外层 `)` 才闭合。普通引号只闭合同种引号开头的
-提及，`@docs/O'Brien.md` 的撇号参与查询。
+提及起点与正文注入共用 `kloop_core::mention::starts_mention`，路径结束位置共用
+`kloop_core::mention::mention_path_end`。文本开头、空白、ASCII 开括号或引号（`( [ { < " '`）和非 ASCII
+非字母数字字符直接提供边界。紧邻 `@` 的是非 ASCII 字母数字时才回扫。紧接 ASCII 字母数字的「和」「与」
+「與」「及」「或」「と」「や」和以「的」结尾的文字段按正文分隔，例如 `请看@Makefile和@b.rs` 和
+`macOS/Linux的@a.rs`；同一规则在路径末尾也生效。其余字母数字段连同 `-`、`_`、`+` 一起回看，段前遇到
+`/`、`\` 或 `@` 时保留为原路径，例如 `assets/logo-图标@2x` 和 `@logo图标@2x`。
+路径由 Unicode 字母数字和 `._-/+\@` 组成；括号和方向引号按栈配对，`(@app/(auth)/login.tsx)` 到最外层
+`)` 才闭合。普通引号只闭合同种引号开头的提及，`@docs/O'Brien.md` 的撇号参与路径。空白、CJK 句读
+（`。，、；：！？…～`）、未配对的闭合括号或引号，以及位于 ASCII 词后的连接词/「的」段落结束提及。
+`@docs/设计.md`、`@app/(auth)/login.tsx`、`@src/c++/a.cc` 两边都能取出完整路径；路径开头的第二个 `@`
+（`@@src`）和邮箱 `a@b.com` 不开启提及，路径内部的 `@`（`@docs/a@b`）保留。
+TUI 从光标前最后一个合法 `@` 开始替换，闭合后直接结束查询。例如 `请看@a.rs。详见v1.2` 会保持菜单关闭；
+新的合法 `@` 仍能开启补全，例如 `@a.rs，@b.rs` 的第二个。连接词/「的」规则与路径同形时按正文优先，例如
+`assets/Makefile和@2x.md`、`@logo和@2x` 可能被拆成提及；彻底区分需要显式转义，当前规则不提供。
+`@` 菜单的条目还要过 `kloop_core::mention::path_is_mentionable`：含空白、句读或其他 core 无法完整取回的
+字符的路径不列出，避免插入后正文注入只附上前缀；含空格的路径当前没有引用写法。
 
 **↑/↓** move the selection, **Tab / Enter** complete the highlighted entry into the
 composer (Enter completes rather than submits while the menu is open), **Esc**
@@ -549,7 +558,8 @@ on the left and the **system status** — model name and a context gauge
 (`model · N% ctx`, refreshed at the end
 of every agent round from the same usage accounting `/cost` reads, so a
 long turn's gauge moves while it runs, and once more after a slash command, so
-`/compact` and `/clear` move it without any turn at all) — flush right (dropped
+`/compact` and `/clear` move it without any turn at all — a rewind also
+refreshes it once the branch is rebuilt) — flush right (dropped
 on a narrow row so the left side wins). The branch is omitted outside a
 repository and cut with `…` past 24 columns; it sits before the hints so the
 branch survives a narrow row. Leaving a worktree re-reads the original
@@ -561,7 +571,7 @@ that first names the branch scrolls into scrollback, the footer does not. 百分
 分母来自当前路由的配置窗口：成功的
 provider/model 切换把重算后的窗口与路由一起送到 TUI，不能沿用启动时的值；
 未知窗口显示估算 token 数。运行中的操作同时冻结路由与窗口，结束后才展示新选择，
-旧 revision 的切换事件不能覆盖新窗口。`/clear` 与 rewind 也同步新会话的窗口。
+旧 revision 的切换事件不能覆盖新窗口。`/clear` 与 rewind 也同步新会话的窗口并刷新上下文占用。
 A **thinking block** shows a CC-style verb and
 elapsed rather than its text: `∗ Thinking… (Xs)` while it streams, `∗ Thought for
 Xs` once sealed. The animation self-drives — a frame tick wakes the loop only

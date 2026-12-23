@@ -247,7 +247,6 @@ pub async fn run(
         .with_commands(slash_catalog(&cfg))
         .with_working_directory(display_cwd(&effective_cwd), effective_branch.clone())
         .with_context(
-            cfg.provider_route.model().to_string(),
             cfg.context_window,
             kloop_core::agent::context_estimate(&cfg, &history),
         )
@@ -465,6 +464,28 @@ fn send_command_result_events(
         .is_ok()
 }
 
+/// Events after a rewind completed: the rebuilt session first, then its notes,
+/// then the context gauge recomputed from the branch's history. Without that
+/// last event the footer kept quoting the branch the user just left until the
+/// next turn ended.
+fn send_rewound_events(
+    events: &mpsc::UnboundedSender<AgentEvent>,
+    session: crate::events::SessionSwitch,
+    messages: Vec<Message>,
+    notes: Vec<String>,
+    context_used: u64,
+) -> bool {
+    events
+        .send(AgentEvent::Forked { session, messages })
+        .is_ok()
+        && notes
+            .into_iter()
+            .all(|note| events.send(AgentEvent::System(note)).is_ok())
+        && events
+            .send(AgentEvent::Core(CoreEvent::Usage(context_used)))
+            .is_ok()
+}
+
 /// The worker's session handles and the channels it talks through.
 struct Worker {
     /// Where the worker publishes each new session's Config (see `run`).
@@ -677,15 +698,13 @@ async fn agent_worker(
                         ..
                     }) => {
                         *current.lock().unwrap() = Arc::clone(driver.cfg());
-                        events
-                            .send(AgentEvent::Forked {
-                                session: session_switch(driver.cfg(), report),
-                                messages,
-                            })
-                            .is_ok()
-                            && notes
-                                .into_iter()
-                                .all(|note| events.send(AgentEvent::System(note)).is_ok())
+                        send_rewound_events(
+                            &events,
+                            session_switch(driver.cfg(), report),
+                            messages,
+                            notes,
+                            kloop_core::agent::context_estimate(driver.cfg(), driver.history()),
+                        )
                     }
                     Err(e) => events
                         .send(AgentEvent::System(format!("rewind failed: {e:#}")))
@@ -3263,6 +3282,51 @@ mod tests {
         assert!(matches!(
             rx.try_recv().unwrap(),
             AgentEvent::Core(CoreEvent::Usage(used)) if used == 40_000
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn rewind_events_refresh_the_context_gauge_after_the_fork() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let session = crate::events::SessionSwitch {
+            session_id: "fork".into(),
+            route: kloop_protocol::ActiveProviderRoute {
+                revision: 2,
+                provider_id: "mock".into(),
+                api_family: kloop_protocol::ProviderApiFamily::Mock,
+                model: "m".into(),
+                continuity: kloop_protocol::ReasoningContinuity::Preserved,
+                effort: None,
+            },
+            context_window: None,
+            mode: kloop_core::permissions::Mode::Manual,
+            cwd: "/repo".into(),
+            branch: None,
+            todos: kloop_core::tools::TodoSnapshot {
+                revision: 0,
+                todos: Vec::new(),
+            },
+            report: vec!["rewound".into()],
+        };
+        assert!(send_rewound_events(
+            &tx,
+            session,
+            Vec::new(),
+            vec!["note".into()],
+            1234,
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            AgentEvent::Forked { messages, .. } if messages.is_empty()
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            AgentEvent::System(note) if note == "note"
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            AgentEvent::Core(CoreEvent::Usage(used)) if used == 1234
         ));
         assert!(rx.try_recv().is_err());
     }

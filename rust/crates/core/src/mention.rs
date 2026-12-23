@@ -12,6 +12,168 @@ fn is_opening(character: char) -> bool {
     matches!(character, '(' | '[' | '{' | '<' | '"' | '\'')
 }
 
+/// Whether a character is sentence punctuation that ends a mention. CJK prose
+/// uses these without spaces, so `请看@a.rs。详见v1.2` names one file.
+fn is_sentence_mark(character: char) -> bool {
+    "。，、；：！？…～".contains(character)
+}
+
+/// Quotes whose opening and closing glyph is the same character. Only a quote
+/// equal to the character before `@` closes the mention, so `O'Brien.md` keeps
+/// its apostrophe.
+fn is_quote(character: char) -> bool {
+    matches!(character, '"' | '\'')
+}
+
+enum Delimiter {
+    Open(char),
+    Close,
+}
+
+/// Directional bracket or quote. Symmetric quotes are handled by [`is_quote`].
+fn delimiter(character: char) -> Option<Delimiter> {
+    match character {
+        '(' => Some(Delimiter::Open(')')),
+        ')' => Some(Delimiter::Close),
+        '[' => Some(Delimiter::Open(']')),
+        ']' => Some(Delimiter::Close),
+        '{' => Some(Delimiter::Open('}')),
+        '}' => Some(Delimiter::Close),
+        '<' => Some(Delimiter::Open('>')),
+        '>' => Some(Delimiter::Close),
+        '（' => Some(Delimiter::Open('）')),
+        '）' => Some(Delimiter::Close),
+        '［' => Some(Delimiter::Open('］')),
+        '］' => Some(Delimiter::Close),
+        '｛' => Some(Delimiter::Open('｝')),
+        '｝' => Some(Delimiter::Close),
+        '“' => Some(Delimiter::Open('”')),
+        '”' => Some(Delimiter::Close),
+        '‘' => Some(Delimiter::Open('’')),
+        '’' => Some(Delimiter::Close),
+        '「' => Some(Delimiter::Open('」')),
+        '」' => Some(Delimiter::Close),
+        '『' => Some(Delimiter::Open('』')),
+        '』' => Some(Delimiter::Close),
+        '《' => Some(Delimiter::Open('》')),
+        '》' => Some(Delimiter::Close),
+        '〈' => Some(Delimiter::Open('〉')),
+        '〉' => Some(Delimiter::Close),
+        '【' => Some(Delimiter::Open('】')),
+        '】' => Some(Delimiter::Close),
+        '〔' => Some(Delimiter::Open('〕')),
+        '〕' => Some(Delimiter::Close),
+        _ => None,
+    }
+}
+
+/// Path characters beyond delimiters and quotes: Unicode letters/digits (so
+/// `@docs/设计.md` works) plus the punctuation paths actually carry. `~` and
+/// `#` stay out: home expansion and line ranges are deferred.
+fn is_path_char(character: char) -> bool {
+    character.is_alphanumeric() || matches!(character, '.' | '_' | '-' | '/' | '\\' | '+' | '@')
+}
+
+/// The byte offset just past the mention path starting after the `@` at byte
+/// `at`. Returns `at + 1` when nothing follows the `@` (or `at` is not `@`).
+///
+/// The end rule is shared by prompt injection and the TUI completion menu:
+/// whitespace, CJK sentence marks, unmatched closing brackets, a quote equal to
+/// the character before `@`, prose connectors after an ASCII word, and any
+/// character outside path syntax end the mention. Balanced brackets and inner
+/// apostrophes stay in the path, so `(@app/(auth)/login.tsx)` extracts
+/// `app/(auth)/login.tsx` and `@docs/O'Brien.md` keeps its apostrophe.
+pub fn mention_path_end(text: &str, at: usize) -> usize {
+    if text.as_bytes().get(at) != Some(&b'@') {
+        return at;
+    }
+    let opening = text[..at].chars().next_back();
+    at + 1 + path_len(&text[at + 1..], opening)
+}
+
+/// Whether the cursor has moved past the end of the mention starting at `at`.
+pub fn mention_closed(text: &str, at: usize, cursor: usize) -> bool {
+    mention_path_end(text, at) < cursor
+}
+
+/// Whether `path` written as `@path` extracts as exactly that path. The TUI
+/// menu drops entries this rejects, so accepting one can never send the model a
+/// different file than the one the user picked.
+pub fn path_is_mentionable(path: &str) -> bool {
+    !path.is_empty() && path_len(path, None) == path.len()
+}
+
+fn path_len(rest: &str, opening: Option<char>) -> usize {
+    let mut expected: Vec<char> = Vec::new();
+    let mut chars = rest.char_indices().peekable();
+    let mut end = 0;
+    while let Some((index, character)) = chars.next() {
+        let next = index + character.len_utf8();
+        if character.is_whitespace() || is_sentence_mark(character) {
+            break;
+        }
+        match delimiter(character) {
+            Some(Delimiter::Open(counterpart)) => {
+                expected.push(counterpart);
+                end = next;
+                continue;
+            }
+            Some(Delimiter::Close) => {
+                if expected.last() == Some(&character) {
+                    expected.pop();
+                    end = next;
+                    continue;
+                }
+                break;
+            }
+            None => {}
+        }
+        if is_quote(character) {
+            if opening == Some(character) {
+                break;
+            }
+            end = next;
+            continue;
+        }
+        if !character.is_ascii() && character.is_alphanumeric() {
+            let previous = rest[..index].chars().next_back();
+            if previous.is_some_and(|character| character.is_ascii_alphanumeric()) {
+                // 连接词/「的」紧跟在 ASCII 词后按正文分隔，与 starts_mention
+                // 的回看规则一致：`@docs/README和@b.rs` 取到 `docs/README`。
+                let run_start = index;
+                let mut run_end = next;
+                while let Some(&(next_index, next_character)) = chars.peek() {
+                    if !next_character.is_ascii() && next_character.is_alphanumeric() {
+                        run_end = next_index + next_character.len_utf8();
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                let run = &rest[run_start..run_end];
+                if matches!(run, "和" | "与" | "與" | "及" | "或" | "と" | "や")
+                    || run.ends_with('的')
+                {
+                    break;
+                }
+                end = run_end;
+            } else {
+                end = next;
+            }
+            continue;
+        }
+        // 路径开头的第二个 `@`（`@@src`）是转义/普通文本，不构成路径。
+        if index == 0 && character == '@' {
+            break;
+        }
+        if !is_path_char(character) {
+            break;
+        }
+        end = next;
+    }
+    end
+}
+
 /// Whether the `@` at byte `index` in `text` starts a mention.
 ///
 /// 文本开头、空白、ASCII 开括号或引号、非 ASCII 非字母数字字符都能分隔提及。

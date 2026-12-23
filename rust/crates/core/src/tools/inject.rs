@@ -45,6 +45,7 @@ use super::bash;
 use crate::config::Config;
 use crate::config::EffectiveWorkspace;
 use crate::event::Event;
+use crate::mention::mention_path_end;
 use crate::mention::starts_mention;
 use crate::permissions::Refusal;
 use crate::permissions::user_stop;
@@ -408,9 +409,10 @@ fn read_attachment(path: &Path) -> Option<(String, bool)> {
 }
 
 /// Find `@path` mentions: an `@` that starts a mention (see
-/// [`starts_mention`]) followed by a run of path characters. The path is
-/// resolved and existence-checked by the caller, so this over-matches on purpose
-/// (a non-file `@word` is dropped there) — an email `a@b.com` never matches.
+/// [`starts_mention`]) followed by the path that [`mention_path_end`] accepts —
+/// the same end rule the TUI menu uses. The path is resolved and
+/// existence-checked by the caller, so this over-matches on purpose (a non-file
+/// `@word` is dropped there) — an email `a@b.com` never matches.
 fn find_mentions(body: &str) -> Vec<String> {
     let b = body.as_bytes();
     let mut out = Vec::new();
@@ -418,25 +420,16 @@ fn find_mentions(body: &str) -> Vec<String> {
     while i < body.len() {
         if b[i] == b'@' && starts_mention(body, i) {
             let start = i + 1;
-            let mut j = start;
-            while j < body.len() && is_path_char(b[j]) {
-                j += 1;
+            let end = mention_path_end(body, i);
+            if end > start {
+                out.push(body[start..end].to_string());
             }
-            if j > start {
-                out.push(body[start..j].to_string());
-            }
-            i = j.max(i + 1);
+            i = end.max(i + 1);
             continue;
         }
         i += 1;
     }
     out
-}
-
-/// Path characters a `@mention` may contain. Deliberately excludes `~` (home
-/// expansion) and `#` (line ranges) — both deferred.
-fn is_path_char(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'/' | b'-')
 }
 
 #[cfg(test)]
@@ -502,6 +495,16 @@ mod tests {
             find_mentions("请对比@Makefile和@Dockerfile"),
             vec!["Makefile", "Dockerfile"]
         );
+        // Unicode paths, balanced brackets and internal `@` follow the TUI
+        // menu's end rule instead of stopping at the first ASCII-only mismatch.
+        assert_eq!(find_mentions("看@docs/设计.md"), vec!["docs/设计.md"]);
+        assert_eq!(
+            find_mentions("(@app/(auth)/login.tsx)"),
+            vec!["app/(auth)/login.tsx"]
+        );
+        assert_eq!(find_mentions("看看@src/c++/a.cc"), vec!["src/c++/a.cc"]);
+        assert_eq!(find_mentions("看@docs/O'Brien.md"), vec!["docs/O'Brien.md"]);
+        assert_eq!(find_mentions("@图标@2x.png"), vec!["图标@2x.png"]);
         for text in [
             "https://example.org/@docs/index.md",
             "packages/@README.md",
@@ -509,7 +512,6 @@ mod tests {
             "assets/logo图标@2x.png",
             "assets/logo-图标@2x.png",
             "assets/logo_图标@2x.png",
-            "@图标@2x.png",
             r"\@src/main.rs",
             "$@src",
             "@@src/main.rs",

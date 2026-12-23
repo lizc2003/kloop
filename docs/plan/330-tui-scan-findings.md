@@ -1,6 +1,6 @@
 # Plan 330 — TUI：补扫第 6 批的发现
 
-> 2026-12-17 立；待实现。来源：plan 323 第 6 批补扫（tui 的 `app.rs`、`render.rs`、`composer.rs`、`session_picker.rs`、`menu.rs`、
+> 2026-12-17 立；✅ 2026-12-23 完成。来源：plan 323 第 6 批补扫（tui 的 `app.rs`、`render.rs`、`composer.rs`、`session_picker.rs`、`menu.rs`、
 > `choice.rs`）。读代码确认，未运行。行号是 2026-12-17 的读数，开工先按函数定位。
 
 `composer.rs`、`session_picker.rs` 没有发现问题。composer 的每一次原始拼接最后都经过 `repair_boundaries`，图片标签和相邻
@@ -109,3 +109,33 @@ plan 323 附带的流式帧耗时测量这次没做：要实际运行程序，�
 - 1.1 同步 DESIGN `tui.md` 里问答面板那段；1.3 同步 DESIGN `tui.md` 与 `skills-commands-hooks.md` 里讲 `@` 提及的段落；1.4
   同步 DESIGN `tui.md` 里 footer 刷新时机那句。1.2 不用改 DESIGN，它现在的描述就是对的。
 - 开工时先定 1.3 的方向。
+
+## 完成记录（2026-12-23）
+
+- 1.1：`PendingQuestion::selected_preview` 改为读光标所在选项（多选返回 None），光标换项、进入自由输入或
+  推进到下一题时 `panel_scroll` 归零。渲染回归 `question_panel_preview_follows_the_cursor`，滚动回归
+  `question_panel_scroll_resets_when_moving_or_advancing`。同步 DESIGN `tui.md`。
+- 1.2：`has_held_command_line` 加上 `app.running`；`a_held_command_gets_a_hint_row_and_reserves_it` 补空闲
+  场景，断言不显示也不占行。
+- 1.3（用户定「按最合理的原则」）：结束判定从 `tui/src/menu.rs` 挪到 `kloop_core::mention::mention_path_end`，
+  注入与菜单共用；路径字符扩为 Unicode 字母数字加 `._-/+\@`，成对括号、方向引号按栈配对，空白/CJK 句读/
+  未配对闭合符/ASCII 词后的连接词与「的」/路径开头第二个 `@` 结束，内部 `@` 保留。菜单 `file_items` 用
+  `path_is_mentionable` 过滤 core 取不全的路径（含空白、句读、`@@` 开头等）；`@@src` 不再开启菜单。core 回归
+  `find_mentions` 覆盖 `看@docs/设计.md`、`(@app/(auth)/login.tsx)`、`@src/c++/a.cc`、`@docs/O'Brien.md`、
+  `@图标@2x.png`；TUI 回归 `file_items_drop_paths_the_injector_cannot_read_back`。同步 DESIGN `tui.md` 与
+  `skills-commands-hooks.md`。
+- 1.4：worker 的 rewind 成功分支抽出 `send_rewound_events`，在 `Forked` 与 notes 之后补发
+  `Usage(context_estimate(cfg, history))`；回归 `rewind_events_refresh_the_context_gauge_after_the_fork` 断言
+  事件顺序。同步 DESIGN `tui.md` 的 footer 刷新与窗口说明。
+- 1.5：补回 `Command` 文档首句；删除 `choice::Layout` 只被测试读取的 `more_above`/`more_below`（选项窗口
+  跟光标走、没有翻页键，测试改断言行内容）；删除 `App::model` 镜像与 `system_status` 回退，`with_context`
+  不再接收 model，测试改用 `with_route`；`diff_stats_line` 遇到 core 的 `… (N more line(s))` 截断标记时把
+  `+N -M` 标成 `≥+N ≥-M`，补截断用例。
+- 2：provider 的「记住的模型否则默认」抽成自由函数 `remembered_or_default_model`，`on_provider_key` 直接
+  借用 `remembered_models` 不再克隆；`freeze_selected_route` 去掉内层转发；后台任务行与排队消息行的
+  活跃/冻结状态收成 `TrackedRows`；`ScheduledTaskUpdated`/`Note`/`CwdChanged` 共用 `push_note`；
+  `todo_panel_allowed`/`queued_panel_allowed` 共用 `no_overlay`。
+- 验证：`cargo check -p kloop-core -p kloop-tui --all-targets`、`cargo test -p kloop-core --lib mention`
+  （8 项）、`cargo test -p kloop-core --lib inject::tests`（5 项）、`cargo test -p kloop-tui --lib`（417 项）、
+  `cargo fmt -p kloop-core -p kloop-tui`、`git diff --check` 通过；未跑 workspace 全量、clippy、parity、
+  真实 API 与流式帧耗时测量（移到 plan 331）。

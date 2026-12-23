@@ -559,7 +559,10 @@ literal text.
   `kloop_core::mention::starts_mention`，所以 `请看@docs/README和@b.rs` 能扫描到两个路径，
   `assets/logo-图标@2x.png`、`a@b.com`、`https://x/@docs`、`\@`、`@@`、`$@` 保留为普通文本。
   连接词/「的」规则与路径同形时按正文优先。例如 `assets/Makefile和@2x.md` 会被提取为 `2x.md`，并在
-  工作目录下查找。若该文件存在、权限允许且能读出文本，内容会误附进提示。正文仍按 ASCII 路径字符提取。
+  工作目录下查找。若该文件存在、权限允许且能读出文本，内容会误附进提示。结束位置使用与 TUI 菜单相同的
+  `kloop_core::mention::mention_path_end`：路径包含 Unicode 字母数字与 `._-/+\@`，成对括号保留，未配对
+  闭合符、空白与 CJK 句读结束；`(@app/(auth)/login.tsx)`、`@docs/设计.md`、`@src/c++/a.cc` 取完整路径。
+  含空白的路径当前不支持。
   `read_path_blocked` 执行拒绝规则和敏感路径检查（plan 31）。被阻止的文件只附提示，找不到对应文件的
   提及保持原样。读取在线程池中进行，最多读取 100 KB 加几个字节用于检查 UTF-8 边界，附加内容最多
   100 KB。上限以后的二进制字节不会使前面的文本失效。

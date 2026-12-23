@@ -372,10 +372,17 @@ impl PendingQuestion {
         &self.req.questions[self.question_index]
     }
 
+    /// 单选问答的预览跟着光标走：`@file` 菜单之外，选项本身也可以带内容给用户看。
+    /// 光标落在选项行时显示该项的 `preview`，落在自由输入或「Chat about this」行时为 None。
     pub fn selected_preview(&self) -> Option<&str> {
-        self.selected
-            .first()
-            .and_then(|index| self.current().options.get(*index))
+        let current = self.current();
+        if current.multi_select {
+            // core 校验禁止多选搭配 preview，这里再挡住以免将来渲染出半选预览。
+            return None;
+        }
+        current
+            .options
+            .get(self.cursor)
             .and_then(|option| option.preview.as_deref())
     }
 }
@@ -467,15 +474,11 @@ impl ProviderPicker {
     }
 
     fn remembered_model_row(&self, remembered_models: &HashMap<String, String>) -> usize {
-        let provider = self.provider();
-        let model = remembered_models
-            .get(&provider.id)
-            .filter(|model| provider.models.contains(model))
-            .unwrap_or(&provider.default_model);
-        provider
+        let model = remembered_or_default_model(remembered_models, self.provider());
+        self.provider()
             .models
             .iter()
-            .position(|candidate| candidate == model)
+            .position(|candidate| candidate == &model)
             .unwrap_or(0)
     }
 
@@ -519,6 +522,7 @@ impl ProviderPicker {
     }
 }
 
+/// What the event loop must do after a key was handled; the side-effectful
 /// counterpart to the pure state change already applied.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -643,15 +647,10 @@ pub struct App {
     tool_cells: HashMap<String, usize>,
     /// agent label -> cells index of its Agent row.
     agent_cells: HashMap<String, usize>,
-    /// Execution id -> mutable lifecycle row still present in the live tail.
-    background_task_cells: HashMap<String, usize>,
-    /// Running rows forced into native scrollback by the hard cap. Their terminal
-    /// update becomes one linked follow-up row because scrollback is immutable.
-    frozen_background_tasks: HashSet<String>,
-    /// Message id -> mutable queued row still present in the live tail.
-    agent_message_cells: HashMap<String, usize>,
-    /// Queued message rows frozen into immutable native scrollback.
-    frozen_agent_messages: HashSet<String>,
+    /// 后台任务行：活着时按 id 原地替换，冻进 scrollback 后只追加终态行。
+    background_rows: TrackedRows,
+    /// 排队消息行：与后台任务行同样的原地/冻结规则。
+    agent_message_rows: TrackedRows,
     /// The rewind picker while it is open (Ctrl+R when idle); None otherwise.
     /// While open it captures the keyboard, like a confirm prompt.
     pub fork_picker: Option<ForkPicker>,
@@ -689,8 +688,6 @@ pub struct App {
     /// and refreshed when the session switches cwd (worktree enter/exit) or
     /// session (`/clear`, rewind); the footer shows it beside the mode badge.
     pub branch: Option<String>,
-    /// Compatibility mirror for legacy callers. Route state below is authoritative.
-    pub model: String,
     /// The idle user selection. It is the only route projection changed by a
     /// successful provider switch; in-flight work uses [`frozen_route`].
     pub selected_route: Option<kloop_protocol::ActiveProviderRoute>,
@@ -712,6 +709,74 @@ pub struct App {
 pub struct PastedText {
     pub command: Command,
     pub landing: ReservationPaste,
+}
+
+/// 按稳定 id 管理一条可变状态行：活着时 `live` 记它在 `cells` 里的下标，冻结进
+/// 原生 scrollback 后从 `live` 移出并进入 `frozen`，等到终态更新再追加一条链接行。
+#[derive(Default)]
+struct TrackedRows {
+    live: HashMap<String, usize>,
+    frozen: HashSet<String>,
+}
+
+impl TrackedRows {
+    fn clear(&mut self) {
+        self.live.clear();
+        self.frozen.clear();
+    }
+
+    fn freeze(&mut self, id: String) {
+        self.frozen.insert(id);
+    }
+
+    fn shift(&mut self, n: usize, len: usize) {
+        shift_indices(&mut self.live, n, len);
+    }
+
+    fn apply(
+        &mut self,
+        cells: &mut Vec<Cell>,
+        id: String,
+        terminal: bool,
+        cell: Cell,
+        is_same_row: fn(&Cell) -> bool,
+    ) {
+        if let Some(index) = self.live.get(&id).copied() {
+            if cells.get(index).is_some_and(is_same_row) {
+                cells[index] = cell;
+                if terminal {
+                    self.live.remove(&id);
+                }
+                return;
+            }
+            self.live.remove(&id);
+        }
+        if self.frozen.contains(&id) {
+            if !terminal {
+                return;
+            }
+            self.frozen.remove(&id);
+            cells.push(cell);
+            return;
+        }
+        let index = cells.len();
+        cells.push(cell);
+        if !terminal {
+            self.live.insert(id, index);
+        }
+    }
+}
+
+/// 「记住的模型，否则用默认模型」：provider 选择器与 `/provider` 预览共用。
+fn remembered_or_default_model(
+    remembered_models: &HashMap<String, String>,
+    provider: &kloop_protocol::ProviderDescriptor,
+) -> String {
+    remembered_models
+        .get(&provider.id)
+        .filter(|model| provider.models.contains(model))
+        .cloned()
+        .unwrap_or_else(|| provider.default_model.clone())
 }
 
 impl App {
@@ -741,10 +806,8 @@ impl App {
             reasoning_cells: HashMap::new(),
             tool_cells: HashMap::new(),
             agent_cells: HashMap::new(),
-            background_task_cells: HashMap::new(),
-            frozen_background_tasks: HashSet::new(),
-            agent_message_cells: HashMap::new(),
-            frozen_agent_messages: HashSet::new(),
+            background_rows: TrackedRows::default(),
+            agent_message_rows: TrackedRows::default(),
             fork_picker: None,
             rewinding: false,
             provider_picker: None,
@@ -756,7 +819,6 @@ impl App {
             commands: Vec::new(),
             cwd: String::new(),
             branch: None,
-            model: String::new(),
             selected_route: None,
             frozen_route: None,
             frozen_context_window: None,
@@ -778,17 +840,15 @@ impl App {
         self
     }
 
-    /// Seed the footer's system status (model + context window) from Config. The
-    /// used-token estimate then arrives via `Usage` events.
-    pub fn with_context(mut self, model: String, window: Option<u64>, used: u64) -> Self {
-        self.model = model;
+    /// Seed the footer's context window and used-token estimate from Config. The
+    /// model half of the status arrives with the route via [`Self::with_route`].
+    pub fn with_context(mut self, window: Option<u64>, used: u64) -> Self {
         self.context_window = window;
         self.context_used = used;
         self
     }
 
     pub fn with_route(mut self, route: kloop_protocol::ActiveProviderRoute) -> Self {
-        self.model = route.model.clone();
         self.selected_route = Some(route);
         self
     }
@@ -810,10 +870,6 @@ impl App {
     }
 
     pub fn freeze_selected_route(&mut self) {
-        self.freeze_selected_route_inner();
-    }
-
-    fn freeze_selected_route_inner(&mut self) {
         if self.frozen_route.is_none() {
             self.frozen_route = self.selected_route.clone();
             self.frozen_context_window = self.context_window;
@@ -839,22 +895,13 @@ impl App {
         {
             self.remembered_models
                 .insert(route.provider_id.clone(), route.model.clone());
-            self.model = route.model.clone();
             self.selected_route = Some(route);
             self.context_window = context_window;
         }
     }
 
-    fn remembered_or_default_model(&self, provider: &kloop_protocol::ProviderDescriptor) -> String {
-        self.remembered_models
-            .get(&provider.id)
-            .filter(|model| provider.models.contains(model))
-            .cloned()
-            .unwrap_or_else(|| provider.default_model.clone())
-    }
-
     pub fn picker_model(&self, provider: &kloop_protocol::ProviderDescriptor) -> String {
-        self.remembered_or_default_model(provider)
+        remembered_or_default_model(&self.remembered_models, provider)
     }
 
     /// Mirror a session the worker switched to, and drop every piece of view
@@ -896,10 +943,8 @@ impl App {
         self.head_frozen = None;
         self.tool_cells.clear();
         self.agent_cells.clear();
-        self.background_task_cells.clear();
-        self.frozen_background_tasks.clear();
-        self.agent_message_cells.clear();
-        self.frozen_agent_messages.clear();
+        self.background_rows.clear();
+        self.agent_message_rows.clear();
         self.assistant_cells.clear();
         self.reasoning_cells.clear();
         self.assistant_open = false;
@@ -1055,6 +1100,14 @@ impl App {
         }
     }
 
+    /// 记下一条 note：关掉流式输出、更新最近活动、追加 Note 行。
+    fn push_note(&mut self, note: String) {
+        self.assistant_open = false;
+        self.thinking_open = false;
+        self.last_note = Some(note.clone());
+        self.cells.push(Cell::Note(note));
+    }
+
     /// Project one core [`Event`] onto the transcript. Message and reasoning
     /// items are driven by their deltas (their start/complete events only bound
     /// the stream — the sealing is done by the next event clearing the open
@@ -1089,20 +1142,11 @@ impl App {
                 self.cells.push(Cell::User(text.trim().to_string()));
             }
             Event::ScheduledTaskUpdated(task) => {
-                let event = Event::ScheduledTaskUpdated(task);
-                if let Some(note) = event.as_note() {
-                    self.assistant_open = false;
-                    self.thinking_open = false;
-                    self.last_note = Some(note.clone());
-                    self.cells.push(Cell::Note(note));
+                if let Some(note) = Event::ScheduledTaskUpdated(task).as_note() {
+                    self.push_note(note);
                 }
             }
-            Event::Note(n) => {
-                self.assistant_open = false;
-                self.thinking_open = false;
-                self.last_note = Some(n.clone());
-                self.cells.push(Cell::Note(n));
-            }
+            Event::Note(note) => self.push_note(note),
             Event::CwdChanged { cwd, branch } => {
                 let note = match &branch {
                     Some(branch) => format!("working directory → {cwd} (branch {branch})"),
@@ -1110,10 +1154,7 @@ impl App {
                 };
                 self.cwd = cwd;
                 self.branch = branch;
-                self.assistant_open = false;
-                self.thinking_open = false;
-                self.last_note = Some(note.clone());
-                self.cells.push(Cell::Note(note));
+                self.push_note(note);
             }
             Event::ModeChanged(mode) => {
                 // exit_plan_mode flipped the gate on the agent side; keep the
@@ -1340,30 +1381,14 @@ impl App {
             self.last_note = Some(note);
         }
         let terminal = task.status != BackgroundTaskStatus::Running;
-        if let Some(index) = self.background_task_cells.get(&task.id).copied() {
-            if matches!(self.cells.get(index), Some(Cell::BackgroundTask(_))) {
-                self.cells[index] = Cell::BackgroundTask(task.clone());
-                if terminal {
-                    self.background_task_cells.remove(&task.id);
-                }
-                return;
-            }
-            self.background_task_cells.remove(&task.id);
-        }
-        if self.frozen_background_tasks.contains(&task.id) {
-            if !terminal {
-                return;
-            }
-            self.frozen_background_tasks.remove(&task.id);
-            self.cells.push(Cell::BackgroundTask(task));
-            return;
-        }
         let id = task.id.clone();
-        let index = self.cells.len();
-        self.cells.push(Cell::BackgroundTask(task));
-        if !terminal {
-            self.background_task_cells.insert(id, index);
-        }
+        self.background_rows.apply(
+            &mut self.cells,
+            id,
+            /*terminal*/ terminal,
+            Cell::BackgroundTask(task),
+            |cell| matches!(cell, Cell::BackgroundTask(_)),
+        );
     }
 
     /// A peer message's row, on the same in-place-until-terminal rule as a
@@ -1376,29 +1401,13 @@ impl App {
         }
         let id = message.id.to_string();
         let terminal = message.status != AgentMessageStatus::Queued;
-        if let Some(index) = self.agent_message_cells.get(&id).copied() {
-            if matches!(self.cells.get(index), Some(Cell::AgentMessage(_))) {
-                self.cells[index] = Cell::AgentMessage(message.clone());
-                if terminal {
-                    self.agent_message_cells.remove(&id);
-                }
-                return;
-            }
-            self.agent_message_cells.remove(&id);
-        }
-        if self.frozen_agent_messages.contains(&id) {
-            if !terminal {
-                return;
-            }
-            self.frozen_agent_messages.remove(&id);
-            self.cells.push(Cell::AgentMessage(message));
-            return;
-        }
-        let index = self.cells.len();
-        self.cells.push(Cell::AgentMessage(message));
-        if !terminal {
-            self.agent_message_cells.insert(id, index);
-        }
+        self.agent_message_rows.apply(
+            &mut self.cells,
+            id,
+            /*terminal*/ terminal,
+            Cell::AgentMessage(message),
+            |cell| matches!(cell, Cell::AgentMessage(_)),
+        );
     }
 
     /// Drop the completed operation's view state and record any turn outcome.
@@ -1712,10 +1721,10 @@ impl App {
         for cell in &self.cells[..n] {
             match cell {
                 Cell::BackgroundTask(task) if task.status == BackgroundTaskStatus::Running => {
-                    self.frozen_background_tasks.insert(task.id.clone());
+                    self.background_rows.freeze(task.id.clone());
                 }
                 Cell::AgentMessage(message) if message.status == AgentMessageStatus::Queued => {
-                    self.frozen_agent_messages.insert(message.id.to_string());
+                    self.agent_message_rows.freeze(message.id.to_string());
                 }
                 _ => {}
             }
@@ -1726,8 +1735,8 @@ impl App {
         let len = self.cells.len();
         shift_indices(&mut self.tool_cells, n, len);
         shift_indices(&mut self.agent_cells, n, len);
-        shift_indices(&mut self.background_task_cells, n, len);
-        shift_indices(&mut self.agent_message_cells, n, len);
+        self.background_rows.shift(n, len);
+        self.agent_message_rows.shift(n, len);
         shift_indices(&mut self.assistant_cells, n, len);
         shift_indices(&mut self.reasoning_cells, n, len);
     }
@@ -2303,7 +2312,10 @@ impl App {
                 // The two rows past the options are Other and Chat about this.
                 let key = match list_key(key.code, question.cursor, option_count + 2) {
                     Some(ListKey::Moved(at)) => {
-                        question.cursor = at;
+                        if at != question.cursor {
+                            question.cursor = at;
+                            self.panel_scroll = 0;
+                        }
                         return Command::None;
                     }
                     Some(ListKey::Page(by)) => {
@@ -2314,7 +2326,10 @@ impl App {
                     // a multi-select's own options, as "tick that row".
                     Some(ListKey::Pick(row)) => {
                         let tick = question.current().multi_select && row < option_count;
-                        question.cursor = row;
+                        if row != question.cursor {
+                            question.cursor = row;
+                            self.panel_scroll = 0;
+                        }
                         KeyEvent::new(
                             if tick {
                                 KeyCode::Char(' ')
@@ -2344,6 +2359,7 @@ impl App {
                     KeyCode::Enter if question.cursor == option_count => {
                         question.phase = QuestionPhase::Other;
                         question.editor.clear();
+                        self.panel_scroll = 0;
                     }
                     // The last row is Esc made visible: leave the question
                     // unanswered and hand the turn back to plain conversation.
@@ -2355,11 +2371,17 @@ impl App {
                             question.selected.push(question.cursor);
                         }
                         outcome = finish_question(question, None);
+                        if outcome.is_none() {
+                            self.panel_scroll = 0;
+                        }
                     }
                     KeyCode::Enter => {
                         question.selected.clear();
                         question.selected.push(question.cursor);
                         outcome = finish_question(question, None);
+                        if outcome.is_none() {
+                            self.panel_scroll = 0;
+                        }
                     }
                     _ => {}
                 }
@@ -2373,6 +2395,9 @@ impl App {
                     let value = question.editor.text().trim().to_string();
                     if !value.is_empty() {
                         outcome = finish_question(question, Some(value));
+                        if outcome.is_none() {
+                            self.panel_scroll = 0;
+                        }
                     }
                 } else if let Some(action) = composer_action(&key) {
                     question
@@ -2395,7 +2420,6 @@ impl App {
         let _ = question.reply.send(outcome);
     }
     fn on_provider_key(&mut self, key: KeyEvent) -> Command {
-        let remembered_models = self.remembered_models.clone();
         let picker = self.provider_picker.as_mut().expect("checked some");
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             return Command::None;
@@ -2419,7 +2443,7 @@ impl App {
                 self.provider_picker = None;
                 return Command::Slash(command);
             }
-            KeyCode::Enter => picker.advance(&remembered_models),
+            KeyCode::Enter => picker.advance(&self.remembered_models),
             // Esc at the entry stage closes: `/effort` opened one list, and
             // backing out of it into a model list nobody asked for would answer
             // a different question than the one the command posed.
@@ -2842,8 +2866,8 @@ mod tests {
                 detail: None,
             })]
         );
-        assert!(app.background_task_cells.is_empty());
-        assert!(app.frozen_background_tasks.is_empty());
+        assert!(app.background_rows.live.is_empty());
+        assert!(app.background_rows.frozen.is_empty());
     }
 
     #[test]
@@ -2863,8 +2887,8 @@ mod tests {
         app.cells.push(Cell::Assistant("later".into()));
         app.drain_committed(1);
         assert_eq!(app.cells, vec![Cell::Assistant("later".into())]);
-        assert!(app.background_task_cells.is_empty());
-        assert!(app.frozen_background_tasks.contains("program-2"));
+        assert!(app.background_rows.live.is_empty());
+        assert!(app.background_rows.frozen.contains("program-2"));
 
         app.apply(background_update(
             "program-2",
@@ -2892,7 +2916,7 @@ mod tests {
                     && task.run_id.as_deref() == Some("run-2")
                     && task.status == BackgroundTaskStatus::Failed
         ));
-        assert!(!app.frozen_background_tasks.contains("program-2"));
+        assert!(!app.background_rows.frozen.contains("program-2"));
     }
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -3204,7 +3228,7 @@ mod tests {
             &app.cells[0],
             Cell::BackgroundTask(task) if task.status == BackgroundTaskStatus::Running
         ));
-        assert_eq!(app.background_task_cells.get("agent-9"), Some(&0));
+        assert_eq!(app.background_rows.live.get("agent-9"), Some(&0));
     }
 
     /// Thinking and answer deltas are routed by item id even when the two
@@ -3871,12 +3895,11 @@ mod tests {
     /// mirror (id, mode, cwd, todo list, gauge) is the new session's.
     #[test]
     fn cleared_starts_the_transcript_over_on_the_new_session() {
-        let mut app =
-            App::new("old".into()).with_context("old-model".into(), Some(1_000_000), 50_000);
+        let mut app = App::new("old".into()).with_context(Some(1_000_000), 50_000);
         app.cells.push(Cell::User("earlier".into()));
         app.tool_cells.insert("t1".into(), 0);
-        app.background_task_cells.insert("agent-8".into(), 0);
-        app.frozen_background_tasks.insert("program-8".into());
+        app.background_rows.live.insert("agent-8".into(), 0);
+        app.background_rows.frozen.insert("program-8".into());
         app.todos = Some(todo_snapshot(4, "From the old session"));
         app.show_todos = false;
         app.mode = Mode::Plan;
@@ -3923,8 +3946,8 @@ mod tests {
         );
         assert!(app.pending_steers.is_empty());
         assert!(app.tool_cells.is_empty());
-        assert!(app.background_task_cells.is_empty());
-        assert!(app.frozen_background_tasks.is_empty());
+        assert!(app.background_rows.live.is_empty());
+        assert!(app.background_rows.frozen.is_empty());
         assert!(app.interactions.is_empty());
         assert!(
             answer.blocking_recv().is_err(),
@@ -4020,7 +4043,12 @@ mod tests {
             route: active("a", "a2"),
             context_window: None,
         });
-        assert_eq!(app.model, "a2");
+        assert_eq!(
+            app.selected_route
+                .as_ref()
+                .map(|route| route.model.as_str()),
+            Some("a2")
+        );
     }
 
     /// Esc walks back one stage at a time and closes at the stage the command
@@ -4309,7 +4337,7 @@ mod tests {
     #[test]
     fn stale_provider_change_cannot_replace_the_context_window() {
         let mut app = App::new("s".into())
-            .with_context("mock-model".into(), Some(1_000_000), 222_648)
+            .with_context(Some(1_000_000), 222_648)
             .with_route(route(1));
         app.apply(AgentEvent::ProviderChanged {
             route: route(3),
@@ -4464,8 +4492,8 @@ mod tests {
     fn forked_rebuilds_transcript_and_adopts_the_new_session() {
         let mut app = App::new("old".into());
         app.cells.push(Cell::User("stale".into()));
-        app.background_task_cells.insert("agent-old".into(), 0);
-        app.frozen_background_tasks.insert("program-old".into());
+        app.background_rows.live.insert("agent-old".into(), 0);
+        app.background_rows.frozen.insert("program-old".into());
         app.todos = Some(todo_snapshot(7, "Old registry"));
         app.show_todos = false;
         // A queue can still be waiting when a rewind starts; the rewind itself
@@ -4496,8 +4524,8 @@ mod tests {
         );
         assert!(app.pending_steers.is_empty());
         assert!(app.fork_picker.is_none());
-        assert!(app.background_task_cells.is_empty());
-        assert!(app.frozen_background_tasks.is_empty());
+        assert!(app.background_rows.live.is_empty());
+        assert!(app.background_rows.frozen.is_empty());
         assert_eq!(app.mode, Mode::Bypass);
         assert_eq!(app.todos.as_ref().unwrap().revision, 0);
         assert!(!app.show_todos);
@@ -5316,6 +5344,55 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), QuestionOutcome::Cancelled);
     }
 
+    /// 单选问答的 body 跟随光标，换项或推进到下一题都把滚动归零。
+    #[tokio::test]
+    async fn question_panel_scroll_resets_when_moving_or_advancing() {
+        let mut app = App::new("s".into());
+        let question = |header: &str, preview: Option<&str>| kloop_core::interaction::Question {
+            question: "Which option?".into(),
+            header: header.into(),
+            options: vec![
+                kloop_core::interaction::QuestionOption {
+                    label: "A".into(),
+                    description: "first".into(),
+                    preview: preview.map(str::to_string),
+                },
+                kloop_core::interaction::QuestionOption {
+                    label: "B".into(),
+                    description: "second".into(),
+                    preview: None,
+                },
+            ],
+            multi_select: false,
+        };
+        let (reply, _rx) = oneshot::channel();
+        app.apply(AgentEvent::Question {
+            req: QuestionRequest {
+                questions: vec![
+                    question("First", Some("preview A")),
+                    question("Second", None),
+                ],
+                metadata: None,
+            },
+            reply,
+        });
+
+        app.on_key(80, key(KeyCode::PageDown));
+        assert_eq!(app.panel_scroll, 10);
+        app.on_key(80, key(KeyCode::Down));
+        assert_eq!(app.panel_scroll, 0, "moving to another option unscrolls");
+
+        app.on_key(80, key(KeyCode::PageDown));
+        assert_eq!(app.panel_scroll, 10);
+        app.on_key(80, key(KeyCode::Enter));
+        assert_eq!(app.panel_scroll, 0, "the next question opens unscrolled");
+        let Some(PendingInteraction::Question(question)) = app.interactions.front() else {
+            panic!("the second question should be up");
+        };
+        assert_eq!(question.question_index, 1);
+        assert_eq!(question.cursor, 0);
+    }
+
     #[tokio::test]
     async fn question_multi_other_and_mixed_interactions_share_fifo() {
         let mut app = App::new("s".into());
@@ -5634,8 +5711,8 @@ mod tests {
         };
         app.apply_core(update(AgentMessageStatus::Queued));
         assert_eq!(app.cells.len(), 1);
-        assert_eq!(app.agent_message_cells.get("message-8"), Some(&0));
-        assert!(app.background_task_cells.is_empty());
+        assert_eq!(app.agent_message_rows.live.get("message-8"), Some(&0));
+        assert!(app.background_rows.live.is_empty());
 
         app.apply_core(update(AgentMessageStatus::Delivered));
         assert_eq!(app.cells.len(), 1);
@@ -5643,8 +5720,8 @@ mod tests {
             &app.cells[0],
             Cell::AgentMessage(message) if message.status == AgentMessageStatus::Delivered
         ));
-        assert!(app.agent_message_cells.is_empty());
-        assert!(app.background_task_cells.is_empty());
+        assert!(app.agent_message_rows.live.is_empty());
+        assert!(app.background_rows.live.is_empty());
     }
 
     #[test]
@@ -5662,10 +5739,10 @@ mod tests {
         app.apply_core(message(AgentMessageStatus::Queued));
         app.drain_committed(1);
         assert!(app.cells.is_empty());
-        assert!(app.frozen_agent_messages.contains("message-9"));
+        assert!(app.agent_message_rows.frozen.contains("message-9"));
         app.apply_core(message(AgentMessageStatus::Undeliverable));
         assert_eq!(app.cells.len(), 1);
-        assert!(!app.frozen_agent_messages.contains("message-9"));
+        assert!(!app.agent_message_rows.frozen.contains("message-9"));
     }
 
     #[tokio::test]
@@ -5902,7 +5979,7 @@ mod tests {
         for (query, path) in [
             ("packages/@scope/p", "packages/@scope/pkg/README.md"),
             ("logo-图标@2x", "logo-图标@2x.png"),
-            ("docs/你好世界", "docs/你好，世界.md"),
+            ("docs/你好世界", "docs/你好世界.md"),
         ] {
             let mut app = app_with_commands();
             let target = match app.paste_text(&format!("@{query}")) {
@@ -5980,12 +6057,14 @@ mod tests {
     /// `Usage` 只刷新占用，不改选中路由及其配置窗口。
     #[test]
     fn usage_event_updates_context_estimate() {
-        let mut app = App::new("s".into()).with_context("m".into(), Some(1000), 100);
+        let mut app = App::new("s".into())
+            .with_context(Some(1000), 100)
+            .with_route(route(1));
         assert_eq!(app.context_used, 100);
         app.apply(usage(250));
         assert_eq!(app.context_used, 250);
         assert_eq!(app.context_window, Some(1000));
-        assert_eq!(app.model, "m");
+        assert_eq!(app.selected_route, Some(route(1)));
     }
 
     /// A live thinking block is the streaming last cell; sealing it stamps the
