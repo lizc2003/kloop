@@ -238,8 +238,10 @@ cargo run -- --mock
 # exactly that list; a model with `thinking_budget` accepts its budget keys
 # plus `none` (which renders as disabled thinking on Messages). At startup,
 # each profile's `effort` is checked against the declared levels of its default
-# model. Other models in the allowlist can declare their own levels. A model
-# declaring neither leaves the answer to the provider's own error.
+# model. When opening, switching to, or restoring a route, kloop applies a
+# profile's effort only if the selected model allows it. An incompatible
+# configured level becomes `unset` and the request omits the effort field.
+# Models declaring neither leave the answer to the provider's own error.
 # Provider/search keys are stripped from model-controlled shell environments.
 #
 # Reasoning is one knob: `effort` (profile key or /effort). How it

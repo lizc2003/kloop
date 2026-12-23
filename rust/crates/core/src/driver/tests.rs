@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kloop_protocol::Message;
+use kloop_protocol::ProviderAvailabilityCode;
 use kloop_protocol::ReasoningEffort;
 use tokio_util::sync::CancellationToken;
 
@@ -22,6 +23,7 @@ use crate::history::ProviderSwitchError;
 use crate::inbox::InboxItem;
 use crate::provider_route::ModelKnowledge;
 use crate::provider_route::ProviderCatalog;
+use crate::provider_route::ProviderCatalogEntry;
 use crate::provider_route::SwitchError;
 use crate::skills::Skill;
 use crate::skills::SkillContext;
@@ -511,6 +513,103 @@ fn a_provider_command_refuses_an_effort_the_target_model_does_not_declare() {
         "a refusal writes no route revision"
     );
     assert_eq!(driver.provider_state().active_route().revision, 1);
+}
+
+#[tokio::test]
+async fn switching_to_a_model_without_the_profile_effort_samples_at_unset() {
+    let (provider, seen) = Provider::mock_recording(vec![MockTurn::Blocks(vec![text_block("ok")])]);
+    let entry = ProviderCatalogEntry {
+        id: "mock".into(),
+        api_family: provider.api_family(),
+        endpoint_fingerprint: provider.endpoint_fingerprint(),
+        default_model: "m2".into(),
+        models: vec!["m2".into(), "m3".into()],
+        context_window: None,
+        max_output_tokens: None,
+        availability: ProviderAvailabilityCode::Ready,
+        default_effort: Some(ReasoningEffort::XHigh),
+        factory: {
+            let provider = std::sync::Mutex::new(Some(provider));
+            Arc::new(move || {
+                provider
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or(ProviderAvailabilityCode::InvalidConfiguration)
+            })
+        },
+    };
+    let catalog = Arc::new(
+        ProviderCatalog::new(vec![entry])
+            .unwrap()
+            .with_model_knowledge(BTreeMap::from([
+                (
+                    "m2".into(),
+                    ModelKnowledge {
+                        efforts: Some(vec![ReasoningEffort::High, ReasoningEffort::XHigh]),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "m3".into(),
+                    ModelKnowledge {
+                        efforts: Some(vec![ReasoningEffort::High]),
+                        ..Default::default()
+                    },
+                ),
+            ])),
+    );
+    assert_eq!(
+        catalog.initial_route("mock", Some("m3")).unwrap().effort(),
+        None
+    );
+    let cfg = Arc::new(Config {
+        provider_route: catalog.initial_route("mock", None).unwrap(),
+        provider_catalog: Arc::clone(&catalog),
+        ..mock_config(Provider::mock(Vec::new()))
+    });
+    assert_eq!(cfg.provider_route.effort(), Some(ReasoningEffort::XHigh));
+    let history = History::new(cfg.offload_dir.clone());
+    let mut driver = SessionDriver::new(cfg, history, Vec::new()).unwrap();
+    let ui: Arc<dyn Ui> = Arc::new(NoUi);
+    let cancel = CancellationToken::new();
+
+    let switched = driver
+        .dispatch(
+            Input::Command {
+                line: "/model m3".into(),
+            },
+            &ui,
+            &cancel,
+        )
+        .await;
+    let Report::Command(switched) = switched else {
+        panic!("expected a model switch, got {switched:?}");
+    };
+    assert!(switched.route_changed, "{switched:?}");
+    assert!(switched.output.ends_with("effort: unset)"), "{switched:?}");
+    let latest = driver.history().provider_routes().last().unwrap();
+    assert_eq!(catalog.restore_route(latest).unwrap().effort(), None);
+
+    let sampled = driver
+        .dispatch(
+            Input::Message {
+                text: "hello".into(),
+                images: Vec::new(),
+            },
+            &ui,
+            &cancel,
+        )
+        .await;
+    let Report::Turn(Some(sampled)) = sampled else {
+        panic!("expected a turn, got {sampled:?}");
+    };
+    assert_eq!(sampled.outcome.reason, EndReason::Completed);
+    let requests = seen.lock().unwrap();
+    let [request] = requests.as_slice() else {
+        panic!("expected one sampling request, got {}", requests.len());
+    };
+    assert_eq!((request.model.as_str(), request.effort), ("m3", None));
 }
 
 /// `/clear` swaps in a session whose history starts empty, and the driver

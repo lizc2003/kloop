@@ -106,16 +106,14 @@ pub(super) fn route_switch_error_kind(error: &SwitchError) -> &'static str {
     }
 }
 
-/// The public route projection of the last durable receipt. Effort never enters
-/// the timeline, so a route read off disk reports the effort a session there
-/// would start at.
+/// 从回执投影公开路由，档位按这条路由今天会采用的配置计算。
 pub(super) fn public_route_from_record(
     record: &ProviderRouteReceipt,
     catalog: &ProviderCatalog,
 ) -> ActiveProviderRoute {
     ActiveProviderRoute {
         revision: record.route_revision,
-        effort: catalog.default_effort(&record.provider_id),
+        effort: catalog.default_effort_for_model(&record.provider_id, &record.model),
         provider_id: record.provider_id.clone(),
         api_family: record.api_family,
         model: record.model.clone(),

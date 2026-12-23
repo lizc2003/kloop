@@ -314,13 +314,12 @@ impl ProviderCatalog {
         if receipt.thinking_signature != resolved.provider.thinking_signature_policy() {
             return Err(SwitchError::RouteDrift(receipt.provider_id.clone()));
         }
-        // Effort is session-local and absent from the durable timeline, so a
-        // restored route re-seeds it from configuration (plan 102).
+        // 恢复时以当前配置为准，回执中的 effort 只记录当时的档位。
         Ok(FrozenProviderRoute::with_continuity(
             receipt.route_revision,
             resolved,
             receipt.continuity,
-            self.default_effort(&receipt.provider_id),
+            self.default_effort_for_model(&receipt.provider_id, &receipt.model),
         ))
     }
     pub fn descriptors(&self) -> Vec<ProviderDescriptor> {
@@ -334,10 +333,19 @@ impl ProviderCatalog {
         self.entries.get(id).map(|entry| entry.descriptor.clone())
     }
 
-    /// The configured effort a session starts at on this provider. Unknown ids
-    /// answer None — the callers below have already resolved the route.
+    /// Profile 配置的原始默认档位。
     pub fn default_effort(&self, id: &str) -> Option<ReasoningEffort> {
         self.entries.get(id).and_then(|entry| entry.default_effort)
+    }
+
+    /// 自动带入的配置档位须在目标模型声明的范围内，否则省略档位。
+    pub fn default_effort_for_model(
+        &self,
+        provider_id: &str,
+        model: &str,
+    ) -> Option<ReasoningEffort> {
+        self.default_effort(provider_id)
+            .filter(|&effort| self.effort_supported(model, effort))
     }
 
     fn resolve(&self, provider_id: &str, model: &str) -> Result<ResolvedRoute, SwitchError> {
@@ -405,7 +413,7 @@ impl ProviderCatalog {
         Ok(FrozenProviderRoute::new(
             1,
             self.resolve(provider_id, model)?,
-            self.default_effort(provider_id),
+            self.default_effort_for_model(provider_id, model),
         ))
     }
 }
@@ -897,16 +905,13 @@ impl SessionProviderState {
             target.clone(),
             state.effort,
         ));
-        // A named level wins outright. Otherwise: staying on the same route
-        // changes nothing, and crossing to another provider keeps a pinned
-        // choice (once `/effort` has spoken it travels with the session) or
-        // follows the target's configured value. A model that refuses the level
-        // says so on the next turn — kloop does not second-guess it here (see
-        // `set_effort`).
+        // 显式设置优先。原路由和已固定的档位沿用会话当前值，其他切换重新取目标模型可用的配置档位。
         let next_effort = match effort {
             EffortRequest::Set(level) => level,
             EffortRequest::Inherit if same_route || state.effort_pinned => state.effort,
-            EffortRequest::Inherit => self.catalog.default_effort(provider_id),
+            EffortRequest::Inherit => self
+                .catalog
+                .default_effort_for_model(provider_id, &target_model),
         };
         let pins = matches!(effort, EffortRequest::Set(_));
         if same_route && next_effort == state.effort {

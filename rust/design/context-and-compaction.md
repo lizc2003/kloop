@@ -112,7 +112,9 @@ refused rather than the pre-compaction estimate.
 accepts. Omitting the key declares nothing and every level is allowed — the
 provider still gets to refuse. At startup, each profile's configured `effort`
 is checked against its default model's list. Other models in the allowlist can
-declare their own levels. `/effort` checks the model selected for the session.
+declare their own levels. When a route needs a configured effort, it takes
+that level if the target model allows it and uses `unset` otherwise. `/effort`
+checks the model selected for the session.
 An empty array is rejected rather than read as "supports nothing" — write
 `["none"]` for that. **A declared list means
 exactly that list, `none` included**: on the two OpenAI rails `none` leaves kloop
