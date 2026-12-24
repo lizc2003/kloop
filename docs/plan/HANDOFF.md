@@ -35,7 +35,9 @@
 `cargo check -p kloop-core -p kloop-tui --all-targets`、fmt、`git diff --check`；未跑 workspace 全量、clippy、
 parity、真实 API。流式帧耗时测量留给 plan 331。复审修订：`@` 候选按 `@` 前引号上下文校验，中文正文夹在
 两个提及间按 `starts_mention` 截断（`@a.rs并参考@b.rs` 取两个），`complete_files` 在截断名额前过滤不可插入
-路径，问答预览在满面板时优先于空白分隔行且无可见 body 行时不显示 `PgUp/PgDn`。
+路径，问答预览在满面板时优先于空白分隔行且无可见 body 行时不显示 `PgUp/PgDn`；再复审修复点号后的 CJK
+扩展名不被拆开、中文正文与第二个提及隔空格仍取两份文件、PgUp/PgDn 按预览可见行数翻页，选项与题干不再把
+预览挤到 0 行。
 
 **Plan 328 ✅：文件、项目与会话：补扫第 4 批（2026-12-21）**。glob 工具把完整 `pattern` 当作一条 override，grep 的
 `glob` 过滤仍按空白/逗号拆分；`edit_file` 最近匹配在无原样种子时先按去行首空白找种子（缩进不一致也能命中），彻底

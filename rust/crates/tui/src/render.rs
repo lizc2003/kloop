@@ -1373,8 +1373,15 @@ pub fn draw(f: &mut Frame, app: &mut App, hud: &Hud, plan: &FramePlan) {
         lines.push(Line::default());
         lines.extend(panel.lines.iter().cloned());
     }
-    // Write the clamped body offset back, so over-scrolling self-corrects.
+    // Write the clamped body offset back, so over-scrolling self-corrects, and
+    // remember the visible preview height so PgUp/PgDn move one screenful.
     app.panel_scroll = chrome.panel.as_ref().map_or(0, |panel| panel.scroll);
+    app.panel_page_rows = chrome
+        .panel
+        .as_ref()
+        .map_or(crate::app::PANEL_PAGE_ROWS, |panel| {
+            panel.body_height.max(1)
+        });
     // Bottom-anchor the uncommitted tail just above the composer. The event loop
     // has already frozen anything that overflowed into native scrollback, so
     // clipping the top here only bites transiently (e.g. a long answer still
@@ -2994,45 +3001,52 @@ mod tests {
         assert_eq!(body(&app), vec!["preview of the second"]);
     }
 
-    /// 四个带两行说明的选项会把面板撑满到最大高度；预览仍必须至少露出一行并
-    /// 真的能用 PgUp/PgDn 翻动，不能只在 Panel.body 里有内容。
-    #[test]
-    fn question_panel_preview_survives_a_full_panel() {
+    fn preview_question(prompt: String) -> kloop_core::interaction::QuestionRequest {
         use kloop_core::interaction::Question;
         use kloop_core::interaction::QuestionOption;
-        use kloop_core::interaction::QuestionRequest;
 
+        kloop_core::interaction::QuestionRequest {
+            questions: vec![Question {
+                question: prompt,
+                header: "Next step".into(),
+                options: (1..=4)
+                    .map(|index| QuestionOption {
+                        label: format!("Option {index}"),
+                        description: "long enough description to wrap onto a second row \
+                            because this sentence keeps going past the option text width"
+                            .into(),
+                        preview: Some(
+                            (1..=10)
+                                .map(|line| format!("preview {index}.{line}"))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        ),
+                    })
+                    .collect(),
+                multi_select: false,
+            }],
+            metadata: None,
+        }
+    }
+
+    /// 四个三行选项加四行题干正好填满 20 行面板；预览仍必须至少露出一行，
+    /// 不能只在 Panel.body 里有内容。
+    #[test]
+    fn question_panel_preview_survives_a_full_panel() {
         let mut app = App::new("s".into());
         let (reply, _rx) = tokio::sync::oneshot::channel();
         app.apply(crate::events::AgentEvent::Question {
-            req: QuestionRequest {
-                questions: vec![Question {
-                    question: "Which way?".into(),
-                    header: "Next step".into(),
-                    options: (1..=4)
-                        .map(|index| QuestionOption {
-                            label: format!("Option {index}"),
-                            description: "long enough description to wrap onto a second row \
-                                because this sentence keeps going past the option text width"
-                                .into(),
-                            preview: Some(
-                                (1..=10)
-                                    .map(|line| format!("preview {index}.{line}"))
-                                    .collect::<Vec<_>>()
-                                    .join("\n"),
-                            ),
-                        })
-                        .collect(),
-                    multi_select: false,
-                }],
-                metadata: None,
-            },
+            req: preview_question("detail ".repeat(28).trim().to_string()),
             reply,
         });
 
         let panel = active_panel(&app, 60).expect("a question owns the keyboard");
         let layout = choice::panel_lines(&panel, 60, 20, 0);
         let rows: Vec<String> = layout.lines.iter().map(line_text).collect();
+        assert!(
+            layout.body_height >= 1,
+            "the preview keeps at least one visible row: {rows:?}"
+        );
         assert!(
             rows.iter().any(|row| row == "preview 1.1"),
             "the preview is visible in the laid-out panel: {rows:?}"
@@ -3041,12 +3055,69 @@ mod tests {
             rows.last().unwrap().contains("PgUp/PgDn"),
             "the preview really scrolls: {rows:?}"
         );
-        let scrolled = choice::panel_lines(&panel, 60, 20, 2);
-        let rows: Vec<String> = scrolled.lines.iter().map(line_text).collect();
-        assert!(
-            rows.iter().any(|row| row == "preview 1.3"),
-            "paging moves the preview: {rows:?}"
-        );
+    }
+
+    /// PgDn 按屏幕上预览的实际行数翻页，不能固定跳 10 行把中间内容跳过。
+    #[test]
+    fn question_preview_paging_uses_visible_rows() {
+        use crossterm::event::KeyCode;
+        use crossterm::event::KeyEvent;
+        use crossterm::event::KeyModifiers;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = App::new("s".into());
+        let (reply, _rx) = tokio::sync::oneshot::channel();
+        app.apply(crate::events::AgentEvent::Question {
+            req: preview_question("detail ".repeat(12).trim().to_string()),
+            reply,
+        });
+        let mut term = Terminal::new(TestBackend::new(64, 26)).unwrap();
+        let screen = |term: &Terminal<TestBackend>| -> String {
+            let buf = term.backend().buffer();
+            let area = buf.area;
+            (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buf.cell((x, y)).map(|c| c.symbol()).unwrap_or(""))
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let page_down = KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE);
+        let page_up = KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE);
+
+        term.draw(|f| draw_planned(f, &mut app, &Hud::default()))
+            .unwrap();
+        assert_eq!(app.panel_page_rows, 3, "three preview rows fit");
+        assert!(screen(&term).contains("preview 1.1"));
+
+        app.on_key(64, page_down);
+        assert_eq!(app.panel_scroll, 3);
+        term.draw(|f| draw_planned(f, &mut app, &Hud::default()))
+            .unwrap();
+        let second = screen(&term);
+        assert!(second.contains("preview 1.4"), "{second}");
+        assert!(!second.contains("preview 1.1"), "{second}");
+
+        app.on_key(64, page_down);
+        assert_eq!(app.panel_scroll, 6);
+        term.draw(|f| draw_planned(f, &mut app, &Hud::default()))
+            .unwrap();
+        let third = screen(&term);
+        assert!(third.contains("preview 1.7"), "{third}");
+
+        app.on_key(64, page_down);
+        term.draw(|f| draw_planned(f, &mut app, &Hud::default()))
+            .unwrap();
+        assert_eq!(app.panel_scroll, 7, "clamped to the last full window");
+        app.on_key(64, page_up);
+        assert_eq!(app.panel_scroll, 4, "PgUp steps back one screenful");
+        term.draw(|f| draw_planned(f, &mut app, &Hud::default()))
+            .unwrap();
+        let back = screen(&term);
+        assert!(back.contains("preview 1.5"), "{back}");
     }
 
     #[test]

@@ -223,6 +223,7 @@ mod tests {
         for (text, start, query) in [
             ("@packages/@scope/p", 0, "packages/@scope/p"),
             ("@docs/a@b", 0, "docs/a@b"),
+            ("@assets/logo.图标@2x.png", 0, "assets/logo.图标@2x.png"),
             ("see @icon@2x", "see ".len(), "icon@2x"),
             ("@图标@2x", 0, "图标@2x"),
             ("@logo图标@2x", 0, "logo图标@2x"),
@@ -370,6 +371,7 @@ mod tests {
                 "b.rs",
             ),
             ("请看@a.rs并参考@b.rs", "请看@a.rs并参考".len(), "b.rs"),
+            ("请看@a.rs并参考 @b.rs", "请看@a.rs并参考 ".len(), "b.rs"),
             (
                 "请对比@Makefile和@Dockerfile",
                 "请对比@Makefile和".len(),
@@ -493,6 +495,7 @@ mod tests {
                 "docs/设计.md".into(),
                 "app/(auth)/login.tsx".into(),
                 "docs/O'Brien.md".into(),
+                "assets/logo.图标@2x.png".into(),
                 "My Notes/a.md".into(),
                 "docs/你好，世界.md".into(),
                 "@scope/pkg.ts".into(),
@@ -508,6 +511,7 @@ mod tests {
                 "docs/设计.md",
                 "app/(auth)/login.tsx",
                 "docs/O'Brien.md",
+                "assets/logo.图标@2x.png",
                 "src/plain",
             ]
         );

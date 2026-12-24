@@ -79,7 +79,7 @@ fn canonicalize_paste(text: &str) -> String {
 
 /// Rows a PgUp/PgDn moves the panel body. The option list keeps the same page
 /// size as the preview it sits next to.
-const PANEL_PAGE_ROWS: usize = 10;
+pub(crate) const PANEL_PAGE_ROWS: usize = 10;
 
 /// What one key does to a numbered list panel — the approvals, questions,
 /// provider picker and rewind picker all navigate the same way, and the details
@@ -91,7 +91,7 @@ pub(crate) enum ListKey {
     Moved(usize),
     /// A printed row number: move there, then do what Enter does on that panel.
     Pick(usize),
-    /// PgUp/PgDn: scroll the panel body by this many rows.
+    /// PgUp/PgDn: scroll the panel body by this many viewport pages.
     Page(isize),
 }
 
@@ -105,8 +105,8 @@ fn list_key(code: KeyCode, cursor: usize, rows: usize) -> Option<ListKey> {
             let row = c.to_digit(10).expect("ascii digit") as usize - 1;
             (row < rows).then_some(ListKey::Pick(row))
         }
-        KeyCode::PageUp => Some(ListKey::Page(-(PANEL_PAGE_ROWS as isize))),
-        KeyCode::PageDown => Some(ListKey::Page(PANEL_PAGE_ROWS as isize)),
+        KeyCode::PageUp => Some(ListKey::Page(-1)),
+        KeyCode::PageDown => Some(ListKey::Page(1)),
         _ => None,
     }
 }
@@ -632,6 +632,8 @@ pub struct App {
     /// a diff or plan taller than the panel can be read in full. Reset to 0 when
     /// the front panel changes; clamped to a valid range at render time.
     pub panel_scroll: usize,
+    /// 最近一帧里预览区可见的行数；PgUp/PgDn 按它翻页，不跳过屏幕外的内容。
+    pub panel_page_rows: usize,
     /// Latest Agent activity (note / tool / sub-agent). No longer churned
     /// into the status line — activity shows in the transcript. Kept as recent
     /// state for the animated status HUD (plan 38 slice 5).
@@ -799,6 +801,7 @@ impl App {
             waiting_notified: false,
             turn_outcome: ProgramStatus::Idle,
             panel_scroll: 0,
+            panel_page_rows: PANEL_PAGE_ROWS,
             last_note: None,
             assistant_open: false,
             thinking_open: false,
@@ -2269,8 +2272,9 @@ impl App {
         let decision = match list_key(key.code, *cursor, choices.len()) {
             // Paging scrolls the panel body (a tall diff); the arrows belong
             // to the option list now, so a long preview is read with PgUp/PgDn.
-            Some(ListKey::Page(by)) => {
-                self.panel_scroll = self.panel_scroll.saturating_add_signed(by);
+            Some(ListKey::Page(pages)) => {
+                let step = pages * self.panel_page_rows.max(1) as isize;
+                self.panel_scroll = self.panel_scroll.saturating_add_signed(step);
                 None
             }
             Some(ListKey::Moved(at)) => {
@@ -2334,8 +2338,9 @@ impl App {
                         }
                         return Command::None;
                     }
-                    Some(ListKey::Page(by)) => {
-                        self.panel_scroll = self.panel_scroll.saturating_add_signed(by);
+                    Some(ListKey::Page(pages)) => {
+                        let step = pages * self.panel_page_rows.max(1) as isize;
+                        self.panel_scroll = self.panel_scroll.saturating_add_signed(step);
                         return Command::None;
                     }
                     // A row number acts as "move there, then confirm" — or, on
@@ -5192,8 +5197,8 @@ mod tests {
         assert_eq!(list_key(Char('5'), 0, 5), Some(ListKey::Pick(4)));
         assert_eq!(list_key(Char('6'), 0, 5), None);
         assert_eq!(list_key(Char('0'), 0, 5), None);
-        assert_eq!(list_key(PageDown, 0, 5), Some(ListKey::Page(10)));
-        assert_eq!(list_key(PageUp, 0, 5), Some(ListKey::Page(-10)));
+        assert_eq!(list_key(PageDown, 0, 5), Some(ListKey::Page(1)));
+        assert_eq!(list_key(PageUp, 0, 5), Some(ListKey::Page(-1)));
         assert_eq!(list_key(Enter, 0, 5), None);
     }
 

@@ -160,10 +160,22 @@ fn path_len(text: &str, start: usize, opening: Option<char>, virtual_at: bool) -
                 .is_some_and(|character| character.is_ascii_alphanumeric())
                 && (matches!(run, "和" | "与" | "與" | "及" | "或" | "と" | "や")
                     || run.ends_with('的'));
-            // 中文正文紧跟路径并引出下一个提及（`@a.rs并参考@b.rs`）时，按
-            // `starts_mention` 的判定在正文前截断，避免把两个提及并成一个。
-            let leads_to_next_mention = text.as_bytes().get(run_end) == Some(&b'@')
-                && starts_mention_prefix(&text[..run_end], virtual_at);
+            // 中文正文紧跟路径并引出下一个提及（`@a.rs并参考@b.rs`、正文和
+            // 第二个提及之间还隔着空格的写法）时，在正文前截断，避免把两个
+            // 提及并成一个。
+            let after_run = &text[run_end..];
+            let follows_at = after_run.starts_with('@');
+            let gap = after_run.len() - after_run.trim_start().len();
+            let spaced_at = gap > 0
+                && after_run[gap..].starts_with('@')
+                && after_run[..gap].chars().all(char::is_whitespace);
+            let leads_to_next_mention = if follows_at {
+                starts_mention_prefix(&text[..run_end], virtual_at)
+            } else {
+                // 正文和下一个提及之间隔了空格时，只有紧跟在 ASCII 词后的中文段
+                // 才是正文；`@docs/设计 @b.rs` 里的 `/` 路径仍保留。
+                spaced_at && previous.is_some_and(|character| character.is_ascii_alphanumeric())
+            };
             if connector_after_ascii || leads_to_next_mention {
                 break;
             }
@@ -207,6 +219,10 @@ fn starts_mention_prefix(prefix: &str, virtual_at: bool) -> bool {
     let before_prose = prefix
         .trim_end_matches(|character: char| !character.is_ascii() && character.is_alphanumeric());
     let prose = &prefix[before_prose.len()..];
+    // `.图标` / `.设计` 这类带点的扩展名里，CJK 段不是正文，后面的 @ 仍属于同一路径。
+    if before_prose.ends_with('.') {
+        return false;
+    }
     // ASCII 文件名或术语后紧跟连接词或「的」字短语时，下一次 @ 开始新的提及。
     if before_prose.ends_with(|character: char| character.is_ascii_alphanumeric())
         && (prose.ends_with('的')

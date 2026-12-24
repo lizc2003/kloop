@@ -212,6 +212,13 @@ mod tests {
 
         let got = complete_files(&t.0, "notes", 2, None);
         assert_eq!(got, vec!["notes_implementation.md".to_string()]);
+
+        let dotted = Tree::new("dotted-unicode");
+        dotted.write("assets/logo.图标@2x.png", "");
+        assert_eq!(
+            complete_files(&dotted.0, "logo.图标", 5, None),
+            vec!["assets/logo.图标@2x.png".to_string()]
+        );
         // A single-quote context closes at the apostrophe, so that candidate
         // must not be offered before the cap either.
         let got = complete_files(&t.0, "O'Brien", 5, Some('\''));

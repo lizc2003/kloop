@@ -76,8 +76,9 @@ withdrawn by core and leave it unasked.
 
 单选问答的 body 跟着光标：光标停在选项行时显示该项的 `preview`（没有就为空），移到
 `Type something else` / `Chat about this` 行时 body 为空。换到另一项、进入自由输入或推进到下一题时
-把 body 滚动归零。版面紧张时预览优先于空白分隔行，至少保留一行可见；没有任何 body 行显示时
-不追加 `PgUp/PgDn scroll`。多选按 core 校验禁止搭配 preview。问答面板进入 `Type something else` 后，用独立的
+把 body 滚动归零。版面紧张时预览优先于空白分隔行，至少保留一行可见；选项列表最多占面板一半，题干也为预览留行，
+预览区没有可见行时不追加 `PgUp/PgDn scroll`。PgUp/PgDn 按预览实际可见行数翻页，不跳过屏幕外内容。
+多选按 core 校验禁止搭配 preview。问答面板进入 `Type something else` 后，用独立的
 `Composer` 维护自由回答与字素光标。
 左右、Home/End、Ctrl+A/E/B/F 和按词移动沿用主输入框键位，Backspace/Delete 在光标处
 按完整字素删除；普通 Enter 提交，Shift+Enter、Alt+Enter、Ctrl+J 换行，Esc 取消。
@@ -513,8 +514,9 @@ query in a git repo fills the scan cap with `.git/objects`).
 `kloop_core::mention::mention_path_end`。文本开头、空白、ASCII 开括号或引号（`( [ { < " '`）和非 ASCII
 非字母数字字符直接提供边界。紧邻 `@` 的是非 ASCII 字母数字时才回扫。紧接 ASCII 字母数字的「和」「与」
 「與」「及」「或」「と」「や」和以「的」结尾的文字段按正文分隔，例如 `请看@Makefile和@b.rs` 和
-`macOS/Linux的@a.rs`；同一规则在路径末尾也生效。中文正文引出下一个提及（例如
-`请看@a.rs并参考@b.rs`）时，按 `starts_mention` 在新 `@` 处的判定在正文前结束前一个提及。其余字母数字段
+`macOS/Linux的@a.rs`；同一规则在路径末尾也生效。中文正文引出下一个提及（`请看@a.rs并参考@b.rs`，
+或正文与第二个提及之间隔了空格）时，在正文前结束前一个提及；紧跟点号的 CJK 扩展名
+（`@assets/logo.图标@2x.png`）仍属于同一路径。其余字母数字段
 连同 `-`、`_`、`+` 一起回看，段前遇到
 `/`、`\` 或 `@` 时保留为原路径，例如 `assets/logo-图标@2x` 和 `@logo图标@2x`。
 路径由 Unicode 字母数字和 `._-/+\@` 组成；括号和方向引号按栈配对，`(@app/(auth)/login.tsx)` 到最外层

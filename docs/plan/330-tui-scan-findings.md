@@ -157,3 +157,16 @@ plan 323 附带的流式帧耗时测量这次没做：要实际运行程序，�
   `a_pasted_unix_socket_is_rejected_as_non_regular`，该用例在沙箱内 `UnixListener::bind` 报
   `Operation not permitted`）、`cargo check -p kloop-core -p kloop-tui --all-targets`、fmt、
   `git diff --check`；未跑 clippy、parity、真实 API。
+
+## 复审修订二（2026-12-23）
+
+- 点号后的 CJK 扩展名：`starts_mention_prefix` 遇到 `before_prose` 以 `.` 结尾时不再把后面的 `@` 当成新提及，
+  `@assets/logo.图标@2x.png` 在 core 注入、菜单和文件搜索里都保持完整。
+- 正文与第二个提及之间隔空格：路径扫描在中文段后遇到空白再接另一个 `@` 且中文段紧跟 ASCII 词时，在中文段前
+  截断；`请看@a.rs并参考 @b.rs` 与无空格写法一致取出 `a.rs` 和 `b.rs`，`@docs/设计 @b.rs` 不被误拆。
+- 预览翻页：`choice::Layout` 记录可见 body 行数，`App::panel_page_rows` 每帧写回，PgUp/PgDn 按它翻页
+  （不再固定跳 10 行）；回归 `question_preview_paging_uses_visible_rows` 通过真实按键和 TestBackend 画出
+  每一页，断言 1–10 行不被跳过。
+- 选项和题干挤掉预览：有 body 时选项列表最多占面板一半，题干在预算大于 1 时至少留一行给预览；
+  `question_panel_preview_survives_a_full_panel` 用四行题干加四个三行选项验证 20 行满面板仍能看到预览。
+- 验证：同上一条命令集（tui lib 419 项通过，跳过同一 socket 用例）。

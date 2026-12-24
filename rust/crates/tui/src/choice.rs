@@ -83,6 +83,9 @@ pub struct Panel {
 pub struct Layout {
     pub lines: Vec<Line<'static>>,
     pub scroll: usize,
+    /// Visible body rows; callers page the preview by this height so PgDn never
+    /// skips the rows that did not fit on one screen.
+    pub body_height: usize,
     /// Where the text cursor belongs when the panel is an editor: the row offset
     /// from the panel's first line and the column, both in display cells. None
     /// when the panel is a list (the terminal cursor stays hidden in the input).
@@ -100,6 +103,7 @@ pub fn panel_lines(panel: &Panel, width: usize, max_rows: usize, scroll: usize) 
         return Layout {
             lines: Vec::new(),
             scroll: 0,
+            body_height: 0,
             editor_cursor: None,
         };
     }
@@ -122,6 +126,12 @@ pub fn panel_lines(panel: &Panel, width: usize, max_rows: usize, scroll: usize) 
     let reserved = (usize::from(!panel.header.is_empty()) + usize::from(!panel.subject.is_empty()))
         .min(budget);
     let choice_budget = budget - reserved;
+    // 有预览时别让选项列表吃掉一半以上面板，否则一排带说明的选项会把 body 挤没。
+    let choice_budget = if panel.body.is_empty() {
+        choice_budget
+    } else {
+        choice_budget.min(max_rows / 2)
+    };
     let (choices, editor_position) = if let Some(editor) = &panel.editor {
         let cursor_row = usize::from(editor.cursor_row);
         let start = cursor_row.saturating_sub(choice_budget.saturating_sub(1));
@@ -144,7 +154,13 @@ pub fn panel_lines(panel: &Panel, width: usize, max_rows: usize, scroll: usize) 
     budget -= usize::from(header.is_some());
     let subject_rows = panel.subject.len().min(budget);
     budget -= subject_rows;
-    let prompt_rows = prompt.len().min(budget);
+    // 有 body 且还有多行预算时留一行给预览，题干再长也不把它压到 0 行。
+    let prompt_limit = if panel.body.is_empty() || budget <= 1 {
+        budget
+    } else {
+        budget - 1
+    };
+    let prompt_rows = prompt.len().min(prompt_limit);
     budget -= prompt_rows;
 
     // What is left pays for the body and the blank separators between blocks.
@@ -171,6 +187,7 @@ pub fn panel_lines(panel: &Panel, width: usize, max_rows: usize, scroll: usize) 
         }
     };
     let (body, scroll, more_above, more_below) = window_lines(&panel.body, scroll, body_rows);
+    let body_height = body.len();
 
     let mut sections: Vec<Vec<Line<'static>>> = Vec::new();
     if let Some(header) = header {
@@ -216,6 +233,7 @@ pub fn panel_lines(panel: &Panel, width: usize, max_rows: usize, scroll: usize) 
     Layout {
         lines,
         scroll,
+        body_height,
         editor_cursor,
     }
 }

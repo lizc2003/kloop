@@ -511,6 +511,11 @@ mod tests {
             find_mentions("请看@docs/设计.md并参考@b.rs"),
             vec!["docs/设计.md", "b.rs"]
         );
+        assert_eq!(find_mentions("请看@a.rs并参考 @b.rs"), vec!["a.rs", "b.rs"]);
+        assert_eq!(
+            find_mentions("@assets/logo.图标@2x.png"),
+            vec!["assets/logo.图标@2x.png"]
+        );
         for text in [
             "https://example.org/@docs/index.md",
             "packages/@README.md",
