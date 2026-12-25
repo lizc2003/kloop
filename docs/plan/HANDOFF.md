@@ -35,8 +35,8 @@
 `cargo check -p kloop-core -p kloop-tui --all-targets`、fmt、`git diff --check`；未跑 workspace 全量、clippy、
 parity、真实 API。流式帧耗时测量留给 plan 331。复审修订：`@` 候选按 `@` 前引号上下文校验，中文正文夹在
 两个提及间按 `starts_mention` 截断（`@a.rs并参考@b.rs` 取两个），`complete_files` 在截断名额前过滤不可插入
-路径。PgUp/PgDn 按预览可见行数翻页。后续复审把起止范围收进一次共享扫描，把点号特判限定在路径内部，
-并让空白后的内容无法改变已经结束的提及。Unix 文件名中的字面反斜杠保持原样。问答面板有五行时为标题、
+路径。PgUp/PgDn 按预览可见行数翻页。后续复审把起止范围收进一次共享扫描，保留裸路径点号后的 CJK 段，
+单独的数字编号可引出提及。空白后的内容无法改变已经结束的提及。Unix 文件名中的字面反斜杠保持原样。问答面板有五行时为标题、
 题干、光标项、预览与提示各留一行。详见 plan 330。
 
 **Plan 328 ✅：文件、项目与会话：补扫第 4 批（2026-12-21）**。glob 工具把完整 `pattern` 当作一条 override，grep 的

@@ -185,9 +185,19 @@ fn starts_mention_prefix(prefix: &str, inside_path: bool) -> bool {
     let before_prose = prefix
         .trim_end_matches(|character: char| !character.is_ascii() && character.is_alphanumeric());
     let prose = &prefix[before_prose.len()..];
-    // 只在已开始的路径内保护 `.图标@2x`。正文里 `1.请看@file` 的 @ 是起点。
-    if inside_path && before_prose.ends_with('.') {
-        return false;
+    if let Some(before_dot) = before_prose.strip_suffix('.') {
+        let before_name = before_dot.trim_end_matches(|character: char| {
+            character.is_alphanumeric() || matches!(character, '.' | '-' | '_' | '+')
+        });
+        let name = &before_dot[before_name.len()..];
+        // 点号后的文字既可能是文件名也可能是正文。路径形状优先，单独的数字编号
+        // 如 `1.请看@file` 可以引出提及，目录下的 `assets/1.图标@2x` 仍是路径。
+        let numbered_prose = !name.is_empty()
+            && name.chars().all(|character| character.is_ascii_digit())
+            && !before_name.ends_with(['/', '\\', '@']);
+        if inside_path || !numbered_prose {
+            return false;
+        }
     }
     // ASCII 文件名或术语后紧跟连接词或「的」字短语时，下一次 @ 开始新的提及。
     if before_prose.ends_with(|character: char| character.is_ascii_alphanumeric())
@@ -253,6 +263,7 @@ mod tests {
             "给foo@bar发的@a.rs",
             "@READMEと@LICENSE",
             "1、@src/main.rs",
+            "1.请看@src/main.rs",
             "**请看@src/main.rs**",
             "[Image #1]请看@sr",
             "my中文@src",
@@ -272,6 +283,10 @@ mod tests {
         // A letter tail of a path or an earlier mention is not a boundary.
         for text in [
             "assets/图标@2x.png",
+            "assets/logo.图标@2x.png",
+            "assets/1.图标@2x.png",
+            r"assets\1.图标@2x.png",
+            "logo.图标@2x.png",
             "assets/logo图标@2x.png",
             "assets/logo-图标@2x.png",
             "assets/logo_图标@2x.png",

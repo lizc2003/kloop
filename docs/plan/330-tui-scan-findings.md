@@ -181,3 +181,13 @@ plan 323 附带的流式帧耗时测量这次没做：要实际运行程序，�
 - 单选问答在分配选项说明前预留题干和预览行。布局回归覆盖 5 到 20 行，断言标题、题干、光标项、预览与按键提示都可见。
 - 验证：core lib 的 `mention` 8 项、`fs_complete` 7 项、`inject::tests` 5 项与 TUI lib 420 项通过，跳过同一
   Unix socket 用例。`cargo fmt -p kloop-core -p kloop-tui` 与 `git diff --check` 通过。
+
+## 复审修订四（2026-12-25）
+
+- 用户确认空白结束提及。手写 `@a.rs并参考 @b.rs` 时第一处路径取到 `a.rs并参考`，可用
+  `@a.rs 并参考 @b.rs` 或 `(@a.rs)并参考 @b.rs` 明确路径边界。
+- 裸路径 `assets/logo.图标@2x.png` 保留为普通文本。点号前是独立 ASCII 数字编号时仍允许下一处提及，
+  如 `1.请看@src/main.rs`。core 注入与 TUI 菜单分别覆盖这两个例子。
+- 问答布局回归在所有可用高度断言题干，最大高度另断言选项说明可见。
+- 定向验证通过，包括 core lib 的 `mention`（8 项）、`fs_complete`（7 项），TUI lib 的 `menu::tests`（17 项）、
+  满面板预览与连续补全提交这两个回归，以及 `cargo fmt` 和 `git diff --check`。

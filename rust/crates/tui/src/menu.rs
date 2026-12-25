@@ -411,6 +411,7 @@ mod tests {
             "a@b.com",
             "x_y@host",
             "packages/@README.md",
+            "assets/logo.图标@2x.png",
             "assets/logo图标@2x.png",
             "assets/logo-图标@2x.png",
             r"\@src",

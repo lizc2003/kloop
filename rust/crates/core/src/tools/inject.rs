@@ -512,6 +512,7 @@ mod tests {
         for text in [
             "https://example.org/@docs/index.md",
             "packages/@README.md",
+            "assets/logo.图标@2x.png",
             "assets/图标@2x.png",
             "assets/logo图标@2x.png",
             "assets/logo-图标@2x.png",

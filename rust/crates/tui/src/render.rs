@@ -3033,10 +3033,11 @@ mod tests {
     /// 不能只在 Panel.body 里有内容。
     #[test]
     fn question_panel_preview_survives_a_full_panel() {
+        const PROMPT: &str = "Which option should we use?";
         let mut app = App::new("s".into());
         let (reply, _rx) = tokio::sync::oneshot::channel();
         app.apply(crate::events::AgentEvent::Question {
-            req: preview_question("detail ".repeat(28).trim().to_string()),
+            req: preview_question(format!("{PROMPT} ").repeat(7).trim_end().to_owned()),
             reply,
         });
 
@@ -3049,12 +3050,19 @@ mod tests {
             for text in [
                 "Next step",
                 "preview 1.1",
-                "detail",
+                PROMPT,
                 "> 1. Option 1",
                 "PgUp/PgDn",
             ] {
                 assert!(
                     rows.iter().any(|row| row.contains(text)),
+                    "height {height}: {rows:?}"
+                );
+            }
+            if height == PANEL_MAX_ROWS {
+                assert!(
+                    rows.iter()
+                        .any(|row| row.contains("long enough description")),
                     "height {height}: {rows:?}"
                 );
             }

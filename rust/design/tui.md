@@ -515,8 +515,9 @@ query in a git repo fills the scan cap with `.git/objects`).
 文本开头、空白、ASCII 开括号或引号（`( [ { < " '`）和非 ASCII 非字母数字字符直接提供边界。
 紧邻 `@` 的是非 ASCII 字母数字时才回扫。紧接 ASCII 字母数字的「和」「与」「與」「及」「或」「と」「や」
 和以「的」结尾的文字段按正文分隔，例如 `请看@Makefile和@b.rs` 和 `macOS/Linux的@a.rs`。
-同一个词里，中文正文可引出下一处提及，例如 `请看@a.rs并参考@b.rs`。点号后的 CJK 段在已开始的路径内保留，
-例如 `@assets/logo.图标@2x.png`，而 `1.请看@src/main.rs` 可开启提及。其余字母数字段连同 `-`、`_`、`+`
+同一个词里，中文正文可引出下一处提及，例如 `请看@a.rs并参考@b.rs`。紧跟点号的 CJK 段按文件名处理，
+所以 `assets/logo.图标@2x.png` 中的 `@` 留在原文，`@assets/logo.图标@2x.png` 则取完整路径。
+单独的 ASCII 数字编号后接点号时按正文处理，例如 `1.请看@src/main.rs`。其余字母数字段连同 `-`、`_`、`+`
 一起回看，段前遇到 `/`、`\` 或 `@` 时保留为原路径，例如 `assets/logo-图标@2x` 和 `@logo图标@2x`。
 路径由 Unicode 字母数字和 `._-/+\@` 组成；括号和方向引号按栈配对，`(@app/(auth)/login.tsx)` 到最外层
 `)` 才闭合。普通引号只闭合同种引号开头的提及，`@docs/O'Brien.md` 的撇号参与路径。空白、CJK 句读

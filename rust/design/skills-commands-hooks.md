@@ -557,7 +557,8 @@ literal text.
   after whitespace (so `foo!`bar`` and `$!` don't).
 - **`@file`** — 解析到可读文件后，将内容附在提示末尾，原文保留。与 TUI 共用
   `kloop_core::mention::mention_ranges` 识别起止位置，所以 `请看@docs/README和@b.rs` 能扫描到两个路径，
-  `assets/logo-图标@2x.png`、`a@b.com`、`https://x/@docs`、`\@`、`@@`、`$@` 保留为普通文本。
+  `assets/logo-图标@2x.png`、`assets/logo.图标@2x.png`、`a@b.com`、`https://x/@docs`、`\@`、`@@`、`$@`
+  保留为普通文本。单独的数字编号后接点号时可引出提及，例如 `1.请看@src/main.rs`。
   连接词/「的」规则与路径同形时按正文优先。例如 `assets/Makefile和@2x.md` 会被提取为 `2x.md`，并在
   工作目录下查找。若该文件存在、权限允许且能读出文本，内容会误附进提示。路径包含 Unicode 字母数字与
   `._-/+\@`，成对括号保留，未配对
