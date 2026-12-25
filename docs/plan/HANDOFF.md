@@ -4,7 +4,7 @@
 风格、偏好）在根目录 `AGENTS.md`；行为规格在 `rust/design/`（索引 `rust/DESIGN.md`）；参考库知识在 `refs/README.md`；与 cc/codex 的能力差距在
 `docs/capability-report.md`。
 
-- 本文件：最近完成的几项、未完成的批次表（〇⁷）、挂着的零散条目、已拍板的架构决定。
+- 本文件：最近完成的几项、未完成的批次表（〇⁷、〇⁸）、挂着的零散条目、已拍板的架构决定。
 - `docs/plan/LESSONS.md`：实现教训，编号不变，旧文档里的「教训 N」都指这里；开头有逐条目录；**新教训追加到末尾**。
 - `docs/plan/CAPABILITIES.md`：结构、能力清单、测试与运行说明（写入时的读数，行为以 `rust/DESIGN.md` 为准）。
 - `docs/plan/archive/HANDOFF-history.md`：更早的进度记录、已收尾的批次表（〇⁶ 及更早）、各 plan 的完成记录。
@@ -366,6 +366,14 @@ sub-agent 只读；索引按 mtime 倒序、超预算整条丢最旧，`list` �
   - 312 改 `cli/src/private_store/`，321 的文案收拢改调用它的 `cli/src/project_store.rs`，相邻，串行更稳；
   - 320、321、322 都碰 `core/src/agent.rs`、`history.rs`、`memory.rs`，串行做。
 - 收尾：plan 文件状态改 ✅，本表该行 plan 号后加 ✅。
+
+## 〇⁸、veriDSH 分析：plan 332（2026-12-25 立）
+
+来源：用户要求分析 `refs/veriDSH` 有什么可借鉴。只立了一条，其他候选写在 plan 332「不做」一节。
+
+| plan | 一句话 | 规模 | 确认程度 |
+|---|---|---|---|
+| **332** 取消后的工具结果 | Ctrl+C 后，没执行的和可能已生效的调用都只回 `interrupted`，模型分不清；顺带修取消与完成同时到达时的随机选择 | 小 | 读代码确认，未运行；待实现，开工先问要不要用真实模型量文案 |
 
 ## 一、已拍板的架构决定(P0,2026-07-09)
 

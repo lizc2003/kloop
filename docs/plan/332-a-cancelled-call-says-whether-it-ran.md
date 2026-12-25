@@ -1,0 +1,110 @@
+# Plan 332 — 取消后的工具结果要说清有没有执行过
+
+> 2026-12-25 立，待实现。来源：用户要求分析 `refs/veriDSH`（公开仓库 `vharness/veriDSH@ddbd1481e9`，DeepSeek Harness 的
+> fork）有什么可借鉴。它把「执行前取消」和「执行后取消」作为两种结果返回。行号是 2026-12-25 的读数，开工先按函数定位。
+> 本 plan 全部来自读代码，没有运行。
+
+## 背景
+
+Ctrl+C 取消回合后，下面三种调用在 dispatch 里得到同一个结果 `interrupted`（`dispatch.rs` 的 `interrupted()`）：
+
+| 情况 | 位置 | 实际发生了什么 |
+|---|---|---|
+| 批次里还没轮到的调用 | `dispatch_normalized_tools` 的两处 `is_cancelled` 检查 | 什么都没做 |
+| 停在 hook 或审批上的调用 | `run_one` 的 `select!` 丢掉 `run_gated` | 工具本身没有执行 |
+| 已经开始执行的调用 | 同上；前台 bash 由执行器自己返回 `interrupted` | 可能已经生效 |
+
+第三种有现成的证据：`fs.rs` 的测试 `cancelled_post_hook_leaves_committed_write_unqualified` 先断言文件内容已是
+`committed`，再断言结果是 `interrupted`。写文件的提交在 `spawn_blocking` 里，future 被丢掉后它仍会跑完；MCP 调用被丢掉时，
+服务器那边也可能已经执行。
+
+plan 204 为崩溃恢复分了两种文案，但有意没动实时取消，理由是「工具知道自己跑到哪了」；`design/sessions.md` 的配对修复段也这么
+写。这个信息 dispatch 确实有，却没有写进给模型的结果。plan 204 第九节的对照实测说明了代价：结果只有裸 `interrupted` 时，
+3 次里有 2 次模型不看现状就整条重跑（样本小，单一模型，且场景是崩溃恢复，不是实时取消）。
+
+## 做法
+
+### 1. 三种结果
+
+| 调用走到哪 | 结果（都是 `is_error: true`） |
+|---|---|
+| 没开始执行 | `Not run: the turn was interrupted before this call ran.` |
+| 已开始，`may_have_effects` 为假 | `interrupted`（不变） |
+| 已开始，`may_have_effects` 为真 | `interrupted: the turn was interrupted while this call was running. It may have taken effect, fully or partly. If you continue this work, check the current state first and finish only what remains.` |
+
+- 第一条照 `NOT_RUN_STOPPED` 的句式，不写「可以重来」：这次是有人主动打断，要不要重做由下一条消息决定。
+  第三条同理，用「If you continue this work」开头。
+- 不写「用户打断」：取消也可能来自父回合、workflow 停止或会话关闭。
+- 只读调用保留裸 `interrupted`：重复执行没有代价，说「没执行」又不符合事实。
+
+### 2. 进度怎么记
+
+- `run_one` 已有几个跨 `select!` 共享的标志。加一个「可能有副作用的执行已开始」和一个「执行已开始」，或者合成一个三态值，
+  开工时选更简单的写法。在 `run_gated` 里置位：所有门都已通过、`journal.started()` 的确认已收到、紧挨着 `execute_tool` 之前。
+- `may_have_effects` 只算一次，写 `tool_started` 与选文案共用。没有 journal 的调用（Program 内层）也要置位。
+- `settle_execution` 的 `None` 分支按进度选文案。批次循环里两处直接用「没开始」那条。
+
+### 3. 前台 bash 与 PowerShell
+
+前台 shell 起来之后，`run_one` 会等它清理完进程树，结果是执行器返回的 `bail!("interrupted")`，不走 `None` 分支。
+把 `bash.rs` 与 `powershell.rs` 里这几处换成一个带类型的错误，`Display` 仍是 `interrupted`，由 `run_one` 认出类型后按进度换文案。
+不要靠比较字符串识别。调度器检查、注入的 `!cmd` 等不经 `run_one` 的调用方，看到的文本不变。
+
+执行器在 spawn 之前就发现取消的那几处，按「可能已生效」处理，偏保守，不为它们再分一档。
+
+### 4. 取消与完成同时到达
+
+`run_one` 的 `select!` 没有 `biased`，两边同时就绪时随机选一边，有两个窄窗口：
+
+- **调用已完成**：选中取消分支，真实结果被丢掉。改为 `biased`，先看 `gated`。
+- **审批刚通过**：选中 `gated`，已取消的调用继续往下执行。前台 bash 与写文件在动手前各自查过取消，MCP 调用没有。
+  在第 2 节置位之前统一查一次 `ctx.cancel`，已取消就按「没开始」返回。
+
+两处必须一起改：只加 `biased` 会让第二个窗口从随机变成必然。检查放在 journal 确认之后，所以可能留下一行 `tool_started`
+而调用没有执行；plan 204 已接受这种情况，这一轮有自己的结果，配对修复不会查到它。
+
+### 5. 不变的行为
+
+- 超时仍由 `report_timeout` 改写，优先于本 plan 的文案。
+- 转入后台的 shell 回执、已提交的本地消息、已提交的 memory 写入，仍等到真实结果。
+- No 停下回合（`stop`）仍用 `NOT_RUN_STOPPED`。
+- 取消后不授予文件写权限（`file_state` 观察）；TUI 的 `interrupted` 提示行；崩溃恢复的两句文案。
+
+## 不做
+
+- post-hook 期间取消时，不改成返回已完成的结果。第三条文案对它是准确的；保留结果要连带决定文件观察算不算数。
+- 不处理 Program、子 agent 内部各步的进度，只说明外层调用可能已生效。
+- 不引入 veriDSH 的内核或 Verus。内核源码没有公开，只有编译产物。
+- 同一次分析的其他候选，未立项：
+  - grep 静默跳过打不开的目录，glob 记了 `walk_error` 却不告诉模型；
+  - MCP 会话失效只认 404，有的服务器回 400 并在正文里提到 session；
+  - 压缩结果不与原文比大小，变大也算成功并清零熔断计数；
+  - 把停止、取消、审批、完成、落盘抽成纯状态机，用普通测试穷举事件顺序。
+
+## 开工时问用户
+
+第 1 节第三条文案要不要用真实模型量一次。做法照 plan 204 第九节：复制一个被取消的会话文件，只换结果文本，对照裸
+`interrupted`。需要用户提供代理和 key。默认不测，先按上面的措辞实现，并在完成记录里写明未测。
+
+## 测试
+
+- 一批三个串行写调用，第二个执行中取消：依次为真实结果、「可能已生效」、「没执行」。整对象断言。
+- 审批等待中取消：「没执行」，且没有副作用。改现有的 `cancellation_while_bash_approval_is_pending_never_spawns`。
+- pre-hook 期间取消：「没执行」。
+- `cancelled_post_hook_leaves_committed_write_unqualified`：改为「可能已生效」，文件观察仍为空。
+- 有副作用的 bash 执行中取消：「可能已生效」；只读 bash：仍是 `interrupted`。
+- 未标只读的外部工具（`ToolSource`）执行中取消：「可能已生效」。
+- 第 4 节两个窗口各一条，用门闩让两边在同一次 poll 前就绪，不靠 sleep：已完成的结果保留；审批通过但已取消时，外部工具
+  的调用次数为 0。
+- 超时、转后台、memory 提交的现有用例继续通过。memory 等锁时取消的用例，文案改为「可能已生效」（偏保守，不细分）。
+- 其余断言裸 `interrupted` 的用例逐个判断属于哪一种，不批量替换。
+
+## 完成时同步
+
+- `design/sessions.md` 配对修复段：改写「live cancellation path 保留裸 `interrupted`」那句。
+- `design/shell.md` 前台 bash：「keeps its exact `interrupted` text — the dispatcher and the transcript contract key on it」。
+  2026-12-25 用 grep 查过，仓库内除测试断言外没有代码比较这个文本；开工时在有 parity 语料的机器上再确认语料不依赖它，然后改写。
+- `design/tools.md`「Dropped tool futures」：补上结果文案与取消检查点。
+- HANDOFF 本条改 ✅；有新教训再追加 LESSONS。
+
+规模：小。改动集中在 `tools/dispatch.rs`，另有 `bash.rs`、`powershell.rs` 的错误类型和测试。
