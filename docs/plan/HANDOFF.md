@@ -30,7 +30,7 @@
 `run_program` 被取消时稳定带上续跑用的 Run ID。同步 DESIGN `tools.md`、`shell.md`、`sessions.md`，教训 524。
 验证：core `tools::` 578 项、`agent`/`rollout`/`hooks`/`memory` 262 项、server 95 项（2 忽略）、CLI 四个契约套件 26 项，
 fmt、`git diff --check`；clippy 与 `make parity` 各有与本次无关的旧失败，未跑 workspace 全量、Windows 实机。
-第三条文案事后用真实模型量过（每组 5 次）：观察到整条重跑旧文案 3/5、新文案 1/5；样本小，工作目录名也随组别变化，不算严格对照。详见 plan 332。
+第三条文案事后用真实模型量过两轮（每组各 5 次）：整条重跑旧文案 3/5、5/5，新文案 1/5、0/5；样本小、单一模型，两轮各有干扰因素。详见 plan 332。
 
 **Plan 331 ✅：TUI 流式回答的帧耗时（2026-12-25）**。先测后改：release 下 20k 字符、停在未闭合代码块时单帧 p99 28.8ms，
 超过 10ms 触发线；加 `markdown::StreamCache`（单槽，键为宽度与被解析的文本，挂在 `ShownCache` 上），数已定行数那一遍不再

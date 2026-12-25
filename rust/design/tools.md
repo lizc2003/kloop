@@ -307,10 +307,10 @@ A tool that notices the cancellation itself returns the typed `Interrupted`
 error (foreground shells, a foreground sub-agent), which dispatch maps to the
 same three texts. `run_program` writes the third text itself so its resume hint,
 with the durable run id, can follow it. A timeout's text still wins over all of
-these. In a small real-model run (plan 332, five resumes each) a half-done
-command was rerun whole once under the third text and three times under the bare
-`interrupted`; the working directory differed too, so this is an observation,
-not a controlled result.
+these. In two small real-model rounds (plan 332, five resumes per text each) a
+half-done command was rerun whole in 1 and 0 of 5 under the third text, and in 3
+and 5 of 5 under the bare `interrupted`. One model, with confounds the plan
+lists: evidence for the wording, not a controlled result.
 
 Two orders are fixed when a cancellation lands together with something else.
 `run_one` polls the call before the token, so a call that already finished keeps
