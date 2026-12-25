@@ -1011,6 +1011,10 @@ impl ShownCache {
             })
             .collect();
         self.entries = entries;
+        // Finished, sealed or cleared away: no later frame can reuse the parse.
+        if !app.streaming_assistant() {
+            self.stream.release();
+        }
         shown
     }
 }
@@ -4057,6 +4061,45 @@ mod tests {
         }));
         let _plan = FramePlan::new(&app, viewport, &Hud::default(), &mut cache);
         assert_eq!(crate::markdown::take_parse_count(), 0);
+    }
+
+    /// The stream slot lives as long as the event loop, so a frame with no
+    /// answer streaming gives its memory back (plan 331).
+    #[test]
+    fn the_stream_cache_is_released_once_no_answer_streams() {
+        use kloop_core::event::Delta;
+        use kloop_core::event::Event;
+
+        let stream = |app: &mut App, cache: &mut ShownCache| {
+            app.apply(crate::events::AgentEvent::Core(Event::ItemDelta {
+                id: "m".into(),
+                delta: Delta::Text("# Title\n\nstill forming".into()),
+            }));
+            cache.shown_cells(app, 40, 0);
+            assert!(!cache.stream.holds_nothing());
+        };
+        let mut cache = ShownCache::default();
+
+        let mut app = App::new("release".into());
+        stream(&mut app, &mut cache);
+        app.apply(crate::events::AgentEvent::Core(Event::ItemCompleted {
+            id: "m".into(),
+            item: kloop_core::event::Item::AssistantMessage {
+                text: "# Title\n\nstill forming".into(),
+                status: kloop_core::event::ItemStatus::Completed,
+            },
+        }));
+        cache.shown_cells(&app, 40, 0);
+        assert!(cache.stream.holds_nothing());
+
+        let mut app = App::new("release".into());
+        stream(&mut app, &mut cache);
+        app.apply(crate::events::AgentEvent::Cleared {
+            session: crate::app::tests::switch("new", &[]),
+            version: "v".into(),
+        });
+        cache.shown_cells(&app, 40, 0);
+        assert!(cache.stream.holds_nothing());
     }
 
     /// The cache slot follows a cell's index, so a commit that drops the head

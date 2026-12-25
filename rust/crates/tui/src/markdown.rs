@@ -177,6 +177,17 @@ pub struct StreamCache {
 }
 
 impl StreamCache {
+    /// Give back the source and lines held for an answer that is no longer
+    /// streaming: the slot outlives the session, and nothing else empties it.
+    pub(crate) fn release(&mut self) {
+        *self = Self::default();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds_nothing(&self) -> bool {
+        self.text.capacity() == 0 && self.lines.capacity() == 0
+    }
+
     /// `markdown_lines(text, width)`, and how many of those lines
     /// `text[..complete]` accounts for.
     fn parsed(&mut self, text: &str, complete: usize, width: usize) -> (Vec<Line<'static>>, usize) {
@@ -230,7 +241,9 @@ impl StreamCache {
             }
             StreamCut::OpenFence { complete } => self.parsed(text, complete, width),
             // Nothing stable yet: the whole message is still forming, show it raw.
+            // What the slot holds is an earlier answer's.
             StreamCut::Raw => {
+                self.release();
                 let lines = wrap(text.trim_matches('\n'), width)
                     .into_iter()
                     .map(Line::from)
@@ -1840,6 +1853,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An answer with nothing stable in it has no parse to reuse, so the slot
+    /// does not keep the previous answer's.
+    #[test]
+    fn a_raw_stream_frame_releases_the_previous_answer() {
+        let mut cache = StreamCache::default();
+        cache.assistant_stream("# Done\n\ntail", 40);
+        assert!(!cache.holds_nothing());
+        cache.assistant_stream("a new answer", 40);
+        assert!(cache.holds_nothing());
     }
 
     /// The property plan 215 rests on: cut a message anywhere, and the lines

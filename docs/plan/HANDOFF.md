@@ -29,7 +29,8 @@
 高亮，降到 8.9ms，100k 由约 130ms 降到 p99 41ms。未闭合代码块里每批新文本仍要对全文高亮一遍，随长度增长；接着上次位置
 往下解析需先证明等价，未做。同步 DESIGN `tui.md`，教训 523。验证：tui lib 422 项、CLI `tui_pty` 27 项、
 `cargo check -p kloop-tui --all-targets`、fmt、`git diff --check`；未跑 workspace 全量、clippy、parity、真实 API。
-数字与测量方式见 plan 331。
+数字与测量方式见 plan 331。复审修订：没有回答在流式输出、或回答还没有稳定部分时释放这一槽；真实重画路径的测试收紧为首帧解析
+一次、文本不变时零次（tui lib 424 项）。
 
 **Plan 330 ✅：TUI：补扫第 6 批的发现（2026-12-23，含复审修订）**。单选问答面板的 body 跟随光标显示选项 preview，
 换项、进入自由输入或推进到下一题时滚动归零；「命令等回合结束再执行」提示只在 `running` 时出现；

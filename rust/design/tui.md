@@ -337,7 +337,9 @@ frame it enters the cache and never again. The open last cell — the one whose
 text is arriving — keeps its last markdown parse in `markdown::StreamCache`
 (plan 331), keyed by width and the parsed text: the part above the stream cut is
 parsed again only when the cut moves, and the repaint after a commit reuses the
-parse of the draw before it. Inside an open code fence the parsed text is the
+parse of the draw before it. The slot is released on the first frame with no
+answer streaming (finished, sealed, `/clear`) or with nothing stable in it yet,
+since the cache itself lives as long as the event loop. Inside an open code fence the parsed text is the
 whole answer, so new text does parse again, once with highlighting and, when it
 ends mid-line, once more without it, only to count the settled lines. The
 **number** of parses per frame is therefore bounded, whatever the length of the

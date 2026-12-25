@@ -2428,16 +2428,16 @@ mod tests {
             delta: Delta::Text(answer),
         }));
         let hud = render::Hud::default();
-        // The answer overflows, so each frame draws, commits and repaints: two
-        // plans, one parse each. The old path parsed it per consumer.
+        // The answer overflows, so the first frame draws, commits and repaints:
+        // two plans, and the repaint reuses the draw's parse (plan 331).
         let mut cache = render::ShownCache::default();
         crate::markdown::take_parse_count();
         draw_frame(&mut terminal, &mut app, &hud, &mut cache).unwrap();
         let first = crate::markdown::take_parse_count();
+        assert!(app.head_frozen.is_some(), "the first frame must commit");
         draw_frame(&mut terminal, &mut app, &hud, &mut cache).unwrap();
         let second = crate::markdown::take_parse_count();
-        assert!(first <= 2, "first frame parsed {first} times");
-        assert!(second <= 2, "later frame parsed {second} times");
+        assert_eq!((first, second), (1, 0), "parses per frame");
     }
 
     /// Rendering cost of the frames that stream a long answer (plan 331). It

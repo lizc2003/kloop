@@ -96,3 +96,13 @@
 代码块另与直接解析、带高亮的行数核对），`a_frame_parses_the_streaming_answer_once_per_frame` 收紧为文本不变或只有尾巴增长时
 零解析。tui lib 422 项、CLI `tui_pty` 27 项通过（整屏快照未变），`cargo check -p kloop-tui --all-targets`、fmt、
 `git diff --check`；未跑 workspace 全量、clippy、parity、真实 API。
+
+## 复审修订（2026-12-25）
+
+- **缓存不随回答结束而释放**：`ShownCache` 与事件循环同寿命，回答结束、`/clear` 之后，最后一次解析的源文和渲染行仍留在槽里。
+  现在每帧结束时若没有回答在流式输出就释放；新回答还没有稳定部分（`StreamCut::Raw`）时也释放，那时槽里只可能是旧内容。
+- **真实重画路径的测试太松**：`a_drawn_frame_parses_the_streaming_answer_once` 允许每帧解析两次，重画丢掉缓存也能通过。
+  改为先断言首帧确实提交了溢出行，再断言首帧解析一次、下一帧文本不变时零次。
+
+验证：新增两条释放用例（回答完成与 `/clear` 走真实事件）；撤掉帧末释放、让重画改用空缓存后，对应用例都失败。tui lib 424 项、
+CLI `tui_pty` 27 项、fmt、`git diff --check`；未跑 workspace 全量、clippy、parity、真实 API，也没有重测帧耗时。

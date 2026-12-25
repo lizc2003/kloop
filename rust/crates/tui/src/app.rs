@@ -2722,7 +2722,7 @@ pub fn cells_from_history(messages: &[Message]) -> Vec<Cell> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // Constructors for the core events the tests drive through `apply` — since
@@ -3895,7 +3895,7 @@ mod tests {
         }
     }
 
-    fn switch(session_id: &str, report: &[&str]) -> crate::events::SessionSwitch {
+    pub(crate) fn switch(session_id: &str, report: &[&str]) -> crate::events::SessionSwitch {
         crate::events::SessionSwitch {
             session_id: session_id.into(),
             route: route(3),
