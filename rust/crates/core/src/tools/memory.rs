@@ -391,7 +391,12 @@ mod tests {
                 .expect("dispatch did not settle while the memory lock was held")
                 .unwrap();
             assert!(is_error, "{action}: {out}");
-            assert_eq!(out, "interrupted", "{action}: {out}");
+            // 偏保守：dispatch 只知道执行器已启动，不知道它还停在锁上。
+            assert_eq!(
+                out,
+                crate::tools::INTERRUPTED_WHILE_RUNNING,
+                "{action}: {out}"
+            );
             assert!(store.read("existing").unwrap().is_some(), "{action}");
             if action == "write" {
                 assert!(store.read("new").unwrap().is_none());

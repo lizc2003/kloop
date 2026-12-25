@@ -307,8 +307,9 @@ Resume replays the file, then makes the history legal and consistent again. Read
   message, so a crash on its third call leaves the first two unanswered too —
   they started, so they read "check first", which is what lets the model find
   out they already happened. A read that died midway reads "not run", which is
-  as safe to act on. The live cancellation path (Ctrl+C) is not this: it knows
-  how far each call got and keeps its own plain `interrupted`. A file written
+  as safe to act on. The live cancellation path (Ctrl+C) is not this: dispatch
+  knows how far each call got and words its own results (plan 332, "Cancelled
+  calls" in `tools.md`), and repair never sees a call that has one. A file written
   before `tool_started` existed reads every orphan as "not run" — no version
   check, per the no-compatibility stance;
 - a torn tail (crash mid-append) is truncated to the last intact line —

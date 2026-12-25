@@ -7,6 +7,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -109,8 +110,8 @@ impl ToolExecution {
 /// Execute one round of tool calls. Consecutive concurrency-safe calls run as
 /// one concurrent batch, at most [`MAX_CONCURRENT_TOOL_CALLS`] of them at a
 /// time; everything else runs sequentially. Every tool_use always gets a paired
-/// tool_result: cancellation patches the remaining calls with is_error
-/// "interrupted" results so history stays legal.
+/// tool_result: after a cancellation the remaining calls settle as is_error
+/// "not run" results so history stays legal.
 pub async fn dispatch_tools(
     tool_uses: Vec<(String, String, Value)>,
     ctx: &ToolCtx,
@@ -162,16 +163,13 @@ pub(crate) async fn dispatch_normalized_tools(
             j += 1;
         }
         let batch = &tool_uses[i..j];
-        if ctx.cancel.is_cancelled() {
-            results.extend(batch.iter().map(|(id, _, _)| interrupted(id)));
-        } else if safe {
+        if safe {
             // One permit per call in flight. join_all still yields results in
             // request order, and a finished call drops its permit at once, so
             // the cap counts calls that are actually running rather than slots
             // held by results waiting to be collected. A call that waits for a
-            // permit through a cancellation never reaches its executor:
-            // `run_one` observes the cancelled token first and settles as
-            // interrupted.
+            // permit through a cancellation never starts: `run_one` checks the
+            // token before anything else.
             let limiter = tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOL_CALLS);
             let futs = batch.iter().enumerate().map(|(offset, (id, name, input))| {
                 let call = run_one(
@@ -194,21 +192,17 @@ pub(crate) async fn dispatch_normalized_tools(
             results.extend(futures::future::join_all(futs).await);
         } else {
             for (offset, (id, name, input)) in batch.iter().enumerate() {
-                if ctx.cancel.is_cancelled() {
-                    results.push(interrupted(id));
-                } else {
-                    results.push(
-                        run_one(
-                            id.clone(),
-                            name.clone(),
-                            input.clone(),
-                            ctx.clone(),
-                            expected_program_source(name),
-                            analyses[i + offset].clone(),
-                        )
-                        .await,
-                    );
-                }
+                results.push(
+                    run_one(
+                        id.clone(),
+                        name.clone(),
+                        input.clone(),
+                        ctx.clone(),
+                        expected_program_source(name),
+                        analyses[i + offset].clone(),
+                    )
+                    .await,
+                );
             }
         }
         i = j;
@@ -216,12 +210,59 @@ pub(crate) async fn dispatch_normalized_tools(
     results
 }
 
-/// The in-process cancellation result: the call knows how far it got. A killed
+/// A cancelled turn's call that never reached its executor. It does not say
+/// that calling again is safe: someone interrupted on purpose, and whether the
+/// call is still wanted is for the next message to decide.
+pub(super) const NOT_RUN_INTERRUPTED: &str =
+    "Not run: the turn was interrupted before this call ran.";
+
+/// A cancelled turn's call that was already executing and may have changed
+/// something. What it did is unknown here: a dropped future can leave a write
+/// or a server-side action to finish on its own.
+pub(super) const INTERRUPTED_WHILE_RUNNING: &str = "interrupted: the turn was interrupted while \
+     this call was running. It may have taken effect, fully or partly. If you continue this work, \
+     check the current state first and finish only what remains.";
+
+/// A tool stopped because its call's token was cancelled. Typed so that
+/// [`settle_execution`] can say how far the call got; callers that never reach
+/// dispatch see only the message.
+#[derive(Debug)]
+pub(super) struct Interrupted(pub(super) String);
+
+impl Default for Interrupted {
+    fn default() -> Self {
+        Self("interrupted".into())
+    }
+}
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
+/// Set once, right before the executor runs: whether this call may have
+/// effects. Unset means the call never started.
+type ExecutionStart = OnceLock<bool>;
+
+/// The in-process cancellation result, by how far the call got. A killed
 /// session's orphans get their own two texts from rollout repair instead.
-pub(crate) fn interrupted(tool_use_id: &str) -> ContentBlock {
+fn interrupted(tool_use_id: &str, started: &ExecutionStart) -> ContentBlock {
+    let text = match started.get() {
+        None => NOT_RUN_INTERRUPTED,
+        // Nothing to check and nothing lost by asking again.
+        Some(false) => "interrupted",
+        Some(true) => INTERRUPTED_WHILE_RUNNING,
+    };
+    error_result(tool_use_id, text)
+}
+
+fn error_result(tool_use_id: &str, text: &str) -> ContentBlock {
     ContentBlock::ToolResult {
         tool_use_id: tool_use_id.into(),
-        content: "interrupted".into(),
+        content: text.into(),
         is_error: true,
     }
 }
@@ -229,14 +270,6 @@ pub(crate) fn interrupted(tool_use_id: &str) -> ContentBlock {
 /// A call the user's stop reached before it ran: never started, or its
 /// approval was still waiting when another one was answered No.
 pub(super) const NOT_RUN_STOPPED: &str = "Not run: the user stopped the turn before this call ran.";
-
-fn not_run(tool_use_id: &str) -> ContentBlock {
-    ContentBlock::ToolResult {
-        tool_use_id: tool_use_id.into(),
-        content: NOT_RUN_STOPPED.into(),
-        is_error: true,
-    }
-}
 
 /// Wait for an answer from the user unless the turn is stopped first. A prompt
 /// still queued behind the No that stopped the turn is withdrawn (its future is
@@ -590,6 +623,7 @@ async fn run_gated(
     foreground_shell_started: &AtomicBool,
     local_send_committed: &AtomicBool,
     memory_commit: &Arc<CommitGate>,
+    started: &ExecutionStart,
     deadline: &CallDeadline,
 ) -> Result<ToolExecution> {
     reject_unavailable(name, ctx)?;
@@ -624,11 +658,19 @@ async fn run_gated(
     };
     // Every gate is behind us and nothing below can refuse the call, so this is
     // the one point where "started" is true and not yet stale.
+    let effects = may_have_effects(name, input, &ctx.cfg.tool_sources, facts);
     if let Some(journal) = &ctx.journal
-        && may_have_effects(name, input, &ctx.cfg.tool_sources, facts)
+        && effects
     {
         journal.started().await;
     }
+    // `run_one` polls this future before it looks at the token, so an approval
+    // answered just as the turn was cancelled arrives here. An external source
+    // is handed no token: without this check its call would go out.
+    if ctx.cancel.is_cancelled() {
+        bail!(Interrupted::default());
+    }
+    started.set(effects).expect("a call starts once");
     let foreground_shell =
         name == "powershell" || (name == "bash" && !input["background"].as_bool().unwrap_or(false));
     if foreground_shell {
@@ -742,15 +784,21 @@ struct Aftermath {
 }
 
 /// The gated run's verdict as the turn's `tool_result`. `None` is a
-/// cancellation that nothing irreversible had started.
-fn settle_execution(id: &str, gated: Option<Result<ToolExecution>>) -> (ContentBlock, Aftermath) {
-    let error_result = |e: anyhow::Error| ContentBlock::ToolResult {
-        tool_use_id: id.into(),
-        content: format!("{e:#}").into(),
-        is_error: true,
+/// cancellation that dropped the call; `started` says how far it had got.
+fn settle_execution(
+    id: &str,
+    gated: Option<Result<ToolExecution>>,
+    started: &ExecutionStart,
+) -> (ContentBlock, Aftermath) {
+    let failed = |e: anyhow::Error| {
+        if e.is::<Interrupted>() {
+            interrupted(id, started)
+        } else {
+            error_result(id, &format!("{e:#}"))
+        }
     };
     match gated {
-        None => (interrupted(id), Aftermath::default()),
+        None => (interrupted(id, started), Aftermath::default()),
         Some(Ok(execution)) => {
             let ToolExecution {
                 result,
@@ -764,7 +812,7 @@ fn settle_execution(id: &str, gated: Option<Result<ToolExecution>>) -> (ContentB
                     content,
                     is_error: false,
                 },
-                Err(e) => error_result(e),
+                Err(e) => failed(e),
             };
             (
                 result,
@@ -774,7 +822,7 @@ fn settle_execution(id: &str, gated: Option<Result<ToolExecution>>) -> (ContentB
                 },
             )
         }
-        Some(Err(e)) => (error_result(e), Aftermath::default()),
+        Some(Err(e)) => (failed(e), Aftermath::default()),
     }
 }
 
@@ -836,10 +884,12 @@ pub(super) async fn run_one(
 ) -> ContentBlock {
     // Checked here rather than in the batch loop so it also reaches a call that
     // sat behind the concurrency limiter, and a program's calls, which arrive
-    // one by one. Such a call never showed a row, so it emits nothing either —
-    // the same as one the batch loop marks interrupted.
+    // one by one. Such a call never showed a row, so it emits nothing either.
+    if ctx.cancel.is_cancelled() {
+        return error_result(&id, NOT_RUN_INTERRUPTED);
+    }
     if ctx.stop.is_cancelled() {
-        return not_run(&id);
+        return error_result(&id, NOT_RUN_STOPPED);
     }
     // This call's own cancellation scope. Cancelling the parent still reaches
     // it, so an interrupted turn behaves exactly as before; what the child buys
@@ -878,6 +928,7 @@ pub(super) async fn run_one(
     // the store starts mutating disk, the dispatcher must collect the real
     // result instead of replacing it with `interrupted`.
     let memory_commit = Arc::new(CommitGate::new());
+    let started = ExecutionStart::new();
     let deadline = CallDeadline::new(&name, &input, &ctx);
     let mut gated = Box::pin(run_gated(
         &name,
@@ -888,15 +939,20 @@ pub(super) async fn run_one(
         &foreground_shell_started,
         &local_send_committed,
         &memory_commit,
+        &started,
         &deadline,
     ));
     let gated_result = tokio::select! {
+        // A call that finished in the instant the turn was cancelled keeps its
+        // real result. `run_gated` re-checks the token before it executes, so
+        // polling it first cannot start a cancelled call.
+        biased;
+        result = &mut gated => Some(result),
         _ = ctx.cancel.cancelled() => {
             // `deadline.expired` is what keeps our own cancellation from being
-            // read as the turn's. Without it this branch and the finished
-            // `gated` are both ready at every timeout, and whichever select
-            // picks decides whether the model hears "interrupted" or "timed
-            // out" — the same scoping deepseek-harness needs so a nested outer
+            // read as the turn's. Without it a call still settling after its
+            // budget ran out would be dropped here and reported as interrupted
+            // — the same scoping deepseek-harness needs so a nested outer
             // deadline reads as ordinary upstream cancellation.
             let cancelled_before_commit = memory_commit.cancel();
             if deadline.expired()
@@ -909,9 +965,8 @@ pub(super) async fn run_one(
                 None
             }
         }
-        result = &mut gated => Some(result),
     };
-    let (mut result, aftermath) = settle_execution(&id, gated_result);
+    let (mut result, aftermath) = settle_execution(&id, gated_result, &started);
     if deadline.expired() {
         report_timeout(
             &mut result,

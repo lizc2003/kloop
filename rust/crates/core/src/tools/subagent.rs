@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use super::Interrupted;
 use super::ToolCtx;
 use super::background_executions::ExecutionStatus;
 use crate::agent::EndReason;
@@ -566,7 +567,7 @@ fn finish_plain(outcome: TurnOutcome, who: &str) -> Result<String> {
             "[sub-agent stopped at its round limit]\n{}",
             outcome.final_text
         )),
-        EndReason::Aborted => Err(anyhow!("{who}: sub-agent interrupted")),
+        EndReason::Aborted => Err(Interrupted(format!("{who}: sub-agent interrupted")).into()),
         // Not an error the model should work around: the parent's turn ends with
         // this batch, and the user's next message says what to do instead.
         EndReason::Stopped => Ok(format!(
@@ -3073,6 +3074,12 @@ mod tests {
         assert_eq!(
             classify_background(outcome(EndReason::Aborted)),
             (ExecutionStatus::Aborted, None)
+        );
+        // A foreground child ends the same way as its caller's cancelled call.
+        assert!(
+            finish_plain(outcome(EndReason::Aborted), "run_agent")
+                .unwrap_err()
+                .is::<Interrupted>()
         );
         // Stopped by the user's No: shown as stopped, but the model did not
         // stop it, so it is told who did and to wait (plan 216).

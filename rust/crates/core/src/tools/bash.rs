@@ -27,6 +27,7 @@ use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 
 use super::Builtin;
+use super::Interrupted;
 use super::ToolCtx;
 use crate::agent::Ui;
 use crate::config::Config;
@@ -582,7 +583,7 @@ pub(crate) async fn run_foreground_bash(
         .as_ref()
         .context("bash: Git for Windows Bash is unavailable in this session")?;
     if ctx.cancel.is_cancelled() {
-        bail!("interrupted");
+        bail!(Interrupted::default());
     }
     let timeout_ms = timeout_ms.unwrap_or(DEFAULT_FOREGROUND_TIMEOUT_MS);
     let description = description.unwrap_or("");
@@ -869,7 +870,7 @@ async fn ask_escalation(
             approval: None,
             grants: Default::default(),
         },
-        _ = ctx.cancel.cancelled() => bail!("interrupted"),
+        _ = ctx.cancel.cancelled() => bail!(Interrupted::default()),
         escalation = asking => escalation,
     };
     ctx.journal_approval(escalation.approval.clone()).await;
@@ -1035,14 +1036,14 @@ async fn run_process_foreground_inner(
 ) -> Result<ForegroundOutput> {
     // 审批与 spawn 之间也可能收到取消；此时进程还没出现，不能再 spawn 后再杀。
     if cancel.is_cancelled() {
-        bail!("interrupted");
+        bail!(Interrupted::default());
     }
     spec.stdin = ProcessStdio::Null;
     spec.stdout = ProcessStdio::Pipe;
     spec.stderr = ProcessStdio::Pipe;
     let mut child = match spawn_process_tree(spec, cancel).await {
         Ok(child) => child,
-        Err(_) if cancel.is_cancelled() => bail!("interrupted"),
+        Err(_) if cancel.is_cancelled() => bail!(Interrupted::default()),
         Err(error) => {
             return Err(error).with_context(|| format!("{tool}: failed to spawn shell"));
         }
@@ -1157,9 +1158,9 @@ async fn run_process_foreground_inner(
             let drained = finish_foreground_readers(stdout_task, stderr_task, tool).await;
             cleanup?;
             drained?;
-            // Deliberately drops the partial output: an interrupted call's
-            // contract with the dispatcher is exactly this text.
-            bail!("interrupted")
+            // Deliberately drops the partial output: the dispatcher answers an
+            // interrupted call with its own text, by how far the call got.
+            bail!(Interrupted::default())
         }
     }
 }
@@ -2826,7 +2827,7 @@ mod tests {
         let (result, pids) = tokio::join!(execution, cancel);
         let (out, is_error) = result;
         assert!(is_error);
-        assert_eq!(out, "interrupted");
+        assert_eq!(out, crate::tools::INTERRUPTED_WHILE_RUNNING);
         assert_processes_dead(pids).await;
     }
 
@@ -2950,7 +2951,10 @@ mod tests {
             pids
         };
         let (result, pids) = tokio::join!(execution, cancellation);
-        assert_eq!(result, ("interrupted".into(), true));
+        assert_eq!(
+            result,
+            (crate::tools::INTERRUPTED_WHILE_RUNNING.into(), true)
+        );
         assert_windows_processes_dead(pids).await;
 
         let tree = WindowsBackgroundTree::new("msix-background-kill");

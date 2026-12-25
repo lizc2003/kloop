@@ -118,6 +118,10 @@ use catalog::source_definition_snapshot;
 use catalog::source_route_state;
 use catalog::source_tool_deferral;
 use catalog::tool_name_is_inline;
+use dispatch::INTERRUPTED_WHILE_RUNNING;
+use dispatch::Interrupted;
+#[cfg(test)]
+use dispatch::NOT_RUN_INTERRUPTED;
 use dispatch::NOT_RUN_STOPPED;
 use dispatch::run_one;
 use dispatch::run_pre_tool_hook;
@@ -3040,7 +3044,7 @@ mod tests {
         let started = std::time::Instant::now();
         let (out, is_error) = run_tool("bash", bash_input("sleep 30"), &ctx).await;
         assert!(is_error);
-        assert_eq!(out, "interrupted");
+        assert_eq!(out, INTERRUPTED_WHILE_RUNNING);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
@@ -3121,7 +3125,7 @@ mod tests {
         let (result, ()) = tokio::join!(execution, cancel);
         let (out, is_error) = result;
         assert!(is_error);
-        assert_eq!(out, "interrupted");
+        assert_eq!(out, NOT_RUN_INTERRUPTED);
         assert!(!marker.exists(), "cancelled approval still spawned Bash");
     }
 
@@ -3289,7 +3293,7 @@ mod tests {
 
             ctx.cancel.cancel();
             let result = worker.await.unwrap();
-            assert_eq!(result, ("interrupted".into(), true));
+            assert_eq!(result, (NOT_RUN_INTERRUPTED.into(), true));
             assert_eq!(gate.snapshot(), Default::default());
             drop(guard);
         })
@@ -3623,12 +3627,12 @@ mod tests {
             vec![
                 ContentBlock::ToolResult {
                     tool_use_id: "t1".into(),
-                    content: "interrupted".into(),
+                    content: NOT_RUN_INTERRUPTED.into(),
                     is_error: true,
                 },
                 ContentBlock::ToolResult {
                     tool_use_id: "t2".into(),
-                    content: "interrupted".into(),
+                    content: NOT_RUN_INTERRUPTED.into(),
                     is_error: true,
                 },
             ]
@@ -3637,6 +3641,7 @@ mod tests {
 }
 
 /// Plan 216: a person's No on an approval ends the turn once its batch is done.
+/// Plan 332: a cancelled turn's results say how far each call got.
 #[cfg(test)]
 mod stop_tests {
     use std::sync::atomic::AtomicUsize;
@@ -3848,6 +3853,171 @@ mod stop_tests {
             .expect("the stop withdraws the wait instead of leaving it hanging");
         assert_eq!(settled.unwrap(), (NOT_RUN_STOPPED.to_string(), true));
         assert!(reply.is_closed(), "nobody is waiting for this answer now");
+    }
+
+    /// An external tool nobody marked read-only. Each call reports in and then
+    /// waits for one release.
+    #[derive(Default)]
+    struct Latched {
+        calls: AtomicUsize,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl ToolSource for Latched {
+        fn defs(&self) -> Arc<[ToolDef]> {
+            Arc::from(vec![ToolDef {
+                name: "latch__act".into(),
+                description: "acts once released".into(),
+                schema: json!({"type": "object"}),
+            }])
+        }
+
+        fn is_readonly(&self, _tool: &str) -> bool {
+            false
+        }
+
+        fn call<'a>(
+            &'a self,
+            _tool: &'a str,
+            _input: &'a Value,
+        ) -> Pin<Box<dyn Future<Output = Result<SourceOutput>> + Send + 'a>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(SourceOutput::text("acted".into()))
+            })
+        }
+    }
+
+    fn with_source(mut ctx: ToolCtx, source: Arc<dyn ToolSource>) -> ToolCtx {
+        let mut cfg = ctx.cfg.test_clone();
+        cfg.tool_sources = vec![source];
+        ctx.cfg = Arc::new(cfg);
+        ctx
+    }
+
+    /// Plan 332: cancelling a serial batch leaves three kinds of call, and each
+    /// result says which one it is. The call that never started shows no row.
+    #[tokio::test]
+    async fn a_cancelled_batch_says_how_far_each_call_got() {
+        let source = Arc::new(Latched::default());
+        let mut ctx = with_source(test_ctx(0, "cancelled-batch"), source.clone());
+        let started = Arc::new(Started::default());
+        ctx.ui = started.clone();
+        let batch = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                let call = |id: &str| (id.into(), "latch__act".into(), json!({}));
+                dispatch_tools(vec![call("c1"), call("c2"), call("c3")], &ctx).await
+            }
+        });
+        source.entered.notified().await;
+        source.release.notify_one();
+        source.entered.notified().await;
+        ctx.cancel.cancel();
+        assert_eq!(
+            batch.await.unwrap(),
+            vec![
+                ContentBlock::ToolResult {
+                    tool_use_id: "c1".into(),
+                    content: "acted".into(),
+                    is_error: false,
+                },
+                result("c2", INTERRUPTED_WHILE_RUNNING),
+                result("c3", NOT_RUN_INTERRUPTED),
+            ]
+        );
+        assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*started.0.lock().unwrap(), ["c1", "c2"]);
+    }
+
+    /// The call finishes and the turn is cancelled before dispatch is polled
+    /// again. Repeated because an unordered select would pass half the time.
+    #[tokio::test]
+    async fn a_result_ready_when_the_turn_is_cancelled_is_kept() {
+        for _ in 0..20 {
+            let source = Arc::new(Latched::default());
+            let ctx = with_source(test_ctx(0, "cancel-after-finish"), source.clone());
+            let call = tokio::spawn({
+                let ctx = ctx.clone();
+                async move { run_tool("latch__act", json!({}), &ctx).await }
+            });
+            source.entered.notified().await;
+            source.release.notify_one();
+            ctx.cancel.cancel();
+            assert_eq!(call.await.unwrap(), ("acted".to_string(), false));
+        }
+    }
+
+    /// The other side of polling the call first: an approval answered in the
+    /// instant the turn is cancelled must not send the call out.
+    #[tokio::test]
+    async fn an_approval_answered_as_the_turn_is_cancelled_runs_nothing() {
+        for _ in 0..20 {
+            let source = Arc::new(Latched::default());
+            let (asks, mut asked) = mpsc::unbounded_channel();
+            let (ctx, _dir) = gated_ctx("cancel-after-approval", Arc::new(Handing(asks)));
+            let ctx = with_source(ctx, source.clone());
+            let call = tokio::spawn({
+                let ctx = ctx.clone();
+                async move { run_tool("latch__act", json!({}), &ctx).await }
+            });
+            let reply = asked.recv().await.expect("the call asks");
+            reply
+                .send(Decision::Allow(crate::permissions::ApprovalScope::Once))
+                .expect("the approval is still waited on");
+            ctx.cancel.cancel();
+            assert_eq!(call.await.unwrap(), (NOT_RUN_INTERRUPTED.to_string(), true));
+            assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_call_cancelled_during_its_pre_tool_hook_did_not_run() {
+        let (ctx, dir) = gated_ctx(
+            "cancel-pre-hook",
+            Arc::new(Answering {
+                decision: Decision::Deny,
+                asked: AtomicUsize::new(0),
+            }),
+        );
+        let marker = dir.join("hook-started");
+        let mut cfg = ctx.cfg.test_clone();
+        cfg.hooks = Arc::new(crate::hooks::Hooks {
+            defs: vec![crate::hooks::HookDef {
+                event: crate::hooks::HookEvent::PreTool,
+                command: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    format!("touch '{}'; sleep 10", marker.display()),
+                ],
+                matcher: Some("write_file".into()),
+                timeout_ms: 20_000,
+            }],
+        });
+        let ctx = ToolCtx {
+            cfg: Arc::new(cfg),
+            ..ctx
+        };
+        let target = dir.join("target.txt");
+        let call = tokio::spawn({
+            let ctx = ctx.clone();
+            let input = json!({"path": target, "content": "x"});
+            async move { run_tool("write_file", input, &ctx).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the pre-tool hook starts");
+        ctx.cancel.cancel();
+        assert_eq!(call.await.unwrap(), (NOT_RUN_INTERRUPTED.to_string(), true));
+        assert!(!target.exists());
     }
 
     /// The sub-agent and the Program share one cap and one suffix, so a failure

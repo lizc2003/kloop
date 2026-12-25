@@ -7,6 +7,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
 
+use super::Interrupted;
 use super::ToolCtx;
 use super::bash;
 use super::str_arg;
@@ -38,7 +39,7 @@ pub(super) async fn powershell_tool(
         bail!("powershell: resolved executable has the wrong shell flavor");
     }
     if ctx.cancel.is_cancelled() {
-        bail!("interrupted");
+        bail!(Interrupted::default());
     }
 
     let spec = powershell_spec(program, command, &workspace.cwd);

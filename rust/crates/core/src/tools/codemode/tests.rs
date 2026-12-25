@@ -1167,6 +1167,52 @@ async fn failure_after_agent_reports_a_resumable_run_id() {
     let _ = std::fs::remove_dir_all(&jdir);
 }
 
+/// A cancelled program ends itself instead of being dropped, so its own error
+/// reaches dispatch. It still says the program may have taken effect, and keeps
+/// the run id that lets the finished agent() calls be reused.
+#[tokio::test]
+async fn a_cancelled_program_may_have_taken_effect_and_stays_resumable() {
+    #[derive(Default)]
+    struct Parked(tokio::sync::Notify);
+    impl Ui for Parked {
+        fn emit(&self, event: &Event) {
+            if matches!(event, Event::Note(note) if note == "parked") {
+                self.0.notify_one();
+            }
+        }
+    }
+
+    let run_id = format!("run-{}-332", std::process::id());
+    let jdir = std::env::temp_dir().join("program-runs").join(&run_id);
+    let _ = std::fs::remove_dir_all(&jdir);
+    std::fs::create_dir_all(&jdir).unwrap();
+    let text = |t: &str| vec![kloop_protocol::AssistantBlock::Text { text: t.into() }];
+    let provider = kloop_provider::Provider::mock(vec![text("STEP_ONE_DONE")]);
+    let mut ctx = with_provider(test_ctx(0, "cancelled-program"), provider);
+    let parked = Arc::new(Parked::default());
+    ctx.ui = parked.clone();
+    let src = r#"await agent("step one"); log("parked"); await new Promise(() => {});"#;
+    seed_program_source(&ctx, &run_id, src);
+
+    // Cancelled from another task, as a front-end does.
+    let call = tokio::spawn({
+        let ctx = ctx.clone();
+        let input = json!({ "source": src, "resume_from_run_id": run_id });
+        async move { run_tool("run_program", input, &ctx).await }
+    });
+    parked.0.notified().await;
+    ctx.cancel.cancel();
+    let (out, is_error) = call.await.unwrap();
+    assert!(is_error, "{out}");
+    assert!(
+        out.starts_with(&format!(
+            "{INTERRUPTED_WHILE_RUNNING}\nDurable Run ID: {run_id}\n"
+        )),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&jdir);
+}
+
 /// Intermediate tool results live in program variables; only the return value
 /// comes back. Two full file reads happen, but their content never appears in
 /// the tool_result — exactly the context-window saving code-mode exists for.

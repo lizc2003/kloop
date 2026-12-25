@@ -1,8 +1,8 @@
 # Plan 332 — 取消后的工具结果要说清有没有执行过
 
-> 2026-12-25 立，待实现。来源：用户要求分析 `refs/veriDSH`（公开仓库 `vharness/veriDSH@ddbd1481e9`，DeepSeek Harness 的
+> 2026-12-25 立；✅ 2026-12-25 完成，见文末「完成记录」。来源：用户要求分析 `refs/veriDSH`（公开仓库 `vharness/veriDSH@ddbd1481e9`，DeepSeek Harness 的
 > fork）有什么可借鉴。它把「执行前取消」和「执行后取消」作为两种结果返回。行号是 2026-12-25 的读数，开工先按函数定位。
-> 本 plan 全部来自读代码，没有运行。
+> 计划部分全部来自读代码，没有运行。
 
 ## 背景
 
@@ -109,3 +109,31 @@ plan 204 为崩溃恢复分了两种文案，但有意没动实时取消，理�
 - HANDOFF 本条改 ✅；有新教训再追加 LESSONS。
 
 规模：小。改动集中在 `tools/dispatch.rs`，另有 `bash.rs`、`powershell.rs` 的错误类型和测试。
+
+## 完成记录（2026-12-25）
+
+三种文案、进度记录、类型化错误和两个窗口都按计划落地。进度用一个 `OnceLock<bool>`：未设表示没开始，值就是
+`may_have_effects`。
+
+**与计划不同或计划没写到的**：
+
+- **`biased` 改变了谁来报告取消**。`run_program` 和前台子 agent 自己观察取消，先看 `gated` 后，它们的
+  `program interrupted` / `sub-agent interrupted` 会盖过「可能已生效」。子 agent 改用同一个类型化错误；`run_program` 直接写
+  第三条文案，后面照旧接续跑提示和 Run ID（改之前这段提示要靠随机选择才看得到）。
+- **取消检查移到 `run_one` 开头**。否则 `biased` 会让已取消、还在等并发名额的调用先跑起 pre-hook。批次循环里的两处检查因此
+  多余，已删。这类调用不再显示一行工具记录，与 No 停下回合时一致。
+- `write_file` 等写之前发现取消时的 `interrupted before writing <path>` 保留：它比通用文案更准确。
+
+**未测**：第三条文案没有用真实模型量过（按「开工时问用户」一节的默认处理）。
+
+**验证**：core lib `tools::` 578 项、`agent::`/`rollout::`/`hooks::`/`memory::` 262 项，server 95 项（2 忽略），CLI
+`headless_contract`、`plain_pty`、`session_rollout_parity`、`mock_hermetic` 共 26 项，fmt、`git diff --check`。撤掉 `biased`
+和执行前的取消检查后，两个窗口的用例与 `run_program` 的用例都失败。未跑 workspace 全量、Windows 实机、真实 API。
+
+核对时遇到的旧问题，都不在本次改动的行里，没有顺手修：
+
+- `cargo clippy -p kloop-core --all-targets -- -D warnings` 有 13 处报错，`kloop-process-spawn` 的 Windows 目标另有 2 处。
+- core 的 Windows 测试编译不过：`bash.rs` 里一个 Windows 用例调用 `run_foreground` 少传 `promotion` 参数。除此没有其他编译错误。
+- `make parity` 停在「Plan 74 plain todo projection drift」：校验脚本在 `event.rs` 里找一段已不存在的源码文本。在那之前的
+  Plan 53、59 原生报告通过；语料里没有断言裸 `interrupted` 这个结果文本。
+- 并行跑多组测试时，依赖系统日志的 seatbelt 用例会因日志送达超时失败；单独跑全部通过。

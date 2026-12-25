@@ -3929,7 +3929,7 @@ mod tests {
             task.await.unwrap(),
             vec![ContentBlock::ToolResult {
                 tool_use_id: "write-cancel".into(),
-                content: "interrupted".into(),
+                content: crate::tools::INTERRUPTED_WHILE_RUNNING.into(),
                 is_error: true,
             }]
         );

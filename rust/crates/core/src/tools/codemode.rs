@@ -24,6 +24,7 @@ use serde_json::Value;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+use super::INTERRUPTED_WHILE_RUNNING;
 use super::SourceCallBinding;
 use super::ToolCtx;
 use super::background_executions::ExecutionStatus;
@@ -326,6 +327,14 @@ pub(super) async fn run_program_tool(
     .await;
     match outcome {
         Ok(out) => Ok(program_output(out)),
+        // The engine ends a cancelled program itself, so dispatch gets this
+        // error rather than a dropped future. Written out here because the
+        // resume hint has to follow it.
+        Err(_) if ctx.cancel.is_cancelled() => Err(resume_hint(
+            anyhow!(INTERRUPTED_WHILE_RUNNING),
+            &journal,
+            &run_id_text,
+        )),
         Err(e) => Err(resume_hint(e, &journal, &run_id_text)),
     }
 }

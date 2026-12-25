@@ -74,13 +74,15 @@ and allowlist. A global whole-tool deny on either control also keeps the
 kill-and-report timeout. If the registry closes first or the output file
 cannot be created, the tree is killed and the result carries
 `[timed out after N ms]` plus the reason it could not continue. Turn
-interruption keeps its exact `interrupted` text — the dispatcher and the
-transcript contract key on it — and deliberately drops the partial capture;
+interruption deliberately drops the partial capture and fails with the typed
+`Interrupted` error: dispatch recognizes the type, never the text, and answers
+by how far the call got ("Cancelled calls" in `tools.md`), while callers outside
+dispatch (scheduled checks, injected `!cmd`) still read plain `interrupted`;
 cancellation is checked before the timeout branch, so an interrupt at the same
 instant never promotes. A successful hand-off is different: dispatch treats the
 receipt as an irreversible commit, so a turn cancellation that lands during the
 post-tool hook waits for the hook and keeps the result instead of replacing it
-with `interrupted` and stranding a shell the model can no longer name.
+with an interrupted one and stranding a shell the model can no longer name.
 
 `bash` also takes an optional `description` (Plan 156) under the same display-only
 contract as `run_agent`/`run_program`: at most 200 Unicode characters, nonblank,
@@ -158,7 +160,7 @@ behavior. Both implementations promote a stubborn timeout to background work
 now, but by different contracts: kloop promotes only when its own foreground
 budget expires, hands the same process tree over, and leaves plan-mode,
 scheduled, and PowerShell runs on kill-and-report. Its running SIGINT path
-reports `interrupted` and reaps the tree, where cc reports a user
+reports an interrupted call and reaps the tree, where cc reports a user
 rejection/abort; the isolated fixtures observe TERM-ignoring descendants still
 alive after both of cc's results. kloop keeps no-survivor foreground
 cancellation, its native `timeout_ms`/result envelope, and the stricter
