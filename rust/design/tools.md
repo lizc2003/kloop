@@ -387,7 +387,7 @@ Grep/Glob:
   可见匹配时，诊断遍历关闭 `.ignore`、Git 忽略文件、全局规则与 `info/exclude`，沿用同一
   模式、VCS 目录排除和读权限过滤。两次遍历共用 20 秒预算，诊断最多检查 4096 个条目，
   含模式不匹配及被排除的条目。首个可见匹配只给模型文本追加忽略规则提示，候选路径
-  和内容不进入结果。达到预算、出现遍历错误或没有可见候选时保留原空结果。
+  和内容不进入结果。达到预算、出现遍历错误或没有可见候选时不追加忽略规则提示。
 
 Two deliberate deviations from cc (documented in plan 14): `glob` honors
 .gitignore (cc's does not — a Rust tree would drown in `target/`), and the
@@ -408,7 +408,11 @@ links are `[N paths skipped: multiple hard links]`, and a candidate that could n
 be opened (EACCES, a leaf that vanished, a non-regular file) is
 `[N files could not be opened for reading]` — a hard link used to be counted as a
 deny, and every other open error used to disappear, so a filtered result could
-claim nothing was hidden. These are output
+claim nothing was hidden. 遍历中读不了的路径（多为没有权限的目录）下面有什么无从得知，
+所以两个工具都保留已找到的结果，并在末尾注明
+`[results are incomplete: could not read N paths during the walk]`，空结果也一样；
+被忽略规则排除的目录本来就不搜，不计入。上级目录的忽略文件写错也会让遍历器报错，但没有漏掉
+路径，不算不完整。glob 给 code-mode 程序的数组不带这些提示。The counted skips are output
 filters, not an approval prompt (a tree walk touches too many paths for the
 gate's one-path ask); it applies in every mode but `--mock`, `--permission-mode
 bypass` included.

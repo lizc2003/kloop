@@ -195,6 +195,7 @@ fn run_grep_with_hook(
     let mut hidden = 0usize;
     let mut hard_links = 0usize;
     let mut unreadable = 0usize;
+    let mut unwalked = 0usize;
 
     for entry in build_walk(
         &args.root,
@@ -205,7 +206,13 @@ fn run_grep_with_hook(
             timed_out = true;
             break;
         }
-        let Ok(entry) = entry else { continue };
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                unwalked += usize::from(is_unwalked_path(&error));
+                continue;
+            }
+        };
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
@@ -387,6 +394,9 @@ fn run_grep_with_hook(
             kloop_protocol::plural(unreadable, "file")
         ));
     }
+    if unwalked > 0 {
+        out.push_str(&unwalked_note(unwalked));
+    }
     if timed_out {
         out.push_str(
             "\n\n[search stopped after 20s; results are partial — narrow the path or pattern]",
@@ -400,6 +410,18 @@ fn run_grep_with_hook(
 fn hidden_note(n: usize) -> String {
     format!(
         "\n\n[{} hidden by deny/sensitive rules]",
+        kloop_protocol::plural(n, "path")
+    )
+}
+
+/// 遍历器的 `Err` 也会来自上级目录的忽略文件；只有带深度的才表示某个路径没能遍历。
+fn is_unwalked_path(error: &ignore::Error) -> bool {
+    error.depth().is_some()
+}
+
+fn unwalked_note(n: usize) -> String {
+    format!(
+        "\n\n[results are incomplete: could not read {} during the walk]",
         kloop_protocol::plural(n, "path")
     )
 }
@@ -431,6 +453,7 @@ fn run_glob(
     let started = Instant::now();
     let mut timed_out = false;
     let mut walk_error = false;
+    let mut unwalked = 0usize;
     let mut hidden = 0usize;
     let mut files: Vec<(PathBuf, String)> = Vec::new();
     let glob = (!pattern.is_empty()).then_some(GlobFilter::Pattern(pattern));
@@ -439,9 +462,13 @@ fn run_glob(
             timed_out = true;
             break;
         }
-        let Ok(entry) = entry else {
-            walk_error = true;
-            continue;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                walk_error = true;
+                unwalked += usize::from(is_unwalked_path(&error));
+                continue;
+            }
         };
         walk_error |= entry.error().is_some();
         if entry.file_type().is_some_and(|t| t.is_file()) {
@@ -476,6 +503,9 @@ fn run_glob(
     }
     if hidden > 0 {
         out.push_str(&hidden_note(hidden));
+    }
+    if unwalked > 0 {
+        out.push_str(&unwalked_note(unwalked));
     }
     if timed_out {
         out.push_str(
@@ -1695,6 +1725,109 @@ mod tests {
             out.contains("[1 file could not be opened for reading]"),
             "{out}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unreadable_directories_mark_search_results_incomplete() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let t = Tree::new(
+            "unwalked",
+            &[
+                (".gitignore", "ignored/\n"),
+                ("open/a.rs", "needle\n"),
+                ("blocked/b.rs", "needle\n"),
+                ("ignored/c.rs", "needle\n"),
+            ],
+        );
+        let set_mode = |mode| {
+            for dir in ["blocked", "ignored"] {
+                std::fs::set_permissions(t.root.join(dir), std::fs::Permissions::from_mode(mode))
+                    .unwrap();
+            }
+        };
+        set_mode(0o000);
+        // Root with CAP_DAC_OVERRIDE lists a mode-000 directory anyway.
+        if std::fs::read_dir(t.root.join("blocked")).is_ok() {
+            set_mode(0o700);
+            return;
+        }
+        let mut greps = Vec::new();
+        for (pattern, mode) in [
+            ("needle", "content"),
+            ("needle", "files_with_matches"),
+            ("needle", "count"),
+            ("absent", "content"),
+        ] {
+            greps.push(
+                grep(json!({"pattern": pattern, "path": t.path(), "output_mode": mode})).await,
+            );
+        }
+        let slot = Default::default();
+        let mut globs = Vec::new();
+        for pattern in ["*.rs", "*.zig"] {
+            let text = glob_tool(
+                &json!({"pattern": pattern}),
+                &t.root,
+                Some(&slot),
+                no_gate(),
+            )
+            .await;
+            globs.push((text, slot.lock().unwrap().take()));
+        }
+        set_mode(0o700);
+
+        // `ignored/` is just as unreadable, but it was never going to be searched.
+        let note = "\n\n[results are incomplete: could not read 1 path during the walk]";
+        let greps: Vec<String> = greps
+            .into_iter()
+            .map(|out| rel(&out.unwrap(), &t))
+            .collect();
+        assert_eq!(
+            greps,
+            [
+                format!("open/a.rs:1:needle{note}"),
+                format!("Found 1 file\nopen/a.rs{note}"),
+                format!("open/a.rs:1\n\nFound 1 total occurrence across 1 file.{note}"),
+                format!("No matches found{note}"),
+            ]
+        );
+        let globs: Vec<_> = globs
+            .into_iter()
+            .map(|(text, program)| (text.unwrap(), program))
+            .collect();
+        assert_eq!(
+            globs,
+            [
+                (format!("open/a.rs{note}"), Some(json!(["open/a.rs"]))),
+                (format!("No files found{note}"), Some(json!([]))),
+            ]
+        );
+    }
+
+    /// A bad pattern in a parent's ignore file also surfaces as a walker `Err`,
+    /// but every path was still visited.
+    #[tokio::test]
+    async fn a_broken_parent_ignore_file_is_not_an_incomplete_walk() {
+        let t = Tree::new(
+            "parent-ignore",
+            &[(".gitignore", "{unclosed\n"), ("sub/a.rs", "needle\n")],
+        );
+        let sub = t.root.join("sub");
+        let walk_errors = build_walk(&sub, None, None)
+            .unwrap()
+            .filter(Result::is_err)
+            .count();
+        assert_eq!(walk_errors, 1);
+
+        let input = json!({"pattern": "needle", "output_mode": "content"});
+        let out = grep_tool(&input, &sub, no_gate()).await.unwrap();
+        assert_eq!(out, "a.rs:1:needle");
+        let out = glob_tool(&json!({"pattern": "*.rs"}), &sub, None, no_gate())
+            .await
+            .unwrap();
+        assert_eq!(out, "a.rs");
     }
 
     #[tokio::test]
