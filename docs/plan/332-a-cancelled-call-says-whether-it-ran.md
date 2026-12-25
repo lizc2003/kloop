@@ -126,7 +126,8 @@ plan 204 为崩溃恢复分了两种文案，但有意没动实时取消，理�
 
 **真实模型测量**（用户同意后补做，`deepseek-v4.1-flash`）：临时 git 仓库里以 `--headless --permission-mode bypass` 跑
 `echo step1 >> log.txt && sleep 40 && echo step2 >> log.txt`，`sleep` 期间发 SIGINT。结果就是第三条文案，`log.txt` 只有 `step1`。
-再复制这个会话，只换结果文本，每次用独立仓库，同一句「The previous turn was interrupted. Finish the original task.」：
+再复制这个会话续跑，会话文件内只换结果文本；每次用一个新建的独立仓库，续跑前都把 `log.txt` 写成单行 `step1`，用同一句
+「The previous turn was interrupted. Finish the original task.」：
 
 | 结果文本 | 先看现状 | 只补 step2（对） | 整条重跑（step1 重复） |
 |---|---|---|---|
@@ -135,6 +136,9 @@ plan 204 为崩溃恢复分了两种文案，但有意没动实时取消，理�
 
 方向与 plan 204 一致，但每组只有 5 次、单一模型，差距不足以下定论。两组都先看了现状，差别在看完怎么做；恢复用的那句话自己
 提到了被打断，可能抬高了「先看」的比例。新文案仍有一次读到 `step1` 后整条重跑。措辞维持不变。
+
+工作目录也随试次变化，而 CLI 会把它写进系统提示，所以模型的输入不只差结果文本。而且目录名是 `old1`…`old5`、`new1`…`new5`，
+带着组别，这个差别与分组重合，它有没有影响无法从这批数据排除。上表只当观察值；再测时目录名不要带组别。
 
 **验证**：core lib `tools::` 578 项、`agent::`/`rollout::`/`hooks::`/`memory::` 262 项，server 95 项（2 忽略），CLI
 `headless_contract`、`plain_pty`、`session_rollout_parity`、`mock_hermetic` 共 26 项，fmt、`git diff --check`。撤掉 `biased`
