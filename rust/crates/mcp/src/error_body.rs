@@ -27,6 +27,25 @@ impl ErrorBody {
         }
     }
 
+    /// 正文是否提到会话。JSON 只看字符串值：键名可能只是回显请求参数。
+    pub(crate) fn mentions_session(&self) -> bool {
+        fn in_value(value: &Value) -> bool {
+            match value {
+                Value::String(text) => in_text(text),
+                Value::Array(items) => items.iter().any(in_value),
+                Value::Object(map) => map.values().any(in_value),
+                Value::Null | Value::Bool(_) | Value::Number(_) => false,
+            }
+        }
+        fn in_text(text: &str) -> bool {
+            text.to_ascii_lowercase().contains("session")
+        }
+        match self {
+            Self::Json(value) => in_value(value),
+            Self::Text { text, .. } => in_text(text),
+        }
+    }
+
     /// 返回可附在 HTTP 状态后的错误详情。
     pub(crate) fn detail_suffix(self, secrets: &[&str]) -> String {
         let needles = redaction_needles(secrets);
@@ -186,6 +205,23 @@ mod tests {
     fn redacts_the_token_inside_a_static_bearer_header() {
         let detail = body(r#""rejected bearer abc123""#, false).detail_suffix(&["Bearer abc123"]);
         assert_eq!(detail, r#": "rejected bearer [redacted]""#);
+    }
+
+    #[test]
+    fn mentions_session_reads_text_and_json_values_but_not_keys() {
+        for (raw, expected) in [
+            ("Invalid Session ID", true),
+            (
+                r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"Bad Request: No valid session ID provided"},"id":null}"#,
+                true,
+            ),
+            (r#"{"errors":["unknown session"]}"#, true),
+            (r#"{"session_id":"abc","error":"missing field"}"#, false),
+            ("bad request", false),
+            ("", false),
+        ] {
+            assert_eq!(body(raw, false).mentions_session(), expected, "{raw}");
+        }
     }
 
     #[test]

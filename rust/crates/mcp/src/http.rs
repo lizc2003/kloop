@@ -5,6 +5,8 @@
 //! carries our response). Sessions ride the `Mcp-Session-Id` header: the server
 //! assigns one on `initialize`, the client echoes it thereafter, and a `404`
 //! for a session-bearing request means the session expired → re-handshake once.
+//! Some servers answer `400` instead; that counts only when the body mentions
+//! the session, since a 400 is otherwise an ordinary rejection.
 //!
 //! Transport details (POST/Accept, session header, SSE framing) follow the
 //! official spec; the two reference implementations are only cross-checks
@@ -91,7 +93,7 @@ pub(crate) struct HttpTransport {
     reinit_capabilities: Mutex<Option<crate::McpServerCapabilities>>,
     /// Blocks request publication while a recovered session is being installed.
     session_gate: tokio::sync::RwLock<()>,
-    /// Serializes session recovery so a burst of concurrent 404s re-handshakes
+    /// Serializes session recovery so a burst of concurrent expiries re-handshakes
     /// once, not once per caller.
     reinit_lock: tokio::sync::Mutex<()>,
     /// OAuth (plan 34b): when set, the bearer is injected (and refreshed) per
@@ -219,7 +221,7 @@ impl HttpTransport {
 
     /// POST one JSON-RPC message. `expect_id` is the request id whose response
     /// we await (`None` for a notification — the server 202s with no body). On
-    /// a session-expired 404 the caller re-handshakes; retryable failures back
+    /// an expired session the caller re-handshakes; retryable failures back
     /// off per the schedule under `replay`'s rules; the rest are terminal.
     async fn post_with_retry(
         &self,
@@ -384,6 +386,9 @@ impl HttpTransport {
                 secrets.push(bearer);
             }
             let body = read_error_body(resp).await.map_err(Attempt::Fatal)?;
+            if code == 400 && had_session && body.mentions_session() {
+                return Err(Attempt::SessionExpired);
+            }
             let detail = body.detail_suffix(&secrets);
             let msg = anyhow!("mcp http {status}{detail}");
             // 429/503 are explicit backpressure ("not processed"). Other
@@ -502,7 +507,7 @@ impl HttpTransport {
     }
 
     /// Replay the stored `initialize` handshake to recover an expired session.
-    /// Serialized so a burst of 404s re-handshakes once: if another caller
+    /// Serialized so a burst of expiries re-handshakes once: if another caller
     /// already refreshed the session (it differs from the one that failed),
     /// this is a no-op.
     async fn reinitialize(
@@ -1479,6 +1484,57 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
         assert!(client.list_tools().await.unwrap().is_empty());
         let out = client.call_tool("echo", &json!({})).await.unwrap();
         assert_eq!(out, "recovered");
+    }
+
+    /// Some servers reject a stale session with a 400. Only a session-bearing
+    /// request whose error body mentions the session re-handshakes; every other
+    /// 400 keeps its own message.
+    #[tokio::test]
+    async fn only_a_session_400_on_a_live_session_reinitializes() {
+        let session_error = json!({
+            "jsonrpc": "2.0",
+            "error": {"code": -32000, "message": "Bad Request: No valid session ID provided"},
+            "id": null
+        });
+        let other_error = json!({"error": "missing field", "session_id": "sess-1"});
+        for (session, error_body, handshakes) in [
+            (Some("sess-1"), &session_error, 2),
+            (Some("sess-1"), &other_error, 1),
+            (None, &session_error, 1),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "initialize"})))
+                .respond_with(match session {
+                    Some(session) => RpcResult::with_session(init_result(), session),
+                    None => RpcResult::new(init_result()),
+                })
+                .expect(handshakes)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(
+                    json!({"method": "notifications/initialized"}),
+                ))
+                .respond_with(ResponseTemplate::new(202))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "tools/call"})))
+                .respond_with(ResponseTemplate::new(400).set_body_json(error_body))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = client(server.uri(), BTreeMap::new());
+            client.initialize().await.unwrap();
+            let error = client.call_tool("echo", &json!({})).await.unwrap_err();
+            let recovered = error.downcast_ref::<McpSessionReinitialized>().is_some();
+            assert_eq!(recovered, handshakes == 2, "{error:#}");
+            if !recovered {
+                assert!(error.to_string().contains("mcp http 400"), "{error:#}");
+            }
+        }
     }
 
     #[tokio::test]

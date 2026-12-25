@@ -59,7 +59,11 @@ refused. Over HTTP, one POST carries each request, the reply comes back as
 `application/json` or a short-lived `text/event-stream`, and the server's
 `Mcp-Session-Id` header rides every subsequent request; a `404` for a
 session-bearing request re-runs the handshake once but does **not** transparently
-replay the original operation. The adapter first revalidates capabilities and the
+replay the original operation. A `400` for a session-bearing request is treated the
+same way only when its error body mentions the session (plain text, or a string value
+in JSON; key names do not count because they may just echo arguments), since some
+servers reject a stale session that way; every other `400` stays terminal and keeps
+its message. The adapter first revalidates capabilities and the
 tool catalog under its lifecycle gate; only a later freshly discovered call may
 retry. Idempotent methods (`initialize`, `tools/list`, `resources/read`, …)
 retry 408/429/5xx and transient network errors (250ms, 1s, then a final try),
@@ -260,7 +264,7 @@ refresh; recovery therefore requires fresh tool discovery even when a tool name
 is unchanged. Streamable HTTP still has no long-lived server-notification stream,
 so its catalog is explicitly startup-fixed; server-initiated messages that
 appear inside a request's own JSON/SSE reply are dropped too, without publishing
-a notification or POSTing a `-32601` refusal. A recovered HTTP 404 session emits a
+a notification or POSTing a `-32601` refusal. A recovered HTTP session emits a
 lifecycle event and revalidates the catalog once rather than treating a new wire
 session as proof that the old catalog is current; OAuth refresh/relogin state is
 likewise reflected in readiness. MCP startup failure never blocks kloop. The
