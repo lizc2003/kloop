@@ -10,7 +10,7 @@
 //! a conclusion the model marked up stands out from the prose it sits in, while
 //! code spans stay one quiet colour and never outshine it.
 //!
-//! Streaming ([`assistant_stream`]) renders the part of the stream that ends on
+//! Streaming ([`StreamCache::assistant_stream`]) renders the part of the stream that ends on
 //! a stable boundary (a blank line, a closed code fence, or the start of the
 //! last block) as markdown and the still-forming tail raw, so a half-written
 //! table never reflows mid-stream; a
@@ -85,13 +85,33 @@ pub(crate) fn take_parse_count() -> usize {
     PARSES.with(|count| count.replace(0))
 }
 
+/// How long [`stream_cut`] takes: outside an open fence it runs the parser over
+/// the whole text too, which [`take_parse_count`] does not see (plan 331).
+#[cfg(test)]
+pub(crate) fn time_stream_cut(text: &str) -> std::time::Duration {
+    let began = std::time::Instant::now();
+    std::hint::black_box(stream_cut(text));
+    began.elapsed()
+}
+
 /// Render a complete (finalized) markdown string to styled lines. Used for a
 /// sealed assistant cell — everything is stable, so the whole text is parsed.
 pub fn markdown_lines(md: &str, width: usize) -> Vec<Line<'static>> {
+    render_markdown(md, Renderer::new(width.max(1)))
+}
+
+/// `markdown_lines(md, width).len()` without the syntax highlighting, which is
+/// most of what a long code block costs and never changes where a line breaks.
+fn markdown_line_count(md: &str, width: usize) -> usize {
+    let mut renderer = Renderer::new(width.max(1));
+    renderer.highlight = false;
+    render_markdown(md, renderer).len()
+}
+
+fn render_markdown(md: &str, mut r: Renderer) -> Vec<Line<'static>> {
     #[cfg(test)]
     PARSES.with(|count| count.set(count.get() + 1));
     let normalized = normalize_nested_fences(md);
-    let mut r = Renderer::new(width.max(1));
     for (ev, range) in Parser::new_ext(&normalized, parser_options()).into_offset_iter() {
         // Table rows and cells, inline tags and text leave it alone: a table or
         // code block reads it at its end tag, and must see its own start's.
@@ -137,56 +157,86 @@ fn line_above_is_blank(src: &str, offset: usize) -> bool {
     above.chars().all(|c| c == '>' || c.is_whitespace())
 }
 
-/// Render a still-streaming assistant message, and say how many of the lines
-/// are settled: `markdown_lines` of the finished message — whatever it turns
-/// out to be — starts with exactly these lines, styles included. The viewport
-/// may freeze those into scrollback while the rest is still arriving (plan 215).
-///
-/// Up to the last safe boundary the text is markdown and settled; the forming
-/// tail is shown raw so it cannot reflow, and settles once a boundary passes
-/// it — at the latest when the next block starts, so a tight list settles item
-/// by item. A stream ending inside an open code fence renders whole — code
-/// does not reflow, so every complete line of it is settled as soon as it
-/// arrives. The cut is recomputed from the text each frame; no streaming state
-/// is threaded through the pure render path.
+/// [`StreamCache::assistant_stream`] with nothing cached.
+#[cfg(test)]
 pub fn assistant_stream(text: &str, width: usize) -> (Vec<Line<'static>>, usize) {
-    let width = width.max(1);
-    match stream_cut(text) {
-        StreamCut::Split(split) => {
-            let mut lines = markdown_lines(&text[..split], width);
-            let settled = lines.len();
-            // The tail is whatever has arrived since the last stable boundary.
-            // Show it as plain wrapped text; it becomes markdown once it
-            // stabilizes. It is set off where the source sets it off — after a
-            // blank line or a closed fence, not under the list item above it.
-            let tail = text[split..].trim_matches('\n');
-            if !tail.is_empty() {
-                let above = line_before(text, split);
-                if !lines.is_empty()
-                    && (above.trim().is_empty() || parse_fence_line(above).is_some())
-                {
-                    lines.push(Line::default());
-                }
-                lines.extend(wrap(tail, width).into_iter().map(Line::from));
-            }
-            (lines, settled)
-        }
-        StreamCut::OpenFence { complete } => {
-            let lines = markdown_lines(text, width);
-            let settled = if complete == text.len() {
-                lines.len()
+    StreamCache::default().assistant_stream(text, width)
+}
+
+/// The last markdown parse of a streaming answer (plan 331). Its input repeats
+/// far more often than the answer changes: the part above the cut stays put
+/// until the cut moves, and the repaint after a commit draws the text the frame
+/// already drew. Keyed by the parsed text itself, so nothing has to invalidate
+/// it; one slot, because one answer streams at a time.
+#[derive(Debug, Default)]
+pub struct StreamCache {
+    width: usize,
+    text: String,
+    lines: Vec<Line<'static>>,
+    settled: usize,
+}
+
+impl StreamCache {
+    /// `markdown_lines(text, width)`, and how many of those lines
+    /// `text[..complete]` accounts for.
+    fn parsed(&mut self, text: &str, complete: usize, width: usize) -> (Vec<Line<'static>>, usize) {
+        // `complete` needs no place in the key: it is the end of the text's last
+        // whole line, or all of a text that ends on one.
+        if self.width != width || self.text != text {
+            self.lines = markdown_lines(text, width);
+            self.settled = if complete == text.len() {
+                self.lines.len()
             } else {
-                markdown_lines(&text[..complete], width).len()
+                markdown_line_count(&text[..complete], width)
             };
-            (lines, settled)
+            self.width = width;
+            text.clone_into(&mut self.text);
         }
-        // Nothing stable yet: the whole message is still forming, show it raw.
-        StreamCut::Raw => {
-            let lines = wrap(text.trim_matches('\n'), width)
-                .into_iter()
-                .map(Line::from)
-                .collect();
-            (lines, 0)
+        (self.lines.clone(), self.settled)
+    }
+
+    /// Render a still-streaming assistant message, and say how many of the lines
+    /// are settled: `markdown_lines` of the finished message — whatever it turns
+    /// out to be — starts with exactly these lines, styles included. The viewport
+    /// may freeze those into scrollback while the rest is still arriving (plan 215).
+    ///
+    /// Up to the last safe boundary the text is markdown and settled; the forming
+    /// tail is shown raw so it cannot reflow, and settles once a boundary passes
+    /// it — at the latest when the next block starts, so a tight list settles item
+    /// by item. A stream ending inside an open code fence renders whole — code
+    /// does not reflow, so every complete line of it is settled as soon as it
+    /// arrives. The cut is recomputed from the text each frame; the cache only spares
+    /// repeating the same parse, and never changes the result.
+    pub fn assistant_stream(&mut self, text: &str, width: usize) -> (Vec<Line<'static>>, usize) {
+        let width = width.max(1);
+        match stream_cut(text) {
+            StreamCut::Split(split) => {
+                let (mut lines, settled) = self.parsed(&text[..split], split, width);
+                // The tail is whatever has arrived since the last stable boundary.
+                // Show it as plain wrapped text; it becomes markdown once it
+                // stabilizes. It is set off where the source sets it off — after a
+                // blank line or a closed fence, not under the list item above it.
+                let tail = text[split..].trim_matches('\n');
+                if !tail.is_empty() {
+                    let above = line_before(text, split);
+                    if !lines.is_empty()
+                        && (above.trim().is_empty() || parse_fence_line(above).is_some())
+                    {
+                        lines.push(Line::default());
+                    }
+                    lines.extend(wrap(tail, width).into_iter().map(Line::from));
+                }
+                (lines, settled)
+            }
+            StreamCut::OpenFence { complete } => self.parsed(text, complete, width),
+            // Nothing stable yet: the whole message is still forming, show it raw.
+            StreamCut::Raw => {
+                let lines = wrap(text.trim_matches('\n'), width)
+                    .into_iter()
+                    .map(Line::from)
+                    .collect();
+                (lines, 0)
+            }
         }
     }
 }
@@ -237,6 +287,8 @@ struct Renderer {
     code_lang: Option<String>,
     /// The table currently open.
     table: Option<TableAcc>,
+    /// Off when only the line count is wanted ([`markdown_line_count`]).
+    highlight: bool,
 }
 
 /// One open list item: where its content starts in `out`, and the quote depth
@@ -276,6 +328,7 @@ impl Renderer {
             code: None,
             code_lang: None,
             table: None,
+            highlight: true,
         }
     }
 
@@ -602,7 +655,7 @@ impl Renderer {
     /// fence names a supported language; otherwise the source shows plain.
     fn flush_code(&mut self) {
         let buf = self.code.take().unwrap_or_default();
-        let lang = self.code_lang.take();
+        let lang = self.code_lang.take().filter(|_| self.highlight);
         let body = buf.strip_suffix('\n').unwrap_or(&buf);
         if body.is_empty() {
             return;
@@ -1741,6 +1794,52 @@ mod tests {
         assert_eq!(settled, 3);
         let keyword = lines[2].spans.iter().find(|s| s.content.as_ref() == "fn");
         assert_eq!(keyword.map(|s| s.style.fg), Some(Some(Color::Magenta)));
+    }
+
+    /// The cache is invisible (plan 331): whatever sizes the text arrives in, and
+    /// whatever was drawn before, each frame is the one an empty cache gives —
+    /// and an open fence settles as many lines as its whole lines render to.
+    #[test]
+    fn a_cached_stream_frame_equals_an_uncached_one() {
+        // A fixed-seed xorshift: random cuts that fail the same way twice.
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        // Shared by every document, so switching answers is covered too.
+        let mut cache = StreamCache::default();
+        let tabs = (
+            "wrapped code with tabs",
+            "Intro\n\n```rust\nfn main() {\n\tlet s = \"a string long enough to wrap 世界\"; /* open\n\n\t\tstill */ call(s);\n}\n```\n\nDone.\n",
+        );
+        for (name, doc) in STREAM_CORPUS.iter().chain([&tabs]) {
+            for _ in 0..20 {
+                let mut end = 0;
+                while end < doc.len() {
+                    end = doc.ceil_char_boundary((end + 1 + random(24)).min(doc.len()));
+                    let text = &doc[..end];
+                    let width = [20, 80][usize::from(random(8) > 0)];
+                    let cached = cache.assistant_stream(text, width);
+                    assert_eq!(
+                        cached,
+                        assistant_stream(text, width),
+                        "{name} w{width} cut {end}"
+                    );
+                    let (lines, settled) = cached;
+                    if let StreamCut::OpenFence { complete } = stream_cut(text) {
+                        assert_eq!(lines, markdown_lines(text, width), "{name} cut {end}");
+                        assert_eq!(
+                            settled,
+                            markdown_lines(&text[..complete], width).len(),
+                            "{name} w{width} cut {end}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// The property plan 215 rests on: cut a message anywhere, and the lines

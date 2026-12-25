@@ -333,11 +333,19 @@ after a commit plans again because the tail it draws is a different one. Cells
 that cannot change are memoized across frames in `render::ShownCache`, keyed by
 the cell itself (content, width, liveness) rather than by a revision the App
 would have to maintain: a sealed answer above a streaming one is parsed on the
-frame it enters the cache and never again, and the open last cell — the one
-whose text is arriving — is the only one re-parsed every frame. A frame
-therefore costs a bounded number of markdown parses that does not grow with the
-length of the answer or the number of consumers (a test counts parser runs
-through the real draw path); the transcript builder also clones only the lines
+frame it enters the cache and never again. The open last cell — the one whose
+text is arriving — keeps its last markdown parse in `markdown::StreamCache`
+(plan 331), keyed by width and the parsed text: the part above the stream cut is
+parsed again only when the cut moves, and the repaint after a commit reuses the
+parse of the draw before it. Inside an open code fence the parsed text is the
+whole answer, so new text does parse again, once with highlighting and, when it
+ends mid-line, once more without it, only to count the settled lines. The
+**number** of parses per frame is therefore bounded, whatever the length of the
+answer or the number of consumers (a test counts parser runs through the real
+draw path), but the **length** of each still grows with the answer, frozen part
+included; finding the cut outside a fence also runs the bare parser over the
+whole text every frame. Plan 331 has the measured cost; the ignored test
+`streaming_frame_cost` takes it again. The transcript builder also clones only the lines
 that can still fit the viewport. Work that blocks — an `@` completion walk over
 the whole tree, an OS clipboard read with PNG encoding, a dropped image file's
 read, a `git` branch lookup after a cwd change — runs on the blocking pool and

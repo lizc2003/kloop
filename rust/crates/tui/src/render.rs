@@ -852,7 +852,7 @@ impl ShownCell {
 
 /// The uncommitted tail cell by cell, as the viewport shows it. The last cell
 /// gets a live treatment while it streams: an Assistant renders through
-/// [`crate::markdown::assistant_stream`], a Thinking block shows a running
+/// [`crate::markdown::StreamCache`], a Thinking block shows a running
 /// clock (`thinking_secs`). Only the last cell streams (any other event seals
 /// it), but an answer the model has not closed yet can still grow or be
 /// replaced wherever it stands, so it only ever freezes what is settled.
@@ -866,11 +866,18 @@ pub fn shown_cells(app: &App, width: usize, thinking_secs: u64) -> Vec<ShownCell
 }
 
 /// Render one cell as the viewport shows it.
-fn shown_cell(app: &App, i: usize, cell: &Cell, width: usize, thinking_secs: u64) -> ShownCell {
+fn shown_cell(
+    app: &App,
+    i: usize,
+    cell: &Cell,
+    width: usize,
+    thinking_secs: u64,
+    stream: &mut crate::markdown::StreamCache,
+) -> ShownCell {
     let last = app.cells.len().saturating_sub(1);
     match cell {
         Cell::Assistant(text) if app.display_cell_live(i) => {
-            let (streamed, settled) = crate::markdown::assistant_stream(text, width);
+            let (streamed, settled) = stream.assistant_stream(text, width);
             let lines = if i == last && app.streaming_assistant() {
                 streamed
             } else {
@@ -944,6 +951,9 @@ fn shown_cell(app: &App, i: usize, cell: &Cell, width: usize, thinking_secs: u64
 pub struct ShownCache {
     /// One slot per `App::cells` index, aligned in the frame just rendered.
     entries: Vec<Option<CachedCell>>,
+    /// The open answer has no slot — its text is arriving — but most frames
+    /// parse the same part of it again (plan 331).
+    stream: crate::markdown::StreamCache,
 }
 
 #[derive(Debug)]
@@ -956,7 +966,8 @@ struct CachedCell {
 
 impl ShownCache {
     /// The tail cell by cell, reusing every cell whose rendering is still valid.
-    /// The open last cell is always rendered: its text is arriving, and a
+    /// The open last cell is always rendered: its text is arriving (its markdown
+    /// parse is reused through [`crate::markdown::StreamCache`]), and a
     /// thinking block's clock line changes with `thinking_secs`.
     pub fn shown_cells(&mut self, app: &App, width: usize, thinking_secs: u64) -> Vec<ShownCell> {
         let width = width.max(1);
@@ -978,7 +989,7 @@ impl ShownCache {
                         || (app.streaming_thinking() && matches!(cell, Cell::Thinking { .. })));
                 if streaming {
                     entries.push(None);
-                    return shown_cell(app, index, cell, width, thinking_secs);
+                    return shown_cell(app, index, cell, width, thinking_secs, &mut self.stream);
                 }
                 if let Some(entry) = previous[index].take()
                     && entry.width == width
@@ -989,7 +1000,7 @@ impl ShownCache {
                     entries.push(Some(entry));
                     return shown;
                 }
-                let shown = shown_cell(app, index, cell, width, thinking_secs);
+                let shown = shown_cell(app, index, cell, width, thinking_secs, &mut self.stream);
                 entries.push(Some(CachedCell {
                     width,
                     live,
@@ -4034,16 +4045,18 @@ mod tests {
             let _plan = FramePlan::new(&app, viewport, &Hud::default(), &mut cache);
             counts.push(crate::markdown::take_parse_count());
         }
-        // The first frame renders both cells; later frames only the streaming
-        // one (its text keeps arriving, so its settled prefix is measured every
-        // frame). Nothing here is line-proportional.
-        assert!(counts[0] <= 3, "{counts:?}");
-        assert_eq!(
-            &counts[1..],
-            &vec![counts[1]; counts.len() - 1][..],
-            "a sealed answer must not re-parse on later frames: {counts:?}"
-        );
-        assert!(counts[1] <= 2, "{counts:?}");
+        // The first frame parses each cell once; with no new text, later frames
+        // parse nothing — neither the sealed answer nor the settled part of the
+        // streaming one (plan 331).
+        assert_eq!(counts, vec![2, 0, 0, 0, 0]);
+
+        // Text that only grows the forming tail leaves the cut where it was.
+        app.apply(crate::events::AgentEvent::Core(Event::ItemDelta {
+            id: "m".into(),
+            delta: Delta::Text(" and more".into()),
+        }));
+        let _plan = FramePlan::new(&app, viewport, &Hud::default(), &mut cache);
+        assert_eq!(crate::markdown::take_parse_count(), 0);
     }
 
     /// The cache slot follows a cell's index, so a commit that drops the head

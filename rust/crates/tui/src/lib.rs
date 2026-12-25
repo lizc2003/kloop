@@ -2440,6 +2440,121 @@ mod tests {
         assert!(second <= 2, "later frame parsed {second} times");
     }
 
+    /// Rendering cost of the frames that stream a long answer (plan 331). It
+    /// prints numbers to read, not a benchmark to hold; run it alone, in release:
+    /// `cargo test --release -p kloop-tui --lib streaming_frame_cost -- --ignored --nocapture`.
+    /// Every sample is taken within 5% of the length it is reported under, so a
+    /// p99 says how slow a frame is at that length.
+    #[test]
+    #[ignore = "measurement; run by hand in release (plan 331)"]
+    fn streaming_frame_cost() {
+        use std::time::Instant;
+
+        use kloop_core::event::Delta;
+
+        const DELTA: usize = 40;
+        const SAMPLES: usize = 200;
+        const WARMUP: usize = 3;
+
+        fn doc(ending: &str, len: usize) -> String {
+            let mut out = String::from("Intro paragraph before the body.\n\n");
+            if ending == "code" {
+                out.push_str("```rust\n");
+            }
+            let mut index = 0;
+            while out.len() < len {
+                out.push_str(&match ending {
+                    "prose" if index % 6 == 5 => format!(
+                        "## Section {index}\n\n```rust\nfn step_{index}(x: usize) -> usize {{\n    \
+                         let y = x + {index}; // add\n    y * 2\n}}\n```\n\n"
+                    ),
+                    "prose" => format!(
+                        "Paragraph {index} explains **one conclusion** about `module_{index}` and \
+                         keeps going long enough to wrap at any width, the way an answer that \
+                         walks through a change does. It names a [file](src/lib.rs) as well.\n\n"
+                    ),
+                    "list" => format!(
+                        "- item {index} checks `field_{index}` and says **why** it matters here\n"
+                    ),
+                    "code" => format!(
+                        "fn step_{index}(x: usize) -> String {{\n    let y = x + {index}; // add\n    \
+                         format!(\"value {{y}} of {index}\")\n}}\n\n"
+                    ),
+                    other => unreachable!("unknown ending {other}"),
+                });
+                index += 1;
+            }
+            out
+        }
+        let ms = |sorted: &[Duration], pct: usize| {
+            sorted[(sorted.len() * pct).div_ceil(100) - 1].as_secs_f64() * 1e3
+        };
+
+        println!("chars  width ending  p50ms   p99ms   total_ms parses stream_p50 cut_p50");
+        for target in [2_000, 20_000, 100_000] {
+            for (width, height) in [(80, 24), (200, 50)] {
+                for ending in ["prose", "list", "code"] {
+                    let per_run = (target / 10 / DELTA).min(SAMPLES);
+                    let start = target - per_run * DELTA / 2;
+                    let text = doc(ending, target + target / 10);
+                    assert!(text.is_ascii());
+                    let (mut frames, mut streams, mut cuts) = (vec![], vec![], vec![]);
+                    let mut parses = 0;
+                    while frames.len() < SAMPLES {
+                        let mut terminal = ratatui::Terminal::with_options(
+                            PinnedBackend::new(TestBackend::new(width, height)),
+                            TerminalOptions {
+                                viewport: Viewport::Inline(height),
+                            },
+                        )
+                        .unwrap();
+                        let mut app = App::new("frame-cost".into());
+                        let hud = render::Hud::default();
+                        let mut cache = render::ShownCache::default();
+                        let feed = |app: &mut App, part: &str| {
+                            app.apply(AgentEvent::Core(CoreEvent::ItemDelta {
+                                id: "m".into(),
+                                delta: Delta::Text(part.into()),
+                            }));
+                        };
+                        feed(&mut app, &text[..start]);
+                        for _ in 0..WARMUP {
+                            draw_frame(&mut terminal, &mut app, &hud, &mut cache).unwrap();
+                        }
+                        for step in 0..per_run {
+                            let end = start + (step + 1) * DELTA;
+                            feed(&mut app, &text[end - DELTA..end]);
+                            crate::markdown::take_parse_count();
+                            let began = Instant::now();
+                            draw_frame(&mut terminal, &mut app, &hud, &mut cache).unwrap();
+                            frames.push(began.elapsed());
+                            parses = parses.max(crate::markdown::take_parse_count());
+                            let began = Instant::now();
+                            std::hint::black_box(crate::markdown::assistant_stream(
+                                &text[..end],
+                                usize::from(width),
+                            ));
+                            streams.push(began.elapsed());
+                            cuts.push(crate::markdown::time_stream_cut(&text[..end]));
+                        }
+                    }
+                    let total = frames.iter().sum::<Duration>().as_secs_f64() * 1e3;
+                    for samples in [&mut frames, &mut streams, &mut cuts] {
+                        samples.sort_unstable();
+                    }
+                    println!(
+                        "{target:<6} {width:<5} {ending:<6} {:>7.3} {:>7.3} {total:>9.1} {parses:>6} \
+                         {:>10.3} {:>7.3}",
+                        ms(&frames, 50),
+                        ms(&frames, 99),
+                        ms(&streams, 50),
+                        ms(&cuts, 50),
+                    );
+                }
+            }
+        }
+    }
+
     /// The rows a draw at `viewport` leaves for the live tail.
     fn tail_rows(app: &App, viewport: Rect) -> usize {
         render::FramePlan::new(
