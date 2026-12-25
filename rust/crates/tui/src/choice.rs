@@ -125,7 +125,18 @@ pub fn panel_lines(panel: &Panel, width: usize, max_rows: usize, scroll: usize) 
     // fewer. Everything held back that a block does not use returns to the body.
     let reserved = (usize::from(!panel.header.is_empty()) + usize::from(!panel.subject.is_empty()))
         .min(budget);
-    let choice_budget = budget - reserved;
+    let mut choice_budget = budget - reserved;
+    // 问答没有审批 subject。放得下光标项、题干和预览时，先为各留一行，
+    // 再分配选项说明。审批 subject 仍优先展示待批准的操作与警告。
+    let prompt_rows = usize::from(!prompt.is_empty());
+    let cursor_rows = usize::from(!panel.items.is_empty());
+    if panel.subject.is_empty()
+        && panel.editor.is_none()
+        && !panel.body.is_empty()
+        && choice_budget > prompt_rows + cursor_rows
+    {
+        choice_budget -= prompt_rows + BODY_MIN_ROWS;
+    }
     // 有预览时别让选项列表吃掉一半以上面板，否则一排带说明的选项会把 body 挤没。
     let choice_budget = if panel.body.is_empty() {
         choice_budget

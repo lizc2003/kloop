@@ -45,8 +45,7 @@ use super::bash;
 use crate::config::Config;
 use crate::config::EffectiveWorkspace;
 use crate::event::Event;
-use crate::mention::mention_path_end;
-use crate::mention::starts_mention;
+use crate::mention::mention_ranges;
 use crate::permissions::Refusal;
 use crate::permissions::user_stop;
 use crate::skills::expand_body;
@@ -408,28 +407,12 @@ fn read_attachment(path: &Path) -> Option<(String, bool)> {
     Some((text, truncated))
 }
 
-/// Find `@path` mentions: an `@` that starts a mention (see
-/// [`starts_mention`]) followed by the path that [`mention_path_end`] accepts —
-/// the same end rule the TUI menu uses. The path is resolved and
-/// existence-checked by the caller, so this over-matches on purpose (a non-file
-/// `@word` is dropped there) — an email `a@b.com` never matches.
+/// 菜单和注入共用提及范围，注入只取带路径的提及。
 fn find_mentions(body: &str) -> Vec<String> {
-    let b = body.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < body.len() {
-        if b[i] == b'@' && starts_mention(body, i) {
-            let start = i + 1;
-            let end = mention_path_end(body, i);
-            if end > start {
-                out.push(body[start..end].to_string());
-            }
-            i = end.max(i + 1);
-            continue;
-        }
-        i += 1;
-    }
-    out
+    mention_ranges(body)
+        .filter(|range| range.len() > 1)
+        .map(|range| body[range.start + 1..range.end].to_string())
+        .collect()
 }
 
 #[cfg(test)]
@@ -468,6 +451,7 @@ mod tests {
         assert_eq!(find_mentions("@file.txt"), vec!["file.txt"]);
         // CJK prose and full-width punctuation separate words without spaces.
         assert_eq!(find_mentions("请看@src/main.rs"), vec!["src/main.rs"]);
+        assert_eq!(find_mentions("1.请看@src/main.rs"), vec!["src/main.rs"]);
         assert_eq!(find_mentions("（@a.rs）"), vec!["a.rs"]);
         assert_eq!(find_mentions("「@a.rs」"), vec!["a.rs"]);
         // ASCII prose brackets also open a mention, while punctuation inside a
@@ -511,7 +495,16 @@ mod tests {
             find_mentions("请看@docs/设计.md并参考@b.rs"),
             vec!["docs/设计.md", "b.rs"]
         );
-        assert_eq!(find_mentions("请看@a.rs并参考 @b.rs"), vec!["a.rs", "b.rs"]);
+        assert_eq!(
+            find_mentions("请看(@a.rs)并参考 @b.rs"),
+            vec!["a.rs", "b.rs"]
+        );
+        for separator in [" ", "\t", "\n", "　"] {
+            assert_eq!(
+                find_mentions(&format!("@docs/README中文{separator}@b.rs")),
+                vec!["docs/README中文", "b.rs"],
+            );
+        }
         assert_eq!(
             find_mentions("@assets/logo.图标@2x.png"),
             vec!["assets/logo.图标@2x.png"]

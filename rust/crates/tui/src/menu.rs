@@ -77,14 +77,15 @@ pub fn detect_trigger(
         .map(|(index, character)| index + character.len_utf8())
         .unwrap_or(0);
     let token = &text[start..cursor.get()];
-    let mention = token
-        .match_indices('@')
-        .map(|(offset, _)| start + offset)
-        .rev()
-        .find(|&at| kloop_core::mention::starts_mention(text, at));
-    if let Some(at) = mention
-        && !kloop_core::mention::mention_closed(text, at, cursor.get())
+    let suffix = &text[cursor.get()..];
+    let token_end = cursor.get() + suffix.find(char::is_whitespace).unwrap_or(suffix.len());
+    let mention = kloop_core::mention::mention_ranges(&text[start..token_end])
+        .take_while(|range| start + range.start < cursor.get())
+        .last();
+    if let Some(range) = mention
+        && cursor.get() <= start + range.end
     {
+        let at = start + range.start;
         // The range starts at `@`, so completing never rewrites CJK text
         // immediately before it.
         return Some(CompletionTarget {
@@ -387,6 +388,7 @@ mod tests {
             ("支持macOS/Linux的@a.rs", "支持macOS/Linux的".len(), "a.rs"),
             ("给foo@bar发的@a.rs", "给foo@bar发的".len(), "a.rs"),
             ("1、@src/main.rs", "1、".len(), "src/main.rs"),
+            ("1.请看@src/main.rs", "1.请看".len(), "src/main.rs"),
         ] {
             assert_eq!(
                 detect_trigger(text, ByteOffset::new(text.len()), true),

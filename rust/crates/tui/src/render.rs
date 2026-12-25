@@ -3041,20 +3041,24 @@ mod tests {
         });
 
         let panel = active_panel(&app, 60).expect("a question owns the keyboard");
-        let layout = choice::panel_lines(&panel, 60, 20, 0);
-        let rows: Vec<String> = layout.lines.iter().map(line_text).collect();
-        assert!(
-            layout.body_height >= 1,
-            "the preview keeps at least one visible row: {rows:?}"
-        );
-        assert!(
-            rows.iter().any(|row| row == "preview 1.1"),
-            "the preview is visible in the laid-out panel: {rows:?}"
-        );
-        assert!(
-            rows.last().unwrap().contains("PgUp/PgDn"),
-            "the preview really scrolls: {rows:?}"
-        );
+        for height in 5..=PANEL_MAX_ROWS {
+            let layout = choice::panel_lines(&panel, 60, height, 0);
+            let rows: Vec<String> = layout.lines.iter().map(line_text).collect();
+            assert!(rows.len() <= height, "height {height}: {rows:?}");
+            assert!(layout.body_height >= 1, "height {height}: {rows:?}");
+            for text in [
+                "Next step",
+                "preview 1.1",
+                "detail",
+                "> 1. Option 1",
+                "PgUp/PgDn",
+            ] {
+                assert!(
+                    rows.iter().any(|row| row.contains(text)),
+                    "height {height}: {rows:?}"
+                );
+            }
+        }
     }
 
     /// PgDn 按屏幕上预览的实际行数翻页，不能固定跳 10 行把中间内容跳过。

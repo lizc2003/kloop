@@ -170,3 +170,14 @@ plan 323 附带的流式帧耗时测量这次没做：要实际运行程序，�
 - 选项和题干挤掉预览：有 body 时选项列表最多占面板一半，题干在预算大于 1 时至少留一行给预览；
   `question_panel_preview_survives_a_full_panel` 用四行题干加四个三行选项验证 20 行满面板仍能看到预览。
 - 验证：同上一条命令集（tui lib 419 项通过，跳过同一 socket 用例）。
+
+## 复审修订三（2026-12-25）
+
+- 空白是提及的终点。`@docs/README中文` 后接空格、制表符、换行或全角空格再接 `@b.rs` 时，两个路径均完整。
+  `@a.rs并参考@b.rs` 的同词拆分保留。正文中间有空白时，写 `@a.rs 并参考 @b.rs` 或
+  `(@a.rs)并参考 @b.rs` 明确路径边界。补全与正文注入共用 `mention_ranges`，点号特判只在已开始的路径内生效，
+  `1.请看@src/main.rs` 可开启提及。连续补全两个路径的回归走菜单接受、提交与共享解析。
+- 文件搜索只在 Windows 归一化反斜杠。Unix 上 `notes\day.md` 与 `notes/day.md` 对应两个菜单条目。
+- 单选问答在分配选项说明前预留题干和预览行。布局回归覆盖 5 到 20 行，断言标题、题干、光标项、预览与按键提示都可见。
+- 验证：core lib 的 `mention` 8 项、`fs_complete` 7 项、`inject::tests` 5 项与 TUI lib 420 项通过，跳过同一
+  Unix socket 用例。`cargo fmt -p kloop-core -p kloop-tui` 与 `git diff --check` 通过。

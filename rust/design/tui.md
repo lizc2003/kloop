@@ -76,8 +76,9 @@ withdrawn by core and leave it unasked.
 
 单选问答的 body 跟着光标：光标停在选项行时显示该项的 `preview`（没有就为空），移到
 `Type something else` / `Chat about this` 行时 body 为空。换到另一项、进入自由输入或推进到下一题时
-把 body 滚动归零。版面紧张时预览优先于空白分隔行，至少保留一行可见；选项列表最多占面板一半，题干也为预览留行，
-预览区没有可见行时不追加 `PgUp/PgDn scroll`。PgUp/PgDn 按预览实际可见行数翻页，不跳过屏幕外内容。
+把 body 滚动归零。带预览的普通单选面板至少有五行时，为标题、题干、光标项、预览和按键提示各留一行，
+再分配选项说明与空白分隔行。选项列表最多占面板一半。有可见预览且还可翻页时显示 `PgUp/PgDn scroll`，
+按预览实际可见行数翻页。
 多选按 core 校验禁止搭配 preview。问答面板进入 `Type something else` 后，用独立的
 `Composer` 维护自由回答与字素光标。
 左右、Home/End、Ctrl+A/E/B/F 和按词移动沿用主输入框键位，Backspace/Delete 在光标处
@@ -510,21 +511,21 @@ and `@` lists files, searched from the project cwd off-thread with the same
 honors .gitignore and prunes `.git`/`.hg`/`.svn`/`.jj` — one predicate over all
 four, whether each is a directory or a worktree pointer file; otherwise an empty
 query in a git repo fills the scan cap with `.git/objects`).
-提及起点与正文注入共用 `kloop_core::mention::starts_mention`，路径结束位置共用
-`kloop_core::mention::mention_path_end`。文本开头、空白、ASCII 开括号或引号（`( [ { < " '`）和非 ASCII
-非字母数字字符直接提供边界。紧邻 `@` 的是非 ASCII 字母数字时才回扫。紧接 ASCII 字母数字的「和」「与」
-「與」「及」「或」「と」「や」和以「的」结尾的文字段按正文分隔，例如 `请看@Makefile和@b.rs` 和
-`macOS/Linux的@a.rs`；同一规则在路径末尾也生效。中文正文引出下一个提及（`请看@a.rs并参考@b.rs`，
-或正文与第二个提及之间隔了空格）时，在正文前结束前一个提及；紧跟点号的 CJK 扩展名
-（`@assets/logo.图标@2x.png`）仍属于同一路径。其余字母数字段
-连同 `-`、`_`、`+` 一起回看，段前遇到
-`/`、`\` 或 `@` 时保留为原路径，例如 `assets/logo-图标@2x` 和 `@logo图标@2x`。
+正文注入与 TUI 补全共用 `kloop_core::mention::mention_ranges` 从左到右识别提及，两边使用同一个起点和终点。
+文本开头、空白、ASCII 开括号或引号（`( [ { < " '`）和非 ASCII 非字母数字字符直接提供边界。
+紧邻 `@` 的是非 ASCII 字母数字时才回扫。紧接 ASCII 字母数字的「和」「与」「與」「及」「或」「と」「や」
+和以「的」结尾的文字段按正文分隔，例如 `请看@Makefile和@b.rs` 和 `macOS/Linux的@a.rs`。
+同一个词里，中文正文可引出下一处提及，例如 `请看@a.rs并参考@b.rs`。点号后的 CJK 段在已开始的路径内保留，
+例如 `@assets/logo.图标@2x.png`，而 `1.请看@src/main.rs` 可开启提及。其余字母数字段连同 `-`、`_`、`+`
+一起回看，段前遇到 `/`、`\` 或 `@` 时保留为原路径，例如 `assets/logo-图标@2x` 和 `@logo图标@2x`。
 路径由 Unicode 字母数字和 `._-/+\@` 组成；括号和方向引号按栈配对，`(@app/(auth)/login.tsx)` 到最外层
 `)` 才闭合。普通引号只闭合同种引号开头的提及，`@docs/O'Brien.md` 的撇号参与路径。空白、CJK 句读
 （`。，、；：！？…～`）、未配对的闭合括号或引号，以及位于 ASCII 词后的连接词/「的」段落结束提及。
+空格或换行后的内容不能改变前面的路径。`@docs/README中文 @b.rs` 保留完整文件名，手写正文可用
+`请看@a.rs 并参考 @b.rs` 或 `请看(@a.rs)并参考 @b.rs` 明确文件名边界。
 `@docs/设计.md`、`@app/(auth)/login.tsx`、`@src/c++/a.cc` 两边都能取出完整路径；路径开头的第二个 `@`
 （`@@src`）和邮箱 `a@b.com` 不开启提及，路径内部的 `@`（`@docs/a@b`）保留。
-TUI 从光标前最后一个合法 `@` 开始替换，闭合后直接结束查询。例如 `请看@a.rs。详见v1.2` 会保持菜单关闭；
+光标位于提及范围内时，TUI 从范围起点替换到光标。闭合后直接结束查询。例如 `请看@a.rs。详见v1.2` 会保持菜单关闭。
 新的合法 `@` 仍能开启补全，例如 `@a.rs，@b.rs` 的第二个。连接词/「的」规则与路径同形时按正文优先，例如
 `assets/Makefile和@2x.md`、`@logo和@2x` 可能被拆成提及；彻底区分需要显式转义，当前规则不提供。
 `@` 菜单的条目还要过 `kloop_core::mention::path_is_mentionable(path, opening)`，`opening` 是 `@` 前的字符：

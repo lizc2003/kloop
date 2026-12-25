@@ -26,7 +26,7 @@
 
 **Plan 330 ✅：TUI：补扫第 6 批的发现（2026-12-23，含复审修订）**。单选问答面板的 body 跟随光标显示选项 preview，
 换项、进入自由输入或推进到下一题时滚动归零；「命令等回合结束再执行」提示只在 `running` 时出现；
-`@` 提及结束判定收进 `kloop_core::mention::mention_path_end`，正文注入与 TUI 菜单共用（Unicode 路径、
+正文注入与 TUI 菜单共用 `kloop_core::mention::mention_ranges`（Unicode 路径、
 成对括号、内部 `@` 取完整，空白/句读/未配对闭合符结束），菜单用 `path_is_mentionable` 过滤 core 取不全的
 路径；rewind 成功后补发 `Usage` 刷新 footer 占用。顺带补回 `Command` 文档首句，删除 `choice::Layout` 未用
 的溢出字段与 `App::model` 镜像（`with_context` 不再带 model），diff 统计在预览截断时标 `≥` 下限；provider
@@ -35,9 +35,9 @@
 `cargo check -p kloop-core -p kloop-tui --all-targets`、fmt、`git diff --check`；未跑 workspace 全量、clippy、
 parity、真实 API。流式帧耗时测量留给 plan 331。复审修订：`@` 候选按 `@` 前引号上下文校验，中文正文夹在
 两个提及间按 `starts_mention` 截断（`@a.rs并参考@b.rs` 取两个），`complete_files` 在截断名额前过滤不可插入
-路径，问答预览在满面板时优先于空白分隔行且无可见 body 行时不显示 `PgUp/PgDn`；再复审修复点号后的 CJK
-扩展名不被拆开、中文正文与第二个提及隔空格仍取两份文件、PgUp/PgDn 按预览可见行数翻页，选项与题干不再把
-预览挤到 0 行。
+路径。PgUp/PgDn 按预览可见行数翻页。后续复审把起止范围收进一次共享扫描，把点号特判限定在路径内部，
+并让空白后的内容无法改变已经结束的提及。Unix 文件名中的字面反斜杠保持原样。问答面板有五行时为标题、
+题干、光标项、预览与提示各留一行。详见 plan 330。
 
 **Plan 328 ✅：文件、项目与会话：补扫第 4 批（2026-12-21）**。glob 工具把完整 `pattern` 当作一条 override，grep 的
 `glob` 过滤仍按空白/逗号拆分；`edit_file` 最近匹配在无原样种子时先按去行首空白找种子（缩进不一致也能命中），彻底

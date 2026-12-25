@@ -1,10 +1,11 @@
-//! Where an `@mention` starts, shared by prompt injection and the TUI
-//! completion trigger.
+//! 提及的起点和终点由正文注入与 TUI 补全共用。
 //!
 //! CJK prose separates words without spaces, so `请看@src/ma` must start a
 //! mention after `看`. Code and URLs are dense in punctuation, so only prose
 //! separators count: an email's `@` in `a@b.com`, a path component's `@` in
 //! `packages/@scope/pkg`, and an escaped or shell `\@` / `$@` stay plain text.
+
+use std::ops::Range;
 
 /// ASCII characters that may directly precede a mention besides whitespace:
 /// common opening brackets and quotes.
@@ -74,27 +75,18 @@ fn is_path_char(character: char) -> bool {
     character.is_alphanumeric() || matches!(character, '.' | '_' | '-' | '/' | '\\' | '+' | '@')
 }
 
-/// The byte offset just past the mention path starting after the `@` at byte
-/// `at`. Returns `at + 1` when nothing follows the `@` (or `at` is not `@`).
-///
-/// The end rule is shared by prompt injection and the TUI completion menu:
-/// whitespace, CJK sentence marks, unmatched closing brackets, a quote equal to
-/// the character before `@`, prose connectors after an ASCII word, a prose run
-/// that leads into the next mention, and any character outside path syntax end
-/// the mention. Balanced brackets and inner apostrophes stay in the path, so
-/// `(@app/(auth)/login.tsx)` extracts `app/(auth)/login.tsx` and
-/// `@docs/O'Brien.md` keeps its apostrophe.
-pub fn mention_path_end(text: &str, at: usize) -> usize {
-    if text.as_bytes().get(at) != Some(&b'@') {
-        return at;
-    }
-    let opening = text[..at].chars().next_back();
-    path_len(text, at + 1, opening, /*virtual_at*/ false)
-}
-
-/// Whether the cursor has moved past the end of the mention starting at `at`.
-pub fn mention_closed(text: &str, at: usize, cursor: usize) -> bool {
-    mention_path_end(text, at) < cursor
+/// 从左到右扫描，范围包含 `@`。裸 `@` 也有范围，供菜单开启空查询。
+pub fn mention_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let mut end = 0;
+    text.match_indices('@').filter_map(move |(at, _)| {
+        if at < end || !starts_mention(text, at) {
+            return None;
+        }
+        let start = at + 1;
+        let opening = text[..at].chars().next_back();
+        end = start + path_len(&text[start..], opening);
+        Some(at..end)
+    })
 }
 
 /// Whether `@path` extracts as exactly `path` when the `@` follows `opening`
@@ -103,13 +95,12 @@ pub fn mention_closed(text: &str, at: usize, cursor: usize) -> bool {
 /// different file than the one the user picked — `'@docs/O'Brien.md` would
 /// otherwise stop at the apostrophe and read `docs/O`.
 pub fn path_is_mentionable(path: &str, opening: Option<char>) -> bool {
-    !path.is_empty() && path_len(path, 0, opening, /*virtual_at*/ true) == path.len()
+    !path.is_empty() && path_len(path, opening) == path.len()
 }
 
-fn path_len(text: &str, start: usize, opening: Option<char>, virtual_at: bool) -> usize {
+fn path_len(text: &str, opening: Option<char>) -> usize {
     let mut expected: Vec<char> = Vec::new();
-    let mut index = start;
-    let mut end = start;
+    let mut index = 0;
     while index < text.len() {
         let character = text[index..]
             .chars()
@@ -122,14 +113,12 @@ fn path_len(text: &str, start: usize, opening: Option<char>, virtual_at: bool) -
         match delimiter(character) {
             Some(Delimiter::Open(counterpart)) => {
                 expected.push(counterpart);
-                end = next;
                 index = next;
                 continue;
             }
             Some(Delimiter::Close) => {
                 if expected.last() == Some(&character) {
                     expected.pop();
-                    end = next;
                     index = next;
                     continue;
                 }
@@ -141,7 +130,6 @@ fn path_len(text: &str, start: usize, opening: Option<char>, virtual_at: bool) -
             if opening == Some(character) {
                 break;
             }
-            end = next;
             index = next;
             continue;
         }
@@ -160,52 +148,30 @@ fn path_len(text: &str, start: usize, opening: Option<char>, virtual_at: bool) -
                 .is_some_and(|character| character.is_ascii_alphanumeric())
                 && (matches!(run, "和" | "与" | "與" | "及" | "或" | "と" | "や")
                     || run.ends_with('的'));
-            // 中文正文紧跟路径并引出下一个提及（`@a.rs并参考@b.rs`、正文和
-            // 第二个提及之间还隔着空格的写法）时，在正文前截断，避免把两个
-            // 提及并成一个。
-            let after_run = &text[run_end..];
-            let follows_at = after_run.starts_with('@');
-            let gap = after_run.len() - after_run.trim_start().len();
-            let spaced_at = gap > 0
-                && after_run[gap..].starts_with('@')
-                && after_run[..gap].chars().all(char::is_whitespace);
-            let leads_to_next_mention = if follows_at {
-                starts_mention_prefix(&text[..run_end], virtual_at)
-            } else {
-                // 正文和下一个提及之间隔了空格时，只有紧跟在 ASCII 词后的中文段
-                // 才是正文；`@docs/设计 @b.rs` 里的 `/` 路径仍保留。
-                spaced_at && previous.is_some_and(|character| character.is_ascii_alphanumeric())
-            };
+            // 只在同一个词里识别引出下一处提及的正文。空白后的文字不能改变
+            // 已经写完的路径，例如 `@docs/README中文 @b.rs`。
+            let leads_to_next_mention = text[run_end..].starts_with('@')
+                && starts_mention_prefix(&text[..run_end], /*inside_path*/ true);
             if connector_after_ascii || leads_to_next_mention {
                 break;
             }
-            end = run_end;
             index = run_end;
-            continue;
-        }
-        // 路径开头的第二个 `@`（`@@src`）是转义/普通文本，不构成路径。
-        if index == start && character == '@' {
+        } else if !is_path_char(character)
+            || character == '@'
+                && (index == 0 || starts_mention_prefix(&text[..index], /*inside_path*/ true))
+        {
             break;
+        } else {
+            index = next;
         }
-        if !is_path_char(character) {
-            break;
-        }
-        if character == '@' && starts_mention_prefix(&text[..index], virtual_at) {
-            break;
-        }
-        end = next;
-        index = next;
     }
-    end
+    index
 }
 
-/// Whether the byte at `index` starts a mention when the text before it is
-/// `prefix`. `virtual_at` emulates the leading `@` of a standalone `@path`
-/// token, so a file-search path and the text after completion take the same
-/// branch without allocating the joined token.
-fn starts_mention_prefix(prefix: &str, virtual_at: bool) -> bool {
+/// 扫描路径内部时，`prefix` 从路径起点开始，前面隐含一个 `@`。
+fn starts_mention_prefix(prefix: &str, inside_path: bool) -> bool {
     let Some(previous) = prefix.chars().next_back() else {
-        return !virtual_at;
+        return !inside_path;
     };
     if previous.is_whitespace() {
         return true;
@@ -219,8 +185,8 @@ fn starts_mention_prefix(prefix: &str, virtual_at: bool) -> bool {
     let before_prose = prefix
         .trim_end_matches(|character: char| !character.is_ascii() && character.is_alphanumeric());
     let prose = &prefix[before_prose.len()..];
-    // `.图标` / `.设计` 这类带点的扩展名里，CJK 段不是正文，后面的 @ 仍属于同一路径。
-    if before_prose.ends_with('.') {
+    // 只在已开始的路径内保护 `.图标@2x`。正文里 `1.请看@file` 的 @ 是起点。
+    if inside_path && before_prose.ends_with('.') {
         return false;
     }
     // ASCII 文件名或术语后紧跟连接词或「的」字短语时，下一次 @ 开始新的提及。
@@ -234,7 +200,7 @@ fn starts_mention_prefix(prefix: &str, virtual_at: bool) -> bool {
     let before_stem = before_prose.trim_end_matches(|character: char| {
         character.is_alphanumeric() || matches!(character, '-' | '_' | '+')
     });
-    if before_stem.is_empty() && virtual_at {
+    if before_stem.is_empty() && inside_path {
         return false;
     }
     !before_stem.ends_with(['/', '\\', '@'])
@@ -244,11 +210,11 @@ fn starts_mention_prefix(prefix: &str, virtual_at: bool) -> bool {
 ///
 /// 文本开头、空白、ASCII 开括号或引号、非 ASCII 非字母数字字符都能分隔提及。
 /// 紧邻 `@` 的非 ASCII 字母数字需要回看前缀，因为它也可能是文件名的一部分。
-pub fn starts_mention(text: &str, index: usize) -> bool {
+fn starts_mention(text: &str, index: usize) -> bool {
     if text.as_bytes().get(index) != Some(&b'@') {
         return false;
     }
-    starts_mention_prefix(&text[..index], /*virtual_at*/ false)
+    starts_mention_prefix(&text[..index], /*inside_path*/ false)
 }
 
 #[cfg(test)]

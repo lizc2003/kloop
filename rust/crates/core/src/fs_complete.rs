@@ -41,9 +41,14 @@ pub fn complete_files(root: &Path, query: &str, cap: usize, opening: Option<char
         if entry.file_type().is_some_and(|t| t.is_dir()) {
             continue;
         }
-        let rel = match entry.path().strip_prefix(root) {
-            Ok(p) => p.to_string_lossy().replace('\\', "/"),
-            Err(_) => continue,
+        let Some(rel) = entry.path().strip_prefix(root).ok().and_then(Path::to_str) else {
+            continue;
+        };
+        // Unix 文件名里的反斜杠是文件名的一部分。只转换 Windows 的分隔符。
+        let rel = if cfg!(windows) {
+            rel.replace('\\', "/")
+        } else {
+            rel.to_owned()
         };
         if rel.is_empty() || !crate::mention::path_is_mentionable(&rel, opening) {
             continue;
@@ -178,6 +183,19 @@ mod tests {
         t.write("src/Config.rs", "");
         let got = complete_files(&t.0, "src/config", 10, None);
         assert_eq!(got, vec!["src/Config.rs".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_literal_backslash_and_a_directory_separator_name_different_files() {
+        let tree = Tree::new("literal-backslash");
+        tree.write(r"notes\day.md", "flat");
+        tree.write("notes/day.md", "nested");
+
+        assert_eq!(
+            complete_files(&tree.0, "day.md", 10, None),
+            vec!["notes/day.md", r"notes\day.md"],
+        );
     }
 
     #[test]

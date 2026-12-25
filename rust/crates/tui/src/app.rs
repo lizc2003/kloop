@@ -6017,6 +6017,28 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_completions_submit_both_paths_in_full() {
+        let mut app = app_with_commands();
+        let paths = ["docs/README中文", "assets/logo.图标@2x.png"];
+        assert_eq!(app.paste_text("1.请看"), Command::None);
+        for path in paths {
+            let Command::SearchFiles(target) = app.paste_text("@") else {
+                panic!("expected file search for {path}");
+            };
+            app.set_file_results(target, vec![path.into()]);
+            assert_eq!(app.on_key(80, key(KeyCode::Tab)), Command::None);
+        }
+
+        let Command::Submit(text) = app.on_key(80, key(KeyCode::Enter)) else {
+            panic!("expected submit after accepting both files");
+        };
+        let read_back: Vec<_> = kloop_core::mention::mention_ranges(&text)
+            .map(|range| &text[range.start + 1..range.end])
+            .collect();
+        assert_eq!(read_back, paths);
+    }
+
+    #[test]
     fn quote_context_drops_paths_the_injector_cannot_read_back() {
         let mut app = app_with_commands();
         let Command::SearchFiles(target) = app.paste_text("'@docs/O") else {
