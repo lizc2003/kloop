@@ -184,3 +184,13 @@ server 与 CLI 契约、parity、Windows（`run_gated` 里的 PowerShell 路径�
 判断标准写进 `design/tools.md`：检查与启动之间有等待就要查，只是同一段同步代码里的先后就不查。
 
 **验证**：core lib `tools::` 586 项（沙箱相关的 37 项单独跑），改动文件无 clippy 告警，fmt、`git diff --check`。未覆盖范围同上。
+
+## 五次复审（2026-12-28）
+
+`context: fork` 的最后一条 `!cmd` 在沙箱升级收到 No 后会返回沙箱内的输出，正文仍能展开完成。skill 在进入 `Fork`
+分支时复用 `turn_stopped`，在创建子会话及运行 `subagent_start` hook 前拦下已停止的回合。返回文案只说明子 agent
+没有启动，因为展开过程中的命令可能已经执行。真实 seatbelt 回归走升级询问并回答 No，断言没有子 agent 启动事件及 hook
+标记。修补前运行同一用例确认 hook 确实执行了。
+
+`cargo test --locked -p kloop-core --lib skill` 通过 53 项，包含真实 seatbelt 回归。core 格式检查及 `git diff --check` 通过。
+未跑 workspace 全量、server 与 CLI 契约、parity、Windows 和真实 API。

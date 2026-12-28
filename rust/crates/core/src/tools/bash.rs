@@ -4059,6 +4059,65 @@ mod tests {
             assert_eq!(asked.load(Ordering::SeqCst), 1);
         }
 
+        #[tokio::test]
+        async fn a_no_on_the_last_skill_injection_prevents_the_fork() {
+            use crate::hooks::{DEFAULT_TIMEOUT_MS, HookDef, HookEvent, Hooks};
+            use crate::skills::{Skill, SkillContext};
+
+            if crate::sandbox::skip_nested_seatbelt_test() {
+                return;
+            }
+            let fixture = tempfile::tempdir().unwrap();
+            let outside = fixture.path().canonicalize().unwrap();
+            let target = outside.join("injected");
+            let hook_marker = outside.join("child-started");
+            let (mut ctx, asked) =
+                escalating_ctx("skill-fork-esc-stop", crate::permissions::Decision::Stop);
+            ctx = deny_writes_to(ctx, &outside);
+            let ui = Arc::new(RecordingUi::default());
+            ctx.ui = ui.clone();
+            let mut cfg = ctx.cfg.test_clone();
+            cfg.skills = Arc::new(vec![Skill {
+                name: "stopped-fork".into(),
+                description: "d".into(),
+                body: format!("!`echo injected > '{}'`", target.display()),
+                context: SkillContext::Fork,
+                ..Default::default()
+            }]);
+            cfg.hooks = Arc::new(Hooks {
+                defs: vec![HookDef {
+                    event: HookEvent::SubagentStart,
+                    command: crate::hooks::test_shell_command(&format!(
+                        "touch '{}'",
+                        hook_marker.display()
+                    )),
+                    matcher: None,
+                    timeout_ms: DEFAULT_TIMEOUT_MS,
+                }],
+            });
+            ctx.cfg = Arc::new(cfg);
+
+            let result = run_tool("skill", json!({"name": "stopped-fork"}), &ctx).await;
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
+            assert!(ctx.stop.is_cancelled());
+            assert!(!target.exists());
+            assert!(!hook_marker.exists(), "subagent_start hook ran");
+            assert!(!ui.events.lock().unwrap().iter().any(|event| matches!(
+                event,
+                Event::ItemStarted {
+                    item: crate::event::Item::SubAgent { .. },
+                    ..
+                }
+            )));
+            assert_eq!(
+                result,
+                (
+                    "The user stopped the turn before the skill's sub-agent started.".into(),
+                    true
+                )
+            );
+        }
+
         /// Approve an escalation, then stop the turn while the approval is
         /// still waiting to be written down. Returns the call's text and the
         /// rules the question would have saved, which tell the two kinds of

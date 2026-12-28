@@ -10,6 +10,7 @@ use serde_json::json;
 use super::ToolCtx;
 use super::fork_skill;
 use super::str_arg;
+use super::turn_stopped;
 use crate::config::EffectiveWorkspace;
 use crate::skills::Skill;
 use crate::skills::SkillContext;
@@ -73,7 +74,12 @@ pub(super) async fn skill_tool(
         super::inject::expand_skill_body(&skill.body, &skill.dir, args, ctx, workspace).await?;
     match skill.context {
         SkillContext::Inline => Ok(body),
-        SkillContext::Fork => fork_skill(ctx, workspace, skill, body).await,
+        SkillContext::Fork => {
+            if turn_stopped(ctx)? {
+                anyhow::bail!("The user stopped the turn before the skill's sub-agent started.");
+            }
+            fork_skill(ctx, workspace, skill, body).await
+        }
     }
 }
 

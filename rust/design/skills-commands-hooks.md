@@ -577,6 +577,9 @@ model calling bash directly — a `fork` skill expands before forking, so its
 sub-agent sees the resolved output. (kloop has no remote/MCP skills, so cc's
 "never run an MCP skill's `!cmd`" carve-out has no analogue.)
 
+`context: fork` 在正文展开完成后、创建子 agent 前复查停止和取消。最后一条 `!cmd` 的沙箱升级收到 No 时，
+Bash 返回沙箱内的命令结果并停止回合。skill 此时报告子 agent 没有启动，`subagent_start` hook 也不运行。
+
 **Not done** (deferred): `allowed-tools` frontmatter pre-authorizing a command's
 own `!cmd`; `@file#Lstart-end` line ranges and `@~/…` home expansion;
 subdirectory `namespace:command`; commands entering the model catalog. See
