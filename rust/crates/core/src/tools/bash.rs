@@ -29,6 +29,8 @@ use tokio_util::sync::CancellationToken;
 use super::Builtin;
 use super::Interrupted;
 use super::ToolCtx;
+use super::turn_stopped;
+use super::unless_stopped;
 use crate::agent::Ui;
 use crate::config::Config;
 use crate::config::EffectiveWorkspace;
@@ -865,11 +867,8 @@ async fn ask_escalation(
     ctx: &ToolCtx,
     asking: impl std::future::Future<Output = Escalation>,
 ) -> Result<Option<Escalation>> {
-    let escalation = tokio::select! {
-        biased;
-        _ = ctx.stop.cancelled() => return Ok(None),
-        _ = ctx.cancel.cancelled() => bail!(Interrupted::default()),
-        escalation = asking => escalation,
+    let Some(escalation) = unless_stopped(ctx, asking).await? else {
+        return Ok(None);
     };
     // A No stops the turn before the wait for the session file, or a sibling
     // acknowledged first would still start.
@@ -880,9 +879,11 @@ async fn ask_escalation(
     if let Some(notice) = &escalation.notice {
         ctx.ui.emit(&Event::Note(notice.message.clone()));
     }
-    // A re-run is a new process: the wait above may have let a stop in.
-    let approved = matches!(escalation.outcome, EscalationOutcome::Approved(_));
-    Ok((!(approved && ctx.stop.is_cancelled())).then_some(escalation))
+    // A re-run is a new process, and the wait above may have let a signal in.
+    if matches!(escalation.outcome, EscalationOutcome::Approved(_)) && turn_stopped(ctx)? {
+        return Ok(None);
+    }
+    Ok(Some(escalation))
 }
 
 /// The sandbox widening that would answer this refusal, if one can: the
@@ -1538,6 +1539,74 @@ mod tests {
         assert!(ctx.stop.is_cancelled());
         written.send(()).expect("the call waits for the line");
         assert_eq!(asking.await.unwrap().unwrap(), Some(refusal));
+    }
+
+    /// Plan 333: a cancellation and a stop, alone and together, before the
+    /// question is answered and while the Yes waits for the session file. The
+    /// cancellation wins wherever both are in, as it does for a call's start.
+    #[tokio::test]
+    async fn an_escalation_answers_to_the_cancellation_before_the_stop() {
+        use crate::permissions::*;
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum When {
+            Unanswered,
+            Unwritten,
+        }
+        let approval = Escalation {
+            outcome: EscalationOutcome::Approved(EscalationApproval::User),
+            notice: None,
+            approval: Some(ApprovalRecord {
+                door: ApprovalDoor::Escalation,
+                tool: "bash".into(),
+                reason: AskReason::Uncontained,
+                detail: "make install".into(),
+                keys: Vec::new(),
+                rules: Vec::new(),
+                offered: vec![ApprovalScope::Once],
+                answer: ApprovalAnswer::Allowed {
+                    scope: ApprovalScope::Once,
+                },
+            }),
+            grants: Default::default(),
+        };
+        for when in [When::Unanswered, When::Unwritten] {
+            for (cancelled, stopped) in [(false, true), (true, false), (true, true)] {
+                let mut ctx = test_ctx(0, "esc-signals");
+                let (journal, mut notes) = crate::tools::ToolJournal::channel(Default::default());
+                ctx.journal = Some(journal.for_call("b1"));
+                let (answer, answered) = tokio::sync::oneshot::channel();
+                let asking = tokio::spawn({
+                    let ctx = ctx.clone();
+                    async move { super::ask_escalation(&ctx, async { answered.await.unwrap() }).await }
+                });
+                let mut answer = Some(answer);
+                let mut written = None;
+                if when == When::Unwritten {
+                    answer.take().unwrap().send(approval.clone()).unwrap();
+                    written = Some(recv_soon(&mut notes, "the approval is noted").await.1);
+                }
+                if stopped {
+                    ctx.stop.cancel();
+                }
+                if cancelled {
+                    ctx.cancel.cancel();
+                }
+                if let Some(written) = written {
+                    written.send(()).expect("the call waits for the line");
+                }
+                let case = format!("{when:?} cancelled={cancelled} stopped={stopped}");
+                match asking.await.unwrap() {
+                    Ok(None) => assert!(!cancelled, "{case}"),
+                    Ok(Some(_)) => panic!("{case}: the re-run would start"),
+                    Err(error) => {
+                        assert!(
+                            cancelled && error.is::<super::Interrupted>(),
+                            "{case}: {error}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// The kill path still exists for plan mode and scheduled checks. Call the
@@ -3991,11 +4060,13 @@ mod tests {
         }
 
         /// Approve an escalation, then stop the turn while the approval is
-        /// still waiting to be written down. Returns the call's text.
+        /// still waiting to be written down. Returns the call's text and the
+        /// rules the question would have saved, which tell the two kinds of
+        /// escalation apart.
         async fn stopped_after_escalation_approval(
             mut ctx: crate::tools::ToolCtx,
             command: String,
-        ) -> String {
+        ) -> (String, Vec<String>) {
             use crate::tools::JournalNote;
             let (journal, mut notes) = crate::tools::ToolJournal::channel(Default::default());
             ctx.journal = Some(journal);
@@ -4007,12 +4078,14 @@ mod tests {
             assert!(matches!(note, JournalNote::Started { .. }));
             written.send(()).expect("the call waits for the line");
             let (note, written) = recv_soon(&mut notes, "the approval is noted").await;
-            assert!(matches!(note, JournalNote::Approval { .. }));
+            let JournalNote::Approval { record, .. } = note else {
+                panic!("expected the approval's own line");
+            };
             ctx.stop.cancel();
             written.send(()).expect("the call waits for the line");
             let (out, is_error) = call.await.unwrap();
             assert!(!is_error, "{out}");
-            out
+            (out, record.rules)
         }
 
         /// Plan 333: an approved escalation does not start a new process once
@@ -4035,7 +4108,11 @@ mod tests {
                 let target = dir.join("late.txt");
                 let _ = std::fs::remove_file(&target);
                 let command = format!("echo late > {}", target.display());
-                let out = stopped_after_escalation_approval(ctx, command).await;
+                let (out, rules) = stopped_after_escalation_approval(ctx, command).await;
+                // A denial whose path was not captured falls back to the full
+                // escalation, which would leave the widening untested.
+                let widening = vec![format!("sandbox_write({})", dir.display())];
+                assert_eq!(rules == widening, !unsandboxed, "{tag}: {rules:?}");
                 assert!(out.contains("Operation not permitted"), "{tag}: {out}");
                 assert!(out.ends_with(crate::sandbox::RERUN_STOPPED), "{tag}: {out}");
                 assert!(!target.exists(), "{tag}: {out}");

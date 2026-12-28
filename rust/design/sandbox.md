@@ -246,7 +246,8 @@ outside the sandbox") pushed it onto every `cargo test`; measured, it was 67 of
   start. If another call in the turn was answered No before this question was
   answered, or after a Yes but before its record was written, nothing is re-run:
   the contained run's result stands and says the user stopped the turn, not that
-  they declined. The check sits right before the re-run begins; from there on it
+  they declined. If the turn was cancelled as well, or only cancelled, the call
+  ends as interrupted instead. The check sits right before the re-run begins; from there on it
   counts as running, like any started call.
 - **Nobody to ask** (headless, tests): neither is offered; the failure stands, and the result ends
   with a hint that names the boundary and points the model at the user — take a

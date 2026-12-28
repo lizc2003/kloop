@@ -265,18 +265,18 @@ async fn run_gated_bash(
             .await
             .map_err(|reason| anyhow!("!`{command}`: {reason}"))?,
         Trigger::Skill => {
-            let verdict = workspace
-                .permissions
-                .check_call_with_resolved_path(
-                    "bash",
-                    &input,
-                    None,
-                    None,
-                    ctx.depth,
-                    sandbox_auto,
-                    facts.as_deref(),
-                )
-                .await;
+            let asking = workspace.permissions.check_call_with_resolved_path(
+                "bash",
+                &input,
+                None,
+                None,
+                ctx.depth,
+                sandbox_auto,
+                facts.as_deref(),
+            );
+            let Some(verdict) = super::unless_stopped(ctx, asking).await? else {
+                bail!("!`{command}`: {}", super::NotRun::Stopped);
+            };
             accept_permission(verdict, command, ctx)?
         }
     };

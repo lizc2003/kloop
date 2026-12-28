@@ -94,8 +94,7 @@ pub(super) async fn exit_plan_mode_tool(
         bail!("exit_plan_mode: the session is not in plan mode, so there is nothing to exit");
     }
     let plan = str_arg(input, "plan", "exit_plan_mode")?;
-    let Some(outcome) = unless_stopped(&ctx.stop, perms.confirm_exit_plan(plan, ctx.depth)).await
-    else {
+    let Some(outcome) = unless_stopped(ctx, perms.confirm_exit_plan(plan, ctx.depth)).await? else {
         bail!(NotRun::Stopped);
     };
     match outcome {

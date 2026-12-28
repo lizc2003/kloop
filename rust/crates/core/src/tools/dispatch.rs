@@ -258,18 +258,33 @@ fn signals(ctx: &ToolCtx) -> Signals {
     }
 }
 
-/// Wait for an answer from the user unless the turn is stopped first. A prompt
-/// still queued behind the No that stopped the turn is withdrawn (its future is
-/// dropped, which closes the reply channel) rather than asked. `None` = stopped.
+/// Whether a No elsewhere in the turn has stopped it. Asked again after every
+/// wait that comes before something new is started. A cancelled turn is an error
+/// instead, whether or not it was stopped too.
+pub(super) fn turn_stopped(ctx: &ToolCtx) -> Result<bool> {
+    match signals(ctx).check() {
+        Ok(()) => Ok(false),
+        Err(NotRun::Stopped) => Ok(true),
+        Err(NotRun::Interrupted) => bail!(Interrupted::default()),
+    }
+}
+
+/// Wait for an answer from the user while the turn goes on. A prompt still
+/// queued behind the No that stopped the turn is withdrawn (its future is
+/// dropped, which closes the reply channel) rather than asked. `None` = stopped;
+/// a cancelled turn is an error, as in [`turn_stopped`].
 pub(super) async fn unless_stopped<T>(
-    stop: &CancellationToken,
+    ctx: &ToolCtx,
     asking: impl Future<Output = T>,
-) -> Option<T> {
+) -> Result<Option<T>> {
     tokio::select! {
         biased;
-        _ = stop.cancelled() => None,
-        answer = asking => Some(answer),
+        _ = ctx.cancel.cancelled() => {}
+        _ = ctx.stop.cancelled() => {}
+        answer = asking => return Ok(Some(answer)),
     }
+    turn_stopped(ctx)?;
+    Ok(None)
 }
 
 /// A call to a tool that cannot run at all — a retired name, a control this
@@ -533,7 +548,7 @@ impl PreparedCall {
             .and_then(fs::PreparedMutation::preview_context);
         let sandbox_auto_allow = bash::execution_context(name, workspace, &ctx.cfg);
         let gated = unless_stopped(
-            &ctx.stop,
+            ctx,
             workspace.permissions.gate_call_with_source(
                 name,
                 input,
@@ -548,7 +563,7 @@ impl PreparedCall {
                 source,
             ),
         )
-        .await;
+        .await?;
         let permission = match gated {
             Some(outcome) => {
                 // Before the wait for the session file: a sibling acknowledged

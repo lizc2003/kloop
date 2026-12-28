@@ -333,8 +333,12 @@ waiting; `dispatch.rs` reports what happened and does what it is told.
 | cancelled: drop the future or wait? (`on_cancel`) | wait if its own budget ran out, a foreground shell is executing, a local message was sent, a shell was handed to the background, or a memory commit won its race; otherwise drop |
 | which result? (`verdict`) | a success that came back is kept; else the timeout text if the budget ran out; else the call's own failure; else, for a dropped or `Interrupted` call, one of the three texts above |
 
-A stop does not reach a call that has started, except where the tool itself is
-waiting for the user (`exit_plan_mode`). `CommitGate` stays outside: memory
+A stop does not reach a call that has started, except where the tool itself asks
+the user or starts something new after asking: `exit_plan_mode`, a sandbox
+escalation's re-run, a skill's `` !`cmd` ``. Those, and the permission gate, wait
+through `unless_stopped` and look again with `turn_stopped`. Both go through
+`Signals::check`, so the cancellation wins everywhere; there is no second copy of
+the rule to keep in step. `CommitGate` stays outside: memory
 commits on a blocking thread, truly concurrent with a cancellation, so an atomic
 exchange picks the winner and `on_cancel` is told who won.
 

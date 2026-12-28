@@ -234,7 +234,7 @@ mod tests {
         Open,
         Approve,
         Refuse,
-        /// The stop reaches an approval that is still waiting.
+        /// A signal reaches an approval that is still waiting.
         Withdraw,
         RequestStart,
         /// The side effect happens.
@@ -348,7 +348,9 @@ mod tests {
                 Event::Stop => self.stage != Stage::Done && !self.facts.stopped,
                 Event::Open => self.stage == Stage::Queued,
                 Event::Approve | Event::Refuse => self.stage == Stage::Gated,
-                Event::Withdraw => self.stage == Stage::Gated && self.facts.stopped,
+                Event::Withdraw => {
+                    self.stage == Stage::Gated && (self.facts.stopped || self.token_cancelled())
+                }
                 Event::RequestStart => self.stage == Stage::Approved,
                 Event::Land => {
                     (self.stage == Stage::Executing || self.abandoned)
@@ -393,7 +395,11 @@ mod tests {
                 },
                 Event::Approve => self.stage = Stage::Approved,
                 Event::Refuse => self.finish(Ending::Failed),
-                Event::Withdraw => self.refuse_to_run(NotRun::Stopped),
+                Event::Withdraw => {
+                    if let Err(not_run) = self.signals().check() {
+                        self.refuse_to_run(not_run);
+                    }
+                }
                 Event::RequestStart => {
                     let hold = if self.tool.is_shell() {
                         Hold::Executor
@@ -531,7 +537,8 @@ mod tests {
         }
         let supported = match result {
             Verdict::Own => true,
-            Verdict::NotRun(NotRun::Stopped) => after.stopped,
+            // With both in, the cancellation is the one to report.
+            Verdict::NotRun(NotRun::Stopped) => after.stopped && !after.cancelled,
             Verdict::NotRun(NotRun::Interrupted) => after.cancelled,
             Verdict::Interrupted => after.started && after.cancelled,
             Verdict::MayHaveTakenEffect => {

@@ -128,6 +128,7 @@ use dispatch::INTERRUPTED_WHILE_RUNNING;
 use dispatch::Interrupted;
 use dispatch::run_one;
 use dispatch::run_pre_tool_hook;
+use dispatch::turn_stopped;
 use dispatch::unless_stopped;
 
 use std::future::Future;
@@ -3868,6 +3869,64 @@ mod stop_tests {
             .expect("the stop withdraws the wait instead of leaving it hanging");
         assert_eq!(settled.unwrap(), (NOT_RUN_STOPPED.to_string(), true));
         assert!(reply.is_closed(), "nobody is waiting for this answer now");
+    }
+
+    /// With both signals in before dispatch looks again, the wait reports the
+    /// cancellation, as every other check does.
+    #[tokio::test]
+    async fn a_waiting_approval_reports_the_cancellation_before_the_stop() {
+        let (asks, mut asked) = mpsc::unbounded_channel();
+        let (ctx, _dir) = gated_ctx("withdraw-both", Arc::new(Handing(asks)));
+        let call = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { run_tool("bash", json!({"command": "printf x > f.txt"}), &ctx).await }
+        });
+        let _reply = recv_soon(&mut asked, "the call asks").await;
+        ctx.stop.cancel();
+        ctx.cancel.cancel();
+        assert_eq!(call.await.unwrap(), (NOT_RUN_INTERRUPTED.to_string(), true));
+    }
+
+    /// Plan 333: a skill's `!cmd` is a start of its own. Its question is
+    /// withdrawn like any other once the turn stops, and nothing runs.
+    #[tokio::test]
+    async fn a_skill_injection_waiting_for_approval_is_withdrawn_when_the_turn_stops() {
+        for cancelled in [false, true] {
+            let (asks, mut asked) = mpsc::unbounded_channel();
+            let (ctx, dir) = gated_ctx("withdraw-injection", Arc::new(Handing(asks)));
+            let mut cfg = ctx.cfg.test_clone();
+            cfg.skills = Arc::new(vec![crate::skills::Skill {
+                name: "writes".into(),
+                description: "d".into(),
+                body: "!`printf x > one.txt`".into(),
+                ..Default::default()
+            }]);
+            let ctx = ToolCtx {
+                cfg: Arc::new(cfg),
+                ..ctx
+            };
+            let call = tokio::spawn({
+                let ctx = ctx.clone();
+                async move { run_tool("skill", json!({"name": "writes"}), &ctx).await }
+            });
+            let reply = recv_soon(&mut asked, "the injection asks").await;
+            ctx.stop.cancel();
+            if cancelled {
+                ctx.cancel.cancel();
+            }
+            let (out, is_error) = tokio::time::timeout(Duration::from_secs(30), call)
+                .await
+                .expect("the stop withdraws the wait instead of leaving it hanging")
+                .unwrap();
+            assert!(is_error, "{out}");
+            if cancelled {
+                assert_eq!(out, INTERRUPTED_WHILE_RUNNING);
+            } else {
+                assert!(out.contains(NOT_RUN_STOPPED), "{out}");
+            }
+            assert!(reply.is_closed(), "nobody is waiting for this answer now");
+            assert!(!dir.join("one.txt").exists());
+        }
     }
 
     /// An external tool nobody marked read-only. Each call reports in and then

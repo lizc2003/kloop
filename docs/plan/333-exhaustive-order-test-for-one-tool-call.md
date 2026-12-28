@@ -150,3 +150,23 @@ server 与 CLI 契约、parity、Windows（`run_gated` 里的 PowerShell 路径�
 **验证**：core lib `tools::` 582 项与 `sandbox::`（两者中沙箱相关的 75 项单独跑，另 1 项忽略）、
 `agent::`/`rollout::`/`hooks::`/`memory::`/`permissions::` 513 项（另 1 项忽略），改动的行没有 clippy 告警，fmt、
 `git diff --check`。未覆盖范围同上。
+
+## 三次复审（2026-12-28）
+
+评审指出两点：等审批回执时同时收到停止和取消，会把中断报成停止；放宽沙箱的用例可能退回完整升级而不自知。前两次复审都是哪里
+被指出就补哪里，`ask_escalation` 里手写的检查与 `Signals::check` 是两份规则，所以一直有出入。这次先列出 core 里读这两个信号的
+所有地方再改：
+
+- **没有问题**：`agent`、`agent_gate`、`codemode`、`workflow`、`compact`、`sampling`，都先看取消，或不区分两者。
+- **有问题**：`ask_escalation` 的提问期间和回执之后都是停止优先；`unless_stopped`（权限门、`exit_plan_mode`）只看停止；skill 的
+  `!cmd` 提问完全不看停止，回合停了仍会等答复，答了同意就执行。最后一处评审没有提到。
+
+改法：`unless_stopped`（等答复）和 `turn_stopped`（启动前复查）都走 `Signals::check`，上面几处全部改用，不再各写一份。取消以类型化的
+`Interrupted` 返回，由 `CallState` 按进度选文案。穷举加一条规则：两个信号都到时报中断。
+
+用例：升级询问按「未答复 / 等回执」×「停止 / 取消 / 两者」走六种；权限门和 `!cmd` 各一条；放宽沙箱的用例断言审批记录里的规则是
+`sandbox_write(…)`，脱离沙箱的不是。反向验证：调换优先级、去掉 `!cmd` 的等待、强制退回完整升级，对应的五条用例都失败。
+
+**验证**：core lib `tools::` 585 项与 `sandbox::`（两者中沙箱相关的 75 项单独跑，另 1 项忽略）、
+`agent::`/`rollout::`/`hooks::`/`memory::`/`permissions::` 513 项（另 1 项忽略），改动文件无 clippy 告警，fmt、
+`git diff --check`。未覆盖范围同上。

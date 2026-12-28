@@ -561,7 +561,7 @@ calls share their caller's, so a No inside them ends the caller's turn too
 (`run_agent` says the user stopped it) — while a background agent, a background
 program and a workflow (always background) each carry their own: a No inside one
 ends that execution alone, never the turn that started it. An approval still waiting in the
-stopped tree is withdrawn rather than asked: the wait races the token, the loser
+stopped tree, a skill's `` !`cmd` `` included, is withdrawn rather than asked: the wait races the token, the loser
 is dropped, the reply channel closes, and the TUI drops closed prompts from its
 queue on the next event. A sampled ending is classified only after the same
 stop/cancel check, so a turn whose final response lands after a stop or interrupt
