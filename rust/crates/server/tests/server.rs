@@ -1335,50 +1335,65 @@ async fn thread_start_resolves_per_thread_cwd_and_model() {
     let _ = std::fs::remove_dir_all(&dirs.root);
 }
 
-/// Session ids are timestamps with one-second resolution, claimed per project
-/// directory; the server's thread table spans projects. Threads started in the
-/// same second for different projects must still get ids of their own.
+/// Two servers share one store and start threads for the same projects in the
+/// same second. A thread id is looked up in every project, so each must name
+/// exactly one transcript in the whole store.
 #[tokio::test]
-async fn threads_started_together_in_different_projects_get_distinct_ids() {
+async fn thread_ids_are_unique_across_projects_and_servers() {
     let dirs = test_dirs("same-second-projects");
     let store = SessionStore::global(dirs.root.join("state"));
-    let mut client = start_server_with_config(ServerConfig::new(
-        factory(vec![vec![text("ok")]], dirs.offload.clone(), false),
-        ServerPaths {
-            store: store.clone(),
-        },
-    ));
-    client.initialize().await;
-
-    let mut projects = std::collections::HashMap::new();
-    for name in ["a", "b", "c", "d"] {
+    let projects = ["a", "b", "c"].map(|name| {
         let project = dirs.root.join(name);
         std::fs::create_dir_all(&project).unwrap();
-        let project = std::fs::canonicalize(project).unwrap();
-        let id = client
-            .request("thread/start", json!({"cwd": project}))
-            .await;
-        projects.insert(id, project);
+        std::fs::canonicalize(project).unwrap()
+    });
+    let mut clients = Vec::new();
+    for _ in 0..2 {
+        let mut client = start_server_with_config(ServerConfig::new(
+            factory(vec![vec![text("ok")]], dirs.offload.clone(), false),
+            ServerPaths {
+                store: store.clone(),
+            },
+        ));
+        client.initialize().await;
+        clients.push(client);
     }
 
-    let mut ids = std::collections::HashSet::new();
-    for _ in 0..projects.len() {
-        let response = client.recv().await;
-        assert!(response.get("error").is_none(), "{response}");
-        let project = &projects[&response["id"].as_i64().unwrap()];
-        let id = response["result"]["thread"]["id"].as_str().unwrap();
-        assert!(
-            store
-                .dirs(project)
-                .sessions
-                .join(format!("{id}.jsonl"))
-                .exists()
-        );
-        ids.insert(id.to_string());
+    let mut started = std::collections::HashMap::new();
+    for (index, client) in clients.iter_mut().enumerate() {
+        for project in projects.iter().chain(&projects) {
+            let id = client
+                .request("thread/start", json!({"cwd": project}))
+                .await;
+            started.insert((index, id), project);
+        }
     }
-    assert_eq!(ids.len(), projects.len());
 
-    client.shutdown().await;
+    let mut threads = std::collections::HashMap::new();
+    for (index, client) in clients.iter_mut().enumerate() {
+        for _ in 0..projects.len() * 2 {
+            let response = client.recv().await;
+            assert!(response.get("error").is_none(), "{response}");
+            let id = response["result"]["thread"]["id"].as_str().unwrap();
+            let project = started[&(index, response["id"].as_i64().unwrap())];
+            threads.insert(id.to_string(), project);
+        }
+    }
+    assert_eq!(threads.len(), started.len(), "two threads share an id");
+    for (id, project) in threads {
+        let file = format!("{id}.jsonl");
+        let holders: Vec<PathBuf> = store
+            .buckets()
+            .into_iter()
+            .map(|bucket| bucket.dirs.sessions)
+            .filter(|sessions| sessions.join(&file).exists())
+            .collect();
+        assert_eq!(holders, vec![store.dirs(project).sessions]);
+    }
+
+    for client in clients {
+        client.shutdown().await;
+    }
     let _ = std::fs::remove_dir_all(&dirs.root);
 }
 

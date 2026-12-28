@@ -335,10 +335,10 @@ Server and CLI client-supplied session ids are restricted to one safe filename
 component; path separators, traversal forms, absolute paths, control characters
 and symlinked session leaves are rejected before any session file is read or
 written. Every new session — CLI start, `/clear`, a fork, a server thread —
-claims its JSONL with that same create-new step, so a timestamp collision can
-neither truncate nor share an existing transcript. The claim only covers one
-project's directory, while the server keys live threads by id across projects,
-so `thread/start` also skips the ids of its live and pending threads.
+claims its JSONL with that same create-new step, so it can neither truncate nor
+share an existing transcript. The claim only covers one project's directory,
+while the server looks a thread id up in every project; the random token in the
+id is what keeps it unique across projects and processes.
 
 可写 rollout 的租约在 Unix 上就是会话文件自身的跨进程独占 flock：会话文件从不
 被替换或 rename，inode 是稳定身份，所以没有 `.lock` 可累积，也没有“锁文件与
@@ -354,8 +354,8 @@ Windows 的租约落在同名 `.lock` sidecar 上，transcript 保持可读；�
 依附的旁路串行化。子 agent 的 JSONL 同样用排他创建，禁止把新历史追加到已有同名
 日志。
 
-Session ids are UTC timestamps (`YYYYMMDD-HHMMSS`, no chrono
-dependency; a second session in the same second gets `-2`, then `-3`);
+Session ids are a UTC timestamp plus a random token
+(`YYYYMMDD-HHMMSS-<token>`, no chrono dependency);
 `--resume` picks the most recently modified session, `--resume
 <id>` a specific one, `--list-sessions` shows this project's sessions and
 `--list-sessions --all` every project's. Every fork — CLI `--fork`, rewind, and the

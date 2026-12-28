@@ -721,7 +721,7 @@ turn), `turn/steer {thread_id, input, expected_turn_id?}` →
 `turn/interrupt {thread_id}`. Old rollouts without route timelines are rejected,
 not migrated. A `thread_id` the client supplies must be ASCII letters, digits,
 `.`, `-` or `_` and cannot start with `.` — server-minted ids
-use `YYYYMMDD-HHMMSS[-N]` for new threads and `YYYYMMDD-HHMMSS-fork-<token>`
+use `YYYYMMDD-HHMMSS-<token>` for new threads and `YYYYMMDD-HHMMSS-fork-<token>`
 for forks. The character constraint keeps ids usable as filenames, HTTP header
 values, and log fields.
 `input` is a string or an array of content parts

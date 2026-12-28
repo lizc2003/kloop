@@ -72,14 +72,11 @@ impl Server {
                 format!("cannot create session directory: {e}"),
             )
         })?;
-        // Claim the id before writing the runtime: a timestamp collision moves
-        // on to the next suffix and never shares another session's file. Live
-        // threads count as taken too: they are keyed by id across projects, and
-        // another project's file is not in this directory.
-        let claim = rollout::claim_new_session_avoiding(&dirs.sessions, |id| {
-            self.threads.contains_key(id) || self.pending_threads.contains_key(id)
-        })
-        .map_err(|e| (wire::SERVER_ERROR, format!("cannot claim session: {e}")))?;
+        // Claim the id before writing the runtime. Its random token keeps it
+        // unique across projects and processes, which this server's thread
+        // table and `locate_thread_in` both rely on.
+        let claim = rollout::claim_new_session(&dirs.sessions)
+            .map_err(|e| (wire::SERVER_ERROR, format!("cannot claim session: {e}")))?;
         let thread_id = claim.id().to_string();
         let runtime = runtime_from_options(&options);
         // The writer owns the claimed file from here on; its Drop removes a

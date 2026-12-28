@@ -1105,28 +1105,17 @@ impl ClaimedSession {
     }
 }
 
-/// Session ids are UTC wall-clock timestamps — readable, sortable, and free
-/// of a rand dependency. A collision within one second gets a numeric suffix.
+/// Session ids are a UTC wall-clock timestamp, readable and sortable, plus a
+/// random token. The timestamp alone was unique only within one directory,
+/// while the server finds a thread by id across every project: two projects
+/// opened in the same second shared an id, and a lookup could open the other
+/// project's session. No directory scan closes that gap, because two processes
+/// can both look before either creates its file.
 ///
-/// Picking the id and creating its file are one step (`create_new`), because
-/// as two they raced: two processes starting in the same second both saw the
-/// id free, and then a fork failed on `File exists` while two fresh sessions
-/// silently appended into one file — and when both writers had checked
-/// before either wrote, each thought the file its own, so the one that quit
-/// without a word could delete the other's conversation. Now the loser of
-/// the creation moves on to the next suffix.
+/// Creating the file (`create_new`) is still what claims the id, so a claim
+/// can never adopt or truncate an existing transcript.
 pub fn claim_new_session(sessions_dir: &Path) -> io::Result<ClaimedSession> {
-    claim_new_session_avoiding(sessions_dir, |_| false)
-}
-
-/// [`claim_new_session`] for a caller whose ids must also be unique outside
-/// `sessions_dir`: the server keys live threads by id across projects, while
-/// each project has a sessions directory of its own.
-pub fn claim_new_session_avoiding(
-    sessions_dir: &Path,
-    in_use: impl Fn(&str) -> bool,
-) -> io::Result<ClaimedSession> {
-    claim_session_from(sessions_dir, &current_timestamp_id(), in_use)
+    claim_session_at(sessions_dir, &current_timestamp_id())
 }
 
 fn current_timestamp_id() -> String {
@@ -1137,30 +1126,10 @@ fn current_timestamp_id() -> String {
     crate::utc::timestamp_id(secs)
 }
 
-fn claim_session_from(
-    sessions_dir: &Path,
-    base: &str,
-    in_use: impl Fn(&str) -> bool,
-) -> io::Result<ClaimedSession> {
-    std::fs::create_dir_all(sessions_dir)?;
-    let mut id = base.to_string();
-    let mut n = 2;
-    loop {
-        if !in_use(&id) {
-            let path = session_path(sessions_dir, &id);
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => return Ok(ClaimedSession { id, path }),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-        }
-        id = format!("{base}-{n}");
-        n += 1;
-    }
+fn claim_session_at(sessions_dir: &Path, timestamp: &str) -> io::Result<ClaimedSession> {
+    let (id, path, _) =
+        crate::resource_id::create_file(sessions_dir, &format!("{timestamp}-"), ".jsonl")?;
+    Ok(ClaimedSession { id, path })
 }
 
 pub fn session_path(sessions_dir: &Path, id: &str) -> PathBuf {
@@ -1168,8 +1137,8 @@ pub fn session_path(sessions_dir: &Path, id: &str) -> PathBuf {
 }
 
 /// The character set a session id may use. Every id kloop mints already fits —
-/// CLI and server stems are `YYYYMMDD-HHMMSS[-N]`, server forks append
-/// `-fork-<token>`, sub-agent transcripts append `-agent-*` — so this rejects
+/// new sessions are `YYYYMMDD-HHMMSS-<token>`, forks `YYYYMMDD-HHMMSS-fork-<token>`,
+/// sub-agent transcripts append `-agent-*` — so this rejects
 /// nothing kloop produces.
 ///
 /// The rule it replaced asked only about path traversal (no `/`, no `..`, no
@@ -2446,58 +2415,35 @@ mod tests {
         cleanup(&path);
     }
 
-    /// Processes that start in the same second race for one id. Creating the
-    /// file is the claim, so every racer ends up with its own id and its own
-    /// file — under the old "is it free?" check they all got the same one.
+    /// Sessions started in the same second get ids of their own, in one
+    /// project's directory and across projects: the server looks an id up in
+    /// every project, so a shared one could open the wrong session.
     #[test]
-    fn racing_claims_in_one_second_never_share_an_id() {
+    fn claims_in_one_second_never_share_an_id_even_across_directories() {
         let path = temp_file("claim-race");
-        let dir = path.parent().unwrap().to_path_buf();
-        let base = "20260930-120000";
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(session_path(&dir, base), b"").unwrap();
+        let root = path.parent().unwrap().to_path_buf();
+        let timestamp = "20260930-120000";
         let racers = 8;
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(racers));
         let handles: Vec<_> = (0..racers)
-            .map(|_| {
-                let (dir, barrier) = (dir.clone(), barrier.clone());
+            .map(|index| {
+                let dir = root.join(format!("project-{}", index % 2));
+                let barrier = barrier.clone();
                 std::thread::spawn(move || {
                     barrier.wait();
-                    claim_session_from(&dir, base, |_| false)
-                        .unwrap()
-                        .id()
-                        .to_string()
+                    claim_session_at(&dir, timestamp).unwrap()
                 })
             })
             .collect();
-        let mut ids: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        ids.sort_by_key(|id| id.rsplit('-').next().unwrap().parse::<u32>().unwrap());
+        let claims: Vec<ClaimedSession> = handles.into_iter().map(|h| h.join().unwrap()).collect();
 
-        let expected: Vec<String> = (2..=racers + 1).map(|n| format!("{base}-{n}")).collect();
-        assert_eq!(
-            ids, expected,
-            "the taken base id is skipped, the rest are shared out"
-        );
-        assert!(ids.iter().all(|id| session_path(&dir, id).exists()));
-        cleanup(&path);
-    }
-
-    /// An id the caller already uses elsewhere is skipped like a taken file,
-    /// and skipping it leaves no file behind.
-    #[test]
-    fn a_claim_skips_ids_in_use_outside_the_directory() {
-        let path = temp_file("claim-in-use");
-        let dir = path.parent().unwrap().to_path_buf();
-        let base = "20260930-120000";
-        let second = format!("{base}-2");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(session_path(&dir, &second), b"").unwrap();
-
-        let claim = claim_session_from(&dir, base, |id| id == base).unwrap();
-
-        assert_eq!(claim.id(), format!("{base}-3"));
-        assert!(claim.path().exists());
-        assert!(!session_path(&dir, base).exists());
+        for claim in &claims {
+            assert!(claim.id().starts_with(&format!("{timestamp}-")));
+            assert!(claim.path().exists());
+            assert_eq!(session_id_of(claim.path()), claim.id());
+        }
+        let ids: std::collections::HashSet<&str> = claims.iter().map(ClaimedSession::id).collect();
+        assert_eq!(ids.len(), racers);
         cleanup(&path);
     }
 
@@ -2574,9 +2520,8 @@ mod tests {
         // sub-agent transcripts derived from them.
         for id in [
             claim_new_session(dir).unwrap().id(),
-            "20260831-083106",
-            "20260831-083106-2",
-            "20260831-083106-agent-1",
+            "20260831-083106-fork-Ab3dEf6hIjKl",
+            "20260831-083106-3kF9xYzAbCd-agent-1",
         ] {
             assert!(checked_session_path(dir, id).is_ok(), "rejected {id:?}");
         }
