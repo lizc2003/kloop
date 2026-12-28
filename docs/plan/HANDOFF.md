@@ -160,7 +160,8 @@ Chat。新模块 `provider/src/chat_reasoning.rs`，provider 加了 `serde` 依�
 空串当作没给，空 format 不再把正文和签名拆开。上一轮“估算高估量不变”的说法只在同路由成立：换路由后高估约为回放之前
 的两倍，与 Anthropic 签名、Responses 加密推理同类，改正了 DESIGN 的说法，代码不改。详见 plan 324「二次复审」。
 真实网关先测了一种：经一个 OpenAI 兼容网关的 chat 路由，Claude 的 `reasoning_content` 同路由回放通过（代理确认第二次
-请求带着推理，返回 200）。2026-12-28 补测 DeepSeek 两个版本和一个 GLM，逐字回放与恢复会话都通过，但该网关不强制要求回放；
+请求带着推理，返回 200）。2026-12-28 补测 DeepSeek 两个版本和一个 GLM，逐字回放与恢复会话都通过；
+三个模型各有一个工具轮次的请求省略 `reasoning_content` 后仍被接受，没有测其他轮次；
 OpenRouter details、Copilot opaque、Kimi 仍没测，现有凭据不覆盖，
 见 plan 324「真实网关验证」。
 
