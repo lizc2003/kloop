@@ -44,11 +44,11 @@ pub use line::{
 pub(crate) use sessions::fork_session;
 pub use sessions::{
     ClaimedSession, ForkPoint, ResumedSession, SessionDigest, SessionOrigin, SessionRead,
-    SessionSummary, StagedFork, checked_session_path, claim_new_session, first_user_snippet,
-    fork_origin, fork_points, inspect_session, inspect_session_for_writing, is_subagent_session,
-    load_session, load_session_snapshot, resume_session, session_digest, session_id_of,
-    session_origin, session_path, session_summary, sessions_by_recency, stage_fork_for_writing,
-    validate_session_id,
+    SessionSummary, StagedFork, checked_session_path, claim_new_session,
+    claim_new_session_avoiding, first_user_snippet, fork_origin, fork_points, inspect_session,
+    inspect_session_for_writing, is_subagent_session, load_session, load_session_snapshot,
+    resume_session, session_digest, session_id_of, session_origin, session_path, session_summary,
+    sessions_by_recency, stage_fork_for_writing, validate_session_id,
 };
 
 use line::{LineMeta, RolloutLine};

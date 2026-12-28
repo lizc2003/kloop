@@ -1335,6 +1335,53 @@ async fn thread_start_resolves_per_thread_cwd_and_model() {
     let _ = std::fs::remove_dir_all(&dirs.root);
 }
 
+/// Session ids are timestamps with one-second resolution, claimed per project
+/// directory; the server's thread table spans projects. Threads started in the
+/// same second for different projects must still get ids of their own.
+#[tokio::test]
+async fn threads_started_together_in_different_projects_get_distinct_ids() {
+    let dirs = test_dirs("same-second-projects");
+    let store = SessionStore::global(dirs.root.join("state"));
+    let mut client = start_server_with_config(ServerConfig::new(
+        factory(vec![vec![text("ok")]], dirs.offload.clone(), false),
+        ServerPaths {
+            store: store.clone(),
+        },
+    ));
+    client.initialize().await;
+
+    let mut projects = std::collections::HashMap::new();
+    for name in ["a", "b", "c", "d"] {
+        let project = dirs.root.join(name);
+        std::fs::create_dir_all(&project).unwrap();
+        let project = std::fs::canonicalize(project).unwrap();
+        let id = client
+            .request("thread/start", json!({"cwd": project}))
+            .await;
+        projects.insert(id, project);
+    }
+
+    let mut ids = std::collections::HashSet::new();
+    for _ in 0..projects.len() {
+        let response = client.recv().await;
+        assert!(response.get("error").is_none(), "{response}");
+        let project = &projects[&response["id"].as_i64().unwrap()];
+        let id = response["result"]["thread"]["id"].as_str().unwrap();
+        assert!(
+            store
+                .dirs(project)
+                .sessions
+                .join(format!("{id}.jsonl"))
+                .exists()
+        );
+        ids.insert(id.to_string());
+    }
+    assert_eq!(ids.len(), projects.len());
+
+    client.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dirs.root);
+}
+
 #[tokio::test]
 async fn provider_switch_commits_revision_before_next_turn_and_emits_event() {
     let dirs = test_dirs("provider-switch");

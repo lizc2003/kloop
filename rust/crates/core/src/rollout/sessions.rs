@@ -1116,7 +1116,17 @@ impl ClaimedSession {
 /// without a word could delete the other's conversation. Now the loser of
 /// the creation moves on to the next suffix.
 pub fn claim_new_session(sessions_dir: &Path) -> io::Result<ClaimedSession> {
-    claim_session_from(sessions_dir, &current_timestamp_id())
+    claim_new_session_avoiding(sessions_dir, |_| false)
+}
+
+/// [`claim_new_session`] for a caller whose ids must also be unique outside
+/// `sessions_dir`: the server keys live threads by id across projects, while
+/// each project has a sessions directory of its own.
+pub fn claim_new_session_avoiding(
+    sessions_dir: &Path,
+    in_use: impl Fn(&str) -> bool,
+) -> io::Result<ClaimedSession> {
+    claim_session_from(sessions_dir, &current_timestamp_id(), in_use)
 }
 
 fn current_timestamp_id() -> String {
@@ -1127,24 +1137,29 @@ fn current_timestamp_id() -> String {
     crate::utc::timestamp_id(secs)
 }
 
-fn claim_session_from(sessions_dir: &Path, base: &str) -> io::Result<ClaimedSession> {
+fn claim_session_from(
+    sessions_dir: &Path,
+    base: &str,
+    in_use: impl Fn(&str) -> bool,
+) -> io::Result<ClaimedSession> {
     std::fs::create_dir_all(sessions_dir)?;
     let mut id = base.to_string();
     let mut n = 2;
     loop {
-        let path = session_path(sessions_dir, &id);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(_) => return Ok(ClaimedSession { id, path }),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                id = format!("{base}-{n}");
-                n += 1;
+        if !in_use(&id) {
+            let path = session_path(sessions_dir, &id);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => return Ok(ClaimedSession { id, path }),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
         }
+        id = format!("{base}-{n}");
+        n += 1;
     }
 }
 
@@ -2448,7 +2463,10 @@ mod tests {
                 let (dir, barrier) = (dir.clone(), barrier.clone());
                 std::thread::spawn(move || {
                     barrier.wait();
-                    claim_session_from(&dir, base).unwrap().id().to_string()
+                    claim_session_from(&dir, base, |_| false)
+                        .unwrap()
+                        .id()
+                        .to_string()
                 })
             })
             .collect();
@@ -2461,6 +2479,25 @@ mod tests {
             "the taken base id is skipped, the rest are shared out"
         );
         assert!(ids.iter().all(|id| session_path(&dir, id).exists()));
+        cleanup(&path);
+    }
+
+    /// An id the caller already uses elsewhere is skipped like a taken file,
+    /// and skipping it leaves no file behind.
+    #[test]
+    fn a_claim_skips_ids_in_use_outside_the_directory() {
+        let path = temp_file("claim-in-use");
+        let dir = path.parent().unwrap().to_path_buf();
+        let base = "20260930-120000";
+        let second = format!("{base}-2");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(session_path(&dir, &second), b"").unwrap();
+
+        let claim = claim_session_from(&dir, base, |id| id == base).unwrap();
+
+        assert_eq!(claim.id(), format!("{base}-3"));
+        assert!(claim.path().exists());
+        assert!(!session_path(&dir, base).exists());
         cleanup(&path);
     }
 

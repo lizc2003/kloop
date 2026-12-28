@@ -336,7 +336,9 @@ component; path separators, traversal forms, absolute paths, control characters
 and symlinked session leaves are rejected before any session file is read or
 written. Every new session — CLI start, `/clear`, a fork, a server thread —
 claims its JSONL with that same create-new step, so a timestamp collision can
-neither truncate nor share an existing transcript.
+neither truncate nor share an existing transcript. The claim only covers one
+project's directory, while the server keys live threads by id across projects,
+so `thread/start` also skips the ids of its live and pending threads.
 
 可写 rollout 的租约在 Unix 上就是会话文件自身的跨进程独占 flock：会话文件从不
 被替换或 rename，inode 是稳定身份，所以没有 `.lock` 可累积，也没有“锁文件与
