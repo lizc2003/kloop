@@ -2415,6 +2415,50 @@ async fn legacy_session_without_route_timeline_is_rejected_without_migration() {
     let _ = std::fs::remove_dir_all(&dirs.root);
 }
 
+/// A resumed thread is bound to the id the client sent, and scheduled jobs
+/// match their session by exact id, so another casing must not open it.
+#[tokio::test]
+async fn a_thread_id_in_another_casing_is_refused() {
+    let dirs = test_dirs("thread-id-casing");
+    std::fs::create_dir_all(&dirs.sessions).unwrap();
+    let id = "20260930-120000-3kF9xYzAbCd";
+    let cwd = std::fs::canonicalize(&dirs.root).unwrap();
+    let mut rollout = Rollout::new_with_runtime_and_route(
+        dirs.sessions.join(format!("{id}.jsonl")),
+        SessionRuntime {
+            cwd: cwd.to_string_lossy().into_owned(),
+        },
+        &mock_route(),
+    )
+    .unwrap();
+    rollout
+        .append_message(&Message::user_text("hello"))
+        .unwrap();
+    drop(rollout);
+
+    let mut client = start_server(factory(Vec::new(), dirs.offload.clone(), false), &dirs);
+    client.initialize().await;
+    let other = id.to_ascii_lowercase();
+    for method in ["thread/read", "thread/resume", "thread/fork"] {
+        let request = client.request(method, json!({"thread_id": other})).await;
+        let response = client.recv_until(|m| m["id"] == request).await;
+        let error = &response.last().unwrap()["error"]["message"];
+        assert!(error.is_string(), "{method} accepted {other}: {response:?}");
+    }
+    let request = client
+        .request("thread/resume", json!({"thread_id": id}))
+        .await;
+    let response = client.recv_until(|m| m["id"] == request).await;
+    assert_eq!(
+        response.last().unwrap()["result"]["thread"]["id"],
+        id,
+        "{response:?}"
+    );
+
+    client.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dirs.root);
+}
+
 #[tokio::test]
 async fn read_methods_do_not_repair_torn_tail() {
     let dirs = test_dirs("read-only-tail");

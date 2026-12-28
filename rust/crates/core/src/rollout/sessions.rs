@@ -1172,18 +1172,48 @@ pub fn validate_session_id(id: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// The path `id` names in `sessions_dir`, whether or not it exists yet.
+///
+/// An existing file must be spelled exactly like `id`. A case-insensitive
+/// filesystem opens the same transcript for another casing, but everything
+/// bound to the session compares ids as strings: the session would open while
+/// its scheduled jobs silently stayed behind under the real id.
 pub fn checked_session_path(sessions_dir: &Path, id: &str) -> io::Result<PathBuf> {
     validate_session_id(id)?;
     let path = session_path(sessions_dir, id);
-    if let Ok(metadata) = std::fs::symlink_metadata(&path)
-        && (!metadata.file_type().is_file() || metadata.file_type().is_symlink())
-    {
+    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+        return Ok(path);
+    };
+    if !metadata.file_type().is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "session path is not a regular file",
         ));
     }
+    if let Some(actual) = other_casing_on_disk(sessions_dir, id)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("session ids are case-sensitive; did you mean '{actual}'?"),
+        ));
+    }
     Ok(path)
+}
+
+/// The id on disk when it differs from `id` only in ASCII case and no file is
+/// spelled exactly like `id`.
+fn other_casing_on_disk(sessions_dir: &Path, id: &str) -> io::Result<Option<String>> {
+    let wanted = format!("{id}.jsonl");
+    let mut other = None;
+    for entry in std::fs::read_dir(sessions_dir)? {
+        let name = entry?.file_name();
+        if name == wanted.as_str() {
+            return Ok(None);
+        }
+        if name.eq_ignore_ascii_case(&wanted) {
+            other = Some(session_id_of(Path::new(&name)));
+        }
+    }
+    Ok(other)
 }
 
 /// All session files, most recently modified first (modified = last active,
@@ -2532,6 +2562,34 @@ mod tests {
             let leaf = dir.join("link.jsonl");
             std::os::unix::fs::symlink(&target, &leaf).unwrap();
             assert!(checked_session_path(dir, "link").is_err());
+        }
+        cleanup(&path);
+    }
+
+    /// Only a case-insensitive filesystem resolves the other casing at all; on
+    /// any other one it names a session that does not exist.
+    #[test]
+    fn an_id_in_another_casing_does_not_name_the_session() {
+        let path = temp_file("id-casing");
+        let dir = path.parent().unwrap();
+        let id = "20260930-120000-3kF9xYzAbCd";
+        let other = "20260930-120000-3KF9xyzAbCd";
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(session_path(dir, id), b"").unwrap();
+
+        assert_eq!(
+            checked_session_path(dir, id).unwrap(),
+            session_path(dir, id)
+        );
+        if session_path(dir, other).exists() {
+            let error = checked_session_path(dir, other).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                format!("session ids are case-sensitive; did you mean '{id}'?")
+            );
+        } else {
+            assert!(!checked_session_path(dir, other).unwrap().exists());
         }
         cleanup(&path);
     }

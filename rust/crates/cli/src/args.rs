@@ -1055,6 +1055,29 @@ mod tests {
 
     /// A session listed by `--list-sessions --all` is not silently adopted into
     /// the wrong repository: the error names the project that owns it.
+    /// `--resume` and `--fork` share this lookup. An id typed in another casing
+    /// is refused even where the filesystem would open the same file.
+    #[test]
+    fn a_session_id_must_be_spelled_as_it_is_on_disk() {
+        let (store, here, _there) = two_project_store("casing");
+        let id = "20260930-120000-3kF9xYzAbCd";
+        std::fs::write(here.sessions.join(format!("{id}.jsonl")), b"").unwrap();
+
+        assert!(session_in_this_project(&store, &here, id).is_ok());
+        let other = id.to_ascii_lowercase();
+        let aliased = here.sessions.join(format!("{other}.jsonl")).exists();
+        let error = format!(
+            "{:#}",
+            session_in_this_project(&store, &here, &other).unwrap_err()
+        );
+        let expected = if aliased {
+            format!("did you mean '{id}'?")
+        } else {
+            format!("no session '{other}'")
+        };
+        assert!(error.contains(&expected), "{error}");
+    }
+
     #[test]
     fn resuming_another_projects_session_names_that_project() {
         let (store, here, _there) = two_project_store("owning");
