@@ -160,7 +160,7 @@ Kimi / OpenRouter 网关验证。
   用 `--headless` 跑“先用 `read_file` 读文件，再回答”的两轮请求，两个模型都答对了。rollout 里推理的签名都是
   `{"kind":"field","name":"reasoning_content"}`。另外在本地加了一个转发代理，只记录键和长度。它看到第二次请求的
   assistant 消息同时带着 `reasoning_content` 和 `tool_calls`，推理长度和存下来的一致，网关返回 200。
-- **未测：DeepSeek / GLM。** 现有凭据都走不了它们的 chat 路由：一把 key 只允许 responses 路由，另一个地址的
+- **未测：DeepSeek / GLM（2026-12-28 已补测，见文末）。** 现有凭据都走不了它们的 chat 路由：一把 key 只允许 responses 路由，另一个地址的
   chat 路由上没有这两个模型。所以“这类模型在工具调用轮次要求回放推理”这个动机，还没在真实端点上验证。
 - **未测：OpenRouter `reasoning_details`、Copilot `reasoning_opaque`、Kimi 方言。** 配置里没有这几个网关。
 - 配置注意：Messages 轨的 base_url 不带 `/v1`，同一网关改走 chat 路由时要自己补上，否则 404。
@@ -186,3 +186,22 @@ Kimi / OpenRouter 网关验证。
 合并、Kimi 只有加密条目的写回和端到端用例。两处修复都做过变异检查：逐一改回原样，对应用例失败。`cargo clippy
 -p kloop-provider --all-targets -- -D warnings`、fmt 通过。没有跑全量、parity，也没有真实 Kimi / OpenRouter
 网关可验。
+
+## 真实网关验证（二）：DeepSeek / GLM（2026-12-28）
+
+用户说明现有的一个网关也支持 chat 路由。临时 HOME 里的配置只放假 key，请求经本机回环代理转发，真 key 只在代理内存里；
+代理比对每次响应的 `reasoning_content` 和之后请求里带回的内容。每个模型两次 `--headless`：先连续读两个文件再回答，退出后
+`--resume` 再问一句。
+
+| 模型 | 工具轮次逐字回放 | 恢复会话后逐字回放 | 去掉推理重发同一请求 |
+|---|---|---|---|
+| `deepseek-v4.1-flash-1214` | 通过 | 通过 | 200，答案相同 |
+| `deepseek-v4.1-flash-1017` | 通过 | 通过 | 200，答案相同 |
+| `glm-5.3-flash` | 通过 | 通过 | 200，答案相同 |
+| `glm-5.3-flashx` | 未测 | 未测 | 未测 |
+
+- 三个模型的四次请求都返回 200，两次回答都对；签名都是 `{"kind":"field","name":"reasoning_content"}`。
+- `glm-5.3-flashx` 第一次请求就被网关以 403 拒绝（这把 key 的用途不允许走该路由），与回放无关。
+- 最后一列说明这个网关**不强制**要求回放，所以「工具调用轮次缺推理会被拒」这个动机仍没有在真实端点上得到证实。这里只确认
+  回放被接受、内容一致；每个模型只跑了一遍，没有比较回放对回答质量的影响。
+- OpenRouter `reasoning_details`、Copilot `reasoning_opaque`、Kimi 方言仍未测，没有对应网关。
