@@ -3929,6 +3929,63 @@ mod stop_tests {
         }
     }
 
+    /// Plan 333: the turn stops while a skill's first `!cmd` runs, as it does
+    /// when that command's sandbox escalation is answered No. The command
+    /// finishes; the next one does not even reach its pre-tool hook.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_during_a_skill_injection_keeps_the_next_one_from_its_hook() {
+        let (asks, _asked) = mpsc::unbounded_channel();
+        let (ctx, dir) = gated_ctx("stop-between-injections", Arc::new(Handing(asks)));
+        let mut cfg = ctx.cfg.test_clone();
+        cfg.permissions = Arc::new(
+            Permissions::new(Mode::Bypass, &PermissionRules::default(), dir.clone(), None).unwrap(),
+        );
+        cfg.skills = Arc::new(vec![crate::skills::Skill {
+            name: "two".into(),
+            description: "d".into(),
+            body: "!`touch first; until [ -e go ]; do sleep 0.01; done; touch done`\n\
+                   !`touch second`"
+                .into(),
+            ..Default::default()
+        }]);
+        cfg.hooks = Arc::new(crate::hooks::Hooks {
+            defs: vec![crate::hooks::HookDef {
+                event: crate::hooks::HookEvent::PreTool,
+                command: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    format!("echo ran >> '{}'", dir.join("hooks").display()),
+                ],
+                matcher: Some("bash".into()),
+                timeout_ms: 20_000,
+            }],
+        });
+        let ctx = ToolCtx {
+            cfg: Arc::new(cfg),
+            ..ctx
+        };
+        let call = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { run_tool("skill", json!({"name": "two"}), &ctx).await }
+        });
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !dir.join("first").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first command starts");
+        ctx.stop.cancel();
+        std::fs::write(dir.join("go"), "").unwrap();
+        let (out, is_error) = call.await.unwrap();
+        assert!(is_error, "{out}");
+        assert!(out.contains(NOT_RUN_STOPPED), "{out}");
+        assert!(dir.join("done").exists(), "a running command finishes");
+        assert_eq!(std::fs::read_to_string(dir.join("hooks")).unwrap(), "ran\n");
+        assert!(!dir.join("second").exists());
+    }
+
     /// An external tool nobody marked read-only. Each call reports in and then
     /// waits for one release.
     #[derive(Default)]

@@ -34,7 +34,8 @@ server/CLI 契约、parity、Windows、真实 API。详见 plan 333。
 补上「被丢弃的调用没有自己的结果」等三条，改坏判定的 39 种方式都能抓到。
 二次复审：沙箱升级获批后、重跑之前再查一次停止，已停止就保留沙箱内那次的结果；用例里等消息都加了超时。
 三次复审：等用户答复和启动前复查收成 `unless_stopped` / `turn_stopped` 两个共用函数，都走 `Signals::check`，取消一律优先于停止；
-skill 的 `!cmd` 原来完全不看停止，一并接上。教训 528。
+skill 的 `!cmd` 原来完全不看停止，一并接上。教训 528。四次复审：停止后不再跑下一条 `!cmd` 的 pre-tool hook；另两处只差同一次
+轮询内的先后，定为不修，判断标准写进 DESIGN `tools.md`。
 
 **Plan 332 ✅：取消后的工具结果说清有没有执行过（2026-12-25）**。Ctrl+C 后的结果分三种：没开始执行、只读调用
 （仍是裸 `interrupted`）、可能已生效。shell 与前台子 agent 改用类型化的 `Interrupted`，dispatch 按类型而不是文本识别；

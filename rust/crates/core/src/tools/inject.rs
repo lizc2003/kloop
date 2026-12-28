@@ -249,6 +249,11 @@ async fn run_gated_bash(
 ) -> Result<String> {
     let input = json!({ "command": command });
     if trigger == Trigger::Skill {
+        // The command before this one may have been answered No while it ran:
+        // like a call that has not started, this one does not reach its hook.
+        if super::turn_stopped(ctx)? {
+            bail!("!`{command}`: {}", super::NotRun::Stopped);
+        }
         super::run_pre_tool_hook("bash", &input, ctx)
             .await
             .map_err(|e| anyhow!("!`{command}`: {e:#}"))?;

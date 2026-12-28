@@ -338,9 +338,15 @@ the user or starts something new after asking: `exit_plan_mode`, a sandbox
 escalation's re-run, a skill's `` !`cmd` ``. Those, and the permission gate, wait
 through `unless_stopped` and look again with `turn_stopped`. Both go through
 `Signals::check`, so the cancellation wins everywhere; there is no second copy of
-the rule to keep in step. `CommitGate` stays outside: memory
-commits on a blocking thread, truly concurrent with a cancellation, so an atomic
-exchange picks the winner and `on_cancel` is told who won.
+the rule to keep in step.
+
+Where a check is needed: after every wait that comes before something new starts,
+a hook included. Not between two steps of the same synchronous code. A signal
+landing there comes out as if it had arrived just after the start, which is a
+legal order, and one more check would only move the gap.
+
+`CommitGate` stays outside: memory commits on a blocking thread, truly
+concurrent with a cancellation, so an atomic exchange picks the winner and `on_cancel` is told who won.
 
 The module's test walks every order of events for each kind of tool against this
 same code and checks the outcomes against separately kept facts. It covers the

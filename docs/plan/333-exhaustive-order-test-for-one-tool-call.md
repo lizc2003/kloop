@@ -170,3 +170,17 @@ server 与 CLI 契约、parity、Windows（`run_gated` 里的 PowerShell 路径�
 **验证**：core lib `tools::` 585 项与 `sandbox::`（两者中沙箱相关的 75 项单独跑，另 1 项忽略）、
 `agent::`/`rollout::`/`hooks::`/`memory::`/`permissions::` 513 项（另 1 项忽略），改动文件无 clippy 告警，fmt、
 `git diff --check`。未覆盖范围同上。
+
+## 四次复审（2026-12-28）
+
+评审指出三处，用户同意只修第一处：
+
+- **修**：skill 的第一条 `!cmd` 运行期间回合停止（例如它的升级询问答了 No），第二条仍会先跑 `pre_tool` hook，到审批才停。这不是
+  竞态，每次都会发生。改为进入每条 `!cmd` 时先查一次。用例在第一条运行时停止：第一条跑完，hook 只跑一次，第二条不执行；去掉检查，
+  hook 跑了两次。
+- **不修**：`!cmd` 审批返回到 bash 启动之间；`exit_plan_mode` 在同一次轮询里读到同意并切换模式。两处中间都没有等待，漏过的结果
+  等同于信号在启动（切换）之后才到，是合法的先后，再加检查只会把空隙往后挪。
+
+判断标准写进 `design/tools.md`：检查与启动之间有等待就要查，只是同一段同步代码里的先后就不查。
+
+**验证**：core lib `tools::` 586 项（沙箱相关的 37 项单独跑），改动文件无 clippy 告警，fmt、`git diff --check`。未覆盖范围同上。
