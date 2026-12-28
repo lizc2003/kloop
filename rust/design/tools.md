@@ -299,10 +299,11 @@ All three are `is_error`:
 | executing, `may_have_effects` false | `interrupted` |
 | executing or in its post-tool hook, `may_have_effects` true | `interrupted: the turn was interrupted while this call was running. It may have taken effect, fully or partly. If you continue this work, check the current state first and finish only what remains.` |
 
-"Executing" is recorded at the point where `tool_started` is journaled, from the
-same `may_have_effects` answer, and also for a Program's inner calls, which have
-no `tool_started`. It is conservative: a memory write still waiting for its lock
-and a shell cancelled just before its spawn both read "may have taken effect".
+"Executing" begins where `CallState::start` succeeds, right after `tool_started`
+is journaled and with the same `may_have_effects` answer; a Program's inner
+calls, which have no `tool_started`, go through it too. It is conservative: a
+memory write still waiting for its lock and a shell cancelled just before its
+spawn both read "may have taken effect".
 A tool that notices the cancellation itself returns the typed `Interrupted`
 error (foreground shells, a foreground sub-agent), which dispatch maps to the
 same three texts. `run_program` writes the third text itself so its resume hint,
@@ -314,19 +315,41 @@ lists: evidence for the wording, not a controlled result.
 
 Two orders are fixed when a cancellation lands together with something else.
 `run_one` polls the call before the token, so a call that already finished keeps
-its real result. Because of that, `run_gated` checks the token once more after
-the last gate: an approval answered in the same instant does not start the call.
-That check follows the `tool_started` line, so the line can exist for a call
-that never ran; the call has its own result, so pairing repair does not read it.
-A call cancelled before `run_one` begins runs no hook and shows no row.
+its real result. Because of that, `CallState::start` checks both tokens once
+more after the last gate: neither a cancellation nor another call's No (plan
+333) that lands after the approval lets the call start. That check follows the
+`tool_started` line, so the line can exist for a call that never ran; the call
+has its own result, so pairing repair does not read it. A call cancelled or
+stopped before `run_one` begins runs no hook and shows no row.
+
+### How one call ends (Plan 333)
+
+`tools/call_state.rs` makes these decisions in one place, with no IO and no
+waiting; `dispatch.rs` reports what happened and does what it is told.
+
+| question | answer |
+|---|---|
+| may it start? (`Signals::check`, before `run_one` begins and again in `start`) | no if cancelled, no if stopped; cancelled wins when both are set |
+| cancelled: drop the future or wait? (`on_cancel`) | wait if its own budget ran out, a foreground shell is executing, a local message was sent, a shell was handed to the background, or a memory commit won its race; otherwise drop |
+| which result? (`verdict`) | a success that came back is kept; else the timeout text if the budget ran out; else the call's own failure; else, for a dropped or `Interrupted` call, one of the three texts above |
+
+A stop does not reach a call that has started, except where the tool itself is
+waiting for the user (`exit_plan_mode`). `CommitGate` stays outside: memory
+commits on a blocking thread, truly concurrent with a cancellation, so an atomic
+exchange picks the winner and `on_cancel` is told who won.
+
+The module's test walks every order of events for each kind of tool against this
+same code and checks the outcomes against separately kept facts. It covers the
+decisions only. That the events are reported at the right moment, which side
+`select!` polls first and what `Drop` does are covered by the latch-driven
+dispatch tests.
 
 ### Dropped tool futures (Plan 249)
 
 Dispatch can drop a tool future at any await, not only at the two explicit
-"timed out / interrupted" results. Once the turn is cancelled, `run_one`'s
-`select!` keeps waiting only for a foreground Bash that already spawned, a
-committed local send, or an expired budget; every other call has its future
-dropped, and a tool that ignores cancellation may still be running. So a
+"timed out / interrupted" results. Once the turn is cancelled, only the calls
+`on_cancel` says to wait for (the table above) are kept; every other call has
+its future dropped, and a tool that ignores cancellation may still be running. So a
 resource created before that point is released by whoever owns it, never by
 code after the next `?`. Synchronous resources use
 `cleanup::RemoveFileOnDrop`: it is armed when the file is created and disarmed

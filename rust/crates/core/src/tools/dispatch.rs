@@ -7,9 +7,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::OnceLock;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -32,6 +30,14 @@ use super::ToolCtx;
 use super::agent_message;
 use super::background_executions;
 use super::bash;
+use super::call_state::CallState;
+use super::call_state::CommitRace;
+use super::call_state::Ending;
+use super::call_state::Hold;
+use super::call_state::NotRun;
+use super::call_state::OnCancel;
+use super::call_state::Signals;
+use super::call_state::Verdict;
 use super::catalog::analyze_shell_call;
 use super::catalog::find_source;
 use super::catalog::is_concurrency_safe_with;
@@ -92,7 +98,7 @@ struct PreparedExecution<'a> {
     verdict: &'a crate::permissions::Verdict,
     /// The one parse of this call's bash command, when it has one.
     facts: Option<&'a crate::shell::BashFacts>,
-    local_send_committed: &'a AtomicBool,
+    call: &'a Mutex<CallState>,
     memory_commit: Arc<CommitGate>,
 }
 
@@ -210,12 +216,6 @@ pub(crate) async fn dispatch_normalized_tools(
     results
 }
 
-/// A cancelled turn's call that never reached its executor. It does not say
-/// that calling again is safe: someone interrupted on purpose, and whether the
-/// call is still wanted is for the next message to decide.
-pub(super) const NOT_RUN_INTERRUPTED: &str =
-    "Not run: the turn was interrupted before this call ran.";
-
 /// A cancelled turn's call that was already executing and may have changed
 /// something. What it did is unknown here: a dropped future can leave a write
 /// or a server-side action to finish on its own.
@@ -243,22 +243,6 @@ impl std::fmt::Display for Interrupted {
 
 impl std::error::Error for Interrupted {}
 
-/// Set once, right before the executor runs: whether this call may have
-/// effects. Unset means the call never started.
-type ExecutionStart = OnceLock<bool>;
-
-/// The in-process cancellation result, by how far the call got. A killed
-/// session's orphans get their own two texts from rollout repair instead.
-fn interrupted(tool_use_id: &str, started: &ExecutionStart) -> ContentBlock {
-    let text = match started.get() {
-        None => NOT_RUN_INTERRUPTED,
-        // Nothing to check and nothing lost by asking again.
-        Some(false) => "interrupted",
-        Some(true) => INTERRUPTED_WHILE_RUNNING,
-    };
-    error_result(tool_use_id, text)
-}
-
 fn error_result(tool_use_id: &str, text: &str) -> ContentBlock {
     ContentBlock::ToolResult {
         tool_use_id: tool_use_id.into(),
@@ -267,9 +251,12 @@ fn error_result(tool_use_id: &str, text: &str) -> ContentBlock {
     }
 }
 
-/// A call the user's stop reached before it ran: never started, or its
-/// approval was still waiting when another one was answered No.
-pub(super) const NOT_RUN_STOPPED: &str = "Not run: the user stopped the turn before this call ran.";
+fn signals(ctx: &ToolCtx) -> Signals {
+    Signals {
+        cancelled: ctx.cancel.is_cancelled(),
+        stopped: ctx.stop.is_cancelled(),
+    }
+}
 
 /// Wait for an answer from the user unless the turn is stopped first. A prompt
 /// still queued behind the No that stopped the turn is withdrawn (its future is
@@ -570,7 +557,7 @@ impl PreparedCall {
             None => None,
         };
         match permission {
-            None => bail!(NOT_RUN_STOPPED),
+            None => bail!(NotRun::Stopped),
             Some(Ok(verdict)) => {
                 if let Some(notice) = &verdict.notice {
                     ctx.ui.emit(&Event::Note(notice.message.clone()));
@@ -611,8 +598,7 @@ async fn run_post_tool_hook(name: &str, input: &Value, execution: &ToolExecution
 
 /// Everything a cancelled turn is allowed to drop: the checks, the hooks, the
 /// permission wait and the execution itself. Cancellation kills this future
-/// outright unless one of the two flags says an irreversible commit is already
-/// under way, in which case [`run_one`] lets it finish.
+/// outright unless `call` says to wait for it.
 #[allow(clippy::too_many_arguments)]
 async fn run_gated(
     name: &str,
@@ -620,10 +606,8 @@ async fn run_gated(
     ctx: &ToolCtx,
     expected_program_source: Option<SourceCallBinding>,
     facts: Option<&crate::shell::BashFacts>,
-    foreground_shell_started: &AtomicBool,
-    local_send_committed: &AtomicBool,
+    call: &Mutex<CallState>,
     memory_commit: &Arc<CommitGate>,
-    started: &ExecutionStart,
     deadline: &CallDeadline,
 ) -> Result<ToolExecution> {
     reject_unavailable(name, ctx)?;
@@ -664,20 +648,21 @@ async fn run_gated(
     {
         journal.started().await;
     }
-    // `run_one` polls this future before it looks at the token, so an approval
-    // answered just as the turn was cancelled arrives here. An external source
-    // is handed no token: without this check its call would go out.
-    if ctx.cancel.is_cancelled() {
-        bail!(Interrupted::default());
-    }
-    started.set(effects).expect("a call starts once");
     let foreground_shell =
         name == "powershell" || (name == "bash" && !input["background"].as_bool().unwrap_or(false));
-    if foreground_shell {
-        foreground_shell_started.store(true, Ordering::Release);
-    }
+    let hold = if foreground_shell {
+        Hold::Executor
+    } else {
+        Hold::None
+    };
+    // Asked again here because the awaits since the approval let a cancellation
+    // or another call's No in, and `run_one` polls this future before it looks
+    // at the token. An external source is handed no token: without this check
+    // its call would go out.
+    call.lock().unwrap().start(signals(ctx), effects, hold)?;
     let executed = deadline
         .arm(
+            call,
             &ctx.cancel,
             execute_tool(
                 name,
@@ -688,7 +673,7 @@ async fn run_gated(
                     source: gate.expected,
                     verdict: &verdict,
                     facts,
-                    local_send_committed,
+                    call,
                     memory_commit: Arc::clone(memory_commit),
                 },
                 ctx,
@@ -697,11 +682,15 @@ async fn run_gated(
         )
         .await;
     // Dropped without stopping. There is no verdict to report and no aftermath
-    // to release; `report_timeout` replaces this text with the honest one.
+    // to release; the timeout text replaces this one.
     let execution = executed
         .unwrap_or_else(|| ToolExecution::from_result(Err(anyhow!("{name}: did not stop"))));
-    if foreground_shell && !execution.handoff {
-        foreground_shell_started.store(false, Ordering::Release);
+    {
+        let mut call = call.lock().unwrap();
+        if execution.handoff {
+            call.committed();
+        }
+        call.executed();
     }
     #[cfg(all(test, windows))]
     drop(powershell_executor_probe);
@@ -710,7 +699,7 @@ async fn run_gated(
     Ok(execution)
 }
 
-/// One call's time budget, and whether it ran out.
+/// One call's time budget.
 ///
 /// Armed around the executor alone, not around the whole gated run. The budget
 /// is for the work: pre-tool hooks, and above all a human deciding whether to
@@ -720,14 +709,12 @@ async fn run_gated(
 /// 3 304s, `write_file` at 211s), so this is not a hypothetical ordering.
 struct CallDeadline {
     budget: Option<Duration>,
-    expired: AtomicBool,
 }
 
 impl CallDeadline {
     fn new(name: &str, input: &Value, ctx: &ToolCtx) -> Self {
         Self {
             budget: call_timeout(name, input, ctx),
-            expired: AtomicBool::new(false),
         }
     }
 
@@ -747,7 +734,12 @@ impl CallDeadline {
     /// harness this design comes from cannot do at any price. That is why the
     /// order matters rather than the choice: whoever can stop cleanly does, and
     /// only whoever cannot gets dropped.
-    async fn arm<T>(&self, cancel: &CancellationToken, work: impl Future<Output = T>) -> Option<T> {
+    async fn arm<T>(
+        &self,
+        call: &Mutex<CallState>,
+        cancel: &CancellationToken,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
         let Some(budget) = self.budget else {
             return Some(work.await);
         };
@@ -756,7 +748,7 @@ impl CallDeadline {
             done = &mut work => return Some(done),
             _ = tokio::time::sleep(budget) => {}
         }
-        self.expired.store(true, Ordering::Release);
+        call.lock().unwrap().expire();
         cancel.cancel();
         // A call given 50ms to work gets 50ms to stop; one given five minutes
         // gets the full window. Scaling the smaller case is what keeps a test
@@ -764,10 +756,6 @@ impl CallDeadline {
         tokio::time::timeout(budget.min(CANCEL_SETTLE_GRACE), work)
             .await
             .ok()
-    }
-
-    fn expired(&self) -> bool {
-        self.expired.load(Ordering::Acquire)
     }
 }
 
@@ -783,47 +771,55 @@ struct Aftermath {
     path_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
-/// The gated run's verdict as the turn's `tool_result`. `None` is a
-/// cancellation that dropped the call; `started` says how far it had got.
+/// The gated run's outcome as the turn's `tool_result`. `None` is a
+/// cancellation that dropped the call; `call` says which result that makes.
 fn settle_execution(
     id: &str,
+    name: &str,
     gated: Option<Result<ToolExecution>>,
-    started: &ExecutionStart,
+    call: &CallState,
+    deadline: &CallDeadline,
 ) -> (ContentBlock, Aftermath) {
-    let failed = |e: anyhow::Error| {
-        if e.is::<Interrupted>() {
-            interrupted(id, started)
-        } else {
-            error_result(id, &format!("{e:#}"))
-        }
-    };
-    match gated {
-        None => (interrupted(id, started), Aftermath::default()),
-        Some(Ok(execution)) => {
-            let ToolExecution {
-                result,
+    let (outcome, aftermath) = match gated {
+        None => (None, Aftermath::default()),
+        Some(Err(error)) => (Some(Err(error)), Aftermath::default()),
+        Some(Ok(ToolExecution {
+            result,
+            file_state_update,
+            path_lock,
+            handoff: _,
+        })) => (
+            Some(result),
+            Aftermath {
                 file_state_update,
                 path_lock,
-                handoff: _,
-            } = execution;
-            let result = match result {
-                Ok(content) => ContentBlock::ToolResult {
-                    tool_use_id: id.into(),
-                    content,
-                    is_error: false,
-                },
-                Err(e) => failed(e),
-            };
-            (
-                result,
-                Aftermath {
-                    file_state_update,
-                    path_lock,
-                },
-            )
-        }
-        Some(Err(e)) => (failed(e), Aftermath::default()),
-    }
+            },
+        ),
+    };
+    let ending = match &outcome {
+        None => Ending::Dropped,
+        Some(Ok(_)) => Ending::Succeeded,
+        Some(Err(error)) if error.is::<Interrupted>() => Ending::Interrupted,
+        Some(Err(_)) => Ending::Failed,
+    };
+    let result = match call.verdict(ending) {
+        Verdict::Own => match outcome.expect("a dropped call has no result of its own") {
+            Ok(content) => ContentBlock::ToolResult {
+                tool_use_id: id.into(),
+                content,
+                is_error: false,
+            },
+            Err(error) => error_result(id, &format!("{error:#}")),
+        },
+        Verdict::NotRun(reason) => error_result(id, &reason.to_string()),
+        Verdict::Interrupted => error_result(id, "interrupted"),
+        Verdict::MayHaveTakenEffect => error_result(id, INTERRUPTED_WHILE_RUNNING),
+        Verdict::TimedOut => error_result(
+            id,
+            &timed_out(name, deadline.budget.expect("a budget expired")),
+        ),
+    };
+    (result, aftermath)
 }
 
 /// Append a model-visible notice to a finished tool result. Appending to the
@@ -844,34 +840,21 @@ fn append_notice(result: &mut ContentBlock, notice: &str) {
     }
 }
 
-/// Replace a timed-out call's verdict with one that says so.
-///
-/// Only when the call settled as a failure. A tool that honoured the
-/// cancellation and still finished its work did the work, and handing the model
-/// a timeout instead of the answer it has would be a lie that costs a round.
+/// What a call whose budget ran out says instead of its own failure.
 ///
 /// The wording is the honest part. This budget cancels; it does not kill. A
 /// tool that ignores its token is running still, and the model is told that
 /// rather than left to assume the process is gone — deepseek-harness documents
 /// the same limitation for the same mechanism.
-fn report_timeout(result: &mut ContentBlock, name: &str, deadline: Duration) {
-    let ContentBlock::ToolResult {
-        content, is_error, ..
-    } = result
-    else {
-        return;
-    };
-    if !*is_error {
-        return;
-    }
+fn timed_out(name: &str, deadline: Duration) -> String {
     // `{:?}` on a Duration prints "60s" / "40ms" rather than rounding a
     // sub-second budget to the "0s" that `as_secs` would.
-    *content = ToolResultContent::Text(format!(
+    format!(
         "{name}: timed out after {deadline:?}. The call was asked to cancel and this \
          result is what it settled to. Nothing killed it: a tool that does not honour \
          cancellation may still be running in the background, and its side effects \
          may still land."
-    ));
+    )
 }
 
 pub(super) async fn run_one(
@@ -885,11 +868,8 @@ pub(super) async fn run_one(
     // Checked here rather than in the batch loop so it also reaches a call that
     // sat behind the concurrency limiter, and a program's calls, which arrive
     // one by one. Such a call never showed a row, so it emits nothing either.
-    if ctx.cancel.is_cancelled() {
-        return error_result(&id, NOT_RUN_INTERRUPTED);
-    }
-    if ctx.stop.is_cancelled() {
-        return error_result(&id, NOT_RUN_STOPPED);
+    if let Err(not_run) = signals(&ctx).check() {
+        return error_result(&id, &not_run.to_string());
     }
     // This call's own cancellation scope. Cancelling the parent still reaches
     // it, so an interrupted turn behaves exactly as before; what the child buys
@@ -913,22 +893,10 @@ pub(super) async fn run_one(
             output: None,
         },
     });
-    // Once a foreground shell has spawned, its own cancellation branch must
-    // finish process-tree cleanup before we emit interrupted. A promoted shell
-    // keeps this set through the post-tool hook too: its receipt is the only
-    // handle to a tree that is still running. Earlier cancellation
-    // (hooks/permission) still drops the gated future, so no process can appear
-    // after the turn was cancelled.
-    let foreground_shell_started = AtomicBool::new(false);
-    // Local send is an irreversible in-memory commit. If cancellation lands
-    // during a post-hook, finish the paired queued result instead of reporting
-    // `interrupted` after the recipient mailbox already changed.
-    let local_send_committed = AtomicBool::new(false);
-    // Memory write/delete share one atomic decision with cancellation: once
-    // the store starts mutating disk, the dispatcher must collect the real
-    // result instead of replacing it with `interrupted`.
+    let call = Mutex::new(CallState::new());
+    // Memory write/delete runs on a blocking thread, truly concurrent with a
+    // cancellation, so one atomic decision settles which came first.
     let memory_commit = Arc::new(CommitGate::new());
-    let started = ExecutionStart::new();
     let deadline = CallDeadline::new(&name, &input, &ctx);
     let mut gated = Box::pin(run_gated(
         &name,
@@ -936,44 +904,31 @@ pub(super) async fn run_one(
         &ctx,
         expected_program_source,
         facts.as_deref(),
-        &foreground_shell_started,
-        &local_send_committed,
+        &call,
         &memory_commit,
-        &started,
         &deadline,
     ));
     let gated_result = tokio::select! {
         // A call that finished in the instant the turn was cancelled keeps its
-        // real result. `run_gated` re-checks the token before it executes, so
+        // real result. `run_gated` re-checks the tokens before it executes, so
         // polling it first cannot start a cancelled call.
         biased;
         result = &mut gated => Some(result),
         _ = ctx.cancel.cancelled() => {
-            // `deadline.expired` is what keeps our own cancellation from being
-            // read as the turn's. Without it a call still settling after its
-            // budget ran out would be dropped here and reported as interrupted
-            // — the same scoping deepseek-harness needs so a nested outer
-            // deadline reads as ordinary upstream cancellation.
-            let cancelled_before_commit = memory_commit.cancel();
-            if deadline.expired()
-                || foreground_shell_started.load(Ordering::Acquire)
-                || local_send_committed.load(Ordering::Acquire)
-                || !cancelled_before_commit
-            {
-                Some(gated.await)
+            let race = if memory_commit.cancel() {
+                CommitRace::CancelWon
             } else {
-                None
+                CommitRace::CommitWon
+            };
+            let decision = call.lock().unwrap().on_cancel(race);
+            match decision {
+                OnCancel::Settle => Some(gated.await),
+                OnCancel::Drop => None,
             }
         }
     };
-    let (mut result, aftermath) = settle_execution(&id, gated_result, &started);
-    if deadline.expired() {
-        report_timeout(
-            &mut result,
-            &name,
-            deadline.budget.expect("a budget expired"),
-        );
-    }
+    let (mut result, aftermath) =
+        settle_execution(&id, &name, gated_result, &call.lock().unwrap(), &deadline);
     // The model has a successful Read/Write/Edit only once the final tool_result
     // exists. Executor-local reads and work canceled while a post-hook runs do
     // not create write authority. Mutation executors clear authority before
@@ -1170,7 +1125,7 @@ fn execute_tool<'a>(
             Builtin::SendMessage => {
                 let result = agent_message::send_message_tool(input, ctx);
                 if result.is_ok() {
-                    prepared.local_send_committed.store(true, Ordering::Release);
+                    prepared.call.lock().unwrap().committed();
                 }
                 result
             }

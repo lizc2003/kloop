@@ -537,7 +537,10 @@ an `is_error` result saying the user stopped the turn to say what to do instead;
 calls in the same batch that have not started do not run (`Not run: …`) —
 including a contained write that would never have asked, since "stop" was said
 about the batch and not about asking; calls already running finish; no further
-round is sampled, and the turn ends `stopped`. Core keeps two refusals,
+round is sampled, and the turn ends `stopped`. A call has started once
+`CallState::start` lets it through, after every gate and right before its
+executor (plan 333): an approval already answered Yes does not count, so a No
+elsewhere in the turn still keeps that call from running. Core keeps two refusals,
 `Decision::Deny` (not this call, carry on) and `Decision::Stop`, because not
 every refusal comes from a person who will speak next:
 

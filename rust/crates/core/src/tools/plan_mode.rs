@@ -12,7 +12,7 @@ use anyhow::bail;
 use serde_json::Value;
 use serde_json::json;
 
-use super::NOT_RUN_STOPPED;
+use super::NotRun;
 use super::ToolCtx;
 use super::str_arg;
 use super::unless_stopped;
@@ -96,7 +96,7 @@ pub(super) async fn exit_plan_mode_tool(
     let plan = str_arg(input, "plan", "exit_plan_mode")?;
     let Some(outcome) = unless_stopped(&ctx.stop, perms.confirm_exit_plan(plan, ctx.depth)).await
     else {
-        bail!(NOT_RUN_STOPPED);
+        bail!(NotRun::Stopped);
     };
     match outcome {
         PlanExitOutcome::Approved(mode) => {

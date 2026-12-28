@@ -15,6 +15,7 @@ mod background_executions;
 mod background_registry;
 mod bash;
 mod builtin;
+mod call_state;
 mod catalog;
 mod codemode;
 mod contract;
@@ -103,6 +104,11 @@ pub use todo::TodoSnapshot;
 pub use todo::TodoStatus;
 // Siblings reach the split modules through these private bindings, exactly as
 // they reached the definitions when everything lived here.
+#[cfg(test)]
+use call_state::NOT_RUN_INTERRUPTED;
+#[cfg(test)]
+use call_state::NOT_RUN_STOPPED;
+use call_state::NotRun;
 use catalog::analyze_shell_call;
 use catalog::builtin_defs;
 #[cfg(test)]
@@ -120,9 +126,6 @@ use catalog::source_tool_deferral;
 use catalog::tool_name_is_inline;
 use dispatch::INTERRUPTED_WHILE_RUNNING;
 use dispatch::Interrupted;
-#[cfg(test)]
-use dispatch::NOT_RUN_INTERRUPTED;
-use dispatch::NOT_RUN_STOPPED;
 use dispatch::run_one;
 use dispatch::run_pre_tool_hook;
 use dispatch::unless_stopped;
@@ -3972,6 +3975,45 @@ mod stop_tests {
             assert_eq!(call.await.unwrap(), (NOT_RUN_INTERRUPTED.to_string(), true));
             assert_eq!(source.calls.load(Ordering::SeqCst), 0);
         }
+    }
+
+    /// Plan 333: another call's No can land after this one's approval came
+    /// back, while it waits for the session file to acknowledge `tool_started`.
+    /// The acknowledgement is the latch: it is given only once the stop is in.
+    #[tokio::test]
+    async fn a_stop_between_the_approval_and_the_start_runs_nothing() {
+        let source = Arc::new(Latched::default());
+        // A call that did start would finish and answer "acted", not hang.
+        source.release.notify_one();
+        let (ctx, _dir) = gated_ctx(
+            "stop-after-approval",
+            Arc::new(Answering {
+                decision: Decision::Allow(crate::permissions::ApprovalScope::Once),
+                asked: AtomicUsize::new(0),
+            }),
+        );
+        let mut ctx = with_source(ctx, source.clone());
+        let (journal, mut notes) = ToolJournal::channel(Default::default());
+        ctx.journal = Some(journal);
+        let call = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { run_tool("latch__act", json!({}), &ctx).await }
+        });
+        let mut kinds = Vec::new();
+        while !ctx.stop.is_cancelled() {
+            let (note, ack) = notes.recv().await.expect("the call reports in");
+            match note {
+                JournalNote::Approval { .. } => kinds.push("approval"),
+                JournalNote::Started { .. } => {
+                    kinds.push("started");
+                    ctx.stop.cancel();
+                }
+            }
+            ack.send(()).expect("the call waits for the line");
+        }
+        assert_eq!(call.await.unwrap(), (NOT_RUN_STOPPED.to_string(), true));
+        assert_eq!(kinds, ["approval", "started"]);
+        assert_eq!(source.calls.load(Ordering::SeqCst), 0);
     }
 
     #[cfg(unix)]
