@@ -152,6 +152,12 @@ pub const ESCALATION_STOPPED: &str = "\n[The user declined to run this outside k
     and stopped the turn to tell you what to do instead. Their next message says what they want; \
     do not retry this command unless they ask for it.]";
 
+/// Appended when the turn was stopped elsewhere before an escalation could be
+/// acted on: still unanswered, or approved a moment too late to re-run.
+pub const RERUN_STOPPED: &str = "\n[This is the result of the run inside kloop's sandbox. The user \
+    stopped the turn before the command could be run again with more access, so it was not. Their \
+    next message says what they want; do not retry this command unless they ask for it.]";
+
 /// Why one root remains writable when the active workspace changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WritableRootOrigin {

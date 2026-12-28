@@ -137,3 +137,16 @@ server 与 CLI 契约、parity、Windows（`run_gated` 里的 PowerShell 路径�
 
 **验证**：core lib `tools::` 581 项（真实沙箱相关的 36 项单独跑）、`agent::`/`rollout::`/`hooks::`/`memory::`/`permissions::`
 513 项（另 1 项忽略），改动文件无 clippy 告警，fmt、`git diff --check`。未覆盖范围同上。
+
+## 二次复审（2026-12-28）
+
+1. **升级重跑没有复查停止**。`ask_escalation` 收到同意后等审批记录落盘，期间别处答 No，回执返回后仍会起新进程，放宽沙箱和
+   脱离沙箱两条路径都是。改为落盘后再查一次，已停止就返回 `None`，两处调用方保留沙箱内那次的结果。去掉复查，两条路径都会
+   真的重跑，已分别确认。提问还没回答就被停止撤回时，原来写成「用户拒绝了」，与事实不符，现在两种情况共用新提示
+   `RERUN_STOPPED`。检查点在重跑开始处；之后还有启动日志监听等步骤，那时再收到停止，按已在执行处理，与第一次运行相同。
+2. **用例会挂住**。测试自己持有发送端，被测任务提前返回时 `recv()` 等不到关闭。新增 `testutil::recv_soon`（30 秒超时，报出在等
+   什么），`stop_tests` 里另外两条同样写法的用例一并改用。
+
+**验证**：core lib `tools::` 582 项与 `sandbox::`（两者中沙箱相关的 75 项单独跑，另 1 项忽略）、
+`agent::`/`rollout::`/`hooks::`/`memory::`/`permissions::` 513 项（另 1 项忽略），改动的行没有 clippy 告警，fmt、
+`git diff --check`。未覆盖范围同上。

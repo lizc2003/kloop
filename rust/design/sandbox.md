@@ -242,6 +242,12 @@ outside the sandbox") pushed it onto every `cargo test`; measured, it was 67 of
   走到这里的只剩会话中途切进 bypass 的调用）。升级结果携带实际放行来源；前缀区分
   用户批准、bypass 自动放行与已有升级授权，同时保留拒绝类型和证据。无人被询问时不写成
   “用户批准后重跑”。
+- **Stopped elsewhere** (plan 333): a re-run, widened or unsandboxed, is a new
+  start. If another call in the turn was answered No before this question was
+  answered, or after a Yes but before its record was written, nothing is re-run:
+  the contained run's result stands and says the user stopped the turn, not that
+  they declined. The check sits right before the re-run begins; from there on it
+  counts as running, like any started call.
 - **Nobody to ask** (headless, tests): neither is offered; the failure stands, and the result ends
   with a hint that names the boundary and points the model at the user — take a
   different approach, or say what access the command needs — never at a retry.

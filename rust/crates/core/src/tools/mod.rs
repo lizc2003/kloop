@@ -1105,6 +1105,18 @@ pub(crate) mod testutil {
         ctx
     }
 
+    /// The next message, or a failure that names it. A test usually holds a
+    /// sender itself, so a message that never comes would hang a bare `recv`.
+    pub(crate) async fn recv_soon<T>(
+        from: &mut tokio::sync::mpsc::UnboundedReceiver<T>,
+        what: &str,
+    ) -> T {
+        tokio::time::timeout(Duration::from_secs(30), from.recv())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting: {what}"))
+            .unwrap_or_else(|| panic!("channel closed: {what}"))
+    }
+
     /// Run a single tool call through the real dispatch path and return
     /// (text, is_error). A block result (an image) flattens to its text view;
     /// tests that need the raw blocks call dispatch_tools directly.
@@ -3847,7 +3859,7 @@ mod stop_tests {
             let ctx = ctx.clone();
             async move { run_tool("bash", json!({"command": "printf x > f.txt"}), &ctx).await }
         });
-        let reply = asked.recv().await.expect("the call asks");
+        let reply = recv_soon(&mut asked, "the call asks").await;
         assert!(!reply.is_closed());
 
         ctx.stop.cancel();
@@ -3967,7 +3979,7 @@ mod stop_tests {
                 let ctx = ctx.clone();
                 async move { run_tool("latch__act", json!({}), &ctx).await }
             });
-            let reply = asked.recv().await.expect("the call asks");
+            let reply = recv_soon(&mut asked, "the call asks").await;
             reply
                 .send(Decision::Allow(crate::permissions::ApprovalScope::Once))
                 .expect("the approval is still waited on");
@@ -3997,22 +4009,22 @@ mod stop_tests {
         };
 
         let approved = call();
-        let reply = asked.recv().await.expect("the first call asks");
+        let reply = recv_soon(&mut asked, "the first call asks").await;
         reply
             .send(Decision::Allow(crate::permissions::ApprovalScope::Once))
             .expect("the approval is still waited on");
-        let (note, written) = notes.recv().await.expect("the approval is noted");
+        let (note, written) = recv_soon(&mut notes, "the approval is noted").await;
         assert!(matches!(note, JournalNote::Approval { .. }));
         written.send(()).expect("the call waits for the line");
-        let (note, started_written) = notes.recv().await.expect("the start is noted");
+        let (note, started_written) = recv_soon(&mut notes, "the start is noted").await;
         assert!(matches!(note, JournalNote::Started { .. }));
 
         let refused = call();
-        let reply = asked.recv().await.expect("the second call asks");
+        let reply = recv_soon(&mut asked, "the second call asks").await;
         reply
             .send(Decision::Stop)
             .expect("the approval is still waited on");
-        let (note, refusal_written) = notes.recv().await.expect("the refusal is noted");
+        let (note, refusal_written) = recv_soon(&mut notes, "the refusal is noted").await;
         assert!(matches!(note, JournalNote::Approval { .. }));
 
         started_written

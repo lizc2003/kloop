@@ -700,13 +700,17 @@ pub(crate) async fn run_foreground_bash(
             .filter(|_| widenings < MAX_WIDENINGS)
             .and_then(|policy| capability_request(&denial, policy, command, facts));
         if let (Some(request), Some(current)) = (request, policy.clone()) {
-            let escalation = ask_escalation(
+            let Some(escalation) = ask_escalation(
                 ctx,
                 workspace
                     .permissions
                     .escalate_capability(command, &denial, &request, ctx.depth),
             )
-            .await?;
+            .await?
+            else {
+                hint = Some(sandbox::RERUN_STOPPED);
+                break;
+            };
             match escalation.outcome {
                 EscalationOutcome::Approved(approval) => {
                     widened.push_str(&sandbox::widened_prefix(
@@ -728,7 +732,7 @@ pub(crate) async fn run_foreground_bash(
         // The code-level escalation loop (codex's retry-on-denial): ask once,
         // and on approval re-run the command unsandboxed. The model has no way
         // out of the sandbox of its own (plan 283).
-        let escalation = ask_escalation(
+        let Some(escalation) = ask_escalation(
             ctx,
             workspace.permissions.escalate_sandbox_with_facts(
                 command,
@@ -737,7 +741,11 @@ pub(crate) async fn run_foreground_bash(
                 facts,
             ),
         )
-        .await?;
+        .await?
+        else {
+            hint = Some(sandbox::RERUN_STOPPED);
+            break;
+        };
         match escalation.outcome {
             EscalationOutcome::Approved(approval) => {
                 let raw = run(None).await?.output;
@@ -847,24 +855,19 @@ async fn contained_attempt(
     Ok(Attempt { output, denial })
 }
 
-/// Put an escalation question while the call can still be stopped. A prompt
-/// withdrawn by another call's stop leaves the sandboxed failure standing,
-/// exactly as a decline would; the turn is ending. Cancelling the turn itself
-/// withdraws it too, but ends the call as interrupted rather than let the
-/// stale failure read as an answer. A No answered here has stopped the turn by
-/// the time this returns.
+/// Put an escalation question while the call can still be stopped. `None` means
+/// another call's No got in first — before an answer, or before an approval
+/// could be acted on — so the sandboxed failure stands and nothing is re-run.
+/// Cancelling the turn itself withdraws the prompt too, but ends the call as
+/// interrupted rather than let the stale failure read as an answer. A No
+/// answered here has stopped the turn by the time this returns.
 async fn ask_escalation(
     ctx: &ToolCtx,
     asking: impl std::future::Future<Output = Escalation>,
-) -> Result<Escalation> {
+) -> Result<Option<Escalation>> {
     let escalation = tokio::select! {
         biased;
-        _ = ctx.stop.cancelled() => Escalation {
-            outcome: EscalationOutcome::Declined,
-            notice: None,
-            approval: None,
-            grants: Default::default(),
-        },
+        _ = ctx.stop.cancelled() => return Ok(None),
         _ = ctx.cancel.cancelled() => bail!(Interrupted::default()),
         escalation = asking => escalation,
     };
@@ -877,7 +880,9 @@ async fn ask_escalation(
     if let Some(notice) = &escalation.notice {
         ctx.ui.emit(&Event::Note(notice.message.clone()));
     }
-    Ok(escalation)
+    // A re-run is a new process: the wait above may have let a stop in.
+    let approved = matches!(escalation.outcome, EscalationOutcome::Approved(_));
+    Ok((!(approved && ctx.stop.is_cancelled())).then_some(escalation))
 }
 
 /// The sandbox widening that would answer this refusal, if one can: the
@@ -1529,10 +1534,10 @@ mod tests {
             let (ctx, refusal) = (ctx.clone(), refusal.clone());
             async move { super::ask_escalation(&ctx, async { refusal }).await }
         });
-        let (_, written) = notes.recv().await.expect("the refusal is noted");
+        let (_, written) = recv_soon(&mut notes, "the refusal is noted").await;
         assert!(ctx.stop.is_cancelled());
         written.send(()).expect("the call waits for the line");
-        assert_eq!(asking.await.unwrap().unwrap(), refusal);
+        assert_eq!(asking.await.unwrap().unwrap(), Some(refusal));
     }
 
     /// The kill path still exists for plan mode and scheduled checks. Call the
@@ -3983,6 +3988,59 @@ mod tests {
             assert!(ctx.stop.is_cancelled());
             assert!(!target.exists());
             assert_eq!(asked.load(Ordering::SeqCst), 1);
+        }
+
+        /// Approve an escalation, then stop the turn while the approval is
+        /// still waiting to be written down. Returns the call's text.
+        async fn stopped_after_escalation_approval(
+            mut ctx: crate::tools::ToolCtx,
+            command: String,
+        ) -> String {
+            use crate::tools::JournalNote;
+            let (journal, mut notes) = crate::tools::ToolJournal::channel(Default::default());
+            ctx.journal = Some(journal);
+            let call = tokio::spawn({
+                let ctx = ctx.clone();
+                async move { run_tool("bash", bash_input(&command), &ctx).await }
+            });
+            let (note, written) = recv_soon(&mut notes, "the start is noted").await;
+            assert!(matches!(note, JournalNote::Started { .. }));
+            written.send(()).expect("the call waits for the line");
+            let (note, written) = recv_soon(&mut notes, "the approval is noted").await;
+            assert!(matches!(note, JournalNote::Approval { .. }));
+            ctx.stop.cancel();
+            written.send(()).expect("the call waits for the line");
+            let (out, is_error) = call.await.unwrap();
+            assert!(!is_error, "{out}");
+            out
+        }
+
+        /// Plan 333: an approved escalation does not start a new process once
+        /// the turn is stopped, on either path. The sandboxed run's own result
+        /// is kept, and nobody is said to have declined.
+        #[tokio::test]
+        async fn a_stop_after_the_escalation_yes_keeps_the_sandboxed_result() {
+            if crate::sandbox::skip_nested_seatbelt_test() {
+                return;
+            }
+            for (tag, unsandboxed) in [("esc-late-widen", false), ("esc-late-bare", true)] {
+                let (mut ctx, asked) = escalating_ctx(
+                    tag,
+                    crate::permissions::Decision::Allow(crate::permissions::ApprovalScope::Once),
+                );
+                let dir = outside_dir(tag);
+                if unsandboxed {
+                    ctx = deny_writes_to(ctx, &dir);
+                }
+                let target = dir.join("late.txt");
+                let _ = std::fs::remove_file(&target);
+                let command = format!("echo late > {}", target.display());
+                let out = stopped_after_escalation_approval(ctx, command).await;
+                assert!(out.contains("Operation not permitted"), "{tag}: {out}");
+                assert!(out.ends_with(crate::sandbox::RERUN_STOPPED), "{tag}: {out}");
+                assert!(!target.exists(), "{tag}: {out}");
+                assert_eq!(asked.load(Ordering::SeqCst), 1, "{tag}: {out}");
+            }
         }
 
         /// End-to-end through the real dispatch gate: with auto_allow, a

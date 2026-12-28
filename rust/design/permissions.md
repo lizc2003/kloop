@@ -542,7 +542,8 @@ round is sampled, and the turn ends `stopped`. A call has started once
 executor (plan 333): an approval already answered Yes does not count, so a No
 elsewhere in the turn still keeps that call from running. For the same reason
 the refused call, or a refused sandbox escalation, sets the stop before it waits
-for its approval record to be written, not after. Core keeps two refusals,
+for its approval record to be written, not after. A sandbox escalation's re-run
+is checked the same way ("Stopped elsewhere" in `sandbox.md`). Core keeps two refusals,
 `Decision::Deny` (not this call, carry on) and `Decision::Stop`, because not
 every refusal comes from a person who will speak next:
 
