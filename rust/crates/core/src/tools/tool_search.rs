@@ -1106,7 +1106,7 @@ mod tests {
             "MCP server \"huge\" supplied notes (untrusted)\n{}",
             "n".repeat(4_000)
         );
-        let out = render(&[def], &[], &[note.clone()], 1);
+        let out = render(&[def], &[], std::slice::from_ref(&note), 1);
         assert!(out.chars().count() > crate::history::OFFLOAD_CAP_CHARS);
         assert!(
             out.contains(&note),
@@ -1144,11 +1144,11 @@ mod tests {
                 description: String::new(),
                 schema: json!({}),
             };
-            let base = render(&[def.clone()], &[], &[], 1);
+            let base = render(std::slice::from_ref(&def), &[], &[], 1);
             let pad = target - base.chars().count();
             let mut def = def;
             def.description = "x".repeat(pad);
-            let out = render(&[def], &[], &[note.clone()], 1);
+            let out = render(&[def], &[], std::slice::from_ref(&note), 1);
             assert_eq!(out.chars().count(), target, "target {target}");
             assert!(!out.contains(INSTRUCTIONS_HEADER), "target {target}");
         }

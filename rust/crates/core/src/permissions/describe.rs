@@ -387,9 +387,7 @@ pub(super) fn clipped_detail(name: &str, input: &Value) -> String {
 /// are shown, and they are attributed to the server: an untrusted annotation
 /// must not read like kloop's own verdict (plan 303 review).
 fn annotation_notice(source: Option<SourceApproval>) -> Option<String> {
-    let Some(source) = source else {
-        return None;
-    };
+    let source = source?;
     let mut tags = Vec::new();
     if source.read_only {
         tags.push("read-only");

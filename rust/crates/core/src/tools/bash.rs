@@ -2598,6 +2598,7 @@ mod tests {
             10_000,
             &ctx,
             crate::permissions::Protection::Unchecked,
+            /*promotion*/ None,
         )
         .await
         .unwrap();

@@ -769,11 +769,9 @@ fn debug_descendants(
         // The root executes user code only after the debugger continues its
         // initial breakpoint. A cancelled/dropped caller must stop the tree
         // instead of forwarding that event (plan 326 review).
-        if cancel.is_some_and(|cancelled| cancelled()) {
-            if !cancelling {
-                cancelling = true;
-                terminate_jobs(jobs);
-            }
+        if cancel.is_some_and(|cancelled| cancelled()) && !cancelling {
+            cancelling = true;
+            terminate_jobs(jobs);
         }
 
         let mut event_failure = None;
@@ -1310,10 +1308,9 @@ fn environment_block(
         environment.remove(&EnvKey::from(name));
     }
     if debug_descendants {
-        let key = EnvKey::from(OsString::from(NO_DEBUG_HEAP));
-        if !environment.contains_key(&key) {
-            environment.insert(key, OsString::from("1"));
-        }
+        environment
+            .entry(EnvKey::from(OsString::from(NO_DEBUG_HEAP)))
+            .or_insert_with(|| OsString::from("1"));
     }
     if batch_script {
         // A batch script launched by cmd.exe would otherwise resolve the bare

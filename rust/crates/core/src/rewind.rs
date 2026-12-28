@@ -76,6 +76,7 @@ pub async fn rewind(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn rewind_with_publish(
     cfg: &Config,
     history: &mut History,
@@ -105,6 +106,7 @@ async fn rewind_with_publish(
     outcome
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn rewind_inner(
     cfg: &Config,
     history: &mut History,

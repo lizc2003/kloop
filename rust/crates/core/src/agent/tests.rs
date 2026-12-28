@@ -6458,7 +6458,10 @@ async fn assert_mixed_steering_keeps_background_inputs_durable(input: Option<Mes
         reason: None,
         detail: None,
     });
-    assert_eq!(*recorder.0.lock().unwrap(), [scheduled_event.clone()]);
+    assert_eq!(
+        *recorder.0.lock().unwrap(),
+        std::slice::from_ref(&scheduled_event)
+    );
 
     cancel.cancel();
     let (outcome, mut history) = tokio::time::timeout(std::time::Duration::from_secs(2), task)

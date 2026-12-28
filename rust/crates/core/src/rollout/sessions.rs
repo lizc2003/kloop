@@ -319,11 +319,11 @@ impl StagedFork {
 
 impl Drop for StagedFork {
     fn drop(&mut self) {
-        if let Some(temporary) = self.temporary.as_mut() {
-            if !path_is_same_file(&self.cleanup, temporary.as_ref()) {
-                // Never delete whatever now occupies the temp path.
-                temporary.disable_cleanup(true);
-            }
+        if let Some(temporary) = self.temporary.as_mut()
+            && !path_is_same_file(&self.cleanup, temporary.as_ref())
+        {
+            // Never delete whatever now occupies the temp path.
+            temporary.disable_cleanup(true);
         }
     }
 }

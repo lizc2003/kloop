@@ -793,6 +793,7 @@ mod wire_tests {
         // A root-relative entry is not cwd-relative; it is kept and made
         // explicit against the child cwd.
         #[cfg(windows)]
+        #[allow(clippy::join_absolute_paths)]
         expected.push(root.join(r"\tools"));
         expected.push(second);
         assert_eq!(

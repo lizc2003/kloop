@@ -170,9 +170,7 @@ fn sanitize_instructions(value: &Value) -> Option<String> {
     let raw = value.as_str()?;
     let mut clean = String::with_capacity(raw.len().min(MAX_INSTRUCTIONS_BYTES));
     for character in raw.chars() {
-        if character == '\n' || character == '\t' {
-            clean.push(character);
-        } else if !is_invisible_or_bidi(character) {
+        if character == '\n' || character == '\t' || !is_invisible_or_bidi(character) {
             clean.push(character);
         }
     }
@@ -771,7 +769,7 @@ fn base64_decoded_len(encoded: &str) -> Option<usize> {
     if bytes.is_empty() {
         return Some(0);
     }
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return None;
     }
     let padding = if bytes.ends_with(b"==") {

@@ -1224,6 +1224,7 @@ impl Permissions {
         self.project.matches_allow(name, call)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn ask_user(
         &self,
         name: &str,

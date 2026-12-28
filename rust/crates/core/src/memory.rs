@@ -315,10 +315,10 @@ impl MemoryStore {
         let _lock = crate::state_lock::StateLock::acquire(&lock_path)?;
         check_cancelled(cancel)?;
         let path = self.path(name);
-        if let Ok(metadata) = std::fs::symlink_metadata(&path) {
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                bail!("memory entry '{name}' is not a regular file");
-            }
+        if let Ok(metadata) = std::fs::symlink_metadata(&path)
+            && (metadata.file_type().is_symlink() || !metadata.is_file())
+        {
+            bail!("memory entry '{name}' is not a regular file");
         }
         let created = !path.exists();
         let encoded = format!(

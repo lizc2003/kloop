@@ -1487,20 +1487,20 @@ fn quoted_text(line: &str, keep_quoted: impl Fn(&str) -> bool) -> String {
         let ch = chars[index];
         // An apostrophe inside a word ("can't") is wording, not a quote
         // opener; treating it as one swallowed the rest of the line.
-        if matches!(ch, '\'' | '"') && !previous.is_some_and(|previous| previous.is_alphanumeric())
+        if matches!(ch, '\'' | '"')
+            && !previous.is_some_and(|previous| previous.is_alphanumeric())
+            && let Some(offset) = chars[index + 1..].iter().position(|&closing| closing == ch)
         {
-            if let Some(offset) = chars[index + 1..].iter().position(|&closing| closing == ch) {
-                let end = index + 1 + offset;
-                let content: String = chars[index + 1..end].iter().collect();
-                out.push(' ');
-                if keep_quoted(&content) {
-                    out.push_str(&content);
-                }
-                out.push(' ');
-                previous = Some(ch);
-                index = end + 1;
-                continue;
+            let end = index + 1 + offset;
+            let content: String = chars[index + 1..end].iter().collect();
+            out.push(' ');
+            if keep_quoted(&content) {
+                out.push_str(&content);
             }
+            out.push(' ');
+            previous = Some(ch);
+            index = end + 1;
+            continue;
         }
         out.push(ch);
         previous = Some(ch);

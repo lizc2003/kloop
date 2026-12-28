@@ -1416,7 +1416,7 @@ pub fn strip_wrappers(argv: &[String]) -> Vec<String> {
 /// deny 与危险判定保留每个已定位的包装器及其命令；只有定位失败时才尝试剩余起点。
 /// 参数替换的未知身份由词事实承载，不能把已定位命令的数据参数猜成另一个命令。
 /// 视图是原 argv 的子切片，不复制参数；每一层包装器都保留，没有数量上限。
-pub(crate) fn risk_wrapper_views<'a>(argv: &'a [String]) -> Vec<&'a [String]> {
+pub(crate) fn risk_wrapper_views(argv: &[String]) -> Vec<&[String]> {
     let analysis = analyze_wrappers(argv);
     // 每个已定位的包装器本身也可能被显式 deny，继续剥离不能抹掉这份证据。
     let mut views: Vec<&[String]> = analysis.wrapper_commands.clone();
@@ -2160,10 +2160,7 @@ mod tests {
             let input = argv(input);
             let views = risk_wrapper_views(&input);
             let expected = argv(expected);
-            assert!(
-                views.iter().any(|view| *view == expected.as_slice()),
-                "{input:?}: {views:?}"
-            );
+            assert!(views.contains(&expected.as_slice()), "{input:?}: {views:?}");
         }
         assert!(
             analyze_wrappers(&argv(&["xargs", "--process-slot-var=HOME", "printenv"]))
