@@ -720,10 +720,7 @@ pub(crate) async fn run_foreground_bash(
                     continue;
                 }
                 EscalationOutcome::Declined => hint = Some(sandbox::CAPABILITY_DECLINED),
-                EscalationOutcome::Stopped => {
-                    ctx.stop.cancel();
-                    hint = Some(sandbox::CAPABILITY_STOPPED);
-                }
+                EscalationOutcome::Stopped => hint = Some(sandbox::CAPABILITY_STOPPED),
                 EscalationOutcome::NotAttempted => hint = Some(sandbox::DENIAL_HINT),
             }
             break;
@@ -759,10 +756,7 @@ pub(crate) async fn run_foreground_bash(
                 });
             }
             EscalationOutcome::Declined => hint = Some(sandbox::ESCALATION_DECLINED),
-            EscalationOutcome::Stopped => {
-                ctx.stop.cancel();
-                hint = Some(sandbox::ESCALATION_STOPPED);
-            }
+            EscalationOutcome::Stopped => hint = Some(sandbox::ESCALATION_STOPPED),
             EscalationOutcome::NotAttempted => hint = Some(sandbox::DENIAL_HINT),
         }
         break;
@@ -857,7 +851,8 @@ async fn contained_attempt(
 /// withdrawn by another call's stop leaves the sandboxed failure standing,
 /// exactly as a decline would; the turn is ending. Cancelling the turn itself
 /// withdraws it too, but ends the call as interrupted rather than let the
-/// stale failure read as an answer.
+/// stale failure read as an answer. A No answered here has stopped the turn by
+/// the time this returns.
 async fn ask_escalation(
     ctx: &ToolCtx,
     asking: impl std::future::Future<Output = Escalation>,
@@ -873,6 +868,11 @@ async fn ask_escalation(
         _ = ctx.cancel.cancelled() => bail!(Interrupted::default()),
         escalation = asking => escalation,
     };
+    // A No stops the turn before the wait for the session file, or a sibling
+    // acknowledged first would still start.
+    if escalation.outcome == EscalationOutcome::Stopped {
+        ctx.stop.cancel();
+    }
     ctx.journal_approval(escalation.approval.clone()).await;
     if let Some(notice) = &escalation.notice {
         ctx.ui.emit(&Event::Note(notice.message.clone()));
@@ -1501,6 +1501,39 @@ mod tests {
     use std::path::Path;
     #[cfg(unix)]
     use std::sync::Arc;
+
+    /// Plan 333: the turn is stopped before the refusal's own line is written,
+    /// so an approved sibling acknowledged first does not start.
+    #[tokio::test]
+    async fn an_escalation_no_stops_the_turn_before_its_line_is_written() {
+        use crate::permissions::*;
+        let mut ctx = test_ctx(0, "esc-stop-order");
+        let (journal, mut notes) = crate::tools::ToolJournal::channel(Default::default());
+        ctx.journal = Some(journal.for_call("b1"));
+        let refusal = Escalation {
+            outcome: EscalationOutcome::Stopped,
+            notice: None,
+            approval: Some(ApprovalRecord {
+                door: ApprovalDoor::Escalation,
+                tool: "bash".into(),
+                reason: AskReason::Uncontained,
+                detail: "make install".into(),
+                keys: Vec::new(),
+                rules: Vec::new(),
+                offered: vec![ApprovalScope::Once],
+                answer: ApprovalAnswer::Stopped,
+            }),
+            grants: Default::default(),
+        };
+        let asking = tokio::spawn({
+            let (ctx, refusal) = (ctx.clone(), refusal.clone());
+            async move { super::ask_escalation(&ctx, async { refusal }).await }
+        });
+        let (_, written) = notes.recv().await.expect("the refusal is noted");
+        assert!(ctx.stop.is_cancelled());
+        written.send(()).expect("the call waits for the line");
+        assert_eq!(asking.await.unwrap().unwrap(), refusal);
+    }
 
     /// The kill path still exists for plan mode and scheduled checks. Call the
     /// executor directly so these tests do not depend on the gate choosing it;

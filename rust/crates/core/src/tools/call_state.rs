@@ -505,6 +505,13 @@ mod tests {
         if after.expired && after.dropped_at.is_some() {
             return Some("a call out of budget gets its grace to settle in");
         }
+        if after.dropped_at.is_some() && result == Verdict::Own {
+            return Some("a dropped call has no result of its own to hand back");
+        }
+        if after.expired && after.returned != Some(Ending::Succeeded) && result != Verdict::TimedOut
+        {
+            return Some("a call that failed after its budget ran out says so");
+        }
         // Plan 332's exception: a cancellation during the post-tool hook drops
         // a result that nothing irrevocable depends on.
         let dropped_in_hook = after.dropped_at == Some(Stage::PostHook);
@@ -517,16 +524,19 @@ mod tests {
             {
                 return Some("a failure of the call's own is kept");
             }
+            Some(Ending::Interrupted) if result == Verdict::Own => {
+                return Some("a call cut short says how far it got");
+            }
             _ => {}
-        }
-        if after.expired && !matches!(result, Verdict::Own | Verdict::TimedOut) {
-            return Some("an expired budget is not reported as an interruption");
         }
         let supported = match result {
             Verdict::Own => true,
             Verdict::NotRun(NotRun::Stopped) => after.stopped,
             Verdict::NotRun(NotRun::Interrupted) => after.cancelled,
-            Verdict::Interrupted | Verdict::MayHaveTakenEffect => after.started && after.cancelled,
+            Verdict::Interrupted => after.started && after.cancelled,
+            Verdict::MayHaveTakenEffect => {
+                after.started && after.cancelled && tool.may_have_effects()
+            }
             Verdict::TimedOut => after.expired,
         };
         (!supported).then_some("a result names a reason that happened")

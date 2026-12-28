@@ -3977,42 +3977,52 @@ mod stop_tests {
         }
     }
 
-    /// Plan 333: another call's No can land after this one's approval came
-    /// back, while it waits for the session file to acknowledge `tool_started`.
-    /// The acknowledgement is the latch: it is given only once the stop is in.
+    /// Plan 333: a No reaches a sibling whose approval already came back and
+    /// which only waits for the session file. The sibling's `tool_started` is
+    /// acknowledged while the refusal's own line is still unwritten, so the
+    /// stop must not wait for that line.
     #[tokio::test]
-    async fn a_stop_between_the_approval_and_the_start_runs_nothing() {
+    async fn a_no_stops_an_approved_call_that_has_not_started() {
         let source = Arc::new(Latched::default());
         // A call that did start would finish and answer "acted", not hang.
         source.release.notify_one();
-        let (ctx, _dir) = gated_ctx(
-            "stop-after-approval",
-            Arc::new(Answering {
-                decision: Decision::Allow(crate::permissions::ApprovalScope::Once),
-                asked: AtomicUsize::new(0),
-            }),
-        );
+        let (asks, mut asked) = mpsc::unbounded_channel();
+        let (ctx, _dir) = gated_ctx("no-after-approval", Arc::new(Handing(asks)));
         let mut ctx = with_source(ctx, source.clone());
         let (journal, mut notes) = ToolJournal::channel(Default::default());
         ctx.journal = Some(journal);
-        let call = tokio::spawn({
+        let call = || {
             let ctx = ctx.clone();
-            async move { run_tool("latch__act", json!({}), &ctx).await }
-        });
-        let mut kinds = Vec::new();
-        while !ctx.stop.is_cancelled() {
-            let (note, ack) = notes.recv().await.expect("the call reports in");
-            match note {
-                JournalNote::Approval { .. } => kinds.push("approval"),
-                JournalNote::Started { .. } => {
-                    kinds.push("started");
-                    ctx.stop.cancel();
-                }
-            }
-            ack.send(()).expect("the call waits for the line");
-        }
-        assert_eq!(call.await.unwrap(), (NOT_RUN_STOPPED.to_string(), true));
-        assert_eq!(kinds, ["approval", "started"]);
+            tokio::spawn(async move { run_tool("latch__act", json!({}), &ctx).await })
+        };
+
+        let approved = call();
+        let reply = asked.recv().await.expect("the first call asks");
+        reply
+            .send(Decision::Allow(crate::permissions::ApprovalScope::Once))
+            .expect("the approval is still waited on");
+        let (note, written) = notes.recv().await.expect("the approval is noted");
+        assert!(matches!(note, JournalNote::Approval { .. }));
+        written.send(()).expect("the call waits for the line");
+        let (note, started_written) = notes.recv().await.expect("the start is noted");
+        assert!(matches!(note, JournalNote::Started { .. }));
+
+        let refused = call();
+        let reply = asked.recv().await.expect("the second call asks");
+        reply
+            .send(Decision::Stop)
+            .expect("the approval is still waited on");
+        let (note, refusal_written) = notes.recv().await.expect("the refusal is noted");
+        assert!(matches!(note, JournalNote::Approval { .. }));
+
+        started_written
+            .send(())
+            .expect("the call waits for the line");
+        assert_eq!(approved.await.unwrap(), (NOT_RUN_STOPPED.to_string(), true));
+        refusal_written
+            .send(())
+            .expect("the call waits for the line");
+        assert_eq!(refused.await.unwrap(), (user_stop("latch__act"), true));
         assert_eq!(source.calls.load(Ordering::SeqCst), 0);
     }
 

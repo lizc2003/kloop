@@ -123,3 +123,17 @@ shell 不能被丢下；超时后要给宽限；结果说的原因必须真的�
 **验证**：core lib `tools::` 580 项（真实沙箱相关的 36 项单独跑）、`agent::`/`rollout::`/`hooks::`/`memory::` 262 项，现有断言
 都没有改；`cargo clippy -p kloop-core --all-targets` 在改动的文件里没有告警；fmt、`git diff --check`。未跑 workspace 全量、
 server 与 CLI 契约、parity、Windows（`run_gated` 里的 PowerShell 路径只在本机编译过）、真实 API。
+
+## 复审修订（2026-12-28）
+
+1. **停止传播得太晚**。`authorize` 收到 No 后先等审批记录落盘，再设置 `ctx.stop`；这期间另一个已批准的调用先拿到
+   `tool_started` 的回执，就能通过新加的检查并执行。原用例直接设置 `ctx.stop`，正好跳过这段。改为先设置停止再等落盘。bash 的
+   `ask_escalation` 是同一个写法，一并改了，两个调用方不再各自设置。原用例换成两个并发调用，由真实的 `Decision::Stop` 触发，
+   并压住 No 的落盘回执；升级询问另加一条。把两处顺序改回去，两条都失败，前者的工具真的执行了。
+2. **穷举接受了交付不了的结果**。规则无条件接受 `Own`，而被丢弃的调用没有自己的结果，dispatch 会 panic。补三条规则：被丢弃的
+   调用不能报 `Own`；超时后失败的必须报超时；工具自己报告被中断的不能原样交回。「可能已生效」也只允许用在可能有副作用的调用上。
+
+反向验证改为把 `verdict` 六个分支各自换成其余五种结果（30 种），加上其他条件逐个去掉（9 种），39 种全部被抓到。
+
+**验证**：core lib `tools::` 581 项（真实沙箱相关的 36 项单独跑）、`agent::`/`rollout::`/`hooks::`/`memory::`/`permissions::`
+513 项（另 1 项忽略），改动文件无 clippy 告警，fmt、`git diff --check`。未覆盖范围同上。

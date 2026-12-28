@@ -551,6 +551,11 @@ impl PreparedCall {
         .await;
         let permission = match gated {
             Some(outcome) => {
+                // Before the wait for the session file: a sibling acknowledged
+                // first would otherwise still see the turn running and start.
+                if matches!(outcome.result, Err(Refusal::Stopped)) {
+                    ctx.stop.cancel();
+                }
                 ctx.journal_approval(outcome.approvals).await;
                 Some(outcome.result)
             }
@@ -565,10 +570,7 @@ impl PreparedCall {
                 Ok(verdict)
             }
             Some(Err(Refusal::Denied(reason))) => bail!(reason),
-            Some(Err(Refusal::Stopped)) => {
-                ctx.stop.cancel();
-                bail!(user_stop(name));
-            }
+            Some(Err(Refusal::Stopped)) => bail!(user_stop(name)),
         }
     }
 }

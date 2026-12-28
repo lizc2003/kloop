@@ -540,7 +540,9 @@ about the batch and not about asking; calls already running finish; no further
 round is sampled, and the turn ends `stopped`. A call has started once
 `CallState::start` lets it through, after every gate and right before its
 executor (plan 333): an approval already answered Yes does not count, so a No
-elsewhere in the turn still keeps that call from running. Core keeps two refusals,
+elsewhere in the turn still keeps that call from running. For the same reason
+the refused call, or a refused sandbox escalation, sets the stop before it waits
+for its approval record to be written, not after. Core keeps two refusals,
 `Decision::Deny` (not this call, carry on) and `Decision::Stop`, because not
 every refusal comes from a person who will speak next:
 
