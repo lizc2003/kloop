@@ -391,6 +391,7 @@ codex 拉取式增量观察。
 |---|---|---|---|
 | 用户自定义 commands 目录 + `!cmd`/`@file` 注入 | cc 单家(已折进 skills) | **✅ Plan 36（2026-07-16）** | 已完成 |
 | skills 余项(effort/bundled 懒解压/paths/远程 skills/开关字段) | cc 单家 | plan 28 挂账清单 | 生态兼容痛感 |
+| 按完成条件持续运行（`/goal`） | 双家 | **plan 334 已立（2026-12-29）**：检查命令看退出码，没有命令时用独立模型判断 | 用户 2026-12-29 选做 |
 | plain 前端 steering enqueue | — | 平台事实(阻塞读),接受 | TUI/server 已覆盖 |
 
 ### 13. 前端(TUI / plain / server)——🟡 功能齐、打磨差距最大
