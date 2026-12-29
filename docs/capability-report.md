@@ -381,7 +381,9 @@ codex 拉取式增量观察。
 | MCP resources list/read/directory | cc 单家 + 协议生态 | **✅ Plan 54（2026-07-31）**：独立 deferred surface、catalog/read/directory wire、有界分页/内容、错误与人工批准边界 | 已完成 |
 | MCP resource templates / prompts / @-mention UX | cc 单家 | 未立；Plan 54 只闭合 resources | 生态需求 |
 | HTTP server notification subscription | 协议生态 | 未立；Plan 54 对无 notification stream 明示 startup catalog 固定 | dynamic remote catalog 需求 |
-| server-initiated request / sampling / elicitation / roots | 协议生态 | 未立；现有 Transport 只承诺 client-originated request/notify | 双向 MCP 需求 |
+| 2026-07-28 版协议（无握手、无会话） | 协议生态 | **plan 335 已立（2026-12-29），待触发**：先握手，被拒绝再试新版 | 要接只支持新版的服务器 |
+| server-initiated request / elicitation | 协议生态 | 未立；2026-07-28 版改为在结果里索要输入 | 有服务器需要 |
+| sampling / roots | 协议生态 | ⛔ 不做：2026-07-28 版已弃用，规范要求新实现不要再加（2026-12-29） | — |
 | 旧版 SSE 传输 | cc legacy,codex 不做 | ⛔ 不做 | — |
 | MCP server 模式(kloop 自身作为 server) | cc 单家 | 未立 | 被集成需求 |
 
