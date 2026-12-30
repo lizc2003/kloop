@@ -158,6 +158,12 @@ metadata cannot steer the hand-off into a local handler or share mount. The CLI
 builds the opener command through the same check and hands the OS the parsed
 URL, not the raw string, so parsing quirks cannot make it open a different
 address than the one that was validated.
+
+登录始终认准同一个授权服务器（plan 335）。元数据里的 `issuer` 必须与查询时用的值逐字相同，缺失也不行；不同就不用这份元数据，
+换下一个查询地址，都不行才报错。找不到受保护资源的元数据而退回服务器源站时，同样按源站校验。回调的 `state` 对上之后、兑换授权码
+之前再看 `iss`：带了就必须与 `issuer` 逐字相同，元数据声明会带（`authorization_response_iss_parameter_supported`）却没带也算不符。
+不符就结束登录，不请求 token 端点，也不显示回调里的错误文字。动态注册声明 `application_type: "native"`，因为回调在本机地址。
+
 The browser hand-off never goes
 through a shell: on Windows it is `rundll32 url.dll,FileProtocolHandler <url>`,
 so the `&`-joined authorization query stays one argument instead of being split

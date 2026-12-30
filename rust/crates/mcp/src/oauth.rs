@@ -102,6 +102,11 @@ pub struct LoginOutcome {
 /// Endpoints resolved from RFC 8414 authorization-server metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AuthServerMetadata {
+    /// Equal to the issuer the document was looked up for; the redirect must
+    /// name the same one (RFC 9207).
+    issuer: String,
+    /// The server promises to name itself in every redirect.
+    iss_in_redirect: bool,
     authorization_endpoint: String,
     token_endpoint: String,
     registration_endpoint: Option<String>,
@@ -253,9 +258,13 @@ async fn fetch_prm(http: &reqwest::Client, prm_url: &str) -> Result<(String, Opt
 
 /// Step 3: fetch the authorization-server metadata for `issuer`. Tries the
 /// path-aware RFC 8414 variants first (path-scoped issuers are common), falling
-/// back to OIDC discovery, until one returns usable endpoints.
+/// back to OIDC discovery, until one returns usable endpoints. A document that
+/// names another issuer is never used (RFC 8414 §3.3): it would let whoever
+/// serves it borrow that issuer's identity. A variant that ignores the path
+/// answers for the root issuer, so the remaining variants are still tried.
 async fn fetch_as_metadata(http: &reqwest::Client, issuer: &str) -> Result<AuthServerMetadata> {
     let mut last_err = None;
+    let mut wrong_issuer = None;
     for candidate in as_metadata_candidates(issuer)? {
         let response = http
             .get(&candidate)
@@ -265,7 +274,19 @@ async fn fetch_as_metadata(http: &reqwest::Client, issuer: &str) -> Result<AuthS
         match response {
             Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
                 Ok(doc) => {
-                    let Some(meta) = parse_as_metadata(&doc) else {
+                    if doc["issuer"] != *issuer {
+                        // Debug-quoted: the value is the server's and ends up
+                        // on the terminal.
+                        let named = match doc["issuer"].as_str() {
+                            Some(named) => format!("issuer {named:?}"),
+                            None => "no issuer".to_string(),
+                        };
+                        wrong_issuer.get_or_insert_with(|| {
+                            anyhow!("{candidate}: metadata names {named}, expected {issuer:?}")
+                        });
+                        continue;
+                    }
+                    let Some(meta) = parse_as_metadata(&doc, issuer) else {
                         last_err = Some(anyhow!("{candidate}: metadata missing endpoints"));
                         continue;
                     };
@@ -283,13 +304,18 @@ async fn fetch_as_metadata(http: &reqwest::Client, issuer: &str) -> Result<AuthS
             Err(e) => last_err = Some(anyhow!("{candidate}: {e}")),
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow!("no authorization-server metadata for {issuer}")))
+    // The likelier cause than a later variant's 404.
+    Err(wrong_issuer
+        .or(last_err)
+        .unwrap_or_else(|| anyhow!("no authorization-server metadata for {issuer}")))
 }
 
-fn parse_as_metadata(doc: &Value) -> Option<AuthServerMetadata> {
+fn parse_as_metadata(doc: &Value, issuer: &str) -> Option<AuthServerMetadata> {
     let authorization_endpoint = doc["authorization_endpoint"].as_str()?.to_string();
     let token_endpoint = doc["token_endpoint"].as_str()?.to_string();
     Some(AuthServerMetadata {
+        issuer: issuer.to_string(),
+        iss_in_redirect: doc["authorization_response_iss_parameter_supported"] == true,
         authorization_endpoint,
         token_endpoint,
         registration_endpoint: doc["registration_endpoint"].as_str().map(str::to_string),
@@ -352,7 +378,8 @@ fn as_metadata_candidates(issuer: &str) -> Result<Vec<String>> {
 // ---------------------------------------------------------------------------
 
 /// Register a public client (`token_endpoint_auth_method: "none"`) and return
-/// its `client_id`. Used only when no client_id was preconfigured.
+/// its `client_id`. `native` is what permits a loopback redirect: a server may
+/// assume `web` when it is left out and refuse the redirect URI. Used only when no client_id was preconfigured.
 async fn register_client(
     http: &reqwest::Client,
     registration_endpoint: &str,
@@ -360,6 +387,7 @@ async fn register_client(
 ) -> Result<String> {
     let body = json!({
         "client_name": "kloop",
+        "application_type": "native",
         "redirect_uris": [redirect_uri],
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
@@ -413,6 +441,25 @@ fn build_authorize_url(
     Ok(url.into())
 }
 
+/// What the redirect of this login must carry.
+#[derive(Clone, Copy)]
+struct ExpectedRedirect<'a> {
+    state: &'a str,
+    issuer: &'a str,
+    iss_required: bool,
+}
+
+impl ExpectedRedirect<'_> {
+    /// RFC 9207: compared as plain strings, and required only from a server
+    /// that announced it.
+    fn issuer_matches(&self, iss: Option<&String>) -> bool {
+        match iss {
+            Some(iss) => iss == self.issuer,
+            None => !self.iss_required,
+        }
+    }
+}
+
 /// Wait for the browser to hit the loopback redirect, returning the `code` once
 /// the `state` matches. Ignores any other request (favicon, root, a wrong
 /// state, an idle pre-connect) and keeps waiting: aborting on one stray local
@@ -420,7 +467,7 @@ fn build_authorize_url(
 /// `timeout` overall and `connection_timeout` per connection.
 async fn await_callback(
     listener: TcpListener,
-    expected_state: &str,
+    expected: ExpectedRedirect<'_>,
     timeout: Duration,
     connection_timeout: Duration,
 ) -> Result<String> {
@@ -435,7 +482,7 @@ async fn await_callback(
             .await?;
             let outcome = tokio::time::timeout(
                 connection_timeout,
-                handle_callback_connection(&mut stream, expected_state),
+                handle_callback_connection(&mut stream, expected),
             )
             .await;
             match outcome {
@@ -478,11 +525,11 @@ fn transient_accept_error(error: &std::io::Error) -> bool {
 
 /// One loopback connection. `Ok(Some(code))` is the authorization code,
 /// `Ok(None)` a request to ignore (including a read error on this connection),
-/// and `Err` the authorization server's own `error=` redirect (with a matching
-/// state), which ends the login.
+/// and `Err` a redirect of this flow (the state matches) that ends the login:
+/// the authorization server's own `error=`, or one from another issuer.
 async fn handle_callback_connection<S>(
     stream: &mut S,
-    expected_state: &str,
+    expected: ExpectedRedirect<'_>,
 ) -> Result<Option<String>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -496,7 +543,18 @@ where
     let params = parse_query(target);
     let state_matches = params
         .get("state")
-        .is_some_and(|state| state == expected_state);
+        .is_some_and(|state| state == expected.state);
+    // Before anything in the response is used or shown: a code from another
+    // server must not reach the token endpoint, nor its error the user.
+    let answers = params.contains_key("code") || params.contains_key("error");
+    if state_matches && answers && !expected.issuer_matches(params.get("iss")) {
+        write_response(stream, "Authorization failed", "You can close this window.").await;
+        bail!(
+            "the redirect does not name the authorization server this login started with ({:?}); \
+             nothing was sent to the token endpoint",
+            expected.issuer
+        );
+    }
     if let Some(error) = params.get("error") {
         if !state_matches {
             // A forged error redirect (or one for another flow) must not end
@@ -667,7 +725,11 @@ pub async fn login(
     open_url(&authorize_url)?;
     let code = await_callback(
         listener,
-        &state,
+        ExpectedRedirect {
+            state: &state,
+            issuer: &meta.issuer,
+            iss_required: meta.iss_in_redirect,
+        },
         CALLBACK_TIMEOUT,
         CALLBACK_CONNECTION_TIMEOUT,
     )
@@ -1521,10 +1583,21 @@ mod tests {
         registration_endpoint: Option<&str>,
     ) -> AuthServerMetadata {
         AuthServerMetadata {
+            issuer: "https://as.example.com".to_string(),
+            iss_in_redirect: false,
             authorization_endpoint: authorization_endpoint.to_string(),
             token_endpoint: token_endpoint.to_string(),
             registration_endpoint: registration_endpoint.map(str::to_string),
             scopes_supported: None,
+        }
+    }
+
+    /// A login against a server that does not name itself in redirects.
+    fn redirect(state: &str) -> ExpectedRedirect<'_> {
+        ExpectedRedirect {
+            state,
+            issuer: "https://as.example.com",
+            iss_required: false,
         }
     }
 
@@ -1693,6 +1766,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/.well-known/oauth-authorization-server/tenant"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issuer": format!("{base}/tenant"),
                 "authorization_endpoint": format!("{base}/authorize"),
                 "token_endpoint": format!("{base}/token"),
                 "registration_endpoint": format!("{base}/register"),
@@ -1716,6 +1790,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/.well-known/oauth-authorization-server"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issuer": base.clone(),
                 "authorization_endpoint": "file:///tmp/authorize",
                 "token_endpoint": format!("{base}/token"),
             })))
@@ -1726,6 +1801,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/.well-known/openid-configuration"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issuer": base.clone(),
                 "authorization_endpoint": format!("{base}/authorize"),
                 "token_endpoint": format!("{base}/token"),
             })))
@@ -1752,6 +1828,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/.well-known/oauth-authorization-server"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issuer": base.clone(),
                 "authorization_endpoint": "not a url?secret=query-token",
                 "token_endpoint": format!("{base}/token"),
             })))
@@ -1768,12 +1845,76 @@ mod tests {
         assert!(!err.contains("secret"), "{err}");
     }
 
+    async fn serve_metadata(server: &MockServer, at: &str, issuer: Value) {
+        let base = server.uri();
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issuer": issuer,
+                "authorization_endpoint": format!("{base}{at}/authorize"),
+                "token_endpoint": format!("{base}/token"),
+            })))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn metadata_of_another_issuer_is_refused() {
+        for named in [
+            json!("https://honest.example\u{1b}[2J"),
+            json!(null),
+            // Simple string comparison: no trailing-slash forgiveness.
+            json!("{base}/"),
+        ] {
+            let server = MockServer::start().await;
+            let base = server.uri();
+            let named = match named.as_str() {
+                Some(text) => json!(text.replace("{base}", &base)),
+                None => named,
+            };
+            serve_metadata(&server, "/.well-known/oauth-authorization-server", named).await;
+            let err = fetch_as_metadata(&reqwest::Client::new(), &base)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("expected"), "not the later 404: {err}");
+            assert!(!err.contains('\u{1b}'), "{err:?}");
+        }
+    }
+
+    /// The first variant ignores the tenant and answers for the root issuer;
+    /// the nested one has the right document.
+    #[tokio::test]
+    async fn a_mismatched_variant_does_not_hide_the_matching_one() {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        let nested = "/tenant/.well-known/oauth-authorization-server";
+        let root = "/.well-known/oauth-authorization-server/tenant";
+        serve_metadata(&server, root, json!(base)).await;
+        serve_metadata(&server, nested, json!(format!("{base}/tenant"))).await;
+        let meta = fetch_as_metadata(&reqwest::Client::new(), &format!("{base}/tenant"))
+            .await
+            .unwrap();
+        assert_eq!(
+            meta,
+            AuthServerMetadata {
+                issuer: format!("{base}/tenant"),
+                iss_in_redirect: false,
+                authorization_endpoint: format!("{base}{nested}/authorize"),
+                token_endpoint: format!("{base}/token"),
+                registration_endpoint: None,
+                scopes_supported: None,
+            }
+        );
+    }
+
     #[tokio::test]
     async fn dynamic_registration_returns_client_id() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/register"))
             .and(body_string_contains("authorization_code"))
+            .and(body_string_contains(r#""application_type":"native""#))
             .respond_with(ResponseTemplate::new(201).set_body_json(json!({
                 "client_id": "dcr-client-1",
             })))
@@ -1804,7 +1945,7 @@ mod tests {
         });
         let code = await_callback(
             listener,
-            "st",
+            redirect("st"),
             Duration::from_secs(5),
             Duration::from_secs(1),
         )
@@ -1836,7 +1977,7 @@ mod tests {
         });
         let code = await_callback(
             listener,
-            "expected",
+            redirect("expected"),
             Duration::from_secs(5),
             Duration::from_secs(1),
         )
@@ -1860,7 +2001,7 @@ mod tests {
         });
         let error = await_callback(
             listener,
-            "st",
+            redirect("st"),
             Duration::from_secs(5),
             Duration::from_secs(1),
         )
@@ -1888,7 +2029,7 @@ mod tests {
         let started = std::time::Instant::now();
         let code = await_callback(
             listener,
-            "st",
+            redirect("st"),
             Duration::from_secs(5),
             Duration::from_millis(200),
         )
@@ -1904,7 +2045,7 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let error = await_callback(
             listener,
-            "s",
+            redirect("s"),
             Duration::from_millis(50),
             Duration::from_secs(1),
         )
@@ -2695,8 +2836,9 @@ mod tests {
 
     /// Full login over a mock AS: discovery + DCR + token exchange, with the
     /// `open_url` hook driving the loopback callback (as a browser would).
-    #[tokio::test]
-    async fn login_end_to_end_via_mock_server() {
+    /// `answer` is the redirect's query besides `state`, `{base}` being the
+    /// issuer. Returns the outcome and how often a token was asked for.
+    async fn mock_login(iss_supported: bool, answer: &str) -> (Result<LoginOutcome>, usize) {
         let server = MockServer::start().await;
         let base = server.uri();
         Mock::given(method("GET"))
@@ -2722,9 +2864,11 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/.well-known/oauth-authorization-server"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issuer": base.clone(),
                 "authorization_endpoint": format!("{base}/authorize"),
                 "token_endpoint": format!("{base}/token"),
                 "registration_endpoint": format!("{base}/register"),
+                "authorization_response_iss_parameter_supported": iss_supported,
             })))
             .mount(&server)
             .await;
@@ -2746,6 +2890,7 @@ mod tests {
 
         // The "browser": parse the port from the authorize URL's redirect_uri
         // and hit the loopback callback with the matching state.
+        let answer = answer.replace("{base}", &base);
         let open = |authorize_url: &str| -> Result<()> {
             let url = Url::parse(authorize_url).unwrap();
             let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
@@ -2755,21 +2900,69 @@ mod tests {
             tokio::spawn(async move {
                 let _ = reqwest::Client::new()
                     .get(format!(
-                        "http://127.0.0.1:{port}/callback?code=auth-code&state={state}"
+                        "http://127.0.0.1:{port}/callback?{answer}&state={state}"
                     ))
                     .send()
                     .await;
             });
             Ok(())
         };
-        let outcome = login(&format!("{base}/mcp"), None, &[], open)
+        let outcome = login(&format!("{base}/mcp"), None, &[], open).await;
+        if let Ok(outcome) = &outcome {
+            assert_eq!(outcome.client_id, "dcr-42");
+            assert_eq!(outcome.token.access_token, "at-final");
+            assert_eq!(outcome.token.refresh_token.as_deref(), Some("rt-final"));
+            assert_eq!(outcome.token_endpoint, format!("{base}/token"));
+            assert_eq!(outcome.resource, format!("{base}/mcp"));
+        }
+        let exchanges = server
+            .received_requests()
             .await
-            .unwrap();
-        assert_eq!(outcome.client_id, "dcr-42");
-        assert_eq!(outcome.token.access_token, "at-final");
-        assert_eq!(outcome.token.refresh_token.as_deref(), Some("rt-final"));
-        assert_eq!(outcome.token_endpoint, format!("{base}/token"));
-        assert_eq!(outcome.resource, format!("{base}/mcp"));
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/token")
+            .count();
+        (outcome, exchanges)
+    }
+
+    #[tokio::test]
+    async fn login_end_to_end_via_mock_server() {
+        for (iss_supported, answer) in [
+            (false, "code=auth-code"),
+            (false, "code=auth-code&iss={base}"),
+            (true, "code=auth-code&iss={base}"),
+        ] {
+            let (outcome, exchanges) = mock_login(iss_supported, answer).await;
+            outcome.unwrap();
+            assert_eq!(exchanges, 1);
+        }
+    }
+
+    /// RFC 9207: the code of another server never reaches the token endpoint,
+    /// and neither does its error text reach the user.
+    #[tokio::test]
+    async fn a_redirect_from_another_issuer_ends_the_login_before_the_exchange() {
+        for (iss_supported, answer) in [
+            (true, "code=auth-code"),
+            (true, "code=auth-code&iss=https://other.example"),
+            (false, "code=auth-code&iss=https://other.example"),
+            (false, "code=auth-code&iss={base}/"),
+            (false, "code=auth-code&iss="),
+            (true, "error=access_denied&error_description=call-us"),
+            (
+                false,
+                "error=access_denied&error_description=call-us&iss=https://other.example",
+            ),
+        ] {
+            let (outcome, exchanges) = mock_login(iss_supported, answer).await;
+            let error = format!("{:#}", outcome.unwrap_err());
+            assert!(error.contains("does not name"), "{answer}: {error}");
+            assert!(
+                !error.contains("denied") && !error.contains("call-us"),
+                "{error}"
+            );
+            assert_eq!(exchanges, 0, "{answer}");
+        }
     }
 
     /// A stray loopback connection that fails while reading is not the browser
@@ -2812,7 +3005,7 @@ mod tests {
 
         let mut stream = ResetStream;
         assert_eq!(
-            handle_callback_connection(&mut stream, "state")
+            handle_callback_connection(&mut stream, redirect("state"))
                 .await
                 .unwrap(),
             None
