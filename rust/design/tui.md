@@ -609,8 +609,8 @@ long history scrolls straight into native scrollback, so a resumed session
 starts with its recent conversation visible instead of a blank screen. What it
 replays is the conversation, not the plumbing (plan 116): a user-role message is
 not necessarily the user talking — the inbox reinjects sub-agent results,
-background program/workflow/shell reports, scheduled prompts and peer messages as
-user text so the model folds them in, hook stdout and harness reminders
+background program/workflow/shell reports, scheduled prompts, goal continuations
+and peer messages as user text so the model folds them in, hook stdout and harness reminders
 (todos, changed reads, truncation/stream-resume/structured-output nudges) ride
 the same way, compaction swaps a folded prefix for its runtime-written
 anchors, a summary marker and restored files, and a summarizing rewind opens

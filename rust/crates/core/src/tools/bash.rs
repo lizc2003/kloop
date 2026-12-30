@@ -409,7 +409,7 @@ pub(in crate::tools) async fn bash_tool_with_timeout(
 }
 
 /// The executor's whole sandbox decision: the gate's plan, read verbatim.
-fn sandbox_for(
+pub(super) fn sandbox_for(
     verdict: &crate::permissions::Verdict,
     workspace: &EffectiveWorkspace,
 ) -> Option<Arc<SandboxPolicy>> {
@@ -521,10 +521,15 @@ fn judge_denial(
 
 /// What one foreground run left behind: the model-facing text, and whether the
 /// command that produced it (the escalated re-run, when there was one)
-/// succeeded. A scheduled check needs the second without parsing the first.
+/// succeeded. A scheduled check needs the second without parsing the first, and
+/// a `/goal` check the exit status and the raw output too.
 pub(crate) struct ForegroundRun {
     pub(crate) text: String,
     pub(crate) success: bool,
+    /// The sandbox refused something in the run `text` shows, and nobody let it
+    /// through: its status may be the sandbox's doing, not the command's.
+    pub(crate) sandbox_blocked: bool,
+    pub(super) output: ForegroundOutput,
     /// The command was promoted to the background registry; `text` is the
     /// receipt that dispatch must preserve across cancellation.
     pub(crate) promoted: bool,
@@ -624,7 +629,9 @@ pub(crate) async fn run_foreground_bash(
         return Ok(ForegroundRun {
             text,
             success,
+            sandbox_blocked: attempt.denial.is_some(),
             promoted: attempt.output.promoted.is_some(),
+            output: attempt.output,
         });
     }
     // A remembered escalation is consent to run this command uncontained, so
@@ -675,7 +682,9 @@ pub(crate) async fn run_foreground_bash(
                 format_output(&attempt.output, Some(&ctx.cfg.offload_dir))
             ),
             success: attempt.output.success(),
+            sandbox_blocked: false,
             promoted: attempt.output.promoted.is_some(),
+            output: attempt.output,
         });
     }
 
@@ -762,7 +771,9 @@ pub(crate) async fn run_foreground_bash(
                         format_output(&raw, Some(&ctx.cfg.offload_dir))
                     ),
                     success: raw.success(),
+                    sandbox_blocked: false,
                     promoted: raw.promoted.is_some(),
+                    output: raw,
                 });
             }
             EscalationOutcome::Declined => hint = Some(sandbox::ESCALATION_DECLINED),
@@ -783,7 +794,9 @@ pub(crate) async fn run_foreground_bash(
     Ok(ForegroundRun {
         text,
         success,
+        sandbox_blocked: hint.is_some(),
         promoted,
+        output: attempt.output,
     })
 }
 
@@ -1204,6 +1217,40 @@ impl ForegroundOutput {
     pub(super) fn code(&self) -> Option<i32> {
         self.status.and_then(ProcessExit::code)
     }
+
+    /// The end of what the run printed, stdout then stderr, in at most `chars`
+    /// characters of output. A test runner says what failed last, so this keeps
+    /// the end of both streams; stderr gets half, or whatever stdout leaves.
+    pub(super) fn tail(&self, chars: usize) -> String {
+        let stdout = String::from_utf8_lossy(&self.stdout);
+        let stderr = String::from_utf8_lossy(&self.stderr);
+        let stdout_chars = stdout.chars().count();
+        let stderr_chars = stderr.chars().count();
+        let stderr_keep = stderr_chars.min((chars / 2).max(chars.saturating_sub(stdout_chars)));
+        let mut text = String::new();
+        for (stream, total, keep) in [
+            (&stdout, stdout_chars, chars - stderr_keep),
+            (&stderr, stderr_chars, stderr_keep),
+        ] {
+            if !text.is_empty() && !text.ends_with('\n') && total > 0 {
+                text.push('\n');
+            }
+            if keep < total {
+                text.push_str("[... earlier output omitted ...]\n");
+            }
+            text.push_str(take_tail(stream, keep, total));
+        }
+        if self.omitted_bytes > 0 {
+            text.push_str(&format!(
+                "\n[{} further bytes were not captured]",
+                self.omitted_bytes
+            ));
+        }
+        if text.is_empty() {
+            text.push_str("(no output)");
+        }
+        text
+    }
 }
 
 #[derive(Default)]
@@ -1487,10 +1534,34 @@ pub(super) fn format_output(output: &ForegroundOutput, spill_dir: Option<&Path>)
 /// it printed first.
 pub(super) fn fail_if_timed_out(output: &ForegroundOutput, spill_dir: Option<&Path>) -> Result<()> {
     if output.timed_out() {
-        bail!("{}", format_output(output, spill_dir));
+        bail!(TimedOut {
+            text: format_output(output, spill_dir),
+        });
     }
     Ok(())
 }
+
+/// A foreground run killed at its budget. Typed so a `/goal` check can tell a
+/// timeout from a command that could not run; everyone else sees the text.
+#[derive(Debug)]
+pub(super) struct TimedOut {
+    text: String,
+}
+
+impl TimedOut {
+    /// The end of the rendered text, which says the command timed out.
+    pub(super) fn tail(&self, chars: usize) -> String {
+        take_tail(&self.text, chars, self.text.chars().count()).to_string()
+    }
+}
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for TimedOut {}
 
 #[cfg(test)]
 mod tests {
@@ -1607,6 +1678,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A `/goal` check reads the timeout off the error's type, not its words.
+    #[tokio::test]
+    async fn a_killed_timeout_is_typed_and_keeps_the_end_of_the_output() {
+        let ctx = test_ctx(0, "typed-timeout");
+        let error = super::run_foreground_bash(
+            "echo before; sleep 30",
+            None,
+            Some(300),
+            None,
+            &ctx,
+            &ctx.cfg.effective_workspace(),
+            &crate::permissions::Verdict::default(),
+            None,
+            super::OnForegroundTimeout::Kill,
+        )
+        .await
+        .err()
+        .expect("the run is killed")
+        .downcast::<super::TimedOut>()
+        .expect("a timeout has its own type");
+        assert_eq!(error.to_string(), "before\n\n[timed out after 300ms]");
+        assert_eq!(error.tail(6), "300ms]");
     }
 
     /// The kill path still exists for plan mode and scheduled checks. Call the

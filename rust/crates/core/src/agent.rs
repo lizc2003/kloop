@@ -98,6 +98,9 @@ pub struct TurnOutcome {
     /// Present only for a Workflow child forced through the internal
     /// structured_output tool; ordinary turns always leave it None.
     pub structured_output: Option<Value>,
+    /// The model asked for at least one tool. A `/goal` whose turns stop doing
+    /// that is only talking.
+    pub used_tools: bool,
 }
 
 impl TurnOutcome {
@@ -109,6 +112,7 @@ impl TurnOutcome {
             final_text: String::new(),
             rounds: 0,
             structured_output: None,
+            used_tools: false,
         }
     }
 }
@@ -591,6 +595,7 @@ struct Turn<'a> {
     /// value stays here so an EndTurn without a fresh call still completes with
     /// what the model already produced, instead of spending a failure nudge.
     accepted_structured: Option<Value>,
+    used_tools: bool,
 }
 
 impl Turn<'_> {
@@ -1118,6 +1123,7 @@ impl Turn<'_> {
                 })
                 .collect(),
         );
+        self.used_tools |= !tool_uses.is_empty();
         // Freeze the workspace before dispatch, at the same point each call
         // takes its own snapshot. If the round changes it (enter/exit
         // worktree), no single snapshot can label every result, so the lazy
@@ -1239,12 +1245,7 @@ async fn turn_rounds(
     let (tools, program_tool_manifest) = match build_tools(cfg, depth, options) {
         Ok(built) => built,
         Err(error) => {
-            return TurnOutcome {
-                reason: EndReason::Error(error.into()),
-                final_text: String::new(),
-                rounds: 0,
-                structured_output: None,
-            };
+            return TurnOutcome::not_started(EndReason::Error(error.into()));
         }
     };
     history.compaction_breaker().begin_turn();
@@ -1273,6 +1274,7 @@ async fn turn_rounds(
         rounds: 0,
         structured_failures: 0,
         accepted_structured: None,
+        used_tools: false,
     };
     let ending = 'turn: loop {
         // A write may have failed anywhere since the last boundary — a tool
@@ -1418,6 +1420,7 @@ async fn turn_rounds(
         final_text: ending.text.unwrap_or_else(|| turn.deliverable_text()),
         rounds: ending.rounds,
         structured_output: ending.structured,
+        used_tools: turn.used_tools,
     }
 }
 

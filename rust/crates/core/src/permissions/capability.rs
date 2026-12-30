@@ -306,7 +306,7 @@ impl Permissions {
             return Escalation::new(EscalationOutcome::Approved(EscalationApproval::Bypass))
                 .granting(grants);
         }
-        let Some(approver) = &self.session.approver else {
+        let Some(approver) = self.approver() else {
             return Escalation::new(EscalationOutcome::NotAttempted).recorded(record);
         };
         let mut scopes = vec![ApprovalScope::Once];
@@ -344,6 +344,7 @@ impl Permissions {
             approval_scopes: scopes.clone(),
             remember_rules: (!echo.is_empty()).then_some(echo),
             preview: None,
+            grant: Some(request.what()),
         };
         record.offered = scopes.clone();
         record.answer = ApprovalAnswer::Denied;

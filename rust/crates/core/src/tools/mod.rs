@@ -21,6 +21,7 @@ mod codemode;
 mod contract;
 mod dispatch;
 mod fs;
+mod goal_check;
 mod inject;
 mod memory;
 pub(crate) mod notebook;
@@ -78,6 +79,10 @@ pub(crate) use dispatch::dispatch_normalized_tools;
 pub use dispatch::dispatch_tools;
 pub(crate) use fs::displayed_range;
 pub(crate) use fs::open_bound_read_target;
+pub(crate) use goal_check::CheckConsent;
+pub(crate) use goal_check::CheckStatus;
+pub(crate) use goal_check::GoalCheck;
+pub(crate) use goal_check::run_goal_check;
 pub(crate) use paths::resolve_path;
 pub use tool_search::DeferredToolUnlocks;
 // Slash-path prompt injections (`!cmd` / `@file`) for `/name` commands; the

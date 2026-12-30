@@ -5375,6 +5375,57 @@ async fn slash_commands_surface_as_system_notifications() {
     let _ = std::fs::remove_dir_all(&dirs.root);
 }
 
+/// A `/goal` that is not met yet runs its next turn on its own, in a bracket
+/// with an id of its own, and stops when the check passes.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_goal_starts_its_next_turn_without_the_client() {
+    let dirs = test_dirs("goal");
+    std::fs::create_dir_all(&dirs.root).unwrap();
+    let done = dirs.root.join("done");
+    let mut client = start_server(
+        factory(
+            vec![
+                vec![tool_use("c1", "bash", json!({"command": "true"}))],
+                vec![text("not yet")],
+                vec![tool_use(
+                    "c2",
+                    "bash",
+                    json!({"command": format!("touch {}", done.display())}),
+                )],
+                vec![text("done")],
+            ],
+            dirs.offload.clone(),
+            false,
+        ),
+        &dirs,
+    );
+    let tid = client.init_and_start().await;
+    let input = format!("/goal --check '[ -e {} ]' make it", done.display());
+    client
+        .request("turn/start", json!({"thread_id": tid, "input": input}))
+        .await;
+    let mut log = client.recv_until(|m| m["method"] == "turn/completed").await;
+    log.extend(client.recv_until(|m| m["method"] == "turn/completed").await);
+    let turns: Vec<&Value> = log
+        .iter()
+        .filter(|m| m["method"] == "turn/completed")
+        .map(|m| &m["params"]["turn"])
+        .collect();
+    assert_eq!(turns.len(), 2);
+    assert_ne!(turns[0]["id"], turns[1]["id"]);
+    let shown = serde_json::to_string(&log).unwrap();
+    for note in [
+        "goal set: ",
+        "goal not met after 1 turn",
+        "goal met after 2 turns",
+    ] {
+        assert!(shown.contains(note), "missing {note:?} in {shown}");
+    }
+    client.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dirs.root);
+}
+
 /// `/provider` uses the idle provider transaction, so it must not leave a turn
 /// id in the event projection that never completes. Its `turn/start` response
 /// says so directly: `turn` is null, and no bracket event ever follows.

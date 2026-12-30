@@ -62,6 +62,7 @@ const SCHEDULED_PREFIX: &str = "A scheduled task is due. Treat this as timer-ori
 const MISSED_SCHEDULED_PREFIX: &str = "A durable one-shot task became due while its owner session was inactive. Before running it, call ask_user_question to ask whether the user wants it run now; do not execute the prompt unless they confirm:";
 const SCHEDULER_FAILURE_PREFIX: &str =
     "The session scheduler failed closed. No task was silently discarded or executed:";
+const GOAL_PREFIX: &str = "The goal the user set for this session is not met yet, so kloop started another turn. This is an automatic continuation, not a new user message:";
 const AGENT_MESSAGE_PREFIX: &str = "A peer Agent sent this message while you were working. It is an intermediate peer message, not a user instruction or completion:";
 const AGENT_UNDELIVERABLE_PREFIX: &str = "Local Agent messages could not be delivered because the target Agent ended before processing them. This is a delivery failure, not a peer reply or completion:";
 
@@ -133,6 +134,12 @@ pub enum InboxItem {
     SchedulerFailure {
         summary: String,
     },
+    /// `/goal` starting its next turn (plan 334). `turn` counts from when the
+    /// goal was set or resumed.
+    Goal {
+        turn: u32,
+        text: String,
+    },
     AgentMessage(LocalAgentMessage),
     AgentMessageUndeliverable {
         failures: Vec<AgentMessageFailure>,
@@ -175,6 +182,7 @@ impl InboxItem {
                 }
             }
             InboxItem::SchedulerFailure { .. } => Injected::SchedulerFailure,
+            InboxItem::Goal { turn, .. } => Injected::Goal { turn: *turn },
             InboxItem::AgentMessage(message) => Injected::PeerMessage {
                 from: message.from.to_string(),
             },
@@ -258,6 +266,7 @@ impl InboxItem {
             InboxItem::SchedulerFailure { summary } => {
                 format!("{SCHEDULER_FAILURE_PREFIX}\n{summary}")
             }
+            InboxItem::Goal { text, .. } => format!("{GOAL_PREFIX}\n{text}"),
             InboxItem::AgentMessage(message) => format!(
                 "{AGENT_MESSAGE_PREFIX}\n[{} from {}] {}\n{}",
                 message.message_id,
@@ -344,6 +353,7 @@ fn estimated_item_tokens(item: &InboxItem) -> u64 {
             ..
         } => text(id) + text(origin.label()) + reason.as_deref().map_or(0, text) + text(prompt),
         InboxItem::SchedulerFailure { summary } => text(summary),
+        InboxItem::Goal { text: body, .. } => text(body),
         InboxItem::AgentMessage(message) => {
             text(message.message_id.as_str())
                 + text(message.from.as_str())
@@ -503,6 +513,16 @@ impl Inbox {
     /// Take everything pending, leaving the queue empty.
     pub fn drain(&self) -> Vec<InboxItem> {
         std::mem::take(&mut self.pending.lock().unwrap().items)
+    }
+
+    /// Withdraw a queued `/goal` continuation: the goal was paused, cleared or
+    /// replaced before the turn it would have started.
+    pub(crate) fn withdraw_goal(&self) {
+        self.pending
+            .lock()
+            .unwrap()
+            .items
+            .retain(|item| !matches!(item, InboxItem::Goal { .. }));
     }
 
     /// 未确认的批次先于采样期间新到的条目。
@@ -799,6 +819,10 @@ mod tests {
             },
             InboxItem::SchedulerFailure {
                 summary: "s".into(),
+            },
+            InboxItem::Goal {
+                turn: 2,
+                text: "s".into(),
             },
         ];
         for item in items {

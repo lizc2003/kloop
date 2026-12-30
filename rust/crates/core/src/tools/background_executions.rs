@@ -546,6 +546,22 @@ impl BackgroundExecutions {
             })
     }
 
+    /// Executions whose end will still push a result into the inbox and so wake
+    /// the session. One that was asked to stop ends without delivering anything,
+    /// and whoever waited for it would wait forever.
+    pub(crate) fn will_deliver(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .executions
+            .values()
+            .any(|entry| match entry.state {
+                ExecutionState::Running => true,
+                ExecutionState::Finishing(status) => status != ExecutionStatus::Aborted,
+                ExecutionState::CancelRequested | ExecutionState::Terminal(_) => false,
+            })
+    }
+
     pub fn running_count(&self) -> usize {
         self.state
             .lock()
@@ -1248,6 +1264,34 @@ mod tests {
             Some(ExecutionStatus::Completed)
         );
         assert_eq!(published.load(Ordering::SeqCst), 1);
+    }
+
+    /// A `/goal` waits only for work that will wake the session again.
+    #[test]
+    fn work_that_was_asked_to_stop_no_longer_promises_a_delivery() {
+        let registry = BackgroundExecutions::default();
+        let register = |id: &str| {
+            registry
+                .register(ExecutionKind::Agent, id, "t", CancellationToken::new())
+                .unwrap()
+        };
+        assert!(!registry.will_deliver());
+        register("agent-1");
+        assert!(registry.will_deliver());
+        registry.finish("agent-1", ExecutionStatus::Completed, |_, deliver| {
+            assert!(deliver && registry.will_deliver());
+        });
+        assert!(!registry.will_deliver());
+
+        register("agent-2");
+        registry
+            .request_stop(ExecutionKind::Agent, "agent-2")
+            .unwrap();
+        assert_eq!(registry.running_count(), 1, "still winding down");
+        assert!(!registry.will_deliver());
+        registry.finish("agent-2", ExecutionStatus::Completed, |_, deliver| {
+            assert!(!deliver && !registry.will_deliver());
+        });
     }
 
     #[test]

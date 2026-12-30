@@ -307,6 +307,7 @@ mod approval_response_tests {
             approval_scopes: vec![ApprovalScope::Once],
             remember_rules: None,
             preview: None,
+            grant: None,
         });
         // The request went out; then the read loop ends.
         let _ = lines.recv().await;

@@ -31,6 +31,11 @@ use crate::agent::run_turn;
 use crate::agent::run_turn_with_input;
 use crate::commands;
 use crate::config::Config;
+use crate::event::Event;
+use crate::goal::Goal;
+use crate::goal::GoalAction;
+use crate::goal::GoalSpec;
+use crate::goal::Judgement;
 use crate::history::History;
 use crate::history::ProviderSwitchError;
 use crate::provider_route::EffortRequest;
@@ -39,6 +44,10 @@ use crate::provider_route::SwitchError;
 use crate::provider_route::SwitchOutcome;
 use crate::rewind::AbandonedBranch;
 use crate::rewind::RewindOutcome;
+use crate::tools::CheckConsent;
+use crate::tools::CheckStatus;
+use crate::tools::GoalCheck;
+use crate::tools::run_goal_check;
 
 /// One thing a front-end asks the session to do. The front-end's own message
 /// types map onto this: a submitted line, a parked slash command, a delivery
@@ -180,6 +189,17 @@ pub struct SessionDriver {
     /// Inbox activity as this driver has seen it: lets it tell "a command left
     /// the queue alone" from "a model turn already drained this batch".
     activity: watch::Receiver<u64>,
+    /// The session's one `/goal`, active or paused.
+    goal: Option<Goal>,
+}
+
+/// What a `/goal` line comes to once the driver has carried it out.
+enum GoalReply {
+    Output(String),
+    /// The goal is set; its text is the first turn's input.
+    Start(String),
+    /// Interrupted before anything was set.
+    Cancelled,
 }
 
 impl SessionDriver {
@@ -199,6 +219,7 @@ impl SessionDriver {
             provider,
             launch_images,
             activity,
+            goal: None,
         })
     }
 
@@ -251,6 +272,9 @@ impl SessionDriver {
                 }))
             }
         };
+        // Before the check below: an interrupt pauses the goal, and the turn it
+        // had queued must not count as work the idle session still owes.
+        self.settle_goal(&report, ui, cancel).await;
         // A delivery turn that was interrupted before its first drain still owns
         // the queue, but dispatch already consumed the activity that started it.
         // Without a fresh signal the idle front-end would never look again.
@@ -258,6 +282,145 @@ impl SessionDriver {
             self.cfg.inbox.notify_activity();
         }
         report
+    }
+
+    /// What the turn that just ended means for the goal: ask its check, and
+    /// queue the next turn when it does not pass. The front-end is still busy
+    /// while this runs, so the same key that interrupts a turn interrupts it.
+    async fn settle_goal(&mut self, report: &Report, ui: &Arc<dyn Ui>, cancel: &CancellationToken) {
+        let turn = match report {
+            Report::Turn(turn) => turn.as_ref(),
+            Report::Command(command) => command.turn.as_ref(),
+        };
+        let (Some(turn), Some(goal)) = (turn, self.goal.as_mut()) else {
+            return;
+        };
+        if !goal.is_active() {
+            return;
+        }
+        if let Some(reason) = crate::goal::pause_reason(&turn.outcome.reason) {
+            let note = goal.pause(reason);
+            self.cfg.inbox.withdraw_goal();
+            ui.emit(&Event::Note(note));
+            return;
+        }
+        goal.count_turn();
+        // Its result starts the next turn on its own, and that one is judged.
+        // Background shells do not count: a dev server may never exit.
+        if self.cfg.background_executions.will_deliver() {
+            return;
+        }
+        let used_tools = turn.outcome.used_tools;
+        let note = self.judge_goal(used_tools, ui, cancel).await;
+        ui.emit(&Event::Note(note));
+    }
+
+    /// Run the goal's check and act on it. Returns what to tell the user.
+    async fn judge_goal(
+        &mut self,
+        used_tools: bool,
+        ui: &Arc<dyn Ui>,
+        cancel: &CancellationToken,
+    ) -> String {
+        let goal = self.goal.as_mut().expect("only called with a goal");
+        let check =
+            run_goal_check(&self.cfg, goal.check(), goal.consent(), ui.as_ref(), cancel).await;
+        let shells = self.cfg.background_shells.running_ids();
+        self.cfg.inbox.withdraw_goal();
+        match goal.judge(check, used_tools, &shells) {
+            Judgement::Met { note } => {
+                self.goal = None;
+                note
+            }
+            Judgement::Paused { note } => note,
+            Judgement::Continue { note, item } => {
+                self.cfg.inbox.push(item);
+                note
+            }
+        }
+    }
+
+    async fn run_goal_action(
+        &mut self,
+        action: GoalAction,
+        ui: &Arc<dyn Ui>,
+        cancel: &CancellationToken,
+    ) -> GoalReply {
+        match action {
+            GoalAction::Show => GoalReply::Output(match &self.goal {
+                Some(goal) => goal.describe(),
+                None => format!("no goal is set\n{}", commands::GOAL_USAGE),
+            }),
+            GoalAction::Clear => GoalReply::Output(match self.goal.take() {
+                Some(_) => {
+                    self.cfg.inbox.withdraw_goal();
+                    "goal cleared".into()
+                }
+                None => "no goal is set".into(),
+            }),
+            // Asking the check first gives the turn a current result to work
+            // from, and notices a goal the user finished by hand. An active
+            // goal takes the same path, so this also restarts a stuck one.
+            GoalAction::Resume => match self.goal.as_mut() {
+                Some(goal) => {
+                    goal.restart();
+                    GoalReply::Output(self.judge_goal(/*used_tools*/ true, ui, cancel).await)
+                }
+                None => GoalReply::Output("no goal is set".into()),
+            },
+            GoalAction::Set(spec) => self.set_goal(spec, ui, cancel).await,
+        }
+    }
+
+    /// Set a goal only if its check fails right now. One that already passes
+    /// would call the goal met after the first turn whatever that turn did.
+    /// Until then an existing goal stays as it was.
+    async fn set_goal(
+        &mut self,
+        spec: GoalSpec,
+        ui: &Arc<dyn Ui>,
+        cancel: &CancellationToken,
+    ) -> GoalReply {
+        let consent = Arc::new(CheckConsent::default());
+        let check = run_goal_check(
+            &self.cfg,
+            &spec.check,
+            Arc::clone(&consent),
+            ui.as_ref(),
+            cancel,
+        )
+        .await;
+        let command = crate::goal::note_text(&spec.check);
+        let refused = |why: String| GoalReply::Output(format!("goal not set: {why}"));
+        let status = match check {
+            GoalCheck::Interrupted => return GoalReply::Cancelled,
+            GoalCheck::Passed => {
+                return refused(format!(
+                    "`{command}` already passes, so it cannot tell when the goal is met"
+                ));
+            }
+            GoalCheck::Unavailable(reason) => {
+                return refused(format!("`{command}` could not run: {reason}"));
+            }
+            // The shell's own codes for "found but not executable" and "not found".
+            GoalCheck::Failed {
+                status: status @ CheckStatus::Exit(126 | 127),
+                output,
+            } => {
+                return refused(format!(
+                    "`{command}` is not a command that can run ({status})\n{output}"
+                ));
+            }
+            GoalCheck::Failed { status, output: _ } => status,
+        };
+        ui.emit(&Event::Note(format!(
+            "goal set: `{command}` fails now ({status}); kloop keeps working until it passes. \
+             Interrupt a turn to pause"
+        )));
+        self.cfg.inbox.withdraw_goal();
+        let objective = spec.objective.clone();
+        self.goal = Some(Goal::new(spec, consent));
+        GoalReply::Start(objective)
     }
 
     /// Whether an idle front-end should re-announce the inbox after an
@@ -345,6 +508,7 @@ impl SessionDriver {
         self.cfg = cfg;
         self.provider = provider;
         self.activity = activity;
+        self.goal = None;
         Ok(FreshSessionReport {
             session_id: self.cfg.session_id.clone(),
             report: fresh.report,
@@ -371,7 +535,7 @@ impl SessionDriver {
             history,
             provider,
             report,
-            notes,
+            mut notes,
         } = rewound;
         let cfg = Arc::new(cfg);
         let activity = cfg.inbox.subscribe_activity();
@@ -380,6 +544,13 @@ impl SessionDriver {
         self.cfg = cfg;
         self.provider = provider;
         self.activity = activity;
+        if let Some(goal) = &mut self.goal {
+            // The branch is a fresh session: approvals do not come along.
+            goal.reset_consent();
+            if goal.is_active() {
+                notes.push(goal.pause("the session was rewound"));
+            }
+        }
         Ok(RewindReport::Rewound {
             session_id: self.cfg.session_id.clone(),
             report,
@@ -421,7 +592,7 @@ impl SessionDriver {
         ui: &Arc<dyn Ui>,
         cancel: &CancellationToken,
     ) -> CommandReport {
-        let result = commands::run_with_provider_state(
+        let mut result = commands::run_with_provider_state(
             line,
             &mut self.history,
             &self.cfg,
@@ -432,6 +603,13 @@ impl SessionDriver {
         .await;
         if result.route_changed {
             self.cfg = Arc::new(self.cfg.clone_with_provider_route(self.provider.freeze()));
+        }
+        if let Some(action) = result.goal.take() {
+            match self.run_goal_action(action, ui, cancel).await {
+                GoalReply::Output(output) => result.output = output,
+                GoalReply::Start(objective) => result.run_turn = Some(objective),
+                GoalReply::Cancelled => result.expansion_cancelled = true,
+            }
         }
         let turn = match (result.run_turn, result.expansion_cancelled) {
             // Ctrl+C during a slow expansion (an `!cmd` or `@file`) cancels the
@@ -510,3 +688,6 @@ pub async fn shutdown_session(cfg: &Config, ui: &Arc<dyn Ui>) -> ShutdownReport 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod goal_tests;

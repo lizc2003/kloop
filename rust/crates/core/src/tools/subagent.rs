@@ -1001,6 +1001,7 @@ fn child_history(
         final_text: String::new(),
         rounds: 0,
         structured_output: None,
+        used_tools: false,
     })?;
     history.record(Message::user_text(prompt));
     Ok(history)
@@ -3056,6 +3057,7 @@ mod tests {
             final_text: "the answer".into(),
             rounds: 1,
             structured_output: None,
+            used_tools: false,
         };
         // Success passes through verbatim.
         assert_eq!(

@@ -699,7 +699,11 @@ impl BackgroundShells {
     }
 
     pub(crate) fn wait_reminder(&self) -> Option<String> {
-        let ids: Vec<String> = self
+        Self::wait_reminder_for_ids(self.running_ids())
+    }
+
+    pub(crate) fn running_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
             .state
             .lock()
             .unwrap()
@@ -708,7 +712,8 @@ impl BackgroundShells {
             .filter(|(_, shell)| shell.status.is_active())
             .map(|(id, _)| id.clone())
             .collect();
-        Self::wait_reminder_for_ids(ids)
+        ids.sort();
+        ids
     }
 
     pub(crate) fn wait_reminder_for_ids(mut ids: Vec<String>) -> Option<String> {

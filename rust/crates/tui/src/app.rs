@@ -2586,6 +2586,7 @@ fn injected_label(injected: &Injected) -> String {
         Injected::Scheduled { id } => format!("scheduled task · {id}"),
         Injected::MissedScheduled { id } => format!("missed scheduled task · {id}"),
         Injected::SchedulerFailure => "scheduler failure".into(),
+        Injected::Goal { turn } => format!("goal continuation · turn {turn}"),
         Injected::PeerMessage { from } => format!("peer agent message · from {from}"),
         Injected::PeerUndeliverable => "peer agent delivery failure".into(),
         Injected::ContextSummary => "context summary — earlier messages compacted".into(),

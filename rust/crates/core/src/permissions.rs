@@ -208,6 +208,11 @@ pub struct ConfirmRequest {
     pub approval_scopes: Vec<ApprovalScope>,
     pub remember_rules: Option<Vec<String>>,
     pub preview: Option<ConfirmPreview>,
+    /// What a Yes gives the command beyond running, when `description` does not
+    /// say it: the network or the directories a sandbox prompt is about. Unlike
+    /// `notice` it leaves out this run's evidence, so two questions about the
+    /// same grant compare equal here.
+    pub grant: Option<String>,
 }
 
 /// What the owning tool source says about a call (plan 303). Only MCP servers
@@ -480,6 +485,8 @@ pub struct Permissions {
     project: Arc<ProjectPermissionPolicy>,
     session: Arc<PermissionSession>,
     identity: crate::project::WorkspaceIdentity,
+    /// Answers instead of the session's approver ([`Self::with_approver`]).
+    approver: Option<Arc<dyn Approver>>,
 }
 
 impl Permissions {
@@ -492,6 +499,7 @@ impl Permissions {
             project: Arc::new(ProjectPermissionPolicy::unavailable()),
             session: Arc::new(PermissionSession::new(Mode::Bypass, None)),
             identity: crate::project::WorkspaceIdentity::ephemeral(PathBuf::from("/")),
+            approver: None,
         }
     }
 
@@ -521,6 +529,7 @@ impl Permissions {
             project: Arc::new(project),
             session: Arc::new(PermissionSession::new(mode, approver)),
             identity,
+            approver: None,
         })
     }
 
@@ -536,6 +545,7 @@ impl Permissions {
             project,
             session,
             identity,
+            approver: None,
         }
     }
 
@@ -562,6 +572,7 @@ impl Permissions {
             project: Arc::clone(&self.project),
             session: Arc::new(PermissionSession::new(mode, self.session.approver.clone())),
             identity: self.identity.clone(),
+            approver: None,
         }
     }
 
@@ -582,6 +593,23 @@ impl Permissions {
         }
     }
 
+    /// This gate with its questions going through `wrap(the session's approver)`.
+    /// Mode, rules and remembered answers stay shared with the session. A gate
+    /// that has nobody to ask still has nobody.
+    pub(crate) fn with_approver(
+        &self,
+        wrap: impl FnOnce(Arc<dyn Approver>) -> Arc<dyn Approver>,
+    ) -> Self {
+        Self {
+            approver: self.approver().cloned().map(wrap),
+            ..self.for_workspace(self.identity.clone())
+        }
+    }
+
+    fn approver(&self) -> Option<&Arc<dyn Approver>> {
+        self.approver.as_ref().or(self.session.approver.as_ref())
+    }
+
     pub fn for_workspace(&self, identity: crate::project::WorkspaceIdentity) -> Self {
         Self {
             allow_everything: self.allow_everything,
@@ -589,6 +617,7 @@ impl Permissions {
             project: Arc::clone(&self.project),
             session: Arc::clone(&self.session),
             identity,
+            approver: self.approver.clone(),
         }
     }
 
@@ -648,7 +677,7 @@ impl Permissions {
         if self.allow_everything {
             return PlanExitOutcome::Approved(self.exit_plan());
         }
-        let Some(approver) = &self.session.approver else {
+        let Some(approver) = self.approver() else {
             return PlanExitOutcome::NoApprover;
         };
         let req = ConfirmRequest {
@@ -659,6 +688,7 @@ impl Permissions {
             approval_scopes: vec![ApprovalScope::Once],
             remember_rules: None,
             preview: Some(ConfirmPreview::Plan(plan.to_string())),
+            grant: None,
         };
         match approver.confirm(req).await {
             Decision::Allow(ApprovalScope::Once) => PlanExitOutcome::Approved(self.exit_plan()),
@@ -1277,7 +1307,7 @@ impl Permissions {
         record: &mut ApprovalRecord,
     ) -> Result<Option<PermissionNotice>, Refusal> {
         let denied = || Refusal::Denied(user_denial(name));
-        let Some(approver) = &self.session.approver else {
+        let Some(approver) = self.approver() else {
             return Err(Refusal::Denied(format!(
                 "{name}: approval required but no approver is available in this mode; denied."
             )));
@@ -1309,6 +1339,7 @@ impl Permissions {
             preview: crate::diff::file_change_preview_with_context(name, input, preview_context)
                 .await
                 .map(ConfirmPreview::FileChange),
+            grant: None,
         };
         record.offered = approval_scopes.clone();
         record.answer = ApprovalAnswer::Denied;
@@ -1452,7 +1483,7 @@ impl Permissions {
             return Escalation::new(EscalationOutcome::Approved(EscalationApproval::Remembered))
                 .recorded(record);
         }
-        let Some(approver) = &self.session.approver else {
+        let Some(approver) = self.approver() else {
             return Escalation::new(EscalationOutcome::NotAttempted).recorded(record);
         };
         // Once, or for this project by command prefix (plan 283). No session
@@ -1479,6 +1510,7 @@ impl Permissions {
             approval_scopes: approval_scopes.clone(),
             remember_rules,
             preview: None,
+            grant: None,
         };
         record.offered = approval_scopes.clone();
         record.answer = ApprovalAnswer::Denied;

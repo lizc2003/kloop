@@ -570,8 +570,21 @@ to pair every call with its not-run result). Sampling and automatic compaction
 check the stop token before sending each request, including summary retries and
 resends with less history, and wake from retry backoff when it fires. An active
 summary request can settle. The turn checks stop again after compaction and
-before selecting its outcome or starting another round. A `!cmd` injection and a scheduled
-check run outside any turn and read a Stop as a plain denial.
+before selecting its outcome or starting another round. A `!cmd` injection, a scheduled
+check and a `/goal` check run outside any turn and read a Stop as a plain denial.
+
+**A `/goal` check asks once per goal** (plan 334). It passes the same gate and
+sandbox as a `bash` call, but it runs after every turn, so an answer has to
+outlive one run. `Permissions::with_approver` wraps the session's approver for
+that run only, and the wrapper answers a question the user already allowed for
+this goal; the prompt says so. A goal's command never changes, so the answer
+covers that exact text and nothing else. It is matched on the question and on what
+it grants (`ConfirmRequest.grant`), not on the notice, which carries evidence from
+one run: another directory is a new question, the same directory is not. Only an
+Allow is kept. Nothing reaches the session cache or the project rules, the answers
+go with the goal, and rewind drops them. Deny rules and sensitive paths sit above
+the prompt and are judged on every run. After an allowed sandbox escalation each
+later check still tries inside the sandbox first, so a command may run twice.
 
 **Change previews**: when a `write_file`/`edit_file`/`notebook_edit` reaches
 the prompt, the request carries a line-numbered diff (`crates/core/src/diff.rs`,

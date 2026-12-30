@@ -32,6 +32,7 @@ mod context;
 mod cost;
 mod effort;
 mod exit;
+mod goal;
 mod help;
 #[path = "loop.rs"]
 mod loop_command;
@@ -39,6 +40,8 @@ mod memory;
 mod model;
 mod provider;
 mod skills;
+
+pub(crate) use goal::USAGE as GOAL_USAGE;
 
 /// `/provider`, shared by the dispatch below and the server's idle provider
 /// transaction ([`crate::driver::SessionDriver::provider_command`]): both
@@ -59,6 +62,9 @@ pub struct SlashResult {
     /// built-in commands which only produce `output` (`output` is empty).
     pub run_turn: Option<String>,
     pub(crate) expansion_cancelled: bool,
+    /// `/goal`: the driver owns the goal, so it carries the action out and
+    /// fills in `output` or `run_turn`.
+    pub(crate) goal: Option<crate::goal::GoalAction>,
     /// `/exit`: the interactive front-ends (TUI, plain REPL) quit. The server
     /// ignores it — one client leaving must not stop a multi-session process.
     pub quit: bool,
@@ -83,6 +89,7 @@ impl SlashResult {
             new_session: false,
             run_turn: None,
             expansion_cancelled: false,
+            goal: None,
             quit: false,
             route_changed: false,
             open_picker: None,
@@ -101,6 +108,13 @@ impl SlashResult {
     fn turn(prompt: String) -> Self {
         Self {
             run_turn: Some(prompt),
+            ..Self::message("")
+        }
+    }
+
+    fn goal(action: crate::goal::GoalAction) -> Self {
+        Self {
+            goal: Some(action),
             ..Self::message("")
         }
     }
@@ -170,6 +184,10 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "loop",
         summary: loop_command::SUMMARY,
+    },
+    Builtin {
+        name: "goal",
+        summary: goal::SUMMARY,
     },
     Builtin {
         name: "skills",
@@ -259,6 +277,7 @@ pub async fn run_with_provider_state(
         "compact" => compact::run(args, history, cfg, ui, cancel).await,
         "clear" => without_args(name, args, clear::run),
         "loop" => loop_command::run(args),
+        "goal" => goal::run(args),
         "skills" => skills::run(args, cfg),
         "memory" => memory::run(args, cfg),
         "exit" => without_args(name, args, exit::run),
@@ -937,7 +956,7 @@ mod tests {
         assert_eq!(
             result,
             SlashResult::message(
-                "unknown command '/frobnicate' (available: /help, /provider, /model, /effort, /cost, /context, /compact, /clear, /loop, /skills, /memory, /exit)"
+                "unknown command '/frobnicate' (available: /help, /provider, /model, /effort, /cost, /context, /compact, /clear, /loop, /goal, /skills, /memory, /exit)"
             )
         );
     }
@@ -983,7 +1002,7 @@ mod tests {
         assert_eq!(
             unknown,
             SlashResult::message(
-                "unknown command '/nope' (available: /help, /provider, /model, /effort, /cost, /context, /compact, /clear, /loop, /skills, /memory, /exit, /greet)"
+                "unknown command '/nope' (available: /help, /provider, /model, /effort, /cost, /context, /compact, /clear, /loop, /goal, /skills, /memory, /exit, /greet)"
             )
         );
     }
@@ -1143,7 +1162,7 @@ mod tests {
         assert_eq!(
             unknown,
             SlashResult::message(
-                "unknown command '/nope' (available: /help, /provider, /model, /effort, /cost, /context, /compact, /clear, /loop, /skills, /memory, /exit, /deploy)"
+                "unknown command '/nope' (available: /help, /provider, /model, /effort, /cost, /context, /compact, /clear, /loop, /goal, /skills, /memory, /exit, /deploy)"
             )
         );
     }

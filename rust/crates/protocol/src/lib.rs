@@ -814,6 +814,10 @@ pub enum Injected {
         id: String,
     },
     SchedulerFailure,
+    /// `/goal` starting another turn because its check has not passed.
+    Goal {
+        turn: u32,
+    },
     PeerMessage {
         from: String,
     },

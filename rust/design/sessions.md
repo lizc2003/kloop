@@ -658,6 +658,33 @@ failed `/clear` leaves the old session intact. Rewind builds the branch History
 and provider state before retiring the old session. After the old background
 work stops, any queued approval records flush to the old session's rollout.
 
+**The goal loop** (plan 334, first slice) lives here too, so no front-end has a
+loop of its own. The driver holds at most one `Goal`; `/goal` only parses, and
+the driver carries the action out. After a turn, still inside `dispatch`, so the
+front-end is busy and the same key interrupts it:
+
+- a turn that ended any way but `Completed` pauses the goal without running the
+  check. An ordinary message to a paused goal runs that one turn and nothing more;
+- while a background agent, program or workflow is still going to deliver, the
+  check waits: that delivery starts a turn, and that turn is judged. One that was
+  asked to stop never delivers, so it does not count. Neither does a background
+  shell, since a dev server may never exit; the continuation lists their ids;
+- otherwise the check runs (`tools::run_goal_check`, the same gate and foreground
+  run as a `bash` call, 600s limit, timeout counts as failing). Exit 0 meets the
+  goal and drops it. A failure pushes one `InboxItem::Goal`, and the existing
+  idle-inbox path starts the next turn. A check that was refused, blocked by the
+  sandbox or interrupted says nothing about the goal, so it pauses;
+- two checked turns in a row without a tool call pause it, and so does the
+  `--max-turns` limit. There is no default limit.
+
+The continuation repeats the whole goal (at most 4,000 characters), the turn
+number and the last 8,000 characters of the check's output, so compaction cannot
+lose the goal. It is persisted as `Injected::Goal { turn }`, not as the user's
+words. Pausing, clearing or replacing a goal withdraws the one still queued.
+Words the user queued during the check are ahead of it. `/clear` drops the goal;
+rewind pauses it and forgets what was allowed. The goal itself is not persisted
+yet: a resumed session or a fork has none, and headless does not parse `/goal`.
+
 The front-end keeps its event loop, its cancellation token, and the shape of its
 turn bracket: the TUI's `TurnEnded`, the server's `turn/started` and
 `turn/completed` notifications, headless's NDJSON lines. Those are wire

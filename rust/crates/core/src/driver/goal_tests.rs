@@ -1,0 +1,777 @@
+//! `/goal` through the driver: real check commands in a temp directory, a
+//! scripted model, and the same wake loop a front-end runs.
+
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use kloop_protocol::AssistantBlock;
+use kloop_protocol::Injected;
+use kloop_provider::MockRequest;
+use kloop_provider::MockTurn;
+use kloop_provider::Provider;
+use kloop_provider::ProviderFailure;
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+use crate::agent::EndReason;
+use crate::agent::Ui;
+use crate::config::Config;
+use crate::driver::CommandReport;
+use crate::driver::Input;
+use crate::driver::Report;
+use crate::driver::SessionDriver;
+use crate::event::Event;
+use crate::history::History;
+use crate::inbox::InboxItem;
+use crate::permissions::ApprovalScope;
+use crate::permissions::Approver;
+use crate::permissions::ConfirmRequest;
+use crate::permissions::Decision;
+use crate::permissions::Mode;
+use crate::permissions::PermissionRules;
+use crate::permissions::Permissions;
+use crate::tools::testutil::TestConfig;
+
+/// Fails until it has run `$1` times; `runs` holds one line per run.
+const COUNTING_CHECK: &str = "echo x >> runs; [ $(wc -l < runs) -ge";
+
+#[derive(Default)]
+struct Notes(Mutex<Vec<String>>);
+
+impl Ui for Notes {
+    fn emit(&self, event: &Event) {
+        if let Event::Note(note) = event {
+            self.0.lock().unwrap().push(note.clone());
+        }
+    }
+}
+
+struct Session {
+    driver: SessionDriver,
+    notes: Arc<Notes>,
+    ui: Arc<dyn Ui>,
+    seen: Arc<Mutex<Vec<MockRequest>>>,
+    dir: PathBuf,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Session {
+    fn new(turns: Vec<MockTurn>) -> Self {
+        Self::with(turns, |_, _| {})
+    }
+
+    fn with(turns: Vec<MockTurn>, adjust: impl FnOnce(&mut Config, &Path)) -> Self {
+        let dir = std::env::temp_dir().join(crate::resource_id::fresh("kloop-goal-").unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let (provider, seen) = Provider::mock_recording(turns);
+        let base = TestConfig::new("goal")
+            .provider(provider)
+            .dirs(&dir)
+            .build();
+        let mut cfg = (*base).clone();
+        cfg.cwd = dir.clone();
+        adjust(&mut cfg, &dir);
+        let history = History::new(cfg.offload_dir.clone());
+        let notes = Arc::new(Notes::default());
+        Self {
+            driver: SessionDriver::new(Arc::new(cfg), history, Vec::new()).unwrap(),
+            ui: notes.clone(),
+            notes,
+            seen,
+            dir,
+        }
+    }
+
+    async fn dispatch(&mut self, input: Input) -> Report {
+        let cancel = CancellationToken::new();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            self.driver.dispatch(input, &self.ui, &cancel),
+        )
+        .await
+        .expect("the operation hung")
+    }
+
+    async fn command(&mut self, line: &str) -> CommandReport {
+        match self.dispatch(Input::Command { line: line.into() }).await {
+            Report::Command(command) => command,
+            Report::Turn(_) => panic!("a command input reports a command"),
+        }
+    }
+
+    async fn say(&mut self, text: &str) -> Report {
+        self.dispatch(Input::Message {
+            text: text.into(),
+            images: Vec::new(),
+        })
+        .await
+    }
+
+    /// What an idle front-end does: a delivery turn for as long as one is owed.
+    async fn wake_until_idle(&mut self) -> usize {
+        let mut wakes = 0;
+        while !self.driver.cfg().inbox.is_empty() {
+            wakes += 1;
+            assert!(wakes < 20, "the goal never settled: {:?}", self.notes());
+            self.dispatch(Input::Wake).await;
+        }
+        wakes
+    }
+
+    fn notes(&self) -> Vec<String> {
+        self.notes.0.lock().unwrap().clone()
+    }
+
+    fn last_note(&self) -> String {
+        self.notes().last().cloned().unwrap_or_default()
+    }
+
+    fn requests(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+
+    /// How often a check that appends to `runs` has run.
+    fn runs(&self) -> usize {
+        std::fs::read_to_string(self.dir.join("runs")).map_or(0, |text| text.lines().count())
+    }
+
+    fn continuations(&self) -> Vec<u32> {
+        self.driver
+            .history()
+            .messages()
+            .iter()
+            .filter_map(|message| match message.injected {
+                Some(Injected::Goal { turn }) => Some(turn),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn assert_paused(&mut self, why: &str) {
+        let note = self.last_note();
+        assert!(
+            note.starts_with("goal paused") && note.contains(why),
+            "{note}"
+        );
+        assert!(self.driver.cfg().inbox.is_empty(), "nothing may restart it");
+        let status = self.command("/goal").await.output;
+        assert!(status.contains("state: paused"), "{status}");
+    }
+}
+
+fn says(text: &str) -> MockTurn {
+    MockTurn::Blocks(vec![AssistantBlock::Text { text: text.into() }])
+}
+
+fn calls(name: &str, input: serde_json::Value) -> MockTurn {
+    MockTurn::Blocks(vec![AssistantBlock::ToolUse {
+        id: crate::resource_id::fresh("call-").unwrap(),
+        name: name.into(),
+        input,
+    }])
+}
+
+fn bash(command: &str) -> MockTurn {
+    calls("bash", json!({ "command": command }))
+}
+
+/// `count` turns that each use a tool and then stop.
+fn working_turns(count: usize) -> Vec<MockTurn> {
+    (0..count)
+        .flat_map(|_| [bash("ls"), says("done")])
+        .collect()
+}
+
+async fn wait_for(path: &Path) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{} never appeared", path.display()));
+}
+
+/// Answers from a script and records every question.
+struct Asked {
+    answers: Mutex<Vec<Decision>>,
+    questions: AtomicUsize,
+}
+
+impl Asked {
+    fn new(answers: Vec<Decision>) -> Arc<Self> {
+        Arc::new(Self {
+            answers: Mutex::new(answers),
+            questions: AtomicUsize::new(0),
+        })
+    }
+
+    fn count(&self) -> usize {
+        self.questions.load(Ordering::SeqCst)
+    }
+}
+
+impl Approver for Asked {
+    fn confirm(
+        &self,
+        request: ConfirmRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Decision> + Send + '_>> {
+        Box::pin(async move {
+            self.questions.fetch_add(1, Ordering::SeqCst);
+            let mut answers = self.answers.lock().unwrap();
+            assert!(!answers.is_empty(), "unexpected question: {request:?}");
+            answers.remove(0)
+        })
+    }
+}
+
+fn manual(dir: &Path, asked: &Arc<Asked>, deny: &[&str]) -> Arc<Permissions> {
+    let rules = PermissionRules {
+        deny: deny.iter().map(ToString::to_string).collect(),
+        ..Default::default()
+    };
+    Arc::new(
+        Permissions::new(Mode::Manual, &rules, dir.to_path_buf(), Some(asked.clone())).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn a_failing_check_starts_turns_until_it_passes() {
+    let mut session = Session::new(working_turns(3));
+    // Run 1 is the one that sets the goal; runs 2 and 3 fail, run 4 passes.
+    let report = session
+        .command(&format!("/goal --check '{COUNTING_CHECK} 4 ]' fix it"))
+        .await;
+    assert_eq!(report.output, "");
+    assert_eq!(report.turn.unwrap().outcome.reason, EndReason::Completed);
+
+    assert_eq!(session.wake_until_idle().await, 2);
+    assert_eq!(session.runs(), 4);
+    assert_eq!(session.continuations(), [2, 3]);
+    assert_eq!(
+        session.driver.history().messages()[0],
+        kloop_protocol::Message::user_text("fix it"),
+        "the goal opens the first turn as the user's own message"
+    );
+    let notes = session.notes();
+    assert_eq!(notes.len(), 4, "{notes:?}");
+    assert!(notes[0].starts_with("goal set: "), "{notes:?}");
+    assert!(
+        notes[1].starts_with("goal not met after 1 turn: "),
+        "{notes:?}"
+    );
+    assert!(
+        notes[2].starts_with("goal not met after 2 turns: "),
+        "{notes:?}"
+    );
+    assert!(
+        notes[3].starts_with("goal met after 3 turns: "),
+        "{notes:?}"
+    );
+    assert!(
+        session
+            .command("/goal")
+            .await
+            .output
+            .starts_with("no goal is set")
+    );
+}
+
+#[tokio::test]
+async fn a_continuation_carries_the_goal_and_the_end_of_the_output() {
+    let mut session = Session::new(working_turns(2));
+    session
+        .command(
+            "/goal --max-turns 2 --check 'seq 1 9000; echo FIRST-ERROR >&2; exit 3' keep all assertions",
+        )
+        .await;
+    let [InboxItem::Goal { turn: 2, text }] = &session.driver.cfg().inbox.drain()[..] else {
+        panic!("one continuation is queued");
+    };
+    for part in [
+        "[goal turn 2 of at most 2]",
+        "Goal:\nkeep all assertions\n",
+        "Check command: seq 1 9000;",
+        "Result: exit status 3.",
+        "[... earlier output omitted ...]",
+        "8999\n9000\nFIRST-ERROR\n</check_output>",
+    ] {
+        assert!(text.contains(part), "missing {part:?} in {text}");
+    }
+    assert!(!text.contains("\n1\n2\n3\n"), "the head is dropped");
+    assert!(text.len() < 10_000, "{}", text.len());
+}
+
+#[tokio::test]
+async fn a_check_that_cannot_judge_sets_nothing() {
+    let asked = Asked::new(vec![Decision::Deny, Decision::Stop]);
+    for (check, manual_mode, expected) in [
+        ("true", false, "already passes"),
+        ("no-such-command-here", false, "exit status 127"),
+        ("sh check.sh", true, "could not run"),
+        ("sh check.sh", true, "you did not allow it"),
+    ] {
+        let mut session = Session::with(Vec::new(), |cfg, dir| {
+            if manual_mode {
+                cfg.permissions = manual(dir, &asked, &[]);
+            }
+        });
+        let report = session
+            .command(&format!("/goal --check '{check}' go"))
+            .await;
+        assert!(
+            report.output.starts_with("goal not set: ") && report.output.contains(expected),
+            "{check}: {}",
+            report.output
+        );
+        assert!(report.turn.is_none(), "{check}");
+        assert_eq!(session.requests(), 0, "{check}");
+        assert!(
+            session
+                .command("/goal")
+                .await
+                .output
+                .starts_with("no goal is set")
+        );
+    }
+    assert_eq!(asked.count(), 2);
+}
+
+#[tokio::test]
+async fn a_turn_that_does_not_complete_pauses_the_goal_without_checking() {
+    let stop = Asked::new(vec![Decision::Allow(ApprovalScope::Once), Decision::Stop]);
+    let script = "/goal --check 'sh check.sh' go";
+    let write_check = |dir: &Path| {
+        std::fs::write(dir.join("check.sh"), "echo x >> runs; exit 1\n").unwrap();
+    };
+
+    let mut stopped = Session::with(vec![bash("touch elsewhere")], |cfg, dir| {
+        write_check(dir);
+        cfg.permissions = manual(dir, &stop, &[]);
+    });
+    stopped.command(script).await;
+    assert_eq!(stopped.runs(), 1);
+    stopped.assert_paused("you answered No").await;
+
+    let mut limited = Session::with(vec![bash("ls")], |cfg, dir| {
+        write_check(dir);
+        cfg.max_rounds = Some(1);
+    });
+    limited.command(script).await;
+    assert_eq!(limited.runs(), 1);
+    limited.assert_paused("round limit").await;
+
+    let mut failed = Session::with(
+        vec![MockTurn::Failure(ProviderFailure::protocol("bad frame"))],
+        |_, dir| write_check(dir),
+    );
+    failed.command(script).await;
+    assert_eq!(failed.runs(), 1);
+    failed.assert_paused("bad frame").await;
+
+    // A paused goal leaves an ordinary message alone.
+    failed.say("just this").await;
+    assert_eq!(failed.runs(), 1);
+    failed.assert_paused("bad frame").await;
+}
+
+/// Interrupting a turn that a continuation started must not leave that
+/// continuation, or a new one, to start the next turn by itself.
+#[tokio::test]
+async fn an_interrupted_goal_turn_stays_interrupted() {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (_release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let mut turns = working_turns(1);
+    turns.push(MockTurn::Gate {
+        started: started_tx,
+        release: release_rx,
+        blocks: Vec::new(),
+    });
+    let mut session = Session::new(turns);
+    session.command("/goal --check false go").await;
+    let cancel = CancellationToken::new();
+    let ui = Arc::clone(&session.ui);
+    let (report, ()) = tokio::join!(session.driver.dispatch(Input::Wake, &ui, &cancel), async {
+        started_rx.await.unwrap();
+        cancel.cancel();
+    });
+    assert_eq!(report.reason(), EndReason::Aborted);
+    session.assert_paused("interrupted").await;
+
+    // Interrupted before the turn even read its continuation.
+    let mut session = Session::new(working_turns(1));
+    session.command("/goal --check false go").await;
+    assert!(!session.driver.cfg().inbox.is_empty());
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let ui = Arc::clone(&session.ui);
+    session.driver.dispatch(Input::Wake, &ui, &cancel).await;
+    assert_eq!(session.continuations(), [0; 0]);
+    session.assert_paused("interrupted").await;
+}
+
+#[tokio::test]
+async fn interrupting_the_check_kills_it_and_pauses() {
+    let mut session = Session::new(vec![bash("touch slow"), says("done")]);
+    let cancel = CancellationToken::new();
+    let ui = Arc::clone(&session.ui);
+    let pid_file = session.dir.join("pid");
+    let (report, ()) = tokio::join!(
+        session.driver.dispatch(
+            Input::Command {
+                line: "/goal --check '[ -e slow ] || exit 1; echo $$ > pid.tmp; mv pid.tmp pid; sleep 60' go"
+                    .into(),
+            },
+            &ui,
+            &cancel,
+        ),
+        async {
+            wait_for(&pid_file).await;
+            cancel.cancel();
+        }
+    );
+    // The turn itself had completed; only the goal is paused.
+    assert_eq!(report.reason(), EndReason::Completed);
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: signal 0 only asks whether the process exists.
+    let alive = || unsafe { libc::kill(pid, 0) } == 0;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while alive() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the check outlived the interrupt");
+    session.assert_paused("the check was interrupted").await;
+}
+
+#[tokio::test]
+async fn limits_pause_the_goal_and_resume_starts_them_over() {
+    let mut turns = working_turns(4);
+    turns.extend([says("thinking"), says("still thinking")]);
+    let mut session = Session::new(turns);
+    session
+        .command(&format!(
+            "/goal --max-turns 2 --check '{COUNTING_CHECK} 99 ]' go"
+        ))
+        .await;
+    assert_eq!(session.wake_until_idle().await, 1);
+    session.assert_paused("--max-turns limit").await;
+    assert_eq!(session.runs(), 3);
+
+    // Resume asks the check first, then runs two more turns.
+    let report = session.command("/goal resume").await;
+    assert!(
+        report.output.starts_with("goal not met"),
+        "{}",
+        report.output
+    );
+    assert_eq!(session.runs(), 4);
+    assert_eq!(session.wake_until_idle().await, 2);
+    session.assert_paused("--max-turns limit").await;
+
+    let mut talking = Session::new(vec![says("I will"), says("I really will")]);
+    talking.command("/goal --check false go").await;
+    assert_eq!(talking.wake_until_idle().await, 1);
+    talking.assert_paused("used no tools").await;
+    assert_eq!(talking.requests(), 2);
+}
+
+#[tokio::test]
+async fn resume_notices_a_goal_the_user_finished_by_hand() {
+    let mut session = Session::new(vec![says("a"), says("b")]);
+    session.command("/goal --check '[ -e done ]' go").await;
+    session.wake_until_idle().await;
+    session.assert_paused("used no tools").await;
+    std::fs::write(session.dir.join("done"), "").unwrap();
+    let report = session.command("/goal resume").await;
+    assert!(report.output.starts_with("goal met"), "{}", report.output);
+    assert!(session.driver.cfg().inbox.is_empty());
+    assert_eq!(session.requests(), 2);
+}
+
+#[tokio::test]
+async fn words_queued_during_the_check_come_before_the_continuation() {
+    let mut session = Session::new(vec![bash("touch slow"), says("done")]);
+    let ui = Arc::clone(&session.ui);
+    let cancel = CancellationToken::new();
+    let inbox = Arc::clone(&session.driver.cfg().inbox);
+    let dir = session.dir.clone();
+    tokio::join!(
+        session.driver.dispatch(
+            Input::Command {
+                line: "/goal --check '[ -e slow ] || exit 1; touch checking; until [ -e go ]; do sleep 0.02; done; exit 1' go"
+                    .into(),
+            },
+            &ui,
+            &cancel,
+        ),
+        async {
+            wait_for(&dir.join("checking")).await;
+            inbox.push(InboxItem::steer("also the docs"));
+            std::fs::write(dir.join("go"), "").unwrap();
+        }
+    );
+    let queued = inbox.drain();
+    assert!(
+        matches!(
+            &queued[..],
+            [InboxItem::Steer { text, .. }, InboxItem::Goal { turn: 2, .. }] if text == "also the docs"
+        ),
+        "{queued:?}"
+    );
+}
+
+/// The result of background work starts a turn of its own; checking before it
+/// arrives would judge half-finished work.
+#[tokio::test]
+async fn a_background_program_defers_the_check_and_a_background_shell_does_not() {
+    let mut session = Session::new(vec![
+        calls(
+            "run_program",
+            json!({
+                "source": "return await tools.bash({ command: 'until [ -e go ]; do sleep 0.02; done' });",
+                "description": "wait",
+                "background": true
+            }),
+        ),
+        says("waiting for it"),
+        bash("ls"),
+        says("done"),
+    ]);
+    session
+        .command(&format!("/goal --check '{COUNTING_CHECK} 2 ]' go"))
+        .await;
+    assert_eq!(session.runs(), 1, "only the check that set the goal ran");
+    assert!(session.driver.cfg().inbox.is_empty());
+    std::fs::write(session.dir.join("go"), "").unwrap();
+    let mut activity = session.driver.cfg().inbox.subscribe_activity();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while session.driver.cfg().inbox.is_empty() {
+            activity.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the program never delivered");
+    // `is_empty` flips before the registry lets go of the finished program.
+    while session.driver.cfg().background_executions.running_count() > 0 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(session.wake_until_idle().await, 1);
+    assert_eq!(session.runs(), 2);
+    assert!(session.last_note().starts_with("goal met"));
+
+    let mut serving = Session::new(vec![
+        calls("bash", json!({ "command": "sleep 30", "background": true })),
+        says("serving"),
+    ]);
+    serving.command("/goal --check false go").await;
+    let queued = serving.driver.cfg().inbox.drain();
+    let [InboxItem::Goal { text, .. }] = &queued[..] else {
+        panic!("the shell must not defer the check: {queued:?}");
+    };
+    assert!(
+        text.contains("Background commands still running: "),
+        "{text}"
+    );
+    serving
+        .driver
+        .cfg()
+        .shutdown_background_work(&serving.ui)
+        .await;
+}
+
+#[tokio::test]
+async fn one_answer_covers_the_check_for_that_goal_only_and_never_a_deny_rule() {
+    let once = || Decision::Allow(ApprovalScope::Once);
+    let asked = Asked::new(vec![once(), once()]);
+    let line = "/goal --check 'sh check.sh' go";
+    let mut session = Session::with(working_turns(5), |cfg, dir| {
+        std::fs::write(dir.join("check.sh"), "echo x >> runs; exit 1\n").unwrap();
+        cfg.permissions = manual(dir, &asked, &[]);
+    });
+    session.command(line).await;
+    session.dispatch(Input::Wake).await;
+    assert_eq!((session.runs(), asked.count()), (3, 1));
+
+    assert_eq!(session.command("/goal clear").await.output, "goal cleared");
+    assert!(
+        session.driver.cfg().inbox.is_empty(),
+        "its next turn goes too"
+    );
+    session.command(line).await;
+    assert_eq!(
+        (session.runs(), asked.count()),
+        (5, 2),
+        "a new goal asks again"
+    );
+
+    // The consent answers questions; a deny rule never gets as far as one.
+    let mut cfg = (**session.driver.cfg()).clone();
+    cfg.permissions = manual(&session.dir, &asked, &["bash(sh *)"]);
+    session.driver.cfg = Arc::new(cfg);
+    session.dispatch(Input::Wake).await;
+    assert_eq!((session.runs(), asked.count()), (5, 2));
+    session.assert_paused("deny permission rule").await;
+}
+
+#[tokio::test]
+async fn a_new_goal_replaces_the_old_one_and_clear_starts_without_any() {
+    let mut session = Session::new(working_turns(2));
+    session.command("/goal --check false first").await;
+    // Refused: the goal in force stays, with its next turn still queued.
+    session.command("/goal --check true second").await;
+    assert!(
+        session
+            .command("/goal")
+            .await
+            .output
+            .starts_with("goal: first\n")
+    );
+    session.command("/goal --check false third").await;
+    assert_eq!(
+        session.continuations(),
+        [0; 0],
+        "the new goal's first turn must not read the old one's continuation"
+    );
+    let queued = session.driver.cfg().inbox.drain();
+    let [InboxItem::Goal { text, .. }] = &queued[..] else {
+        panic!("only the new goal continues: {queued:?}");
+    };
+    assert!(text.contains("Goal:\nthird\n"), "{text}");
+
+    let ui = Arc::clone(&session.ui);
+    session.driver.start_fresh_session(&ui).await.unwrap();
+    assert!(
+        session
+            .command("/goal")
+            .await
+            .output
+            .starts_with("no goal is set")
+    );
+}
+
+#[tokio::test]
+async fn rewinding_pauses_the_goal_and_forgets_what_was_allowed() {
+    let once = || Decision::Allow(ApprovalScope::Once);
+    let asked = Asked::new(vec![once(), Decision::Deny, once()]);
+    let mut session = Session::with(working_turns(4), |cfg, dir| {
+        std::fs::write(dir.join("check.sh"), "exit 1\n").unwrap();
+        cfg.permissions = manual(dir, &asked, &[]);
+        cfg.bind_session("20260101-000000".into()).unwrap();
+    });
+    let path = crate::rollout::session_path(&session.dir, "20260101-000000");
+    session.driver.history.attach_rollout(
+        crate::rollout::Rollout::new_with_initial_route(
+            path.clone(),
+            &session.driver.cfg.provider_route,
+        )
+        .unwrap(),
+    );
+    session.say("first").await;
+    session.say("second").await;
+    session.command("/goal --check 'sh check.sh' go").await;
+    assert_eq!(asked.count(), 1);
+
+    let cut = crate::rollout::fork_points(&path).unwrap()[0].seq;
+    let ui = Arc::clone(&session.ui);
+    let report = session
+        .driver
+        .rewind(
+            cut,
+            crate::rewind::AbandonedBranch::Drop,
+            &CancellationToken::new(),
+            &ui,
+        )
+        .await
+        .unwrap();
+    let crate::driver::RewindReport::Rewound { notes, .. } = report else {
+        panic!("the rewind was not cancelled");
+    };
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("the session was rewound")),
+        "{notes:?}"
+    );
+    assert!(session.driver.cfg().inbox.is_empty());
+    let refused = session.command("/goal resume").await.output;
+    assert!(refused.contains("could not run"), "{refused}");
+    assert_eq!(asked.count(), 2, "the branch is a fresh session");
+    let resumed = session.command("/goal resume").await.output;
+    assert!(resumed.starts_with("goal not met"), "{resumed}");
+    assert_eq!(asked.count(), 3, "a No is not remembered as an answer");
+}
+
+/// A refusal by the sandbox is not a verdict on the goal; allowing it holds
+/// for the goal's later checks like any other answer.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_check_the_sandbox_blocks_needs_an_answer_once() {
+    if crate::sandbox::skip_nested_seatbelt_test() {
+        return;
+    }
+    let outside = std::env::temp_dir().join(crate::resource_id::fresh("kloop-goal-out-").unwrap());
+    std::fs::create_dir_all(&outside).unwrap();
+    let outside = std::fs::canonicalize(outside).unwrap();
+    let line = format!(
+        "/goal --check 'echo x >> {}/runs || exit 1; exit 2' go",
+        outside.display()
+    );
+    let build = |asked: &Arc<Asked>| {
+        Session::with(working_turns(2), |cfg, dir| {
+            cfg.permissions = manual(dir, asked, &[]);
+            let policy = crate::sandbox::SandboxPolicy {
+                credential_home: None,
+                writable_roots: vec![crate::sandbox::WritableRoot {
+                    root: dir.to_path_buf(),
+                    origins: vec![crate::sandbox::WritableRootOrigin::Workspace],
+                    read_only_subpaths: Vec::new(),
+                }],
+                denied_read_paths: Vec::new(),
+                allowed_read_paths: Vec::new(),
+                denied_write_paths: Vec::new(),
+                allow_network: false,
+                auto_allow: true,
+            };
+            cfg.sandbox = Some(Arc::new(policy));
+        })
+    };
+
+    let refused = Asked::new(vec![Decision::Deny]);
+    let mut session = build(&refused);
+    let output = session.command(&line).await.output;
+    assert!(
+        output.starts_with("goal not set: ") && output.contains("the sandbox blocked part of it"),
+        "{output}"
+    );
+    assert!(!outside.join("runs").exists());
+
+    let allowed = Asked::new(vec![Decision::Allow(ApprovalScope::Once)]);
+    let mut session = build(&allowed);
+    session.command(&line).await;
+    session.dispatch(Input::Wake).await;
+    let note = session.last_note();
+    assert!(
+        note.contains("after 2 turns") && note.contains("exit status 2"),
+        "{note}"
+    );
+    let runs = std::fs::read_to_string(outside.join("runs")).unwrap();
+    assert_eq!((runs.lines().count(), allowed.count()), (3, 1));
+    std::fs::remove_dir_all(outside).unwrap();
+}
