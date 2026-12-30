@@ -119,9 +119,6 @@ impl Child {
     }
 
     pub(super) async fn cleanup_after_exit(&mut self, timeout: Duration) -> io::Result<()> {
-        if self.killer.is_alive()? {
-            self.killer.terminate()?;
-        }
         wait_tree_empty(&self.killer, timeout).await
     }
 
@@ -129,18 +126,16 @@ impl Child {
         &mut self,
         timeout: Duration,
     ) -> io::Result<ProcessExit> {
-        let group_result = self.killer.terminate();
-        let direct_result = self.child.start_kill();
+        // Neither result decides anything: the root is reaped and the group seen
+        // empty below, or this fails there.
+        let _ = self.killer.terminate();
+        let _ = self.child.start_kill();
         let status = tokio::time::timeout(timeout, self.wait())
             .await
             .map_err(|_| {
                 io::Error::new(io::ErrorKind::TimedOut, "timed out reaping process root")
             })??;
         wait_tree_empty(&self.killer, timeout).await?;
-        if let Err(error) = group_result {
-            direct_result?;
-            return Err(error);
-        }
         Ok(status)
     }
 }
@@ -157,10 +152,7 @@ impl Killer {
         if self.tree.terminated.load(Ordering::Acquire) {
             return Ok(());
         }
-        let pid = rustix::process::Pid::from_raw(self.tree.pid as _)
-            .context("process group id must be non-zero")
-            .map_err(io::Error::other)?;
-        match rustix::process::kill_process_group(pid, rustix::process::Signal::KILL) {
+        match self.kill_group()? {
             Ok(()) | Err(rustix::io::Errno::SRCH) => {
                 self.tree.terminated.store(true, Ordering::Release);
                 Ok(())
@@ -168,6 +160,16 @@ impl Killer {
             Err(rustix::io::Errno::PERM) if self.tree.terminated.load(Ordering::Acquire) => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    fn kill_group(&self) -> io::Result<Result<(), rustix::io::Errno>> {
+        let pid = rustix::process::Pid::from_raw(self.tree.pid as _)
+            .context("process group id must be non-zero")
+            .map_err(io::Error::other)?;
+        Ok(rustix::process::kill_process_group(
+            pid,
+            rustix::process::Signal::KILL,
+        ))
     }
 
     pub(super) fn is_alive(&self) -> io::Result<bool> {
@@ -182,9 +184,21 @@ impl Killer {
     }
 }
 
+/// One signal is not enough: a child being forked while it is delivered joins
+/// the group without receiving it. So whatever is still there is killed again
+/// until the group is empty. What that signal returns does not matter, since the
+/// next poll looks for itself: macOS answers EPERM for a group whose members have
+/// all exited but are not reaped yet.
 async fn wait_tree_empty(killer: &Killer, timeout: Duration) -> io::Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
-    if !super::wait_until_clear(deadline, || killer.is_alive()).await? {
+    let still_running = || {
+        let alive = killer.is_alive()?;
+        if alive {
+            let _ = killer.kill_group()?;
+        }
+        Ok(alive)
+    };
+    if !super::wait_until_clear(deadline, still_running).await? {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             format!("process group {} did not exit", killer.tree.pid),
@@ -192,4 +206,66 @@ async fn wait_tree_empty(killer: &Killer, timeout: Duration) -> io::Result<()> {
     }
     killer.tree.terminated.store(true, Ordering::Release);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncBufReadExt;
+
+    use super::*;
+
+    /// A child forked while the group is being signalled can miss the signal.
+    /// Marking the group as already signalled leaves the same state behind
+    /// without the race: a dead root and a member nobody has killed.
+    #[tokio::test]
+    async fn a_member_that_missed_the_signal_is_killed_while_waiting() {
+        let mut spec = ProcessSpec::new("/bin/sh", std::env::current_dir().unwrap());
+        spec.args = vec!["-c".into(), "sleep 30 & echo ready; wait".into()];
+        spec.stdout = ProcessStdio::Pipe;
+        let mut child = spawn(spec).unwrap();
+        let mut ready = String::new();
+        tokio::io::BufReader::new(child.take_stdout().unwrap())
+            .read_line(&mut ready)
+            .await
+            .unwrap();
+        assert_eq!(ready, "ready\n");
+        let killer = child.killer();
+        killer.tree.terminated.store(true, Ordering::Release);
+
+        child
+            .terminate_and_wait(Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(!killer.is_alive().unwrap());
+    }
+
+    /// A member that has exited but is not reaped yet is no failure to clean up.
+    #[tokio::test]
+    async fn a_member_waiting_to_be_reaped_does_not_fail_the_cleanup() {
+        let mut spec = ProcessSpec::new("/bin/sh", std::env::current_dir().unwrap());
+        spec.args = vec!["-c".into(), "read line".into()];
+        spec.stdin = ProcessStdio::Pipe;
+        let mut child = spawn(spec).unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        std::os::unix::process::CommandExt::process_group(
+            &mut command,
+            child.killer().tree.pid as i32,
+        );
+        let mut member = command.spawn().unwrap();
+        drop(child.take_stdin());
+        child.wait().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(child.killer().is_alive().unwrap(), "the member is a zombie");
+
+        let reaper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            member.wait().unwrap()
+        });
+        child
+            .cleanup_after_exit(Duration::from_secs(5))
+            .await
+            .unwrap();
+        reaper.join().unwrap();
+    }
 }

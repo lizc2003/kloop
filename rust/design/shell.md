@@ -113,7 +113,11 @@ breakpoint consumed by the debugger, while later breakpoints and all other
 exceptions remain unhandled. A descendant create event is admitted to the root or
 containment Job before its first thread continues. Admission and termination use
 one lifecycle mutex, so termination permanently closes admission before killing
-both Jobs and a late event process cannot escape. Debug image/DLL file handles are
+both Jobs and a late event process cannot escape. Unix has no such admission: a
+child being forked while the group is signalled joins it without receiving the
+signal. Cleanup therefore repeats SIGKILL until the group is empty, and only that
+decides whether it worked; the signal's own result does not, since macOS answers
+EPERM for a group whose members have all exited but are not reaped yet. Debug image/DLL file handles are
 closed explicitly; process/thread debug handles remain owned by the debugger
 contract and are closed by the system after their exit events are continued.
 Processes created under `DEBUG_PROCESS` would otherwise get ntdll's debug heap
