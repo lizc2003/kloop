@@ -5426,6 +5426,52 @@ async fn a_goal_starts_its_next_turn_without_the_client() {
     let _ = std::fs::remove_dir_all(&dirs.root);
 }
 
+/// The client is told how long its answer to a goal's check lasts, and cannot
+/// make it last longer.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_goal_check_offers_once_and_says_what_it_covers() {
+    let dirs = test_dirs("goal-approval");
+    std::fs::create_dir_all(&dirs.root).unwrap();
+    let ran = dirs.root.join("ran");
+    let script = vec![vec![text("not yet")]];
+    let mut client = start_server(factory(script, dirs.offload.clone(), true), &dirs);
+    let tid = client.init_and_start().await;
+    let input = format!(
+        "/goal --max-turns 1 --check \"touch '{}'; exit 1\" make it",
+        ran.display()
+    );
+    for (decision, set) in [("accept_for_project", false), ("accept", true)] {
+        client
+            .request("turn/start", json!({"thread_id": tid, "input": input}))
+            .await;
+        let log = client
+            .recv_until(|m| m["method"] == "approval/request")
+            .await;
+        let request = log.last().unwrap();
+        let params = &request["params"];
+        assert_eq!(params["approval_scopes"], json!(["once"]), "{params}");
+        assert!(params.get("remember_rules").is_none(), "{params}");
+        let notice = params["notice"].as_str().unwrap();
+        assert!(notice.contains("until the goal ends"), "{notice}");
+        client
+            .send(json!({
+                "jsonrpc": "2.0", "id": request["id"], "result": {"decision": decision}
+            }))
+            .await;
+        let log = client.recv_until(|m| m["method"] == "turn/completed").await;
+        assert_eq!(ran.exists(), set, "{decision}: {log:?}");
+        let shown = serde_json::to_string(&log).unwrap();
+        assert_eq!(shown.contains("goal set: "), set, "{decision}: {shown}");
+        assert!(
+            !log.iter().any(|m| m["method"] == "approval/request"),
+            "one answer covers the check after the turn: {log:?}"
+        );
+    }
+    client.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dirs.root);
+}
+
 /// A reopened thread says that it still has a goal, and starts nothing.
 #[cfg(unix)]
 #[tokio::test]

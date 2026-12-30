@@ -2,6 +2,7 @@
 //! run a model `bash` call gets, with the exit status handed back as a value.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -21,7 +22,6 @@ use crate::permissions::Approver;
 use crate::permissions::ConfirmRequest;
 use crate::permissions::Decision;
 use crate::permissions::Refusal;
-use crate::project::WorkspaceId;
 
 /// How much of the end of the check's output a continuation message carries.
 const OUTPUT_TAIL_CHARS: usize = 8_000;
@@ -32,9 +32,9 @@ const CONSENT_NOTICE: &str = "/goal check: kloop runs this command again after e
 /// and its command never changes, so an answer can only ever cover that exact
 /// command. Answers are matched on what they grant: a sandbox prompt about
 /// another directory is a new question, one about the same directory with
-/// different evidence is not. In another worktree the same text can run another
-/// script, so an answer holds for the workspace it was given in, like every
-/// other one a session remembers. The gate above the prompt — deny rules, sensitive
+/// different evidence is not. In another directory the same text can run another
+/// script, so an answer holds only where it was given; a worktree's id would not
+/// do, as a session can move within one. The gate above the prompt — deny rules, sensitive
 /// paths — still judges every run.
 #[derive(Default)]
 pub(crate) struct CheckConsent {
@@ -43,14 +43,14 @@ pub(crate) struct CheckConsent {
 
 #[derive(PartialEq, Eq)]
 struct Granted {
-    workspace: WorkspaceId,
+    cwd: PathBuf,
     /// Names the kind of question and, for a hazard, which one.
     description: String,
     grant: Option<String>,
 }
 
 struct ConsentApprover {
-    workspace: WorkspaceId,
+    cwd: PathBuf,
     consent: Arc<CheckConsent>,
     user: Arc<dyn Approver>,
 }
@@ -62,7 +62,7 @@ impl Approver for ConsentApprover {
     ) -> Pin<Box<dyn Future<Output = Decision> + Send + '_>> {
         Box::pin(async move {
             let granted = Granted {
-                workspace: self.workspace.clone(),
+                cwd: self.cwd.clone(),
                 description: request.description.clone(),
                 grant: request.grant.clone(),
             };
@@ -78,9 +78,14 @@ impl Approver for ConsentApprover {
             request.approval_scopes = vec![ApprovalScope::Once];
             request.remember_rules = None;
             match self.user.confirm(request).await {
-                Decision::Allow(_) => {
+                Decision::Allow(ApprovalScope::Once) => {
                     self.consent.allowed.lock().unwrap().push(granted);
                     Decision::Allow(ApprovalScope::Once)
+                }
+                // Not on offer. The gate would take it: it compares with the
+                // scopes it offered before this narrowed them.
+                Decision::Allow(ApprovalScope::WorkspaceSession | ApprovalScope::Project) => {
+                    Decision::Deny
                 }
                 refused @ (Decision::Deny | Decision::Stop) => refused,
             }
@@ -130,14 +135,12 @@ pub(crate) async fn run_goal_check(
 ) -> GoalCheck {
     let ctx = ToolCtx::harness(Arc::clone(cfg), cancel.clone());
     let mut workspace = cfg.effective_workspace();
-    let workspace_id = workspace.identity.workspace_id().clone();
-    workspace.permissions = Arc::new(workspace.permissions.with_approver(|user| {
-        Arc::new(ConsentApprover {
-            workspace: workspace_id,
-            consent,
-            user,
-        })
-    }));
+    let cwd = workspace.cwd.clone();
+    workspace.permissions = Arc::new(
+        workspace
+            .permissions
+            .with_approver(|user| Arc::new(ConsentApprover { cwd, consent, user })),
+    );
     let input = json!({ "command": command });
     let facts = super::analyze_shell_call("bash", &input);
     let asking = workspace.permissions.check_call_with_resolved_path(
@@ -199,7 +202,6 @@ pub(crate) async fn run_goal_check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project::WorkspaceIdentity;
 
     struct Script(Mutex<Vec<Decision>>);
 
@@ -223,9 +225,7 @@ mod tests {
         let once = Decision::Allow(ApprovalScope::Once);
         let user = Arc::new(Script(Mutex::new(vec![once, once, Decision::Deny, once])));
         let approver = ConsentApprover {
-            workspace: WorkspaceIdentity::ephemeral("/".into())
-                .workspace_id()
-                .clone(),
+            cwd: "/".into(),
             consent: Arc::default(),
             user: user.clone(),
         };
@@ -251,25 +251,22 @@ mod tests {
         assert_eq!(left, [3, 3, 2, 1, 0, 0]);
     }
 
-    /// An approver may answer more widely than it was asked to.
+    /// A server client can send any decision, whatever it was offered.
     #[tokio::test]
-    async fn an_answer_never_outlives_the_goal() {
-        let project = Decision::Allow(ApprovalScope::Project);
+    async fn an_answer_wider_than_offered_is_refused_and_not_kept() {
+        let wide = [ApprovalScope::Project, ApprovalScope::WorkspaceSession];
         let approver = ConsentApprover {
-            workspace: WorkspaceIdentity::ephemeral("/".into())
-                .workspace_id()
-                .clone(),
+            cwd: "/".into(),
             consent: Arc::default(),
-            user: Arc::new(Script(Mutex::new(vec![project]))),
+            user: Arc::new(Script(Mutex::new(wide.map(Decision::Allow).to_vec()))),
         };
         let request = ConfirmRequest {
             approval_scopes: vec![ApprovalScope::Once, ApprovalScope::Project],
             remember_rules: Some(vec!["bash(sh *)".into()]),
             ..Default::default()
         };
-        assert_eq!(
-            approver.confirm(request).await,
-            Decision::Allow(ApprovalScope::Once)
-        );
+        for _ in wide {
+            assert_eq!(approver.confirm(request.clone()).await, Decision::Deny);
+        }
     }
 }

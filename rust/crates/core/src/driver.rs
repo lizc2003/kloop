@@ -327,8 +327,12 @@ impl SessionDriver {
         goal.count_turn();
         // Its result starts the next turn on its own, and that one is judged.
         // Background shells do not count: a dev server may never exit. At the
-        // limit there is no next turn to leave it to.
-        if self.cfg.background_executions.will_deliver() && !goal.at_turn_limit() {
+        // limit there is no next turn to leave it to, and an interrupt that came
+        // while a post_turn hook ran has to pause the goal, which judging does.
+        if self.cfg.background_executions.will_deliver()
+            && !goal.at_turn_limit()
+            && !cancel.is_cancelled()
+        {
             self.goal_changed(ui.as_ref());
             return;
         }

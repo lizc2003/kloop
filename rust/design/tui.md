@@ -834,7 +834,7 @@ hard protocol failure—there is no direct-ingest fallback.
 
 **Interactions use two independent reverse requests.** Permission decisions use
 `approval/request {thread_id, turn_id, kind:"command"|"file_change"|"plan",
-description, preview?, remember_rules?, approval_scopes}` (the kind comes from
+description, notice?, preview?, remember_rules?, approval_scopes}` (the kind comes from
 core, which knows what it built — it used to be read off `preview.is_some()`,
 which made every plan arrive as a file change) (server ids are integers
 in the server's own counter space), answered `{"decision": "accept" |
@@ -842,6 +842,8 @@ in the server's own counter space), answered `{"decision": "accept" |
 refusals are codex's: `decline` refuses the call and the model carries on,
 `cancel` refuses it and ends the turn once its batch is done (`turn/completed`
 status `stopped`, plan 216 — what a person's No means everywhere else). The
+`notice` says why the question is asked or what a Yes covers beyond this one run,
+such as every later check of a `/goal`; a client should show it. The
 request is authoritative: the client must offer only its advertised scopes, and
 core rejects a response outside that set. `accept_always`, unknown, missing and
 malformed replies, and EOF/disconnect, all fail closed the way `cancel` does — a

@@ -612,25 +612,94 @@ async fn a_goal_that_could_not_be_saved_says_so_at_once() {
     assert!(note.contains("session persistence failed"), "{note}");
 }
 
+/// A background program that ends once `go` exists.
+fn background_program() -> MockTurn {
+    calls(
+        "run_program",
+        json!({
+            "source": "return await tools.bash({ command: 'until [ -e go ]; do sleep 0.02; done' });",
+            "description": "wait",
+            "background": true
+        }),
+    )
+}
+
 /// Every turn could start another background job, and each result would start
-/// another turn.
+/// another turn of the goal. At the limit the goal pauses instead; the result
+/// still gets the one ordinary turn it gets in any session.
 #[tokio::test]
 async fn background_work_does_not_outrun_the_turn_limit() {
     let mut session = Session::new(vec![
-        calls(
-            "run_program",
-            json!({
-                "source": "return await tools.bash({ command: 'sleep 30' });",
-                "description": "wait",
-                "background": true
-            }),
-        ),
+        background_program(),
         says("waiting for it"),
+        says("it is done"),
     ]);
     session
         .command("/goal --check false --max-turns 1 go")
         .await;
     session.assert_paused("--max-turns limit").await;
+
+    std::fs::write(session.dir.join("go"), "").unwrap();
+    let mut activity = session.driver.cfg().inbox.subscribe_activity();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while session.driver.cfg().inbox.is_empty() {
+            activity.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the program never delivered");
+    session.updates();
+    assert_eq!(session.wake_until_idle().await, 1);
+    assert_eq!(session.requests(), 3);
+    assert_eq!(session.updates(), [], "that turn is not the goal's");
+    assert_eq!(
+        session.driver.goal(),
+        Some(paused("go", 1, PausedBy::Kloop))
+    );
+}
+
+/// The turn itself had completed, and background work would start the next one.
+#[tokio::test]
+async fn an_interrupt_during_the_post_turn_hook_pauses_a_waiting_goal() {
+    let mut session = Session::with(
+        vec![background_program(), says("waiting for it")],
+        |cfg, dir| {
+            let dir = dir.display();
+            let script =
+                format!("touch '{dir}/hooked'; until [ -e '{dir}/release' ]; do sleep 0.02; done");
+            cfg.hooks = Arc::new(crate::hooks::Hooks {
+                defs: vec![crate::hooks::HookDef {
+                    event: crate::hooks::HookEvent::PostTurn,
+                    command: crate::hooks::test_shell_command(&script),
+                    matcher: None,
+                    timeout_ms: crate::hooks::DEFAULT_TIMEOUT_MS,
+                }],
+            });
+        },
+    );
+    let cancel = CancellationToken::new();
+    let ui = Arc::clone(&session.ui);
+    let (hooked, release) = (session.dir.join("hooked"), session.dir.join("release"));
+    let (report, ()) = tokio::join!(
+        session.driver.dispatch(
+            Input::Command {
+                line: "/goal --check false go".into(),
+            },
+            &ui,
+            &cancel,
+        ),
+        async {
+            wait_for(&hooked).await;
+            cancel.cancel();
+            std::fs::write(&release, "").unwrap();
+        }
+    );
+    assert_eq!(report.reason(), EndReason::Completed);
+    session.assert_paused("the check was interrupted").await;
+    assert_eq!(
+        session.updates(),
+        [active("go", 1), paused("go", 1, PausedBy::User)]
+    );
     session
         .driver
         .cfg()
@@ -802,11 +871,13 @@ async fn one_answer_covers_the_check_for_that_goal_only_and_never_a_deny_rule() 
         "a new goal asks again"
     );
 
-    // The same text in another workspace may run another script.
+    // The same text in another directory may run another script, even within
+    // the same workspace.
     let elsewhere = session.dir.join("elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("check.sh"), "echo x >> ../runs; exit 1\n").unwrap();
     let mut cfg = (**session.driver.cfg()).clone();
-    cfg.permissions = manual(&elsewhere, &asked, &[]);
+    cfg.cwd = elsewhere;
     session.driver.cfg = Arc::new(cfg);
     session.dispatch(Input::Wake).await;
     assert_eq!((session.runs(), asked.count()), (6, 3));

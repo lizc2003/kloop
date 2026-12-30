@@ -676,7 +676,8 @@ front-end is busy and the same key interrupts it:
   asked to stop never delivers, so it does not count. Neither does a background
   shell, since a dev server may never exit; the continuation lists their ids. A
   goal at its `--max-turns` limit does not wait: it is judged at once and pauses
-  if it is not met, or results that arrive one by one would carry it past the limit;
+  if it is not met, or results that arrive one by one would carry it past the limit.
+  An interrupt while a post_turn hook ran pauses it as well;
 - a goal with a check command runs it (`tools::run_goal_check`, the same gate and
   foreground run as a `bash` call, 600s limit, timeout counts as failing). Exit 0
   is met, and no model is asked. A check that was refused, blocked by the sandbox
@@ -686,7 +687,10 @@ front-end is busy and the same key interrupts it:
 - met drops the goal. Not met pushes one `InboxItem::Goal`, and the existing
   idle-inbox path starts the next turn;
 - two judged turns in a row without a tool call pause it, and so does the
-  `--max-turns` limit. There is no default limit.
+  `--max-turns` limit. There is no default limit. Both limits, and any pause, stop
+  only the turns the goal starts: a background result that arrives later still gets
+  the ordinary turn it gets without a goal, and the goal neither judges
+  that turn nor continues it.
 
 **The judge** is the session's own provider, model and effort, asked beside the
 conversation: its own system prompt, no tools, and nothing recorded as a message.

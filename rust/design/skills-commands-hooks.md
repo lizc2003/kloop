@@ -165,7 +165,8 @@ rest — and neither tells the user the command did not take them.
   from what the session shows, so a limit can be part of the text ("or stop after
   20 turns"). `--check` is for a goal that is exactly "this command passes": the
   exit status decides and no request is made, so the text sets no limit there and
-  `--max-turns` does. Options come first; the rest is the goal as typed, sent as
+  `--max-turns` does. It counts the turns the goal starts, not the one a background
+  result gets after the goal paused. Options come first; the rest is the goal as typed, sent as
   the user's message of the first turn. The value of `--check` may be quoted: only
   `\"` and `\\` are escapes inside double quotes, single quotes are literal, and
   `--` ends the options. A check runs once before the goal is set, and a command

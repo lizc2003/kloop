@@ -126,6 +126,10 @@ impl Approver for ThreadUi {
             "description": req.description,
             "approval_scopes": approval_scopes,
         });
+        // Why it is asked, and what a Yes covers beyond this one run.
+        if let Some(notice) = &req.notice {
+            params["notice"] = json!(notice);
+        }
         if let Some(rules) = &req.remember_rules {
             params["remember_rules"] = json!(rules);
         }
