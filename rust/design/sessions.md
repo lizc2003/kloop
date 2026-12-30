@@ -674,11 +674,14 @@ front-end is busy and the same key interrupts it:
 - while a background agent, program or workflow is still going to deliver,
   judging waits: that delivery starts a turn, and that turn is judged. One that was
   asked to stop never delivers, so it does not count. Neither does a background
-  shell, since a dev server may never exit; the continuation lists their ids;
+  shell, since a dev server may never exit; the continuation lists their ids. A
+  goal at its `--max-turns` limit does not wait: it is judged at once and pauses
+  if it is not met, or results that arrive one by one would carry it past the limit;
 - a goal with a check command runs it (`tools::run_goal_check`, the same gate and
   foreground run as a `bash` call, 600s limit, timeout counts as failing). Exit 0
   is met, and no model is asked. A check that was refused, blocked by the sandbox
-  or interrupted says nothing about the goal, so it pauses;
+  or interrupted says nothing about the goal, so it pauses. An interrupt that comes
+  once the command has exited starts no turn either, but a goal found met is met;
 - any other goal is judged by a separate request (`goal/judge.rs`, below);
 - met drops the goal. Not met pushes one `InboxItem::Goal`, and the existing
   idle-inbox path starts the next turn;
@@ -704,7 +707,8 @@ when the goal paused.
 
 The continuation repeats the whole goal (at most 4,000 characters), the turn
 number and what was found: the last 8,000 characters of the check's output, or the
-judge's reason. So compaction cannot lose the goal. It is persisted as `Injected::Goal { turn }`, not as the user's
+judge's reason. A run captures the first 1 MiB of each stream, so past that the end is
+the end of what was captured, and the message says how much was not. So compaction cannot lose the goal. It is persisted as `Injected::Goal { turn }`, not as the user's
 words. Pausing, clearing or replacing a goal withdraws the one still queued.
 Words the user queued meanwhile are ahead of it. `/clear` starts a session without
 the goal; the one it left keeps it. Rewind pauses the goal and forgets what was
@@ -713,7 +717,8 @@ allowed and what was judged. Headless does not parse `/goal` yet.
 **A reopened session has its goal paused**, whatever it was doing when the file
 ended, and runs nothing until `/goal resume`: opening an old session must not
 start commands or requests. A note says so in every interactive front-end. The
-turn count, the reason for the pause and the last result come back. What the user
+turn count, the reason for the pause and the last result come back. A `goal` line
+that could not be written is reported at once, as there may be no later turn to do it. What the user
 allowed for the check does not, so it is asked again. The judge goes on from the
 messages after its last judgement: a `goal` line says whether everything above it
 had been judged, and replay counts messages from there. A compaction or a pairing

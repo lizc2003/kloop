@@ -282,6 +282,10 @@ impl Goal {
         self.turns = self.turns.saturating_add(1);
     }
 
+    pub(crate) fn at_turn_limit(&self) -> bool {
+        self.spec.max_turns.is_some_and(|limit| self.turns >= limit)
+    }
+
     /// Start over with fresh limits (`/goal resume`).
     pub(crate) fn restart(&mut self) {
         self.state = GoalState::Active;
@@ -343,9 +347,7 @@ impl Goal {
                 "the last {IDLE_TURN_LIMIT} turns used no tools, and it is not met: {summary}"
             ));
         }
-        if let Some(limit) = self.spec.max_turns
-            && self.turns >= limit
-        {
+        if self.at_turn_limit() {
             return self.paused(format!(
                 "it reached the --max-turns limit, and it is not met: {summary}"
             ));

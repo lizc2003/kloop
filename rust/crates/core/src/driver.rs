@@ -326,8 +326,9 @@ impl SessionDriver {
         }
         goal.count_turn();
         // Its result starts the next turn on its own, and that one is judged.
-        // Background shells do not count: a dev server may never exit.
-        if self.cfg.background_executions.will_deliver() {
+        // Background shells do not count: a dev server may never exit. At the
+        // limit there is no next turn to leave it to.
+        if self.cfg.background_executions.will_deliver() && !goal.at_turn_limit() {
             self.goal_changed(ui.as_ref());
             return;
         }
@@ -355,6 +356,15 @@ impl SessionDriver {
                 ask_model(&self.cfg, &mut self.history, goal.question(), cancel).await,
             ),
         };
+        // An interrupt after the command exited, or after the judge answered,
+        // arrives too late to stop either, but no turn may start after it. One
+        // that found the goal met still ends it.
+        let finding = match finding {
+            Finding::NotMet { .. } if cancel.is_cancelled() => {
+                Finding::Interrupted("you interrupted it before its next turn")
+            }
+            finding => finding,
+        };
         let shells = self.cfg.background_shells.running_ids();
         self.cfg.inbox.withdraw_goal();
         match goal.settle(finding, used_tools, self.history.mark(), &shells) {
@@ -374,15 +384,18 @@ impl SessionDriver {
         }
     }
 
-    fn save_goal(&mut self) {
+    /// A failed write is reported here: the turn's own report is behind us, and
+    /// after a goal that ended or paused there may never be another one.
+    fn save_goal(&mut self, ui: &dyn Ui) {
         let now = self.history.mark();
         self.history
             .record_goal(self.goal.as_ref().map(|goal| goal.record(now)));
+        self.report_persistence_warning(ui);
     }
 
     /// Save the goal as it now stands and tell the front-end.
     fn goal_changed(&mut self, ui: &dyn Ui) {
-        self.save_goal();
+        self.save_goal(ui);
         if let Some(goal) = &self.goal {
             ui.emit(&Event::GoalUpdated(goal.update()));
         }
@@ -390,7 +403,7 @@ impl SessionDriver {
 
     fn goal_ended(&mut self, end: GoalEnd, ui: &dyn Ui) {
         self.goal = None;
-        self.save_goal();
+        self.save_goal(ui);
         ui.emit(&Event::GoalUpdated(GoalUpdate::Ended(end)));
     }
 
@@ -645,7 +658,7 @@ impl SessionDriver {
                 notes.push(goal.pause("the session was rewound", PausedBy::User));
                 self.goal_changed(ui.as_ref());
             } else {
-                self.save_goal();
+                self.save_goal(ui.as_ref());
             }
         }
         Ok(RewindReport::Rewound {

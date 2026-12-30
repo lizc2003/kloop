@@ -566,6 +566,78 @@ async fn interrupting_the_check_kills_it_and_pauses() {
     );
 }
 
+/// The command has exited, but a process that left its group holds the output
+/// open, so the check is still collecting it when the interrupt arrives.
+#[tokio::test]
+async fn an_interrupt_after_the_check_exited_starts_no_turn() {
+    let mut session = Session::new(vec![bash("touch slow"), says("done")]);
+    let cancel = CancellationToken::new();
+    let ui = Arc::clone(&session.ui);
+    let exiting = session.dir.join("exiting");
+    // macOS has no `setsid` command.
+    let holder =
+        r#"python3 -c "import os, time; os.setsid(); open(\"held\", \"w\"); time.sleep(5)" &"#;
+    let line = format!(
+        "/goal --check '[ -e slow ] || exit 1; {holder} until [ -e held ]; do sleep 0.02; done; \
+         touch exiting; exit 1' go"
+    );
+    tokio::join!(
+        session
+            .driver
+            .dispatch(Input::Command { line }, &ui, &cancel),
+        async {
+            wait_for(&exiting).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel.cancel();
+        }
+    );
+    session.assert_paused("before its next turn").await;
+    assert_eq!(
+        session.updates(),
+        [active("go", 1), paused("go", 1, PausedBy::User)]
+    );
+}
+
+/// The user may quit right after this, so the next turn is too late to say it.
+#[tokio::test]
+async fn a_goal_that_could_not_be_saved_says_so_at_once() {
+    let mut session = Session::saved(
+        vec![bash("ls"), says("half"), verdict("not_met", "more to do")],
+        |_, _| {},
+    );
+    session.command("/goal go").await;
+    session.driver.history.inject_append_failure();
+    assert_eq!(session.command("/goal clear").await.output, "goal cleared");
+    let note = session.last_note();
+    assert!(note.contains("session persistence failed"), "{note}");
+}
+
+/// Every turn could start another background job, and each result would start
+/// another turn.
+#[tokio::test]
+async fn background_work_does_not_outrun_the_turn_limit() {
+    let mut session = Session::new(vec![
+        calls(
+            "run_program",
+            json!({
+                "source": "return await tools.bash({ command: 'sleep 30' });",
+                "description": "wait",
+                "background": true
+            }),
+        ),
+        says("waiting for it"),
+    ]);
+    session
+        .command("/goal --check false --max-turns 1 go")
+        .await;
+    session.assert_paused("--max-turns limit").await;
+    session
+        .driver
+        .cfg()
+        .shutdown_background_work(&session.ui)
+        .await;
+}
+
 #[tokio::test]
 async fn limits_pause_the_goal_and_resume_starts_them_over() {
     let mut turns = working_turns(4);
@@ -706,9 +778,9 @@ async fn a_background_program_defers_the_check_and_a_background_shell_does_not()
 #[tokio::test]
 async fn one_answer_covers_the_check_for_that_goal_only_and_never_a_deny_rule() {
     let once = || Decision::Allow(ApprovalScope::Once);
-    let asked = Asked::new(vec![once(), once()]);
+    let asked = Asked::new(vec![once(), once(), once()]);
     let line = "/goal --check 'sh check.sh' go";
-    let mut session = Session::with(working_turns(5), |cfg, dir| {
+    let mut session = Session::with(working_turns(6), |cfg, dir| {
         std::fs::write(dir.join("check.sh"), "echo x >> runs; exit 1\n").unwrap();
         cfg.permissions = manual(dir, &asked, &[]);
     });
@@ -730,12 +802,21 @@ async fn one_answer_covers_the_check_for_that_goal_only_and_never_a_deny_rule() 
         "a new goal asks again"
     );
 
+    // The same text in another workspace may run another script.
+    let elsewhere = session.dir.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let mut cfg = (**session.driver.cfg()).clone();
+    cfg.permissions = manual(&elsewhere, &asked, &[]);
+    session.driver.cfg = Arc::new(cfg);
+    session.dispatch(Input::Wake).await;
+    assert_eq!((session.runs(), asked.count()), (6, 3));
+
     // The consent answers questions; a deny rule never gets as far as one.
     let mut cfg = (**session.driver.cfg()).clone();
     cfg.permissions = manual(&session.dir, &asked, &["bash(sh *)"]);
     session.driver.cfg = Arc::new(cfg);
     session.dispatch(Input::Wake).await;
-    assert_eq!((session.runs(), asked.count()), (5, 2));
+    assert_eq!((session.runs(), asked.count()), (6, 3));
     session.assert_paused("deny permission rule").await;
 }
 

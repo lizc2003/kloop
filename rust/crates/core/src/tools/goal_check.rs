@@ -16,10 +16,12 @@ use super::unless_stopped;
 use crate::agent::Ui;
 use crate::config::Config;
 use crate::event::Event;
+use crate::permissions::ApprovalScope;
 use crate::permissions::Approver;
 use crate::permissions::ConfirmRequest;
 use crate::permissions::Decision;
 use crate::permissions::Refusal;
+use crate::project::WorkspaceId;
 
 /// How much of the end of the check's output a continuation message carries.
 const OUTPUT_TAIL_CHARS: usize = 8_000;
@@ -30,7 +32,9 @@ const CONSENT_NOTICE: &str = "/goal check: kloop runs this command again after e
 /// and its command never changes, so an answer can only ever cover that exact
 /// command. Answers are matched on what they grant: a sandbox prompt about
 /// another directory is a new question, one about the same directory with
-/// different evidence is not. The gate above the prompt — deny rules, sensitive
+/// different evidence is not. In another worktree the same text can run another
+/// script, so an answer holds for the workspace it was given in, like every
+/// other one a session remembers. The gate above the prompt — deny rules, sensitive
 /// paths — still judges every run.
 #[derive(Default)]
 pub(crate) struct CheckConsent {
@@ -39,12 +43,14 @@ pub(crate) struct CheckConsent {
 
 #[derive(PartialEq, Eq)]
 struct Granted {
+    workspace: WorkspaceId,
     /// Names the kind of question and, for a hazard, which one.
     description: String,
     grant: Option<String>,
 }
 
 struct ConsentApprover {
+    workspace: WorkspaceId,
     consent: Arc<CheckConsent>,
     user: Arc<dyn Approver>,
 }
@@ -56,21 +62,28 @@ impl Approver for ConsentApprover {
     ) -> Pin<Box<dyn Future<Output = Decision> + Send + '_>> {
         Box::pin(async move {
             let granted = Granted {
+                workspace: self.workspace.clone(),
                 description: request.description.clone(),
                 grant: request.grant.clone(),
             };
             if self.consent.allowed.lock().unwrap().contains(&granted) {
-                return Decision::Allow(crate::permissions::ApprovalScope::Once);
+                return Decision::Allow(ApprovalScope::Once);
             }
             request.notice = Some(match request.notice.take() {
                 Some(notice) => format!("{notice}\n{CONSENT_NOTICE}"),
                 None => CONSENT_NOTICE.to_string(),
             });
-            let decision = self.user.confirm(request).await;
-            if matches!(decision, Decision::Allow(_)) {
-                self.consent.allowed.lock().unwrap().push(granted);
+            // Once already lasts as long as the goal. A wider answer would
+            // outlive it, so none is offered.
+            request.approval_scopes = vec![ApprovalScope::Once];
+            request.remember_rules = None;
+            match self.user.confirm(request).await {
+                Decision::Allow(_) => {
+                    self.consent.allowed.lock().unwrap().push(granted);
+                    Decision::Allow(ApprovalScope::Once)
+                }
+                refused @ (Decision::Deny | Decision::Stop) => refused,
             }
-            decision
         })
     }
 }
@@ -117,11 +130,14 @@ pub(crate) async fn run_goal_check(
 ) -> GoalCheck {
     let ctx = ToolCtx::harness(Arc::clone(cfg), cancel.clone());
     let mut workspace = cfg.effective_workspace();
-    workspace.permissions = Arc::new(
-        workspace
-            .permissions
-            .with_approver(|user| Arc::new(ConsentApprover { consent, user })),
-    );
+    let workspace_id = workspace.identity.workspace_id().clone();
+    workspace.permissions = Arc::new(workspace.permissions.with_approver(|user| {
+        Arc::new(ConsentApprover {
+            workspace: workspace_id,
+            consent,
+            user,
+        })
+    }));
     let input = json!({ "command": command });
     let facts = super::analyze_shell_call("bash", &input);
     let asking = workspace.permissions.check_call_with_resolved_path(
@@ -183,15 +199,19 @@ pub(crate) async fn run_goal_check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::permissions::ApprovalScope;
+    use crate::project::WorkspaceIdentity;
 
     struct Script(Mutex<Vec<Decision>>);
 
     impl Approver for Script {
         fn confirm(
             &self,
-            _request: ConfirmRequest,
+            request: ConfirmRequest,
         ) -> Pin<Box<dyn Future<Output = Decision> + Send + '_>> {
+            assert_eq!(
+                (request.approval_scopes, request.remember_rules),
+                (vec![ApprovalScope::Once], None)
+            );
             Box::pin(async move { self.0.lock().unwrap().remove(0) })
         }
     }
@@ -203,6 +223,9 @@ mod tests {
         let once = Decision::Allow(ApprovalScope::Once);
         let user = Arc::new(Script(Mutex::new(vec![once, once, Decision::Deny, once])));
         let approver = ConsentApprover {
+            workspace: WorkspaceIdentity::ephemeral("/".into())
+                .workspace_id()
+                .clone(),
             consent: Arc::default(),
             user: user.clone(),
         };
@@ -226,5 +249,27 @@ mod tests {
         }
         // Asked: /a, not /a again, /b, full access (No), again, then covered.
         assert_eq!(left, [3, 3, 2, 1, 0, 0]);
+    }
+
+    /// An approver may answer more widely than it was asked to.
+    #[tokio::test]
+    async fn an_answer_never_outlives_the_goal() {
+        let project = Decision::Allow(ApprovalScope::Project);
+        let approver = ConsentApprover {
+            workspace: WorkspaceIdentity::ephemeral("/".into())
+                .workspace_id()
+                .clone(),
+            consent: Arc::default(),
+            user: Arc::new(Script(Mutex::new(vec![project]))),
+        };
+        let request = ConfirmRequest {
+            approval_scopes: vec![ApprovalScope::Once, ApprovalScope::Project],
+            remember_rules: Some(vec!["bash(sh *)".into()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            approver.confirm(request).await,
+            Decision::Allow(ApprovalScope::Once)
+        );
     }
 }
