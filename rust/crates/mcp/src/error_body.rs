@@ -147,7 +147,7 @@ fn redaction_needles<'a>(secrets: &[&'a str]) -> Vec<&'a str> {
     needles
 }
 
-fn sanitize_display(text: &str) -> String {
+pub(crate) fn sanitize_display(text: &str) -> String {
     text.chars()
         .map(|character| {
             if matches!(character, '\n' | '\t') {

@@ -27,7 +27,7 @@
 被 JSON-RPC 错误或 HTTP 400、404 拒绝才发 `server/discover`，旧版服务器收到的请求不变。新版请求自带 `_meta`，HTTP 把方法、名称和
 `x-mcp-header` 参数重复到请求头；`-32020` 让目录过期并重新列出，不重放；`input_required` 不再可能被当成空的成功结果。OAuth 要求
 元数据的 `issuer` 与回调的 `iss` 都对得上，查过的 21 台公开服务器都符合。同步 DESIGN `mcp.md`、`running.md`，教训 531。验证：kloop-mcp
-全部测试、CLI MCP 用例、两个 crate 的 clippy、fmt；用官方 TypeScript SDK 在本机起四台服务器实测，并连过一台公开的旧版服务器，对 Linear 完成一次真实 OAuth 登录。三轮复审共提出十四条，都已修。未跑 workspace 全量、parity、
+全部测试、CLI MCP 用例、两个 crate 的 clippy、fmt；用官方 TypeScript SDK 在本机起四台服务器实测，并连过一台公开的旧版服务器，对 Linear 完成一次真实 OAuth 登录。三轮复审共提出十四条，都已修；之后又把登录流程逐条对照规范收尾，规则和有意不做的清单在 `mcp.md`。未跑 workspace 全量、parity、
 Windows。详见 plan 335 完成记录。
 
 **Plan 334 第 1、2 片 ✅：`/goal <目标>` 没达成就自动再跑一轮（2026-12-30）**。每轮正常结束后，另发一次请求让当前会话的模型判断

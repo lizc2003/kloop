@@ -162,20 +162,32 @@ builds the opener command through the same check and hands the OS the parsed
 URL, not the raw string, so parsing quirks cannot make it open a different
 address than the one that was validated.
 
-受保护资源元数据的地址按顺序逐个试，前一个拿不到可用的文档就换下一个：不带凭据的 `tools/list` POST 得到的质询，GET 得到的质询，
-端点自己路径和查询参数的 well-known 地址，源站的 well-known 地址。POST 在前，因为很多服务器对 GET 只回 405；用 `tools/list`，因为
-服务器可能公开 `server/discover`。只保护具体操作、又只在那时才给出地址的服务器仍找不到，探测不能去调用工具。一个 401 可以有多个
-`WWW-Authenticate` 字段，每个都看。全都不行时，报错列出每个地址和原因，不显示 URL 里的查询参数和用户信息。
+登录按 MCP 2026-07-28 的授权规范和它引用的 RFC 逐条对过（plan 335）。每一步拿到不可用的答复都换下一个来源，全都不行才报错，
+报错列出每个地址和原因，不显示 URL 里的查询参数和用户信息。
 
-受保护资源元数据的 `resource` 必须是这个端点或它的源站（只容忍末尾 `/` 的差别），缺失或指向别处就不用这份文档，换下一个地址：
-否则别的资源的文档会替我们选授权服务器。规范还要求 `resource` 与查询的地址一一对应，这里没有照做，因为公开服务器常在源站地址
-发布端点的文档，官方 SDK 也在任何地址都接受源站。
+| 步骤 | 规则 |
+|---|---|
+| 要质询 | 先发不带凭据的 `tools/list` POST，再发 GET：很多服务器对 GET 只回 405，`server/discover` 又可能公开。一个 401 可以有多个 `WWW-Authenticate` 字段，每个都看 |
+| 找资源元数据 | 依次试质询给的地址、端点自己路径和查询参数的 well-known 地址、源站的 well-known 地址 |
+| 核对资源 | `resource` 必须是这个端点或它的源站（只容忍末尾 `/` 的差别），否则别的资源的文档会替我们选授权服务器 |
+| 选授权服务器 | 按文档列出的顺序，前一个没有可用的元数据就试下一个；没有资源元数据时猜源站 |
+| 找授权服务器元数据 | OAuth 名称插入路径、OIDC 名称插入路径、OIDC 名称接在路径后，最后是规范里没有的旧写法：OAuth 名称接在路径后 |
+| 核对授权服务器 | `issuer` 与查询时用的值逐字相同（猜的源站末尾带不带 `/` 都行）；必须声明支持 PKCE `S256`，没声明就拒绝登录 |
+| 注册 | `application_type` 是 `native`，因为回调在本机。服务器接受公开客户端就不要密钥；不接受才申请密钥，和凭据一起保存，换取和刷新 token 都带上。失败时显示服务器给的原因 |
+| scope | `oauth_scopes` 配置，其次质询里的 `scope`，再次资源元数据的 `scopes_supported`，都没有就不带。不用授权服务器的列表，它包括别的资源的权限 |
+| `resource` 参数 | 用资源元数据里的 `resource`，没有元数据才用配置的地址。授权、换取、刷新都带。凭据仍按配置的地址查找 |
+| 回调 | `state` 对上之后、使用任何内容之前先看 `iss`：带了就必须与 `issuer` 逐字相同，声明会带却没带也算不符；参数重复同样拒绝。不符就结束登录，不请求 token 端点，也不显示回调里的错误文字 |
 
-登录始终认准同一个授权服务器（plan 335）。元数据里的 `issuer` 必须与查询时用的值逐字相同，缺失也不行；不同就不用这份元数据，
-换下一个查询地址，都不行才报错。找不到受保护资源的元数据而退回服务器源站时，按源站校验；这个 issuer 是从地址猜的，所以末尾带不带
-`/` 都接受，选定后回调按元数据里的那种写法比对。回调的 `state` 对上之后、兑换授权码
-之前再看 `iss`：带了就必须与 `issuer` 逐字相同，元数据声明会带（`authorization_response_iss_parameter_supported`）却没带也算不符；回调里任何参数重复出现同样拒绝。
-不符就结束登录，不请求 token 端点，也不显示回调里的错误文字。动态注册声明 `application_type: "native"`，因为回调在本机地址。
+有意没有照做，或还没有做的：
+
+- `resource` 与查询地址一一对应（RFC 9728 §3.3）：公开服务器常在源站地址发布端点的文档，官方 SDK 也在任何地址都接受源站。
+- 授权服务器必须用 HTTPS：允许 `http`，本机和内网的服务器需要。
+- 只在调用具体工具时才用 401 给出元数据地址、别处都查不到的服务器：登录不能为此去调用工具。
+- 配置里的 `http_headers` 不会带到登录的请求里。
+- 客户端 ID 元数据文档（规范建议）：需要长期托管一个公开的 HTTPS 文件。
+- 预先注册的客户端密钥：没有配置项，所以不支持动态注册又要求密钥的服务器登录不了，只能用 `bearer_token`。
+- 运行中收到 403 `insufficient_scope` 时追加权限（规范建议）：只作为这次调用的失败返回，需要用户改 `oauth_scopes` 再登录。
+- 不会自动加 `offline_access`（规范允许）：需要时写进 `oauth_scopes`。
 
 The browser hand-off never goes
 through a shell: on Windows it is `rundll32 url.dll,FileProtocolHandler <url>`,

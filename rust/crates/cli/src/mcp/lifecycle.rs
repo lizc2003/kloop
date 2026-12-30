@@ -552,15 +552,18 @@ mod tests {
         let lifecycle = McpLifecycleOwner::default();
         lifecycle.register_source(source.clone());
         let session = Arc::new(OAuthSession::new(
-            "cred-test".into(),
-            "http://127.0.0.1:1/token".into(),
-            "client".into(),
-            "https://example.com/mcp".into(),
-            OAuthToken {
-                access_token: "expired".into(),
-                refresh_token: None,
-                expires_at: Some(0),
-                scope: None,
+            kloop_mcp::oauth::OAuthCredential {
+                credential_id: "cred-test".into(),
+                token_endpoint: "http://127.0.0.1:1/token".into(),
+                client_id: "client".into(),
+                client_auth: Default::default(),
+                token: OAuthToken {
+                    access_token: "expired".into(),
+                    refresh_token: None,
+                    expires_at: Some(0),
+                    scope: None,
+                },
+                resource: "https://example.com/mcp".into(),
             },
             None,
             Box::new(|_| {}),
@@ -714,15 +717,18 @@ mod tests {
             let _ = hold_a_rx.await;
         });
         let session_a = Arc::new(OAuthSession::new(
-            "cred-test".into(),
-            endpoint_a,
-            "client-a".into(),
-            "https://a.example.com/mcp".into(),
-            OAuthToken {
-                access_token: "at-a-old".into(),
-                refresh_token: Some("rt-a-old".into()),
-                expires_at: Some(0),
-                scope: None,
+            kloop_mcp::oauth::OAuthCredential {
+                credential_id: "cred-test".into(),
+                token_endpoint: endpoint_a,
+                client_id: "client-a".into(),
+                client_auth: Default::default(),
+                token: OAuthToken {
+                    access_token: "at-a-old".into(),
+                    refresh_token: Some("rt-a-old".into()),
+                    expires_at: Some(0),
+                    scope: None,
+                },
+                resource: "https://a.example.com/mcp".into(),
             },
             None,
             Box::new(|_| {}),
@@ -778,6 +784,8 @@ mod tests {
         let (release_b_tx, release_b_rx) = std::sync::mpsc::channel();
         let store_b = Arc::new(GateStore {
             credential: OAuthCredential {
+                resource: "https://b.example.com/mcp".into(),
+                client_auth: Default::default(),
                 credential_id: "cred-test".into(),
                 token_endpoint: endpoint_b.clone(),
                 client_id: "client-b".into(),
@@ -787,11 +795,14 @@ mod tests {
             release: Mutex::new(Some(release_b_rx)),
         });
         let session_b = Arc::new(OAuthSession::new(
-            "cred-test".into(),
-            endpoint_b,
-            "client-b".into(),
-            "https://b.example.com/mcp".into(),
-            token_b,
+            kloop_mcp::oauth::OAuthCredential {
+                credential_id: "cred-test".into(),
+                token_endpoint: endpoint_b,
+                client_id: "client-b".into(),
+                client_auth: Default::default(),
+                token: token_b,
+                resource: "https://b.example.com/mcp".into(),
+            },
             Some(store_b),
             Box::new(|_| {}),
         ));

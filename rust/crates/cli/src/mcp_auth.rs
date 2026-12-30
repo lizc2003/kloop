@@ -19,6 +19,7 @@ use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
 
+use kloop_mcp::oauth::ClientAuth;
 use kloop_mcp::oauth::LoginOutcome;
 use kloop_mcp::oauth::OAuthCredential;
 use kloop_mcp::oauth::OAuthSession;
@@ -34,12 +35,14 @@ use crate::user_config::UserConfig;
 
 const OAUTH_STORE_LABEL: &str = "~/.kloop/mcp-oauth.json";
 
-/// One stored credential. `resource` doubles as the RFC 8707 audience the
-/// refresh binds to and the server URL the store key is derived from; the token
+/// One stored credential. `resource` is the RFC 8707 audience the refresh binds
+/// to, which need not be the server URL the store key is derived from; the token
 /// fields flatten in so the JSON is one flat object per server.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct StoredCredential {
     client_id: String,
+    #[serde(default, skip_serializing_if = "ClientAuth::is_public")]
+    client_auth: ClientAuth,
     token_endpoint: String,
     resource: String,
     /// Stable per-login identity, preserved by refreshes and changed by a
@@ -53,6 +56,8 @@ struct StoredCredential {
 impl StoredCredential {
     fn oauth_credential(&self) -> OAuthCredential {
         OAuthCredential {
+            resource: self.resource.clone(),
+            client_auth: self.client_auth.clone(),
             token_endpoint: self.token_endpoint.clone(),
             client_id: self.client_id.clone(),
             token: self.token.clone(),
@@ -63,6 +68,8 @@ impl StoredCredential {
     fn apply_oauth_credential(&mut self, credential: &OAuthCredential) {
         self.token_endpoint = credential.token_endpoint.clone();
         self.client_id = credential.client_id.clone();
+        self.client_auth = credential.client_auth.clone();
+        self.resource = credential.resource.clone();
         self.token = credential.token.clone();
         self.credential_id = credential.credential_id.clone();
     }
@@ -243,13 +250,14 @@ impl CredentialStore {
     }
 
     /// Persist a fresh login, replacing any prior credential for this server.
-    fn save(&self, name: &str, outcome: LoginOutcome) -> Result<()> {
+    fn save(&self, name: &str, url: &str, outcome: LoginOutcome) -> Result<()> {
         let _lock = self.lock()?;
         let mut file = self.read_for_save()?;
         file.version = 1;
         file.credentials.insert(
-            credential_key(name, &outcome.resource),
+            credential_key(name, url),
             StoredCredential {
+                client_auth: outcome.client_auth,
                 client_id: outcome.client_id,
                 token_endpoint: outcome.token_endpoint,
                 resource: outcome.resource,
@@ -284,11 +292,7 @@ impl CredentialStore {
             notes.emit(&kloop_core::event::warning_note(message));
         });
         Ok(Some(Arc::new(OAuthSession::new(
-            cred.credential_id,
-            cred.token_endpoint,
-            cred.client_id,
-            cred.resource,
-            cred.token,
+            cred.oauth_credential(),
             Some(store),
             warn,
         ))))
@@ -336,7 +340,7 @@ impl RefreshLock for StoreRefreshLock {
         };
         let current = credential.oauth_credential();
         if current != *expected {
-            return Ok(StoreResult::Replaced(current));
+            return Ok(StoreResult::Replaced(Box::new(current)));
         }
         credential.apply_oauth_credential(new);
         self.store.write(&file)?;
@@ -397,7 +401,7 @@ pub async fn run_login(server_name: &str) -> Result<()> {
     .await?;
 
     let store = CredentialStore::default_path()?;
-    store.save(server_name, outcome)?;
+    store.save(server_name, &url, outcome)?;
     println!("\n✓ Logged in to '{server_name}'. Token saved to {OAUTH_STORE_LABEL}.");
     Ok(())
 }
@@ -557,6 +561,7 @@ mod tests {
 
     fn outcome(access: &str, refresh: &str) -> LoginOutcome {
         LoginOutcome {
+            client_auth: Default::default(),
             token: OAuthToken {
                 access_token: access.into(),
                 refresh_token: Some(refresh.into()),
@@ -582,6 +587,36 @@ mod tests {
         outcome
     }
 
+    /// The key is the configured URL even when the server calls itself something
+    /// else, and a client secret survives the file.
+    #[test]
+    fn a_login_is_found_by_url_with_its_audience_and_secret() {
+        let (store, path) = store_in("audience");
+        let url = "https://mcp.example.com/mcp";
+        let mut login = outcome("at", "rt");
+        login.resource = "https://mcp.example.com".into();
+        login.client_auth = ClientAuth::Post("s3".into());
+        store.save("gh", url, login.clone()).unwrap();
+        let stored = store.get("gh", url).unwrap().unwrap();
+        assert_eq!(
+            stored,
+            StoredCredential {
+                client_id: login.client_id,
+                client_auth: login.client_auth,
+                token_endpoint: login.token_endpoint,
+                resource: login.resource,
+                credential_id: login.credential_id,
+                token: login.token,
+            }
+        );
+        assert_eq!(
+            refresh_lock(&store, "gh", url).load().unwrap(),
+            Some(stored.oauth_credential())
+        );
+        assert_eq!(store.get("gh", "https://mcp.example.com").unwrap(), None);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
     fn refresh_lock(store: &CredentialStore, name: &str, url: &str) -> Box<dyn RefreshLock> {
         RefreshStore {
             store: store.clone(),
@@ -605,7 +640,13 @@ mod tests {
         let (store, path) = store_in("first-login");
         let dir = path.parent().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
-        store.save("gh", outcome("access", "refresh")).unwrap();
+        store
+            .save(
+                "gh",
+                "https://mcp.example.com/mcp",
+                outcome("access", "refresh"),
+            )
+            .unwrap();
         assert_eq!(
             store
                 .get("gh", "https://mcp.example.com/mcp")
@@ -642,7 +683,13 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
 
-        store.save("gh", outcome("at-new", "rt-new")).unwrap();
+        store
+            .save(
+                "gh",
+                "https://mcp.example.com/mcp",
+                outcome("at-new", "rt-new"),
+            )
+            .unwrap();
         let got = store
             .get("gh", "https://mcp.example.com/mcp")
             .unwrap()
@@ -692,7 +739,13 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
 
-        store.save("a", outcome("at-new", "rt-new")).unwrap();
+        store
+            .save(
+                "a",
+                "https://mcp.example.com/mcp",
+                outcome("at-new", "rt-new"),
+            )
+            .unwrap();
         let kept = store
             .get("b", "https://b.example.com/mcp")
             .unwrap()
@@ -717,7 +770,11 @@ mod tests {
                 std::thread::spawn(move || {
                     barrier.wait();
                     store
-                        .save(&format!("server-{index}"), outcome("access", "refresh"))
+                        .save(
+                            &format!("server-{index}"),
+                            "https://mcp.example.com/mcp",
+                            outcome("access", "refresh"),
+                        )
                         .unwrap();
                 })
             })
@@ -730,6 +787,7 @@ mod tests {
                 (
                     credential_key(&format!("server-{index}"), "https://mcp.example.com/mcp"),
                     StoredCredential {
+                        client_auth: Default::default(),
                         client_id: "client-1".into(),
                         token_endpoint: "https://as/token".into(),
                         resource: "https://mcp.example.com/mcp".into(),
@@ -746,7 +804,9 @@ mod tests {
     #[test]
     fn save_then_get_round_trips_and_url_change_invalidates() {
         let (store, path) = store_in("roundtrip");
-        store.save("gh", outcome("at-1", "rt-1")).unwrap();
+        store
+            .save("gh", "https://mcp.example.com/mcp", outcome("at-1", "rt-1"))
+            .unwrap();
         let got = store
             .get("gh", "https://mcp.example.com/mcp")
             .unwrap()
@@ -808,13 +868,17 @@ mod tests {
     #[test]
     fn refresh_store_writes_only_when_the_stored_credential_is_expected() {
         let (store, path) = store_in("refresh-cas");
-        store.save("gh", outcome("at-1", "rt-1")).unwrap();
+        store
+            .save("gh", "https://mcp.example.com/mcp", outcome("at-1", "rt-1"))
+            .unwrap();
         let expected = store
             .get("gh", "https://mcp.example.com/mcp")
             .unwrap()
             .unwrap()
             .oauth_credential();
         let refreshed = OAuthCredential {
+            resource: expected.resource.clone(),
+            client_auth: Default::default(),
             credential_id: "cred-test".into(),
             token_endpoint: expected.token_endpoint.clone(),
             client_id: expected.client_id.clone(),
@@ -841,7 +905,13 @@ mod tests {
     #[test]
     fn refresh_store_does_not_overwrite_a_newer_login() {
         let (store, path) = store_in("refresh-replaced");
-        store.save("gh", outcome("at-old", "rt-old")).unwrap();
+        store
+            .save(
+                "gh",
+                "https://mcp.example.com/mcp",
+                outcome("at-old", "rt-old"),
+            )
+            .unwrap();
         let expected = store
             .get("gh", "https://mcp.example.com/mcp")
             .unwrap()
@@ -850,8 +920,12 @@ mod tests {
         let mut fresh_login = outcome("at-login", "rt-login");
         fresh_login.client_id = "client-dcr-new".into();
         fresh_login.token_endpoint = "https://new-as/token".into();
-        store.save("gh", fresh_login).unwrap();
+        store
+            .save("gh", "https://mcp.example.com/mcp", fresh_login)
+            .unwrap();
         let refreshed = OAuthCredential {
+            resource: expected.resource.clone(),
+            client_auth: Default::default(),
             credential_id: "cred-test".into(),
             token_endpoint: expected.token_endpoint.clone(),
             client_id: expected.client_id.clone(),
@@ -874,14 +948,16 @@ mod tests {
             .get("gh", "https://mcp.example.com/mcp")
             .unwrap()
             .unwrap();
-        assert_eq!(got.oauth_credential(), winner);
+        assert_eq!(got.oauth_credential(), *winner);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn refresh_store_does_not_revive_a_removed_entry() {
         let (store, path) = store_in("refresh-removed");
-        store.save("gh", outcome("at-1", "rt-1")).unwrap();
+        store
+            .save("gh", "https://mcp.example.com/mcp", outcome("at-1", "rt-1"))
+            .unwrap();
         let expected = store
             .get("gh", "https://mcp.example.com/mcp")
             .unwrap()
@@ -889,6 +965,8 @@ mod tests {
             .oauth_credential();
         std::fs::remove_file(&path).unwrap();
         let refreshed = OAuthCredential {
+            resource: expected.resource.clone(),
+            client_auth: Default::default(),
             credential_id: "cred-test".into(),
             token_endpoint: expected.token_endpoint.clone(),
             client_id: expected.client_id.clone(),
@@ -932,7 +1010,11 @@ mod tests {
         .await;
         let (store, path) = store_in("cancel-refresh");
         store
-            .save("gh", expired_outcome_at(&endpoint, "at-old", "rt-old"))
+            .save(
+                "gh",
+                "https://mcp.example.com/mcp",
+                expired_outcome_at(&endpoint, "at-old", "rt-old"),
+            )
             .unwrap();
         let store = Arc::new(store);
         let session = store
@@ -973,7 +1055,11 @@ mod tests {
         .await;
         let (store, path) = store_in("held-lock-file");
         store
-            .save("gh", expired_outcome_at(&endpoint, "at-old", "rt-old"))
+            .save(
+                "gh",
+                "https://mcp.example.com/mcp",
+                expired_outcome_at(&endpoint, "at-old", "rt-old"),
+            )
             .unwrap();
         let store = Arc::new(store);
         let session = store
@@ -997,7 +1083,9 @@ mod tests {
         let mut peer_result = outcome("at-peer", "rt-peer");
         peer_result.token_endpoint = endpoint;
         peer_result.token.expires_at = None;
-        store.save("gh", peer_result).unwrap();
+        store
+            .save("gh", "https://mcp.example.com/mcp", peer_result)
+            .unwrap();
         drop(peer_lock);
 
         assert_eq!(peer_call.await.unwrap().unwrap(), "at-peer");
@@ -1016,7 +1104,11 @@ mod tests {
         .await;
         let (store, path) = store_in("shared-refresh");
         store
-            .save("gh", expired_outcome_at(&endpoint, "at-old", "rt-old"))
+            .save(
+                "gh",
+                "https://mcp.example.com/mcp",
+                expired_outcome_at(&endpoint, "at-old", "rt-old"),
+            )
             .unwrap();
         let store = Arc::new(store);
         let first = store
@@ -1065,7 +1157,11 @@ mod tests {
         .await;
         let (store, path) = store_in("login-during-refresh");
         store
-            .save("gh", expired_outcome_at(&endpoint, "at-old", "rt-old"))
+            .save(
+                "gh",
+                "https://mcp.example.com/mcp",
+                expired_outcome_at(&endpoint, "at-old", "rt-old"),
+            )
             .unwrap();
         let store = Arc::new(store);
         let session = store
@@ -1082,7 +1178,9 @@ mod tests {
         fresh_login.client_id = "client-login".into();
         fresh_login.token_endpoint = "https://new-as/token".into();
         fresh_login.token.expires_at = None;
-        store.save("gh", fresh_login).unwrap();
+        store
+            .save("gh", "https://mcp.example.com/mcp", fresh_login)
+            .unwrap();
         release.send(()).unwrap();
 
         assert_eq!(caller.await.unwrap().unwrap(), "at-login");
@@ -1122,7 +1220,9 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        store.save("gh", outcome("at-1", "rt-1")).unwrap();
+        store
+            .save("gh", "https://mcp.example.com/mcp", outcome("at-1", "rt-1"))
+            .unwrap();
         assert!(
             store
                 .session_for("gh", "https://mcp.example.com/mcp")
@@ -1154,7 +1254,9 @@ mod tests {
     fn stored_file_is_0600() {
         use std::os::unix::fs::PermissionsExt;
         let (store, path) = store_in("perms");
-        store.save("gh", outcome("at-1", "rt-1")).unwrap();
+        store
+            .save("gh", "https://mcp.example.com/mcp", outcome("at-1", "rt-1"))
+            .unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

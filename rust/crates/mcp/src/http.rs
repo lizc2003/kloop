@@ -1847,15 +1847,18 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             .await;
 
         let session = Arc::new(OAuthSession::new(
-            "cred-test".into(),
-            format!("{base}/token"),
-            "client-1".into(),
-            format!("{base}/mcp"),
-            OAuthToken {
-                access_token: "at-old".into(),
-                refresh_token: Some("rt-1".into()),
-                expires_at: None, // not proactively refreshed — force the 401 path
-                scope: None,
+            crate::oauth::OAuthCredential {
+                credential_id: "cred-test".into(),
+                token_endpoint: format!("{base}/token"),
+                client_id: "client-1".into(),
+                client_auth: Default::default(),
+                token: OAuthToken {
+                    access_token: "at-old".into(),
+                    refresh_token: Some("rt-1".into()),
+                    expires_at: None, // not proactively refreshed — force the 401 path
+                    scope: None,
+                },
+                resource: format!("{base}/mcp"),
             },
             None,
             Box::new(|_| {}),
@@ -1890,15 +1893,18 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             .await;
 
         let session = Arc::new(OAuthSession::new(
-            "cred-test".into(),
-            format!("{base}/token"),
-            "client-1".into(),
-            format!("{base}/mcp"),
-            OAuthToken {
-                access_token: "at-old".into(),
-                refresh_token: Some("rt-1".into()),
-                expires_at: None,
-                scope: None,
+            crate::oauth::OAuthCredential {
+                credential_id: "cred-test".into(),
+                token_endpoint: format!("{base}/token"),
+                client_id: "client-1".into(),
+                client_auth: Default::default(),
+                token: OAuthToken {
+                    access_token: "at-old".into(),
+                    refresh_token: Some("rt-1".into()),
+                    expires_at: None,
+                    scope: None,
+                },
+                resource: format!("{base}/mcp"),
             },
             None,
             Box::new(|_| {}),
@@ -1969,6 +1975,8 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
 
         let endpoint = format!("{base}/token");
         let store = MemoryStore::new(Some(OAuthCredential {
+            resource: format!("{base}/mcp"),
+            client_auth: Default::default(),
             credential_id: "cred-test".into(),
             token_endpoint: endpoint.clone(),
             client_id: "client-1".into(),
@@ -1980,15 +1988,18 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             },
         }));
         let session = Arc::new(OAuthSession::new(
-            "cred-test".into(),
-            endpoint,
-            "client-1".into(),
-            format!("{base}/mcp"),
-            OAuthToken {
-                access_token: "at-old".into(),
-                refresh_token: Some("rt-old".into()),
-                expires_at: None,
-                scope: None,
+            crate::oauth::OAuthCredential {
+                credential_id: "cred-test".into(),
+                token_endpoint: endpoint,
+                client_id: "client-1".into(),
+                client_auth: Default::default(),
+                token: OAuthToken {
+                    access_token: "at-old".into(),
+                    refresh_token: Some("rt-old".into()),
+                    expires_at: None,
+                    scope: None,
+                },
+                resource: format!("{base}/mcp"),
             },
             Some(Arc::new(store.clone()) as Arc<dyn TokenStore>),
             Box::new(|_| {}),
@@ -2099,15 +2110,18 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             .await;
 
         let session = std::sync::Arc::new(OAuthSession::new(
-            "cred-test".into(),
-            format!("{}/token", server.uri()),
-            "client-1".into(),
-            format!("{}/mcp", server.uri()),
-            OAuthToken {
-                access_token: "at-cancel".into(),
-                refresh_token: None,
-                expires_at: None,
-                scope: None,
+            crate::oauth::OAuthCredential {
+                credential_id: "cred-test".into(),
+                token_endpoint: format!("{}/token", server.uri()),
+                client_id: "client-1".into(),
+                client_auth: Default::default(),
+                token: OAuthToken {
+                    access_token: "at-cancel".into(),
+                    refresh_token: None,
+                    expires_at: None,
+                    scope: None,
+                },
+                resource: format!("{}/mcp", server.uri()),
             },
             None,
             Box::new(|_| {}),
@@ -2278,15 +2292,18 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             .await;
 
         let session = std::sync::Arc::new(OAuthSession::new(
-            "cred-test".into(),
-            format!("{}/token", token_server.uri()),
-            "client-1".into(),
-            format!("{}/mcp", server.uri()),
-            OAuthToken {
-                access_token: "at-old".into(),
-                refresh_token: Some("rt-old".into()),
-                expires_at: None,
-                scope: None,
+            crate::oauth::OAuthCredential {
+                credential_id: "cred-test".into(),
+                token_endpoint: format!("{}/token", token_server.uri()),
+                client_id: "client-1".into(),
+                client_auth: Default::default(),
+                token: OAuthToken {
+                    access_token: "at-old".into(),
+                    refresh_token: Some("rt-old".into()),
+                    expires_at: None,
+                    scope: None,
+                },
+                resource: format!("{}/mcp", server.uri()),
             },
             None,
             Box::new(|_| {}),
@@ -2359,6 +2376,8 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
 
         let endpoint = format!("{base}/token");
         let store = MemoryStore::new(Some(OAuthCredential {
+            resource: format!("{base}/mcp"),
+            client_auth: Default::default(),
             credential_id: "cred-other".into(),
             token_endpoint: endpoint.clone(),
             client_id: "client-1".into(),
@@ -2370,15 +2389,18 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             },
         }));
         let session = std::sync::Arc::new(OAuthSession::new(
-            "cred-test".into(),
-            endpoint,
-            "client-1".into(),
-            format!("{base}/mcp"),
-            OAuthToken {
-                access_token: "at-old".into(),
-                refresh_token: Some("rt-old".into()),
-                expires_at: None,
-                scope: None,
+            crate::oauth::OAuthCredential {
+                credential_id: "cred-test".into(),
+                token_endpoint: endpoint,
+                client_id: "client-1".into(),
+                client_auth: Default::default(),
+                token: OAuthToken {
+                    access_token: "at-old".into(),
+                    refresh_token: Some("rt-old".into()),
+                    expires_at: None,
+                    scope: None,
+                },
+                resource: format!("{base}/mcp"),
             },
             Some(std::sync::Arc::new(store) as std::sync::Arc<dyn TokenStore>),
             Box::new(|_| {}),
@@ -2461,6 +2483,8 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
 
         let endpoint = format!("{base}/token");
         let store = MemoryStore::new(Some(OAuthCredential {
+            resource: format!("{base}/mcp"),
+            client_auth: Default::default(),
             credential_id: "cred-test".into(),
             token_endpoint: endpoint.clone(),
             client_id: "client-1".into(),
@@ -2472,15 +2496,18 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             },
         }));
         let session = std::sync::Arc::new(OAuthSession::new(
-            "cred-test".into(),
-            endpoint,
-            "client-1".into(),
-            format!("{base}/mcp"),
-            OAuthToken {
-                access_token: "at-old".into(),
-                refresh_token: Some("rt-old".into()),
-                expires_at: None,
-                scope: None,
+            crate::oauth::OAuthCredential {
+                credential_id: "cred-test".into(),
+                token_endpoint: endpoint,
+                client_id: "client-1".into(),
+                client_auth: Default::default(),
+                token: OAuthToken {
+                    access_token: "at-old".into(),
+                    refresh_token: Some("rt-old".into()),
+                    expires_at: None,
+                    scope: None,
+                },
+                resource: format!("{base}/mcp"),
             },
             Some(std::sync::Arc::new(store) as std::sync::Arc<dyn TokenStore>),
             Box::new(|_| {}),

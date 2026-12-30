@@ -43,6 +43,7 @@ use url::Url;
 
 use crate::error_body::ErrorBody;
 use crate::error_body::read_error_body;
+use crate::error_body::sanitize_display;
 
 /// Refresh a token this many seconds before its absolute expiry so an in-flight
 /// request doesn't race the deadline. cc uses 300s, codex 30s; the 401
@@ -83,6 +84,64 @@ pub struct OAuthToken {
     pub scope: Option<String>,
 }
 
+/// How this client identifies itself to the token endpoint. A secret comes from
+/// dynamic registration, for a server that takes no public clients.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "method", content = "secret")]
+pub enum ClientAuth {
+    #[default]
+    #[serde(rename = "none")]
+    Public,
+    #[serde(rename = "client_secret_post")]
+    Post(String),
+    #[serde(rename = "client_secret_basic")]
+    Basic(String),
+}
+
+impl ClientAuth {
+    pub fn is_public(&self) -> bool {
+        matches!(self, Self::Public)
+    }
+
+    fn secret(&self) -> &str {
+        match self {
+            Self::Public => "",
+            Self::Post(secret) | Self::Basic(secret) => secret,
+        }
+    }
+}
+
+/// A token-endpoint POST carrying `form` and the client's identity.
+fn token_request(
+    http: &reqwest::Client,
+    token_endpoint: &str,
+    client_id: &str,
+    client_auth: &ClientAuth,
+    form: &[(&str, &str)],
+) -> reqwest::RequestBuilder {
+    let mut form = form.to_vec();
+    // Some servers answer form-encoded unless asked.
+    let request = http.post(token_endpoint).header(ACCEPT, "application/json");
+    let request = match client_auth {
+        ClientAuth::Public => {
+            form.push(("client_id", client_id));
+            request
+        }
+        ClientAuth::Post(secret) => {
+            form.extend([("client_id", client_id), ("client_secret", secret)]);
+            request
+        }
+        // RFC 6749 §2.3.1: form-encoded first, and never in the body as well.
+        ClientAuth::Basic(secret) => {
+            let encode = |text: &str| -> String {
+                url::form_urlencoded::byte_serialize(text.as_bytes()).collect()
+            };
+            request.basic_auth(encode(client_id), Some(encode(secret)))
+        }
+    };
+    request.form(&form)
+}
+
 /// What a successful [`login`] yields — the token plus the facts the CLI must
 /// persist to make request-time refresh self-contained (no re-discovery on
 /// every start): the token endpoint, the resolved client_id, and the RFC 8707
@@ -91,7 +150,9 @@ pub struct OAuthToken {
 pub struct LoginOutcome {
     pub token: OAuthToken,
     pub client_id: String,
+    pub client_auth: ClientAuth,
     pub token_endpoint: String,
+    /// The audience: what the server's metadata calls itself, else its URL.
     pub resource: String,
     /// Stable identity for this login, preserved by every refresh. A re-login
     /// (even to the same account) mints a new one, so an in-flight request can
@@ -110,7 +171,7 @@ struct AuthServerMetadata {
     authorization_endpoint: String,
     token_endpoint: String,
     registration_endpoint: Option<String>,
-    scopes_supported: Option<Vec<String>>,
+    token_auth_methods: Option<Vec<String>>,
 }
 
 /// The token-endpoint JSON, shared by the code exchange and the refresh.
@@ -200,15 +261,16 @@ fn random_token() -> Result<String> {
 // Discovery (RFC 9728 protected-resource → RFC 8414 authorization-server)
 // ---------------------------------------------------------------------------
 
-/// Step 1: find a usable protected-resource metadata document (PRM) and return
-/// its first authorization server and advertised scopes. The addresses named by
-/// `WWW-Authenticate: … resource_metadata="…"` come first (RFC 9728), then the
-/// well-known URLs, the one for this endpoint before the origin's. An address
-/// that yields nothing usable never ends the search. The error lists them all.
-async fn stated_issuer(
+/// Step 1: find a usable protected-resource metadata document (PRM). The
+/// addresses named by `WWW-Authenticate: … resource_metadata="…"` come first
+/// (RFC 9728), then the well-known URLs, the one for this endpoint before the
+/// origin's. An address that yields nothing usable never ends the search. The
+/// error lists them all. Also returns the scope a challenge asked for, which
+/// counts wherever the document is found.
+async fn find_resource_metadata(
     http: &reqwest::Client,
     server: &Url,
-) -> Result<(String, Option<Vec<String>>)> {
+) -> Result<(Option<String>, Result<ResourceMetadata>)> {
     // A real MCP request comes first: many servers answer GET with a bare 405.
     // It needs no session, and listing tools is likelier to be protected than
     // `server/discover`, which a server may leave public.
@@ -221,12 +283,23 @@ async fn stated_issuer(
         .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}));
     let get = http.get(server.clone()).header(ACCEPT, "application/json");
 
+    let mut scope = None;
     let mut tried = Vec::new();
     let mut unusable = Vec::new();
     for request in [Some(post), Some(get), None] {
         let candidates = match request {
             Some(request) => match request.send().await {
-                Ok(resp) => challenged_metadata_urls(resp.headers()),
+                Ok(resp) => {
+                    let params = challenge_params(resp.headers());
+                    let named = |wanted: &'static str| {
+                        params
+                            .iter()
+                            .filter(move |(name, value)| name == wanted && !value.is_empty())
+                            .map(|(_, value)| value.clone())
+                    };
+                    scope = scope.or_else(|| named("scope").next());
+                    named("resource_metadata").collect()
+                }
                 Err(_) => Vec::new(),
             },
             None => well_known_metadata_urls(server),
@@ -236,23 +309,66 @@ async fn stated_issuer(
                 continue;
             }
             match fetch_prm(http, &candidate, server).await {
-                Ok(stated) => return Ok(stated),
+                Ok(found) => return Ok((scope, Ok(found))),
                 Err(error) => unusable.push(format!("{}: {error}", shown_url(&candidate))),
             }
             tried.push(candidate);
         }
     }
-    bail!("{}", unusable.join("; "))
+    Ok((scope, Err(anyhow!("{}", unusable.join("; ")))))
 }
 
-/// Every address the challenges name. Each scheme may have a field of its own
-/// (RFC 9110 §11.6.1), so `Basic` can precede the `Bearer` that has it.
-fn challenged_metadata_urls(headers: &reqwest::header::HeaderMap) -> Vec<String> {
+/// The parameters of every challenge, names in lower case. Each scheme may have
+/// a field of its own (RFC 9110 §11.6.1), so `Basic` can precede the `Bearer`
+/// that matters.
+fn challenge_params(headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
     headers
         .get_all("www-authenticate")
         .iter()
-        .filter_map(|value| parse_resource_metadata(value.to_str().ok()?))
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(auth_params)
         .collect()
+}
+
+/// Split one `WWW-Authenticate` value into its `name=value` pairs. Scheme names
+/// have no `=` and fall out.
+fn auth_params(header: &str) -> Vec<(String, String)> {
+    let separates = |c: char| c.is_ascii_whitespace() || c == ',';
+    let mut params = Vec::new();
+    let mut rest = header;
+    loop {
+        rest = rest.trim_start_matches(separates);
+        if rest.is_empty() {
+            return params;
+        }
+        let end = rest
+            .find(|c| separates(c) || c == '=')
+            .unwrap_or(rest.len());
+        let name = rest[..end].to_ascii_lowercase();
+        let after = rest[end..].trim_start();
+        let Some(value) = after.strip_prefix('=') else {
+            rest = after;
+            continue;
+        };
+        let value = value.trim_start();
+        let mut text = String::new();
+        rest = if let Some(quoted) = value.strip_prefix('"') {
+            let mut chars = quoted.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '"' => break,
+                    '\\' => text.extend(chars.next()),
+                    c => text.push(c),
+                }
+            }
+            chars.as_str()
+        } else {
+            let end = value.find(separates).unwrap_or(value.len());
+            text.push_str(&value[..end]);
+            &value[end..]
+        };
+        params.push((name, text));
+    }
 }
 
 fn well_known_metadata_urls(server: &Url) -> Vec<String> {
@@ -284,6 +400,15 @@ fn shown_url(url: &str) -> String {
     kloop_protocol::clip_chars(&shown, 300, "…").into_owned()
 }
 
+/// The parts of a protected-resource metadata document a login uses.
+#[derive(Debug)]
+struct ResourceMetadata {
+    resource: String,
+    /// At least one.
+    issuers: Vec<String>,
+    scopes: Vec<String>,
+}
+
 /// Whether a metadata document speaks for this endpoint: it must name the
 /// endpoint or the endpoint's whole origin. RFC 9728 §3.3 allows only the one
 /// that matches where the document was found, but public servers serve the
@@ -300,28 +425,12 @@ fn covers_endpoint(resource: &str, server: &Url) -> bool {
     })
 }
 
-/// Pull `resource_metadata="<url>"` out of a `WWW-Authenticate` header value.
-/// The value may be quoted or a bare token; other auth-params are ignored.
-fn parse_resource_metadata(header: &str) -> Option<String> {
-    let idx = header.find("resource_metadata")?;
-    let rest = header[idx + "resource_metadata".len()..]
-        .trim_start()
-        .strip_prefix('=')?
-        .trim_start();
-    let value = match rest.strip_prefix('"') {
-        Some(quoted) => quoted.split('"').next()?,
-        None => rest.split([' ', ',']).next()?,
-    };
-    (!value.is_empty()).then(|| value.to_string())
-}
-
-/// Step 2: GET the PRM document and take its first authorization server, plus
-/// any `scopes_supported` it advertises.
+/// Step 2: GET the PRM document and check that it is about this endpoint.
 async fn fetch_prm(
     http: &reqwest::Client,
     prm_url: &str,
     server: &Url,
-) -> Result<(String, Option<Vec<String>>)> {
+) -> Result<ResourceMetadata> {
     let doc: Value = http
         .get(prm_url)
         .header(ACCEPT, "application/json")
@@ -342,11 +451,15 @@ async fn fetch_prm(
             shown_url(resource)
         );
     }
-    let issuer = doc["authorization_servers"][0]
-        .as_str()
-        .context("protected-resource metadata has no authorization_servers")?
-        .to_string();
-    Ok((issuer, string_array(&doc["scopes_supported"])))
+    let issuers = string_array(&doc["authorization_servers"]).unwrap_or_default();
+    if issuers.is_empty() {
+        bail!("protected-resource metadata has no authorization_servers");
+    }
+    Ok(ResourceMetadata {
+        resource: resource.to_string(),
+        issuers,
+        scopes: string_array(&doc["scopes_supported"]).unwrap_or_default(),
+    })
 }
 
 /// Step 3: fetch the authorization-server metadata for `issuer`. Tries the
@@ -361,7 +474,7 @@ async fn fetch_prm(
 async fn fetch_as_metadata(http: &reqwest::Client, issuers: &[&str]) -> Result<AuthServerMetadata> {
     let issuer = issuers[0];
     let mut last_err = None;
-    let mut wrong_issuer = None;
+    let mut rejected = None;
     for candidate in as_metadata_candidates(issuer)? {
         let response = http
             .get(&candidate)
@@ -379,14 +492,17 @@ async fn fetch_as_metadata(http: &reqwest::Client, issuers: &[&str]) -> Result<A
                             Some(named) => format!("issuer {named:?}"),
                             None => "no issuer".to_string(),
                         };
-                        wrong_issuer.get_or_insert_with(|| {
+                        rejected.get_or_insert_with(|| {
                             anyhow!("{candidate}: metadata names {named}, expected {issuer:?}")
                         });
                         continue;
                     };
-                    let Some(meta) = parse_as_metadata(&doc, issuer) else {
-                        last_err = Some(anyhow!("{candidate}: metadata missing endpoints"));
-                        continue;
+                    let meta = match parse_as_metadata(&doc, issuer) {
+                        Ok(meta) => meta,
+                        Err(e) => {
+                            rejected.get_or_insert_with(|| anyhow!("{candidate}: {e}"));
+                            continue;
+                        }
                     };
                     match validate_as_metadata(&meta) {
                         Ok(()) => return Ok(meta),
@@ -403,21 +519,35 @@ async fn fetch_as_metadata(http: &reqwest::Client, issuers: &[&str]) -> Result<A
         }
     }
     // The likelier cause than a later variant's 404.
-    Err(wrong_issuer
+    Err(rejected
         .or(last_err)
         .unwrap_or_else(|| anyhow!("no authorization-server metadata for {issuer}")))
 }
 
-fn parse_as_metadata(doc: &Value, issuer: &str) -> Option<AuthServerMetadata> {
-    let authorization_endpoint = doc["authorization_endpoint"].as_str()?.to_string();
-    let token_endpoint = doc["token_endpoint"].as_str()?.to_string();
-    Some(AuthServerMetadata {
+fn parse_as_metadata(doc: &Value, issuer: &str) -> Result<AuthServerMetadata> {
+    let endpoint = |name: &str| {
+        doc[name]
+            .as_str()
+            .map(str::to_string)
+            .with_context(|| format!("metadata has no {name}"))
+    };
+    let authorization_endpoint = endpoint("authorization_endpoint")?;
+    let token_endpoint = endpoint("token_endpoint")?;
+    // A server that ignores the challenge would hand the tokens to whoever
+    // intercepts the code, and only the metadata can tell (MCP authorization,
+    // "Authorization Code Protection").
+    if !string_array(&doc["code_challenge_methods_supported"])
+        .is_some_and(|methods| methods.iter().any(|method| method == "S256"))
+    {
+        bail!("the authorization server does not announce PKCE with S256, which MCP requires");
+    }
+    Ok(AuthServerMetadata {
         issuer: issuer.to_string(),
         iss_in_redirect: doc["authorization_response_iss_parameter_supported"] == true,
         authorization_endpoint,
         token_endpoint,
         registration_endpoint: doc["registration_endpoint"].as_str().map(str::to_string),
-        scopes_supported: string_array(&doc["scopes_supported"]),
+        token_auth_methods: string_array(&doc["token_endpoint_auth_methods_supported"]),
     })
 }
 
@@ -447,11 +577,10 @@ fn validate_endpoint(field: &str, value: &str) -> Result<()> {
     }
 }
 
-/// The RFC 8414 / OIDC well-known URLs to probe for `issuer`. For a path-scoped
-/// issuer (`https://h/tenant`) that means the path-aware form
-/// (`https://h/.well-known/oauth-authorization-server/tenant`) AND the legacy
-/// nested form (`https://h/tenant/.well-known/…`); for a bare origin just the
-/// two root variants.
+/// The RFC 8414 / OIDC well-known URLs to probe for `issuer`, in the order MCP
+/// prescribes. For a path-scoped issuer (`https://h/tenant`) the last one, the
+/// nested form of the OAuth name, is in no specification; it is a leftover that
+/// can only add an answer.
 fn as_metadata_candidates(issuer: &str) -> Result<Vec<String>> {
     let url = Url::parse(issuer).with_context(|| format!("invalid issuer url {issuer:?}"))?;
     let origin = url.origin().ascii_serialization();
@@ -465,6 +594,8 @@ fn as_metadata_candidates(issuer: &str) -> Result<Vec<String>> {
     } else {
         for wk in well_known {
             out.push(format!("{origin}/.well-known/{wk}{path}"));
+        }
+        for wk in well_known.iter().rev() {
             out.push(format!("{origin}{path}/.well-known/{wk}"));
         }
     }
@@ -475,35 +606,58 @@ fn as_metadata_candidates(issuer: &str) -> Result<Vec<String>> {
 // Dynamic client registration (RFC 7591)
 // ---------------------------------------------------------------------------
 
-/// Register a public client (`token_endpoint_auth_method: "none"`) and return
-/// its `client_id`. `native` is what permits a loopback redirect: a server may
-/// assume `web` when it is left out and refuse the redirect URI. Used only when no client_id was preconfigured.
+/// Register this client and return its `client_id` and how it authenticates.
+/// `native` is what permits a loopback redirect: a server may assume `web` when
+/// it is left out and refuse the redirect URI. Used only when no client_id was
+/// preconfigured. A public client is asked for unless the server takes none.
 async fn register_client(
     http: &reqwest::Client,
     registration_endpoint: &str,
     redirect_uri: &str,
-) -> Result<String> {
+    auth_methods: Option<&[String]>,
+) -> Result<(String, ClientAuth)> {
+    let auth_method = ["none", "client_secret_post", "client_secret_basic"]
+        .into_iter()
+        .find(|method| auth_methods.is_some_and(|supported| supported.iter().any(|m| m == method)))
+        .unwrap_or("none");
     let body = json!({
         "client_name": "kloop",
         "application_type": "native",
         "redirect_uris": [redirect_uri],
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
-        "token_endpoint_auth_method": "none",
+        "token_endpoint_auth_method": auth_method,
     });
-    let doc: Value = http
-        .post(registration_endpoint)
-        .json(&body)
-        .send()
-        .await?
-        .error_for_status()?
+    let resp = http.post(registration_endpoint).json(&body).send().await?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let detail = read_error_body(resp).await?.detail_suffix(&[]);
+        bail!("client registration failed: {status}{detail}");
+    }
+    let doc: Value = resp
         .json()
         .await
         .context("client registration response is not JSON")?;
-    doc["client_id"]
+    let client_id = doc["client_id"]
         .as_str()
-        .map(str::to_string)
-        .context("client registration response has no client_id")
+        .context("client registration response has no client_id")?;
+    // The server may have settled on another method than the one asked for.
+    let auth_method = doc["token_endpoint_auth_method"]
+        .as_str()
+        .unwrap_or(auth_method);
+    let secret = || {
+        doc["client_secret"]
+            .as_str()
+            .map(str::to_string)
+            .context("client registration requires a secret but returned none")
+    };
+    let client_auth = match auth_method {
+        "none" => ClientAuth::Public,
+        "client_secret_post" => ClientAuth::Post(secret()?),
+        "client_secret_basic" => ClientAuth::Basic(secret()?),
+        other => bail!("client registration chose an unsupported authentication method {other:?}"),
+    };
+    Ok((client_id.to_string(), client_auth))
 }
 
 // ---------------------------------------------------------------------------
@@ -664,11 +818,12 @@ where
             write_response(stream, "Waiting…", "Waiting for the OAuth redirect.").await;
             return Ok(None);
         }
-        let desc = params.get("error_description").map(String::as_str);
+        let desc = params.get("error_description");
         write_response(stream, "Authorization failed", "You can close this window.").await;
+        let detail = desc.map(|d| format!(": {d}")).unwrap_or_default();
         bail!(
-            "authorization server returned error '{error}'{}",
-            desc.map(|d| format!(": {d}")).unwrap_or_default()
+            "authorization server returned error {}",
+            sanitize_display(&format!("'{error}'{detail}"))
         );
     }
     let (Some(code), true) = (params.get("code"), state_matches) else {
@@ -749,11 +904,12 @@ struct ExchangeParams<'a> {
     token_endpoint: &'a str,
     redirect_uri: &'a str,
     client_id: &'a str,
+    client_auth: &'a ClientAuth,
     resource: &'a str,
 }
 
 /// Exchange the authorization `code` for tokens (PKCE `code_verifier`, RFC 8707
-/// `resource`). Public client → no secret.
+/// `resource`).
 async fn exchange_code(
     http: &reqwest::Client,
     params: &ExchangeParams<'_>,
@@ -765,15 +921,22 @@ async fn exchange_code(
         ("grant_type", "authorization_code"),
         ("code", code),
         ("redirect_uri", params.redirect_uri),
-        ("client_id", params.client_id),
         ("code_verifier", verifier),
         ("resource", params.resource),
     ];
-    let resp = http.post(params.token_endpoint).form(&form).send().await?;
+    let resp = token_request(
+        http,
+        params.token_endpoint,
+        params.client_id,
+        params.client_auth,
+        &form,
+    )
+    .send()
+    .await?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = read_error_body(resp).await?;
-        let detail = body.detail_suffix(&[code, verifier]);
+        let detail = body.detail_suffix(&[code, verifier, params.client_auth.secret()]);
         bail!("token exchange failed: {status}{detail}");
     }
     let parsed: TokenResponse = resp.json().await.context("token response is not JSON")?;
@@ -789,8 +952,7 @@ async fn exchange_code(
 /// prints it and best-effort opens a browser) — this crate never touches the
 /// terminal, and reqwest stays inside this crate (not the CLI). Discovery →
 /// client_id (preconfigured or DCR) → loopback callback → code exchange.
-/// `configured_scopes` overrides the scopes advertised by discovery when
-/// non-empty.
+/// `configured_scopes` overrides the scope found by discovery when non-empty.
 pub async fn login(
     server_url: &str,
     preconfigured_client_id: Option<&str>,
@@ -798,7 +960,11 @@ pub async fn login(
     open_url: impl FnOnce(&str) -> Result<()>,
 ) -> Result<LoginOutcome> {
     let http = &oauth_http_client();
-    let (meta, prm_scopes) = discover(http, server_url).await?;
+    let Discovery {
+        meta,
+        scope,
+        resource,
+    } = discover(http, server_url).await?;
 
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -806,20 +972,21 @@ pub async fn login(
     let port = listener.local_addr()?.port();
     let redirect_uri = format!("http://127.0.0.1:{port}{REDIRECT_PATH}");
 
-    let client_id = match preconfigured_client_id {
-        Some(id) => id.to_string(),
+    let (client_id, client_auth) = match preconfigured_client_id {
+        Some(id) => (id.to_string(), ClientAuth::Public),
         None => {
             let registration_endpoint = meta.registration_endpoint.as_deref().context(
                 "server offers no registration_endpoint and no client_id was configured; \
                  set oauth_client_id in [mcp.servers.<name>]",
             )?;
-            register_client(http, registration_endpoint, &redirect_uri).await?
+            let auth_methods = meta.token_auth_methods.as_deref();
+            register_client(http, registration_endpoint, &redirect_uri, auth_methods).await?
         }
     };
 
     let pkce = generate_pkce()?;
     let state = random_token()?;
-    let scope = choose_scope(configured_scopes, &prm_scopes, &meta.scopes_supported);
+    let scope = joined_scopes(configured_scopes).or(scope);
     let authorize_url = build_authorize_url(
         &meta.authorization_endpoint,
         &client_id,
@@ -827,7 +994,7 @@ pub async fn login(
         &pkce.challenge,
         &state,
         scope.as_deref(),
-        server_url,
+        &resource,
     )?;
 
     open_url(&authorize_url)?;
@@ -849,7 +1016,8 @@ pub async fn login(
             token_endpoint: &meta.token_endpoint,
             redirect_uri: &redirect_uri,
             client_id: &client_id,
-            resource: server_url,
+            client_auth: &client_auth,
+            resource: &resource,
         },
         &code,
         &pkce.verifier,
@@ -860,21 +1028,50 @@ pub async fn login(
     Ok(LoginOutcome {
         token,
         client_id,
+        client_auth,
         token_endpoint: meta.token_endpoint,
-        resource: server_url.to_string(),
+        resource,
         credential_id: random_token()?,
     })
 }
 
+/// What a login needs to know before it can open the browser.
+#[derive(Debug)]
+struct Discovery {
+    meta: AuthServerMetadata,
+    /// `None` leaves the scope to the authorization server.
+    scope: Option<String>,
+    /// The identifier tokens are asked for (RFC 8707).
+    resource: String,
+}
+
 /// Two-step discovery, falling back to the server's own origin as the issuer
-/// when the protected-resource step fails (some servers are their own AS).
-async fn discover(
-    http: &reqwest::Client,
-    server_url: &str,
-) -> Result<(AuthServerMetadata, Option<Vec<String>>)> {
+/// when the protected-resource step fails (some servers are their own AS). The
+/// scope is the one the server's challenge asks for, else the ones its metadata
+/// lists. The authorization server's list is not used: it covers everything
+/// that server protects.
+async fn discover(http: &reqwest::Client, server_url: &str) -> Result<Discovery> {
     let server = Url::parse(server_url).with_context(|| format!("invalid url '{server_url}'"))?;
-    let unusable = match stated_issuer(http, &server).await {
-        Ok((issuer, scopes)) => return Ok((fetch_as_metadata(http, &[&issuer]).await?, scopes)),
+    let (challenged_scope, found) = find_resource_metadata(http, &server).await?;
+    let unusable = match found {
+        Ok(found) => {
+            let mut first_error = None;
+            for issuer in &found.issuers {
+                match fetch_as_metadata(http, &[issuer]).await {
+                    Ok(meta) => {
+                        return Ok(Discovery {
+                            meta,
+                            scope: challenged_scope.or_else(|| joined_scopes(&found.scopes)),
+                            resource: found.resource,
+                        });
+                    }
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+            return Err(first_error.unwrap_or_else(|| anyhow!("no authorization server is named")));
+        }
         Err(error) => error,
     };
     // Nobody stated this issuer; it is our guess from the URL, and a root
@@ -883,29 +1080,15 @@ async fn discover(
     let meta = fetch_as_metadata(http, &[&origin, &format!("{origin}/")])
         .await
         .map_err(|error| anyhow!("{error} (no usable protected-resource metadata: {unusable})"))?;
-    Ok((meta, None))
+    Ok(Discovery {
+        meta,
+        scope: challenged_scope,
+        resource: server_url.to_string(),
+    })
 }
 
-/// Configured scopes win; else the protected-resource's advertised scopes; else
-/// the authorization server's. `None` lets the server apply its default.
-fn choose_scope(
-    configured: &[String],
-    prm_scopes: &Option<Vec<String>>,
-    as_scopes: &Option<Vec<String>>,
-) -> Option<String> {
-    for scopes in [
-        Some(configured),
-        prm_scopes.as_deref(),
-        as_scopes.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !scopes.is_empty() {
-            return Some(scopes.join(" "));
-        }
-    }
-    None
+fn joined_scopes(scopes: &[String]) -> Option<String> {
+    (!scopes.is_empty()).then(|| scopes.join(" "))
 }
 
 fn string_array(value: &Value) -> Option<Vec<String>> {
@@ -921,16 +1104,17 @@ fn string_array(value: &Value) -> Option<Vec<String>> {
 // Request-time session: bearer injection + refresh
 // ---------------------------------------------------------------------------
 
-/// The refreshable half of a stored OAuth credential: the token plus the
-/// endpoint and `client_id` that issued it. `resource` stays fixed on the
-/// session because the store key hashes it; a fresh `kloop mcp login` can
-/// rotate `client_id` (dynamic client registration) or `token_endpoint`
-/// (authorization-server migration), so adoption and compare-and-swap must move
-/// all three together.
+/// The refreshable half of a stored OAuth credential: the token plus what is
+/// needed to renew it. A fresh `kloop mcp login` can change any of it (dynamic
+/// registration, a server that moved or renamed itself), so adoption and
+/// compare-and-swap move all of it together.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OAuthCredential {
     pub token_endpoint: String,
     pub client_id: String,
+    pub client_auth: ClientAuth,
+    /// The audience every refresh asks for (RFC 8707).
+    pub resource: String,
     pub token: OAuthToken,
     /// Minted once per login and carried through every refresh; adoption of a
     /// credential with a different id means the account may have changed.
@@ -981,7 +1165,7 @@ pub enum StoreResult {
     Stored,
     /// Another refresh or a fresh login already replaced the credential. The
     /// caller must adopt this credential instead of writing its own result.
-    Replaced(OAuthCredential),
+    Replaced(Box<OAuthCredential>),
     /// The credential was removed (logout); it stays removed.
     Removed,
 }
@@ -1016,7 +1200,6 @@ struct SessionState {
 /// 401s refreshes once); `store` carries the cross-process lock and persistence.
 pub struct OAuthSession {
     http: reqwest::Client,
-    resource: String,
     state: Mutex<SessionState>,
     refresh_lock: tokio::sync::Mutex<()>,
     store: Option<Arc<dyn TokenStore>>,
@@ -1033,38 +1216,21 @@ impl OAuthSession {
     /// `store` is where a refreshed credential is persisted; `warn` receives
     /// non-fatal problems (a failed write whose in-memory token is still used).
     pub fn new(
-        credential_id: String,
-        token_endpoint: String,
-        client_id: String,
-        resource: String,
-        token: OAuthToken,
+        credential: OAuthCredential,
         store: Option<Arc<dyn TokenStore>>,
         warn: Box<dyn Fn(&str) + Send + Sync>,
     ) -> Self {
-        Self::with_client(
-            oauth_http_client(),
-            OAuthCredential {
-                token_endpoint,
-                client_id,
-                token,
-                credential_id,
-            },
-            resource,
-            store,
-            warn,
-        )
+        Self::with_client(oauth_http_client(), credential, store, warn)
     }
 
     fn with_client(
         http: reqwest::Client,
         credential: OAuthCredential,
-        resource: String,
         store: Option<Arc<dyn TokenStore>>,
         warn: Box<dyn Fn(&str) + Send + Sync>,
     ) -> Self {
         OAuthSession {
             http,
-            resource,
             state: Mutex::new(SessionState {
                 current: credential.clone(),
                 persisted: credential,
@@ -1279,22 +1445,27 @@ impl OAuthSession {
         let form = [
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token.as_str()),
-            ("client_id", current.client_id.as_str()),
-            ("resource", self.resource.as_str()),
+            ("resource", current.resource.as_str()),
         ];
-        let resp = self
-            .http
-            .post(&current.token_endpoint)
-            .form(&form)
-            .send()
-            .await
-            .context("token refresh request failed")?;
+        let resp = token_request(
+            &self.http,
+            &current.token_endpoint,
+            &current.client_id,
+            &current.client_auth,
+            &form,
+        )
+        .send()
+        .await
+        .context("token refresh request failed")?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = read_error_body(resp).await?;
             let definitive = refresh_failure_is_definitive(status.as_u16(), &body);
-            let detail =
-                body.detail_suffix(&[refresh_token.as_str(), current.token.access_token.as_str()]);
+            let detail = body.detail_suffix(&[
+                refresh_token.as_str(),
+                current.token.access_token.as_str(),
+                current.client_auth.secret(),
+            ]);
             // Only a definitive rejection means the stored credential is dead:
             // a 5xx/429 from the token endpoint is transient and must not make
             // every later request look like an auth failure.
@@ -1327,8 +1498,10 @@ impl OAuthSession {
             .await
             .context("token refresh response is not JSON")?;
         let refreshed = OAuthCredential {
+            resource: current.resource,
             token_endpoint: current.token_endpoint,
             client_id: current.client_id,
+            client_auth: current.client_auth,
             credential_id: current.credential_id,
             token: parsed.into_token(Some(refresh_token), now_unix()),
         };
@@ -1341,7 +1514,7 @@ impl OAuthSession {
                 Ok(StoreResult::Replaced(newer)) => {
                     // The provider rotated the token for us, but a fresh login
                     // landed first. Its full credential wins; never overwrite.
-                    self.install_adopted(newer);
+                    self.install_adopted(*newer);
                     return Ok(RefreshOutcome::Adopted);
                 }
                 Ok(StoreResult::Removed) => {
@@ -1572,7 +1745,9 @@ pub(crate) mod test_store {
             let mut stored = self.inner.credential.lock().unwrap();
             match stored.as_ref() {
                 None => Ok(StoreResult::Removed),
-                Some(current) if current != expected => Ok(StoreResult::Replaced(current.clone())),
+                Some(current) if current != expected => {
+                    Ok(StoreResult::Replaced(Box::new(current.clone())))
+                }
                 Some(_) => {
                     *stored = Some(new.clone());
                     *self.inner.writes.lock().unwrap() += 1;
@@ -1619,6 +1794,8 @@ mod tests {
         token: OAuthToken,
     ) -> OAuthCredential {
         OAuthCredential {
+            resource: "https://mcp.example.com/mcp".into(),
+            client_auth: Default::default(),
             credential_id: "cred-test".into(),
             token_endpoint: endpoint.into(),
             client_id: client_id.into(),
@@ -1633,42 +1810,78 @@ mod tests {
     ) -> Arc<OAuthSession> {
         let store = store.map(|store| Arc::new(store) as Arc<dyn TokenStore>);
         Arc::new(OAuthSession::new(
-            "cred-test".into(),
-            endpoint,
-            "client-1".into(),
-            "https://mcp.example.com/mcp".into(),
-            token,
+            OAuthCredential {
+                credential_id: "cred-test".into(),
+                token_endpoint: endpoint,
+                client_id: "client-1".into(),
+                client_auth: Default::default(),
+                token,
+                resource: "https://mcp.example.com/mcp".into(),
+            },
             store,
             Box::new(|_| {}),
         ))
     }
 
     #[test]
-    fn parse_resource_metadata_handles_quoted_bare_and_absent() {
-        assert_eq!(
-            parse_resource_metadata(
-                "Bearer resource_metadata=\"https://h/.well-known/oauth-protected-resource\""
+    fn challenge_parameters_are_split_by_the_grammar() {
+        let cases: [(&str, &[(&str, &str)]); 7] = [
+            (
+                r#"Bearer resource_metadata="https://h/prm", scope="a b""#,
+                &[("resource_metadata", "https://h/prm"), ("scope", "a b")],
             ),
-            Some("https://h/.well-known/oauth-protected-resource".to_string())
-        );
-        // Bare token, other params present and ignored.
-        assert_eq!(
-            parse_resource_metadata("Bearer realm=\"x\", resource_metadata=https://h/prm error=y"),
-            Some("https://h/prm".to_string())
-        );
-        assert_eq!(parse_resource_metadata("Bearer realm=\"x\""), None);
+            // Bare tokens, spaces around `=`, names in any case.
+            (
+                "Bearer Realm=x, RESOURCE_METADATA = https://h/prm error=y",
+                &[
+                    ("realm", "x"),
+                    ("resource_metadata", "https://h/prm"),
+                    ("error", "y"),
+                ],
+            ),
+            // A name inside another value is text, commas and quotes included.
+            (
+                r#"Bearer error_description="no \"scope=x\", see resource_metadata=y", scope=z"#,
+                &[
+                    (
+                        "error_description",
+                        r#"no "scope=x", see resource_metadata=y"#,
+                    ),
+                    ("scope", "z"),
+                ],
+            ),
+            // Several schemes in one field.
+            (
+                r#"Basic realm="r", Bearer scope="a""#,
+                &[("realm", "r"), ("scope", "a")],
+            ),
+            (
+                r#"Bearer scope="never closed"#,
+                &[("scope", "never closed")],
+            ),
+            ("Bearer scope=", &[("scope", "")]),
+            (" , Negotiate", &[]),
+        ];
+        for (header, expected) in cases {
+            let params = auth_params(header);
+            let params: Vec<_> = params
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            assert_eq!(params, expected, "{header}");
+        }
     }
 
     #[test]
     fn as_metadata_candidates_are_path_aware() {
-        // Path-scoped issuer: path-aware form first, legacy nested second.
+        // Path-scoped issuer: the three MCP lists in its order, then ours.
         assert_eq!(
             as_metadata_candidates("https://as.example.com/tenant1").unwrap(),
             vec![
                 "https://as.example.com/.well-known/oauth-authorization-server/tenant1",
-                "https://as.example.com/tenant1/.well-known/oauth-authorization-server",
                 "https://as.example.com/.well-known/openid-configuration/tenant1",
                 "https://as.example.com/tenant1/.well-known/openid-configuration",
+                "https://as.example.com/tenant1/.well-known/oauth-authorization-server",
             ]
         );
         // Bare origin: just the two roots.
@@ -1692,7 +1905,7 @@ mod tests {
             authorization_endpoint: authorization_endpoint.to_string(),
             token_endpoint: token_endpoint.to_string(),
             registration_endpoint: registration_endpoint.map(str::to_string),
-            scopes_supported: None,
+            token_auth_methods: None,
         }
     }
 
@@ -1874,17 +2087,23 @@ mod tests {
                 "issuer": format!("{base}/tenant"),
                 "authorization_endpoint": format!("{base}/authorize"),
                 "token_endpoint": format!("{base}/token"),
+                "code_challenge_methods_supported": ["S256"],
                 "registration_endpoint": format!("{base}/register"),
             })))
             .mount(&server)
             .await;
 
         let http = reqwest::Client::new();
-        let (meta, scopes) = discover(&http, &format!("{base}/mcp")).await.unwrap();
+        let Discovery {
+            meta,
+            scope,
+            resource,
+        } = discover(&http, &format!("{base}/mcp")).await.unwrap();
         assert_eq!(meta.authorization_endpoint, format!("{base}/authorize"));
         assert_eq!(meta.token_endpoint, format!("{base}/token"));
         assert_eq!(meta.registration_endpoint, Some(format!("{base}/register")));
-        assert_eq!(scopes, Some(vec!["mcp.read".to_string()]));
+        assert_eq!(scope.as_deref(), Some("mcp.read"));
+        assert_eq!(resource, format!("{base}/mcp"));
     }
 
     #[tokio::test]
@@ -1898,6 +2117,7 @@ mod tests {
                 "issuer": base.clone(),
                 "authorization_endpoint": "file:///tmp/authorize",
                 "token_endpoint": format!("{base}/token"),
+                "code_challenge_methods_supported": ["S256"],
             })))
             .mount(&server)
             .await;
@@ -1909,6 +2129,7 @@ mod tests {
                 "issuer": base.clone(),
                 "authorization_endpoint": format!("{base}/authorize"),
                 "token_endpoint": format!("{base}/token"),
+                "code_challenge_methods_supported": ["S256"],
             })))
             .expect(0)
             .mount(&server)
@@ -1936,6 +2157,7 @@ mod tests {
                 "issuer": base.clone(),
                 "authorization_endpoint": "not a url?secret=query-token",
                 "token_endpoint": format!("{base}/token"),
+                "code_challenge_methods_supported": ["S256"],
             })))
             .mount(&server)
             .await;
@@ -1958,6 +2180,7 @@ mod tests {
                 "issuer": issuer,
                 "authorization_endpoint": format!("{base}{at}/authorize"),
                 "token_endpoint": format!("{base}/token"),
+                "code_challenge_methods_supported": ["S256"],
             })))
             .mount(server)
             .await;
@@ -2012,10 +2235,10 @@ mod tests {
             // The guessed origin may be spelled with a slash, and that spelling
             // is then what the redirect has to repeat.
             serve_metadata(&server, well_known, json!(format!("{base}/"))).await;
-            let (meta, _) = discover(&reqwest::Client::new(), &format!("{base}/v1/mcp/"))
+            let discovered = discover(&reqwest::Client::new(), &format!("{base}/v1/mcp/"))
                 .await
                 .unwrap();
-            assert_eq!(meta.issuer, format!("{base}/{found}"), "{at}");
+            assert_eq!(discovered.meta.issuer, format!("{base}/{found}"), "{at}");
         }
     }
 
@@ -2039,8 +2262,8 @@ mod tests {
 
     async fn discovered_issuer(server: &MockServer, endpoint: &str) -> Result<String> {
         let url = format!("{}{endpoint}", server.uri());
-        let (meta, _) = discover(&reqwest::Client::new(), &url).await?;
-        Ok(meta.issuer.replace(&server.uri(), ""))
+        let found = discover(&reqwest::Client::new(), &url).await?;
+        Ok(found.meta.issuer.replace(&server.uri(), ""))
     }
 
     /// A 401 to `verb` on `/mcp` that offers `Basic` in a field of its own
@@ -2207,32 +2430,329 @@ mod tests {
                 authorization_endpoint: format!("{base}{nested}/authorize"),
                 token_endpoint: format!("{base}/token"),
                 registration_endpoint: None,
-                scopes_supported: None,
+                token_auth_methods: None,
             }
         );
     }
 
+    async fn serve_body(server: &MockServer, at: &str, status: u16, body: String) {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body))
+            .mount(server)
+            .await;
+    }
+
+    /// Whatever is wrong with the first document, the next address is asked,
+    /// and if that has nothing either the error names what was wrong.
     #[tokio::test]
-    async fn dynamic_registration_returns_client_id() {
+    async fn every_unusable_resource_document_leads_to_the_next_address() {
+        let well_known = "/.well-known/oauth-protected-resource";
+        for (status, body, reason) in [
+            (404, "", "404"),
+            (500, "{}", "500"),
+            (200, "<html>", "is not JSON"),
+            (200, "[]", "has no resource"),
+            (
+                200,
+                r#"{"authorization_servers":["{base}/x"]}"#,
+                "has no resource",
+            ),
+            (
+                200,
+                r#"{"resource":"{base}/mcp"}"#,
+                "no authorization_servers",
+            ),
+            (
+                200,
+                r#"{"resource":"{base}/mcp","authorization_servers":[]}"#,
+                "no authorization_servers",
+            ),
+            (
+                200,
+                r#"{"resource":"{base}/mcp","authorization_servers":"{base}/x"}"#,
+                "no authorization_servers",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let base = server.uri();
+            let body = body.replace("{base}", &base);
+            serve_body(&server, &format!("{well_known}/mcp"), status, body.clone()).await;
+            let error = discovered_issuer(&server, "/mcp").await.unwrap_err();
+            assert!(error.to_string().contains(reason), "{body}: {error}");
+            serve_resource(&server, well_known, base, "right").await;
+            let issuer = discovered_issuer(&server, "/mcp").await.unwrap();
+            assert_eq!(issuer, "/right", "{status} {body}");
+        }
+    }
+
+    /// The same for the authorization server's own metadata. PKCE counts as
+    /// part of a usable document: MCP forbids going on without it.
+    #[tokio::test]
+    async fn every_unusable_server_document_leads_to_the_next_address() {
+        let endpoints = r#""authorization_endpoint":"{base}/a","token_endpoint":"{base}/t""#;
+        let s256 = r#""code_challenge_methods_supported":["S256"]"#;
+        let issuer = r#""issuer":"{base}""#;
+        for (status, body, reason) in [
+            (500, String::new(), "500"),
+            (200, "<html>".into(), "invalid JSON"),
+            (200, "[]".into(), "no issuer"),
+            (200, format!("{{{endpoints},{s256}}}"), "no issuer"),
+            (
+                200,
+                format!("{{{issuer},{s256}}}"),
+                "no authorization_endpoint",
+            ),
+            (200, format!("{{{issuer},{endpoints}}}"), "PKCE"),
+            (
+                200,
+                format!(r#"{{{issuer},{endpoints},"code_challenge_methods_supported":["plain"]}}"#),
+                "PKCE",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let base = server.uri();
+            let body = body.replace("{base}", &base);
+            let first = "/.well-known/oauth-authorization-server";
+            let second = "/.well-known/openid-configuration";
+            serve_body(&server, first, status, body.clone()).await;
+            // A 404 at the next address does not hide what was wrong here.
+            if status == 200 && body.starts_with(['{', '[']) {
+                let error = discovered_issuer(&server, "/mcp").await.unwrap_err();
+                assert!(error.to_string().contains(reason), "{body}: {error}");
+            }
+            serve_metadata(&server, second, json!(base)).await;
+            let found = discover(&reqwest::Client::new(), &format!("{base}/mcp")).await;
+            let endpoint = found.unwrap().meta.authorization_endpoint;
+            assert_eq!(endpoint, format!("{base}{second}/authorize"), "{body}");
+        }
+    }
+
+    /// The first server named is preferred, not required.
+    #[tokio::test]
+    async fn the_next_authorization_server_is_used_when_the_first_is_down() {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        let body = json!({
+            "resource": format!("{base}/mcp"),
+            "authorization_servers": [format!("{base}/one"), format!("{base}/two")],
+        });
+        let prm = "/.well-known/oauth-protected-resource/mcp";
+        serve_body(&server, prm, 200, body.to_string()).await;
+        let well_known = "/.well-known/oauth-authorization-server";
+        let error = discovered_issuer(&server, "/mcp").await.unwrap_err();
+        assert!(error.to_string().contains("/one"), "{error}");
+        for name in ["two", "one"] {
+            let issuer = format!("{base}/{name}");
+            serve_metadata(&server, &format!("{well_known}/{name}"), json!(issuer)).await;
+            let found = discovered_issuer(&server, "/mcp").await.unwrap();
+            assert_eq!(found, format!("/{name}"));
+        }
+    }
+
+    /// The scope: the challenge's, then the resource document's, then none. The
+    /// authorization server's own list never counts.
+    #[tokio::test]
+    async fn the_scope_comes_from_the_challenge_then_the_resource() {
+        for (challenged, listed, expected) in [
+            (Some("a b"), Some(json!(["c"])), Some("a b")),
+            (None, Some(json!(["c", "d"])), Some("c d")),
+            (None, Some(json!([])), None),
+            (None, None, None),
+        ] {
+            let server = MockServer::start().await;
+            let base = server.uri();
+            let bearer = match challenged {
+                Some(scope) => format!("Bearer scope=\"{scope}\""),
+                None => "Bearer".to_string(),
+            };
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(401).insert_header("www-authenticate", bearer.as_str()),
+                )
+                .mount(&server)
+                .await;
+            let mut body = json!({
+                "resource": format!("{base}/mcp"),
+                "authorization_servers": [base.clone()],
+            });
+            if let Some(listed) = listed {
+                body["scopes_supported"] = listed;
+            }
+            let prm = "/.well-known/oauth-protected-resource/mcp";
+            serve_body(&server, prm, 200, body.to_string()).await;
+            let metadata = json!({
+                "issuer": base.clone(),
+                "authorization_endpoint": format!("{base}/a"),
+                "token_endpoint": format!("{base}/t"),
+                "code_challenge_methods_supported": ["S256"],
+                "scopes_supported": ["everything"],
+            });
+            let well_known = "/.well-known/oauth-authorization-server";
+            serve_body(&server, well_known, 200, metadata.to_string()).await;
+            let found = discover(&reqwest::Client::new(), &format!("{base}/mcp")).await;
+            assert_eq!(found.unwrap().scope.as_deref(), expected);
+        }
+    }
+
+    async fn register(
+        supported: Option<&[&str]>,
+        status: u16,
+        response: Value,
+    ) -> (Result<(String, ClientAuth)>, Value) {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/register"))
-            .and(body_string_contains("authorization_code"))
-            .and(body_string_contains(r#""application_type":"native""#))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
-                "client_id": "dcr-client-1",
-            })))
+            .respond_with(ResponseTemplate::new(status).set_body_json(response))
             .mount(&server)
             .await;
-        let http = reqwest::Client::new();
-        let id = register_client(
-            &http,
-            &format!("{}/register", server.uri()),
+        let supported: Option<Vec<String>> =
+            supported.map(|methods| methods.iter().map(|m| m.to_string()).collect());
+        let registered = register_client(
+            &reqwest::Client::new(),
+            &server.uri(),
             "http://127.0.0.1:9/callback",
+            supported.as_deref(),
         )
-        .await
-        .unwrap();
-        assert_eq!(id, "dcr-client-1");
+        .await;
+        let request = &server.received_requests().await.unwrap()[0];
+        (registered, serde_json::from_slice(&request.body).unwrap())
+    }
+
+    /// A public client wherever the server takes one; otherwise the secret it
+    /// hands out is kept, in the way the server says to send it.
+    #[tokio::test]
+    async fn dynamic_registration_settles_how_the_client_authenticates() {
+        let secret = || "s3".to_string();
+        let both: &[&str] = &["client_secret_basic", "client_secret_post"];
+        for (supported, asked, response, expected) in [
+            (None, "none", json!({}), ClientAuth::Public),
+            // A secret nobody needs is not used.
+            (
+                Some(&["client_secret_basic", "none"][..]),
+                "none",
+                json!({"client_secret": "s3"}),
+                ClientAuth::Public,
+            ),
+            (
+                Some(both),
+                "client_secret_post",
+                json!({"client_secret": "s3"}),
+                ClientAuth::Post(secret()),
+            ),
+            (
+                Some(both),
+                "client_secret_post",
+                json!({"client_secret": "s3", "token_endpoint_auth_method": "client_secret_basic"}),
+                ClientAuth::Basic(secret()),
+            ),
+        ] {
+            let mut response = response;
+            response["client_id"] = json!("dcr-1");
+            let (registered, request) = register(supported, 201, response).await;
+            assert_eq!(registered.unwrap(), ("dcr-1".to_string(), expected));
+            assert_eq!(
+                request,
+                json!({
+                    "client_name": "kloop",
+                    "application_type": "native",
+                    "redirect_uris": ["http://127.0.0.1:9/callback"],
+                    "grant_types": ["authorization_code", "refresh_token"],
+                    "response_types": ["code"],
+                    "token_endpoint_auth_method": asked,
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_registration_says_why() {
+        for (status, response, reason) in [
+            (
+                400,
+                json!({"error": "invalid_redirect_uri", "error_description": "no loopback"}),
+                "no loopback",
+            ),
+            (201, json!({}), "no client_id"),
+            (
+                201,
+                json!({"client_id": "c", "token_endpoint_auth_method": "client_secret_post"}),
+                "returned none",
+            ),
+            (
+                201,
+                json!({"client_id": "c", "token_endpoint_auth_method": "private_key_jwt"}),
+                "private_key_jwt",
+            ),
+        ] {
+            let (registered, _) = register(None, status, response).await;
+            let error = registered.unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    /// Both token requests identify the client the way it was registered.
+    #[tokio::test]
+    async fn token_requests_carry_the_client_identity() {
+        // `a:b` and `s/3` form-encoded, then base64.
+        let basic = "Basic YSUzQWI6cyUyRjM=";
+        for (auth, header, body) in [
+            (ClientAuth::Public, None, "client_id=a%3Ab"),
+            (
+                ClientAuth::Post("s/3".into()),
+                None,
+                "client_id=a%3Ab&client_secret=s%2F3",
+            ),
+            (ClientAuth::Basic("s/3".into()), Some(basic), ""),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(wiremock::matchers::header("accept", "application/json"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "access_token": "at",
+                    "expires_in": 3600,
+                })))
+                .mount(&server)
+                .await;
+            let params = ExchangeParams {
+                token_endpoint: &server.uri(),
+                redirect_uri: "r",
+                client_id: "a:b",
+                client_auth: &auth,
+                resource: "x",
+            };
+            exchange_code(&reqwest::Client::new(), &params, "c", "v", 0)
+                .await
+                .unwrap();
+            let mut credential = credential(server.uri(), "a:b", expired("old", "rt"));
+            credential.client_auth = auth;
+            credential.resource = "x".into();
+            let session = OAuthSession::new(credential, None, Box::new(|_| {}));
+            assert_eq!(Arc::new(session).bearer().await.unwrap(), "at");
+
+            let requests = server.received_requests().await.unwrap();
+            let sent: Vec<_> = requests
+                .iter()
+                .map(|request| {
+                    let header = request.headers.get("authorization");
+                    (
+                        header.map(|value| value.to_str().unwrap()),
+                        std::str::from_utf8(&request.body).unwrap(),
+                    )
+                })
+                .collect();
+            let end = |form: &str| match body {
+                "" => form.to_string(),
+                body => format!("{form}&{body}"),
+            };
+            let exchange = end(
+                "grant_type=authorization_code&code=c&redirect_uri=r&code_verifier=v&resource=x",
+            );
+            let refresh = end("grant_type=refresh_token&refresh_token=rt&resource=x");
+            assert_eq!(
+                sent,
+                [(header, exchange.as_str()), (header, refresh.as_str())]
+            );
+        }
     }
 
     #[tokio::test]
@@ -2298,7 +2818,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = reqwest::Client::new()
                 .get(format!(
-                    "http://127.0.0.1:{port}/callback?error=access_denied&state=st"
+                    "http://127.0.0.1:{port}/callback?error=access_denied&error_description=%1B%5B2Jno&state=st"
                 ))
                 .send()
                 .await;
@@ -2311,7 +2831,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("access_denied"), "{error:#}");
+        assert_eq!(
+            error.to_string(),
+            "authorization server returned error 'access_denied': \u{FFFD}[2Jno"
+        );
     }
 
     /// A connection that never sends a request line (browser pre-connect, port
@@ -2381,6 +2904,7 @@ mod tests {
                 token_endpoint: &format!("{}/token", server.uri()),
                 redirect_uri: "http://127.0.0.1:9/callback",
                 client_id: "client-1",
+                client_auth: &ClientAuth::Public,
                 resource: "https://mcp.example.com/mcp",
             },
             "the-code",
@@ -2533,12 +3057,13 @@ mod tests {
         let session = Arc::new(OAuthSession::with_client(
             http,
             OAuthCredential {
+                client_auth: Default::default(),
                 credential_id: "cred-test".into(),
                 token_endpoint: endpoint,
                 client_id: "client-1".into(),
                 token: expired("at-old", "rt-1"),
+                resource: "https://mcp.example.com/mcp".into(),
             },
-            "https://mcp.example.com/mcp".into(),
             None,
             Box::new(|_| {}),
         ));
@@ -2741,7 +3266,7 @@ mod tests {
     /// migration changes the endpoint, so the next refresh must never send the
     /// new refresh token to the old endpoint or with the old client_id.
     #[tokio::test]
-    async fn adopting_a_new_login_uses_its_client_id_and_token_endpoint_on_next_refresh() {
+    async fn adopting_a_new_login_uses_all_of_it_on_the_next_refresh() {
         let old_server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/token"))
@@ -2754,6 +3279,8 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/new-token"))
             .and(body_string_contains("client_id=client-new"))
+            .and(body_string_contains("client_secret=s3"))
+            .and(body_string_contains("resource=new-audience"))
             .and(body_string_contains("refresh_token=rt-login"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "access_token": "at-after-login",
@@ -2776,12 +3303,11 @@ mod tests {
             expired("at-old", "rt-old"),
             Some(store.clone()),
         );
-        // Simulate a fresh login with a new DCR client_id and token_endpoint.
-        store.set_credential(Some(credential(
-            &new_endpoint,
-            "client-new",
-            fresh("at-login", "rt-login"),
-        )));
+        // Simulate a fresh login where everything but the server URL changed.
+        let mut login = credential(&new_endpoint, "client-new", fresh("at-login", "rt-login"));
+        login.client_auth = ClientAuth::Post("s3".into());
+        login.resource = "new-audience".into();
+        store.set_credential(Some(login.clone()));
 
         assert_eq!(session.bearer().await.unwrap(), "at-login");
         // Next refresh (e.g. after 401) must hit the new endpoint and client_id.
@@ -2790,14 +3316,13 @@ mod tests {
             RefreshOutcome::Refreshed
         );
         assert_eq!(session.bearer().await.unwrap(), "at-after-login");
+        // And what it stores can be refreshed the same way again.
         let stored = store.stored().unwrap();
-        assert_eq!(stored.token_endpoint, new_endpoint);
-        assert_eq!(stored.client_id, "client-new");
-        assert_eq!(stored.token.access_token, "at-after-login");
-        assert_eq!(
-            stored.token.refresh_token.as_deref(),
-            Some("rt-after-login")
-        );
+        login.token = OAuthToken {
+            expires_at: stored.token.expires_at,
+            ..expired("at-after-login", "rt-after-login")
+        };
+        assert_eq!(stored, login);
         old_server.verify().await;
         new_server.verify().await;
     }
@@ -2842,11 +3367,14 @@ mod tests {
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&warnings);
         let session = Arc::new(OAuthSession::new(
-            "cred-test".into(),
-            endpoint,
-            "client-1".into(),
-            "https://mcp.example.com/mcp".into(),
-            expired("at-old", "rt-old"),
+            OAuthCredential {
+                credential_id: "cred-test".into(),
+                token_endpoint: endpoint,
+                client_id: "client-1".into(),
+                client_auth: Default::default(),
+                token: expired("at-old", "rt-old"),
+                resource: "https://mcp.example.com/mcp".into(),
+            },
             Some(Arc::new(store.clone())),
             Box::new(move |message| sink.lock().unwrap().push(message.to_string())),
         ));
@@ -3063,11 +3591,14 @@ mod tests {
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&warnings);
         let session = Arc::new(OAuthSession::new(
-            "cred-test".into(),
-            endpoint,
-            "client-1".into(),
-            "https://mcp.example.com/mcp".into(),
-            expired("at-old", "rt-old"),
+            OAuthCredential {
+                credential_id: "cred-test".into(),
+                token_endpoint: endpoint,
+                client_id: "client-1".into(),
+                client_auth: Default::default(),
+                token: expired("at-old", "rt-old"),
+                resource: "https://mcp.example.com/mcp".into(),
+            },
             Some(Arc::new(store.clone())),
             Box::new(move |message| sink.lock().unwrap().push(message.to_string())),
         ));
@@ -3172,6 +3703,7 @@ mod tests {
                 "issuer": base.clone(),
                 "authorization_endpoint": format!("{base}/authorize"),
                 "token_endpoint": format!("{base}/token"),
+                "code_challenge_methods_supported": ["S256"],
                 "registration_endpoint": format!("{base}/register"),
                 "authorization_response_iss_parameter_supported": iss_supported,
             })))
@@ -3218,7 +3750,8 @@ mod tests {
             assert_eq!(outcome.token.access_token, "at-final");
             assert_eq!(outcome.token.refresh_token.as_deref(), Some("rt-final"));
             assert_eq!(outcome.token_endpoint, format!("{base}/token"));
-            assert_eq!(outcome.resource, format!("{base}/mcp"));
+            // What the metadata calls the server, not the URL asked.
+            assert_eq!(outcome.resource, base);
         }
         let exchanges = server
             .received_requests()
