@@ -3,8 +3,8 @@ use crate::goal::GoalAction;
 use crate::goal::GoalSpec;
 use crate::goal::MAX_OBJECTIVE_CHARS;
 
-pub const SUMMARY: &str = "Keep working until a check command passes";
-pub(crate) const USAGE: &str = "usage: /goal --check \"<command>\" [--max-turns N] <goal>, or /goal, /goal resume, /goal clear";
+pub const SUMMARY: &str = "Keep working until a goal is met";
+pub(crate) const USAGE: &str = "usage: /goal [--check \"<command>\"] [--max-turns N] <goal>, or /goal, /goal resume, /goal clear";
 
 pub fn run(args: &str) -> SlashResult {
     match parse(args) {
@@ -20,7 +20,8 @@ fn parse(args: &str) -> Result<GoalAction, String> {
     match rest {
         "" => return Ok(GoalAction::Show),
         "resume" => return Ok(GoalAction::Resume),
-        "clear" => return Ok(GoalAction::Clear),
+        // A single word that asks to stop is never the text of a goal.
+        "clear" | "stop" | "off" | "cancel" => return Ok(GoalAction::Clear),
         _ => {}
     }
     let mut check = None;
@@ -53,9 +54,6 @@ fn parse(args: &str) -> Result<GoalAction, String> {
         }
         rest = after.trim_start();
     }
-    let Some(check) = check else {
-        return Err("a goal needs --check for now: kloop decides it is met by running that command and seeing it exit 0".into());
-    };
     if rest.is_empty() {
         return Err("say what the goal is after the options".into());
     }
@@ -113,7 +111,7 @@ mod tests {
     fn set(objective: &str, check: &str, max_turns: Option<u32>) -> Result<GoalAction, String> {
         Ok(GoalAction::Set(GoalSpec {
             objective: objective.into(),
-            check: check.into(),
+            check: Some(check.into()),
             max_turns,
         }))
     }
@@ -122,7 +120,9 @@ mod tests {
     fn subcommands_are_exact_words() {
         assert_eq!(parse("  "), Ok(GoalAction::Show));
         assert_eq!(parse("resume"), Ok(GoalAction::Resume));
-        assert_eq!(parse(" clear "), Ok(GoalAction::Clear));
+        for word in [" clear ", "stop", "off", "cancel"] {
+            assert_eq!(parse(word), Ok(GoalAction::Clear), "{word}");
+        }
         // A goal that merely starts with the word is a goal, not a subcommand.
         assert_eq!(
             parse("--check true clear the backlog"),
@@ -147,6 +147,26 @@ mod tests {
     }
 
     #[test]
+    fn a_goal_needs_no_options() {
+        for (args, max_turns) in [
+            ("stop the flaky tests, or stop after 20 turns", None),
+            (
+                "--max-turns 3 stop the flaky tests, or stop after 20 turns",
+                Some(3),
+            ),
+        ] {
+            assert_eq!(
+                parse(args),
+                Ok(GoalAction::Set(GoalSpec {
+                    objective: "stop the flaky tests, or stop after 20 turns".into(),
+                    check: None,
+                    max_turns,
+                }))
+            );
+        }
+    }
+
+    #[test]
     fn quoting_keeps_the_command_as_typed() {
         assert_eq!(
             parse(r#"--check "grep -q \"a\\b\" \d+ 'x'" go"#),
@@ -162,7 +182,6 @@ mod tests {
     fn a_malformed_line_sets_nothing() {
         let too_long = format!("--check true {}", "字".repeat(MAX_OBJECTIVE_CHARS + 1));
         for (args, expected) in [
-            ("fix the tests", "needs --check"),
             ("--check", "--check needs a value"),
             ("--check \"\" go", "--check needs a command"),
             ("--check \"make go", "not closed"),

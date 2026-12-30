@@ -32,10 +32,12 @@ use crate::agent::run_turn_with_input;
 use crate::commands;
 use crate::config::Config;
 use crate::event::Event;
+use crate::goal::Finding;
 use crate::goal::Goal;
 use crate::goal::GoalAction;
 use crate::goal::GoalSpec;
 use crate::goal::Judgement;
+use crate::goal::ask_model;
 use crate::history::History;
 use crate::history::ProviderSwitchError;
 use crate::provider_route::EffortRequest;
@@ -284,8 +286,8 @@ impl SessionDriver {
         report
     }
 
-    /// What the turn that just ended means for the goal: ask its check, and
-    /// queue the next turn when it does not pass. The front-end is still busy
+    /// What the turn that just ended means for the goal: ask whether it is met,
+    /// and queue the next turn when it is not. The front-end is still busy
     /// while this runs, so the same key that interrupts a turn interrupts it.
     async fn settle_goal(&mut self, report: &Report, ui: &Arc<dyn Ui>, cancel: &CancellationToken) {
         let turn = match report {
@@ -315,7 +317,8 @@ impl SessionDriver {
         ui.emit(&Event::Note(note));
     }
 
-    /// Run the goal's check and act on it. Returns what to tell the user.
+    /// Find out whether the goal is met and act on it. Returns what to tell the
+    /// user.
     async fn judge_goal(
         &mut self,
         used_tools: bool,
@@ -323,12 +326,20 @@ impl SessionDriver {
         cancel: &CancellationToken,
     ) -> String {
         let goal = self.goal.as_mut().expect("only called with a goal");
-        let check =
-            run_goal_check(&self.cfg, goal.check(), goal.consent(), ui.as_ref(), cancel).await;
+        let finding = match goal.check() {
+            Some(command) => {
+                let consent = goal.consent();
+                let check = run_goal_check(&self.cfg, command, consent, ui.as_ref(), cancel).await;
+                Finding::from_check(command, check)
+            }
+            None => Finding::from_model(
+                ask_model(&self.cfg, &mut self.history, goal.question(), cancel).await,
+            ),
+        };
         let shells = self.cfg.background_shells.running_ids();
         self.cfg.inbox.withdraw_goal();
-        match goal.judge(check, used_tools, &shells) {
-            Judgement::Met { note } => {
+        match goal.settle(finding, used_tools, self.history.mark(), &shells) {
+            Judgement::Ended { note } => {
                 self.goal = None;
                 note
             }
@@ -358,23 +369,34 @@ impl SessionDriver {
                 }
                 None => "no goal is set".into(),
             }),
-            // Asking the check first gives the turn a current result to work
-            // from, and notices a goal the user finished by hand. An active
-            // goal takes the same path, so this also restarts a stuck one.
-            GoalAction::Resume => match self.goal.as_mut() {
-                Some(goal) => {
-                    goal.restart();
-                    GoalReply::Output(self.judge_goal(/*used_tools*/ true, ui, cancel).await)
-                }
-                None => GoalReply::Output("no goal is set".into()),
-            },
+            // An active goal takes the same path, so this also restarts a stuck
+            // one.
+            GoalAction::Resume => {
+                let Some(goal) = self.goal.as_mut() else {
+                    return GoalReply::Output("no goal is set".into());
+                };
+                goal.restart();
+                GoalReply::Output(match goal.check() {
+                    // Gives the turn a current result to work from, and notices
+                    // a goal the user finished by hand.
+                    Some(_) => self.judge_goal(/*used_tools*/ true, ui, cancel).await,
+                    // A judge reads the conversation, which says no more now
+                    // than when the goal paused.
+                    None => {
+                        let shells = self.cfg.background_shells.running_ids();
+                        self.cfg.inbox.withdraw_goal();
+                        self.cfg.inbox.push(goal.resumed(&shells));
+                        "goal resumed".into()
+                    }
+                })
+            }
             GoalAction::Set(spec) => self.set_goal(spec, ui, cancel).await,
         }
     }
 
-    /// Set a goal only if its check fails right now. One that already passes
-    /// would call the goal met after the first turn whatever that turn did.
-    /// Until then an existing goal stays as it was.
+    /// Set a goal; one with a check only if that fails right now, because a
+    /// check that already passes would call the goal met after the first turn
+    /// whatever that turn did. Until then an existing goal stays as it was.
     async fn set_goal(
         &mut self,
         spec: GoalSpec,
@@ -382,15 +404,23 @@ impl SessionDriver {
         cancel: &CancellationToken,
     ) -> GoalReply {
         let consent = Arc::new(CheckConsent::default());
-        let check = run_goal_check(
-            &self.cfg,
-            &spec.check,
-            Arc::clone(&consent),
-            ui.as_ref(),
-            cancel,
-        )
-        .await;
-        let command = crate::goal::note_text(&spec.check);
+        let Some(check) = &spec.check else {
+            let model = self
+                .cfg
+                .provider_route
+                .primary_attempt()
+                .model()
+                .to_string();
+            return self.start_goal(
+                spec,
+                consent,
+                &format!("a separate request to {model} judges it after every turn"),
+                ui,
+            );
+        };
+        let command = crate::goal::note_text(check);
+        let check =
+            run_goal_check(&self.cfg, check, Arc::clone(&consent), ui.as_ref(), cancel).await;
         let refused = |why: String| GoalReply::Output(format!("goal not set: {why}"));
         let status = match check {
             GoalCheck::Interrupted => return GoalReply::Cancelled,
@@ -413,13 +443,27 @@ impl SessionDriver {
             }
             GoalCheck::Failed { status, output: _ } => status,
         };
+        self.start_goal(
+            spec,
+            consent,
+            &format!("`{command}` fails now ({status}) and runs again after every turn"),
+            ui,
+        )
+    }
+
+    fn start_goal(
+        &mut self,
+        spec: GoalSpec,
+        consent: Arc<CheckConsent>,
+        how: &str,
+        ui: &Arc<dyn Ui>,
+    ) -> GoalReply {
         ui.emit(&Event::Note(format!(
-            "goal set: `{command}` fails now ({status}); kloop keeps working until it passes. \
-             Interrupt a turn to pause"
+            "goal set: {how}. kloop keeps working until it is met; interrupt a turn to pause"
         )));
         self.cfg.inbox.withdraw_goal();
         let objective = spec.objective.clone();
-        self.goal = Some(Goal::new(spec, consent));
+        self.goal = Some(Goal::new(spec, consent, self.history.mark()));
         GoalReply::Start(objective)
     }
 
@@ -545,8 +589,7 @@ impl SessionDriver {
         self.provider = provider;
         self.activity = activity;
         if let Some(goal) = &mut self.goal {
-            // The branch is a fresh session: approvals do not come along.
-            goal.reset_consent();
+            goal.rebase(self.history.mark());
             if goal.is_active() {
                 notes.push(goal.pause("the session was rewound"));
             }

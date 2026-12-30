@@ -12,6 +12,8 @@ pub enum UsageOperation {
     Compaction,
     /// A rewind summarizing the turns it abandons (plan 210).
     BranchSummary,
+    /// Asking whether a `/goal` is met (plan 334).
+    GoalJudgement,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

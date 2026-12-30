@@ -159,20 +159,24 @@ rest — and neither tells the user the command did not take them.
   on a no-op `… nothing new to summarize (focus not applied)`: an
   already-compacted history is not re-summarized for a focus, since summarizing
   a summary cannot recover what it dropped.
-- `/goal --check "<command>" [--max-turns N] <goal>` — keep starting turns until
-  the command exits 0 (plan 334). kloop runs it, not the model, and the model has
-  no way to declare the goal met. Options come first; the rest is the goal as
-  typed, sent as the user's message of the first turn. The value of `--check` may
-  be quoted: only `\"` and `\\` are escapes inside double quotes, single quotes
-  are literal, and `--` ends the options. The check runs once before anything is
-  set, and a command that already passes, cannot run (exit 126/127) or is refused
-  sets nothing and leaves an existing goal alone: a check that passes from the
-  start would call any first turn a success. Without `--check` the command is an
-  error until a model can judge a goal (second slice). `/goal` shows the goal, its
-  state, turn count and last result; `/goal resume` restarts the limits and runs
-  the check first, so work finished by hand is noticed; `/goal clear` drops it. A
-  goal's turns run back to back, so in the TUI interrupt first, then type
-  `/goal clear`. The loop is described in `sessions.md`, "Session driver".
+- `/goal [--check "<command>"] [--max-turns N] <goal>` — keep starting turns until
+  the goal is met (plan 334). The model doing the work has no way to declare that.
+  By default a separate request to the session's model decides after every turn
+  from what the session shows, so a limit can be part of the text ("or stop after
+  20 turns"). `--check` is for a goal that is exactly "this command passes": the
+  exit status decides and no request is made, so the text sets no limit there and
+  `--max-turns` does. Options come first; the rest is the goal as typed, sent as
+  the user's message of the first turn. The value of `--check` may be quoted: only
+  `\"` and `\\` are escapes inside double quotes, single quotes are literal, and
+  `--` ends the options. A check runs once before the goal is set, and a command
+  that already passes, cannot run (exit 126/127) or is refused sets nothing and
+  leaves an existing goal alone: it would call any first turn a success. `/goal`
+  shows the goal, its state, turn count and last result; `/goal resume` restarts
+  the limits and, for a check, runs it first, so work finished by hand is noticed;
+  `/goal clear` drops it, and so do `stop`, `off` and `cancel`, which as a whole
+  goal would only be a mistake. A goal's turns run back to back, so in the TUI
+  interrupt first, then type `/goal clear`. The loop and the judge are described in
+  `sessions.md`, "Session driver".
 - `/clear` — end this session and start a new one (plan 205, codex's
   semantics): a new id and a new rollout whose first line is the route in effect
   right now (`/provider` included), and the TUI wipes the terminal *and its

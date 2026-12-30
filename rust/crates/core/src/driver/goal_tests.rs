@@ -10,7 +10,11 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use kloop_protocol::AssistantBlock;
+use kloop_protocol::AssistantOutcome;
+use kloop_protocol::ContentBlock;
 use kloop_protocol::Injected;
+use kloop_protocol::Role;
+use kloop_protocol::Usage;
 use kloop_provider::MockRequest;
 use kloop_provider::MockTurn;
 use kloop_provider::Provider;
@@ -36,6 +40,7 @@ use crate::permissions::Mode;
 use crate::permissions::PermissionRules;
 use crate::permissions::Permissions;
 use crate::tools::testutil::TestConfig;
+use crate::usage::UsageOperation;
 
 /// Fails until it has run `$1` times; `runs` holds one line per run.
 const COUNTING_CHECK: &str = "echo x >> runs; [ $(wc -l < runs) -ge";
@@ -193,6 +198,23 @@ fn working_turns(count: usize) -> Vec<MockTurn> {
         .collect()
 }
 
+/// What the judge answers. Its request takes the next scripted turn.
+fn verdict(verdict: &str, reason: &str) -> MockTurn {
+    says(&json!({ "verdict": verdict, "reason": reason }).to_string())
+}
+
+fn request_text(request: &MockRequest) -> String {
+    request
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .map(|block| match block {
+            ContentBlock::Text { text } => format!("{text}\n"),
+            other => format!("{other:?}\n"),
+        })
+        .collect()
+}
+
 async fn wait_for(path: &Path) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while !path.exists() {
@@ -268,11 +290,11 @@ async fn a_failing_check_starts_turns_until_it_passes() {
     assert_eq!(notes.len(), 4, "{notes:?}");
     assert!(notes[0].starts_with("goal set: "), "{notes:?}");
     assert!(
-        notes[1].starts_with("goal not met after 1 turn: "),
+        notes[1].starts_with("goal not met after 1 turn, continuing: "),
         "{notes:?}"
     );
     assert!(
-        notes[2].starts_with("goal not met after 2 turns: "),
+        notes[2].starts_with("goal not met after 2 turns, continuing: "),
         "{notes:?}"
     );
     assert!(
@@ -710,6 +732,11 @@ async fn rewinding_pauses_the_goal_and_forgets_what_was_allowed() {
         "{notes:?}"
     );
     assert!(session.driver.cfg().inbox.is_empty());
+    let status = session.command("/goal").await.output;
+    assert!(
+        status.contains("last check: not run since the goal was set"),
+        "what the abandoned turns showed does not count here: {status}"
+    );
     let refused = session.command("/goal resume").await.output;
     assert!(refused.contains("could not run"), "{refused}");
     assert_eq!(asked.count(), 2, "the branch is a fresh session");
@@ -774,4 +801,244 @@ async fn a_check_the_sandbox_blocks_needs_an_answer_once() {
     let runs = std::fs::read_to_string(outside.join("runs")).unwrap();
     assert_eq!((runs.lines().count(), allowed.count()), (3, 1));
     std::fs::remove_dir_all(outside).unwrap();
+}
+
+/// The judge is a request beside the conversation: it reads what is new, has no
+/// tools, and leaves nothing behind but its cost and its reason.
+#[tokio::test]
+async fn a_goal_without_a_check_is_judged_by_a_separate_request() {
+    let paid = Usage {
+        input_tokens: 7,
+        output_tokens: 3,
+        ..Default::default()
+    };
+    let mut session = Session::new(vec![
+        says("earlier answer"),
+        bash("echo first-evidence"),
+        says("half done"),
+        MockTurn::Response {
+            blocks: vec![AssistantBlock::Text {
+                text: r#"{"verdict":"not_met","reason":"b.md is missing"}"#.into(),
+            }],
+            outcome: AssistantOutcome::EndTurn,
+            usage: paid,
+        },
+        bash("echo second-evidence"),
+        says("all done"),
+        verdict("met", "both files are there"),
+    ]);
+    session.say("an earlier question").await;
+    session.command("/goal write a.md and b.md").await;
+    assert_eq!(session.wake_until_idle().await, 1);
+
+    let notes = session.notes();
+    assert_eq!(
+        notes[1..],
+        [
+            "goal not met after 1 turn, continuing: b.md is missing",
+            "goal met after 2 turns: both files are there",
+        ]
+    );
+    assert!(
+        session
+            .command("/goal")
+            .await
+            .output
+            .starts_with("no goal is set")
+    );
+    assert_eq!(session.continuations(), [2]);
+
+    let seen = session.seen.lock().unwrap();
+    let judges: Vec<_> = seen
+        .iter()
+        .filter(|request| request.system.starts_with("You judge whether"))
+        .collect();
+    assert_eq!((seen.len(), judges.len()), (7, 2));
+    assert!(judges.iter().all(|request| request.tools.is_empty()));
+    let (first, second) = (request_text(judges[0]), request_text(judges[1]));
+    for part in [
+        "first-evidence",
+        "<goal>\nwrite a.md and b.md\n</goal>",
+        "resumed: 1.",
+    ] {
+        assert!(first.contains(part), "missing {part:?} in {first}");
+    }
+    assert!(!first.contains("an earlier question"), "{first}");
+    assert!(!first.contains("<previous>"), "{first}");
+    for part in [
+        "second-evidence",
+        "resumed: 2.",
+        "<previous>\nb.md is missing\n</previous>",
+    ] {
+        assert!(second.contains(part), "missing {part:?} in {second}");
+    }
+    assert!(!second.contains("first-evidence"), "{second}");
+
+    let history = session.driver.history();
+    let conversation = format!("{:?}", history.messages());
+    assert!(!conversation.contains("verdict"), "{conversation}");
+    assert!(
+        conversation.contains("<judgement>\\nb.md is missing\\n</judgement>"),
+        "{conversation}"
+    );
+    let costs: Vec<_> = history
+        .provider_usage()
+        .records()
+        .iter()
+        .filter(|record| record.operation == UsageOperation::GoalJudgement)
+        .map(|record| record.usage)
+        .collect();
+    assert_eq!(costs, [paid]);
+}
+
+#[tokio::test]
+async fn a_judge_can_end_the_goal_or_stop_at_the_limit_it_names() {
+    let mut turns = working_turns(1);
+    turns.push(verdict("impossible", "that API was removed"));
+    let mut session = Session::new(turns);
+    session.command("/goal call the old API").await;
+    assert_eq!(
+        session.last_note(),
+        "goal dropped after 1 turn, it cannot be met: that API was removed"
+    );
+    assert_eq!(session.wake_until_idle().await, 0);
+    assert!(
+        session
+            .command("/goal")
+            .await
+            .output
+            .starts_with("no goal is set")
+    );
+
+    let mut turns = working_turns(1);
+    turns.push(verdict("limit_reached", "one turn was allowed"));
+    let mut session = Session::new(turns);
+    session.command("/goal tidy up, or stop after 1 turn").await;
+    session
+        .assert_paused("the limit in the goal was reached: one turn was allowed")
+        .await;
+}
+
+/// Whatever keeps a verdict from arriving, the goal is not met by it.
+#[tokio::test]
+async fn an_answer_that_is_no_verdict_pauses_the_goal() {
+    let mut turns = working_turns(2);
+    turns.insert(2, says("I think it is met"));
+    turns.insert(3, verdict("not_met", "x"));
+    turns.push(says("met"));
+    turns.push(says("{}"));
+    let mut session = Session::new(turns);
+    session.command("/goal go").await;
+    assert_eq!(session.wake_until_idle().await, 1, "the second try counted");
+    session.assert_paused("was not a verdict").await;
+    assert_eq!(session.requests(), 8);
+
+    let mut turns = working_turns(1);
+    turns.push(MockTurn::Failure(ProviderFailure::protocol("bad frame")));
+    let mut session = Session::new(turns);
+    session.command("/goal go").await;
+    session
+        .assert_paused("goal judgement request failed: provider protocol error: bad frame")
+        .await;
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (_release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let mut turns = working_turns(1);
+    turns.push(MockTurn::Gate {
+        started: started_tx,
+        release: release_rx,
+        blocks: Vec::new(),
+    });
+    let mut session = Session::new(turns);
+    let cancel = CancellationToken::new();
+    let ui = Arc::clone(&session.ui);
+    let line = "/goal go".into();
+    let (report, ()) = tokio::join!(
+        session
+            .driver
+            .dispatch(Input::Command { line }, &ui, &cancel),
+        async {
+            started_rx.await.unwrap();
+            cancel.cancel();
+        }
+    );
+    assert_eq!(report.reason(), EndReason::Completed);
+    session.assert_paused("the judgement was interrupted").await;
+}
+
+/// Resuming asks nobody: the conversation says no more than when it paused. The
+/// next judgement still reads everything since the last one that gave a verdict.
+#[tokio::test]
+async fn resuming_a_judged_goal_goes_straight_to_the_next_turn() {
+    let mut session = Session::new(vec![
+        says("I will"),
+        verdict("not_met", "nothing was done"),
+        says("I really will"),
+        verdict("not_met", "still nothing"),
+        says("the user asked something else"),
+        says("one more promise"),
+        verdict("not_met", "no work yet"),
+        bash("echo work"),
+        says("done"),
+        verdict("met", "done"),
+    ]);
+    session.command("/goal go").await;
+    assert_eq!(session.wake_until_idle().await, 1);
+    session.assert_paused("used no tools").await;
+    session.say("while paused").await;
+    assert_eq!(session.requests(), 5, "a paused goal is not judged");
+
+    assert_eq!(session.command("/goal resume").await.output, "goal resumed");
+    assert_eq!(session.requests(), 5);
+    assert_eq!(
+        session.wake_until_idle().await,
+        2,
+        "one idle turn after a resume is not two"
+    );
+    assert!(session.last_note().starts_with("goal met after 2 turns"));
+    let seen = session.seen.lock().unwrap();
+    let resumed = request_text(&seen[5]);
+    assert!(
+        resumed.contains("<judgement>\nstill nothing\n</judgement>"),
+        "{resumed}"
+    );
+    let judge = request_text(&seen[6]);
+    assert!(judge.contains("while paused"), "{judge}");
+    assert!(!judge.contains("I really will"), "{judge}");
+}
+
+/// Judging is paid for after every turn, so a long one is cut to its end.
+#[tokio::test]
+async fn a_long_turn_is_judged_by_its_newest_part() {
+    let filler = |marker: &str| {
+        MockTurn::Blocks(vec![
+            AssistantBlock::Text {
+                text: format!("{marker} {}", "word ".repeat(20_000)),
+            },
+            AssistantBlock::ToolUse {
+                id: crate::resource_id::fresh("call-").unwrap(),
+                name: "bash".into(),
+                input: json!({ "command": "ls" }),
+            },
+        ])
+    };
+    let mut session = Session::new(vec![
+        filler("OLDEST"),
+        filler("NEWER"),
+        says("the end"),
+        verdict("met", "ok"),
+    ]);
+    session.command("/goal go").await;
+    assert!(session.last_note().starts_with("goal met"));
+    let seen = session.seen.lock().unwrap();
+    let judge = request_text(seen.last().unwrap());
+    assert!(judge.starts_with("[The messages below are the newest part"));
+    assert!(judge.contains("NEWER") && judge.contains("the end"));
+    assert!(!judge.contains("OLDEST"));
+    assert_eq!(
+        seen.last().unwrap().messages[1].role,
+        Role::Assistant,
+        "a result whose call was cut goes with it"
+    );
+    assert!(judge.contains("<goal>\ngo\n</goal>"));
 }

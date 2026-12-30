@@ -814,7 +814,7 @@ pub enum Injected {
         id: String,
     },
     SchedulerFailure,
-    /// `/goal` starting another turn because its check has not passed.
+    /// `/goal` starting another turn because the goal is not met yet.
     Goal {
         turn: u32,
     },

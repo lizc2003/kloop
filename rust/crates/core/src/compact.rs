@@ -238,7 +238,7 @@ fn keep_from_index(messages: &[Message]) -> usize {
     keep_from
 }
 
-fn starts_with_tool_result(message: &Message) -> bool {
+pub(crate) fn starts_with_tool_result(message: &Message) -> bool {
     message
         .content
         .iter()
@@ -561,21 +561,32 @@ pub(crate) struct SampledSummary {
     pub dropped: usize,
 }
 
-struct SummaryResponse {
+struct SideResponse {
     text: String,
     outcome: AssistantOutcome,
     usage: Option<Usage>,
     reasoning_removals: ReasoningRemovals,
 }
 
-/// Send `request` — the messages to summarize, then the instruction — under
-/// [`COMPACT_SYSTEM`], with the transient retries of a sampling round. The
-/// request can itself be too large — that is how a turn used to die outright:
-/// sampling overflows, compaction is asked to rescue it, and compaction sends
-/// nearly the same history. On a size rejection the oldest slice is dropped
-/// and the request tried again; the instruction is last, so it is never the
-/// one dropped. Every summary request goes through here, compaction's and a
-/// rewind's alike.
+/// A request made beside the conversation: no tools, one text answer, nothing
+/// recorded as a message.
+#[derive(Clone, Copy)]
+pub(crate) struct SideRequest<'a> {
+    /// Names the request in its errors.
+    pub what: &'static str,
+    pub system: &'a str,
+    pub operation: UsageOperation,
+    pub cache_key: Option<&'a str>,
+}
+
+pub(crate) struct SideAnswer {
+    pub text: String,
+    pub usage: Option<Usage>,
+    pub dropped: usize,
+}
+
+/// Every summary request goes through here, compaction's and a rewind's alike:
+/// [`sample_side_request`] under [`COMPACT_SYSTEM`].
 pub(crate) async fn sample_shrinking(
     history: &mut History,
     provider_attempt: &FrozenProviderAttempt,
@@ -585,19 +596,45 @@ pub(crate) async fn sample_shrinking(
     cancel: &CancellationToken,
     stop: Option<&CancellationToken>,
 ) -> Result<SampledSummary> {
+    let side = SideRequest {
+        what: "compaction",
+        system: COMPACT_SYSTEM,
+        operation,
+        cache_key,
+    };
+    let SideAnswer {
+        text,
+        usage,
+        dropped,
+    } = sample_side_request(history, provider_attempt, side, request, cancel, stop).await?;
+    Ok(SampledSummary {
+        summary: canonicalize_summary(&text)?,
+        usage,
+        dropped,
+    })
+}
+
+/// Send `request` — the messages to read, then the instruction — under
+/// `side.system`, with the transient retries of a sampling round. The
+/// request can itself be too large — that is how a turn used to die outright:
+/// sampling overflows, compaction is asked to rescue it, and compaction sends
+/// nearly the same history. On a size rejection the oldest slice is dropped
+/// and the request tried again; the instruction is last, so it is never the
+/// one dropped.
+pub(crate) async fn sample_side_request(
+    history: &mut History,
+    provider_attempt: &FrozenProviderAttempt,
+    side: SideRequest<'_>,
+    request: &mut Vec<Message>,
+    cancel: &CancellationToken,
+    stop: Option<&CancellationToken>,
+) -> Result<SideAnswer> {
     let mut dropped = 0usize;
     let response = loop {
         let projected_request = history
             .provider_request_view_for(request, provider_attempt)
             .map_err(anyhow::Error::new)?;
-        match sample_summary_with_retry(
-            provider_attempt,
-            cache_key,
-            &projected_request,
-            cancel,
-            stop,
-        )
-        .await
+        match sample_side_with_retry(provider_attempt, side, &projected_request, cancel, stop).await
         {
             Ok(ok) => break ok,
             Err(error) if is_overflow(&error) && request.len() > 2 => {
@@ -610,7 +647,9 @@ pub(crate) async fn sample_shrinking(
                 history.note_overflow_at(refused);
                 let just_dropped = shrink_to_newest(request, refused / 2);
                 if just_dropped == 0 {
-                    return Err(error.context("summary request too large to shrink further"));
+                    return Err(
+                        error.context(format!("{} request too large to shrink further", side.what))
+                    );
                 }
                 dropped += just_dropped;
             }
@@ -619,17 +658,18 @@ pub(crate) async fn sample_shrinking(
     };
     history.record_reasoning_removals(
         provider_attempt.identity(),
-        operation,
+        side.operation,
         response.reasoning_removals,
     );
     if response.outcome != AssistantOutcome::EndTurn {
         bail!(
-            "compaction ended with non-success outcome {:?}",
+            "{} ended with non-success outcome {:?}",
+            side.what,
             response.outcome
         );
     }
-    Ok(SampledSummary {
-        summary: canonicalize_summary(&response.text)?,
+    Ok(SideAnswer {
+        text: response.text,
         usage: response.usage,
         dropped,
     })
@@ -758,21 +798,21 @@ const MAX_SUMMARY_ATTEMPTS: u32 = 3;
 /// 摘要持有独立的尝试预算，复用普通采样的瞬时错误分类、退避和 Retry-After。
 /// 摘要完成前没有可见输出，重试不会重复用户已看到的内容。
 /// 超长错误交由调用方缩小请求，不在这里重试。
-async fn sample_summary_with_retry(
+async fn sample_side_with_retry(
     provider_attempt: &FrozenProviderAttempt,
-    cache_key: Option<&str>,
+    side: SideRequest<'_>,
     request: &[Message],
     cancel: &CancellationToken,
     stop: Option<&CancellationToken>,
-) -> Result<SummaryResponse> {
+) -> Result<SideResponse> {
     let mut attempt = 0;
     loop {
-        check_summary_stop(cancel, stop)?;
-        let error = match sample_summary(provider_attempt, cache_key, request, cancel).await {
+        check_side_stop(side.what, cancel, stop)?;
+        let error = match sample_side(provider_attempt, side, request, cancel).await {
             Ok(ok) => return Ok(ok),
             Err(error) => error,
         };
-        check_summary_stop(cancel, stop)?;
+        check_side_stop(side.what, cancel, stop)?;
         let Some(delay) = transient_failure(&error)
             .filter(|_| attempt + 1 < MAX_SUMMARY_ATTEMPTS)
             .map(|failure| crate::agent::retry_delay(attempt, failure))
@@ -781,24 +821,28 @@ async fn sample_summary_with_retry(
         };
         attempt += 1;
         tokio::select! {
-            _ = cancel.cancelled() => bail!("compaction interrupted"),
+            _ = cancel.cancelled() => bail!("{} interrupted", side.what),
             _ = async {
                 match stop {
                     Some(stop) => stop.cancelled().await,
                     None => std::future::pending().await,
                 }
-            } => bail!("compaction stopped by the user"),
+            } => bail!("{} stopped by the user", side.what),
             _ = tokio::time::sleep(delay) => {}
         }
     }
 }
 
-fn check_summary_stop(cancel: &CancellationToken, stop: Option<&CancellationToken>) -> Result<()> {
+fn check_side_stop(
+    what: &str,
+    cancel: &CancellationToken,
+    stop: Option<&CancellationToken>,
+) -> Result<()> {
     if cancel.is_cancelled() {
-        bail!("compaction interrupted");
+        bail!("{what} interrupted");
     }
     if stop.is_some_and(CancellationToken::is_cancelled) {
-        bail!("compaction stopped by the user");
+        bail!("{what} stopped by the user");
     }
     Ok(())
 }
@@ -882,44 +926,44 @@ impl CompactionBreaker {
     }
 }
 
-/// One summarization request: no tools, text collected from BlockDone.
-async fn sample_summary(
+/// One side request: no tools, text collected from BlockDone.
+async fn sample_side(
     provider_attempt: &FrozenProviderAttempt,
-    cache_key: Option<&str>,
+    side: SideRequest<'_>,
     request: &[Message],
     cancel: &CancellationToken,
-) -> Result<SummaryResponse> {
+) -> Result<SideResponse> {
     let mut rx = provider_attempt.provider().stream_attempt(
         provider_attempt.identity(),
         provider_attempt.reasoning(),
         provider_attempt.max_output_tokens(),
-        cache_key,
-        COMPACT_SYSTEM,
+        side.cache_key,
+        side.system,
         request,
         &[],
     );
-    let mut summary = String::new();
+    let mut answer = String::new();
     loop {
         tokio::select! {
-            _ = cancel.cancelled() => bail!("compaction interrupted"),
+            _ = cancel.cancelled() => bail!("{} interrupted", side.what),
             event = rx.recv() => match event {
-                None => bail!("compaction stream closed early"),
+                None => bail!("{} stream closed early", side.what),
                 Some(Err(error)) => {
-                    return Err(anyhow::Error::new(error).context("compaction request failed"));
+                    return Err(anyhow::Error::new(error).context(format!("{} request failed", side.what)));
                 }
                 Some(Ok(StreamEvent::TextDelta(_))) => {}
-                // The summary is the text; reasoning about it is discarded.
+                // The answer is the text; reasoning about it is discarded.
                 Some(Ok(StreamEvent::ThinkingDelta(_))) => {}
                 Some(Ok(StreamEvent::BlockDone(AssistantBlock::Text { text }))) => {
-                    summary.push_str(&text);
+                    answer.push_str(&text);
                 }
                 Some(Ok(StreamEvent::BlockDone(_))) => {}
                 Some(Ok(StreamEvent::Terminal {
                     outcome,
                     usage,
                     reasoning_removals,
-                })) => return Ok(SummaryResponse {
-                    text: summary,
+                })) => return Ok(SideResponse {
+                    text: answer,
                     outcome,
                     usage,
                     reasoning_removals,

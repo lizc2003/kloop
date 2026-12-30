@@ -68,8 +68,17 @@ pub const ROUND_OFFLOAD_CAP_CHARS: usize = 4 * OFFLOAD_CAP_CHARS;
 pub(crate) type ApprovalBacklog =
     std::sync::Arc<std::sync::Mutex<Vec<(String, crate::permissions::ApprovalRecord)>>>;
 
+/// A place in the conversation, for reading what was added after it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HistoryMark {
+    rewrites: u64,
+    len: usize,
+}
+
 pub struct History {
     items: Vec<Message>,
+    /// How often `items` was replaced as a whole, which moves every index.
+    rewrites: u64,
     offload_dir: PathBuf,
     cap: usize,
     /// (items recorded at that point, total context tokens the provider
@@ -112,6 +121,7 @@ impl History {
     pub fn new(offload_dir: PathBuf) -> Self {
         Self {
             items: Vec::new(),
+            rewrites: 0,
             offload_dir,
             cap: OFFLOAD_CAP_CHARS,
             usage_anchor: None,
@@ -147,6 +157,7 @@ impl History {
             .ok();
         Self {
             items: resumed.snapshot.messages,
+            rewrites: 0,
             offload_dir,
             cap: OFFLOAD_CAP_CHARS,
             usage_anchor: None,
@@ -770,6 +781,22 @@ impl History {
         &self.items
     }
 
+    pub(crate) fn mark(&self) -> HistoryMark {
+        HistoryMark {
+            rewrites: self.rewrites,
+            len: self.items.len(),
+        }
+    }
+
+    /// The messages recorded after `mark`. A compaction since then folded some
+    /// of them into its summary, so the whole conversation is what is left.
+    pub(crate) fn since(&self, mark: HistoryMark) -> &[Message] {
+        match self.items.get(mark.len..) {
+            Some(added) if mark.rewrites == self.rewrites => added,
+            _ => &self.items,
+        }
+    }
+
     pub fn provider_usage(&self) -> &UsageLedger {
         &self.provider_usage
     }
@@ -877,6 +904,7 @@ impl History {
     pub fn replace_all(&mut self, items: Vec<Message>) {
         self.persist(|rollout| rollout.append_compacted(&items));
         self.items = items;
+        self.rewrites += 1;
         self.usage_anchor = None;
         self.compaction_breaker.record_success();
         self.reduction.reset();
@@ -1436,6 +1464,29 @@ fn count_block_tokens(counter: &mut TokenCounter, block: &ContentBlock, images: 
 mod tests {
     use super::*;
     use crate::test_support::temp_dir;
+
+    #[test]
+    fn a_mark_reads_what_came_after_it_even_across_a_compaction() {
+        let dir = temp_dir("history-mark");
+        let mut history = History::new(dir.path().to_path_buf());
+        let text = Message::user_text;
+        history.record(text("before"));
+        let mark = history.mark();
+        assert_eq!(history.since(mark), []);
+        history.record(text("after"));
+        assert_eq!(history.since(mark), [text("after")]);
+
+        history.replace_all(vec![text("summary"), text("after")]);
+        history.record(text("later"));
+        assert_eq!(
+            history.since(mark),
+            [text("summary"), text("after"), text("later")],
+            "the old position means nothing in the new list"
+        );
+        let mark = history.mark();
+        history.record(text("last"));
+        assert_eq!(history.since(mark), [text("last")]);
+    }
 
     fn signature_route(
         policy: kloop_provider::ThinkingSignaturePolicy,

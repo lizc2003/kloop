@@ -173,12 +173,12 @@ cancelled after the old session already lost a write emits it through the `Ui`
 before returning: the user stays on that session. One failed session says so
 once, not once per later write. A
 `provider_usage` line preserves
-the actual model, operation (`sampling` or `compaction`), and all four canonical
+the actual model, operation (`sampling`, `compaction`, `branch_summary` or `goal_judgement`), and all four canonical
 provider-reported categories (input, output, cache-read input, cache-creation
 input). It is historical transcript data, separate from the resettable context
 estimate and never enters provider replay, public display events, or snapshots.
 Responses 的 `responses_reasoning_removals` 行记录终态回报的推理条目丢弃原因和计数，
-以及实际 provider、模型、路由版本和请求用途。普通采样、压缩和回退摘要都写在发起请求的会话，
+以及实际 provider、模型、路由版本和请求用途。普通采样、压缩、回退摘要和目标判断都写在发起请求的会话，
 即使没有用量报告也可记录。恢复对话时只读取该行的链式元数据，fork 保留其复制范围内的诊断。
 The same append-only chain also carries recovery-only `session`
 records (the canonical cwd and resolved model) and display `turn_terminal`
@@ -658,31 +658,49 @@ failed `/clear` leaves the old session intact. Rewind builds the branch History
 and provider state before retiring the old session. After the old background
 work stops, any queued approval records flush to the old session's rollout.
 
-**The goal loop** (plan 334, first slice) lives here too, so no front-end has a
+**The goal loop** (plan 334, first two slices) lives here too, so no front-end has a
 loop of its own. The driver holds at most one `Goal`; `/goal` only parses, and
 the driver carries the action out. After a turn, still inside `dispatch`, so the
 front-end is busy and the same key interrupts it:
 
-- a turn that ended any way but `Completed` pauses the goal without running the
-  check. An ordinary message to a paused goal runs that one turn and nothing more;
-- while a background agent, program or workflow is still going to deliver, the
-  check waits: that delivery starts a turn, and that turn is judged. One that was
+- a turn that ended any way but `Completed` pauses the goal without judging it. An ordinary message to a paused goal runs that one turn and nothing more;
+- while a background agent, program or workflow is still going to deliver,
+  judging waits: that delivery starts a turn, and that turn is judged. One that was
   asked to stop never delivers, so it does not count. Neither does a background
   shell, since a dev server may never exit; the continuation lists their ids;
-- otherwise the check runs (`tools::run_goal_check`, the same gate and foreground
-  run as a `bash` call, 600s limit, timeout counts as failing). Exit 0 meets the
-  goal and drops it. A failure pushes one `InboxItem::Goal`, and the existing
-  idle-inbox path starts the next turn. A check that was refused, blocked by the
-  sandbox or interrupted says nothing about the goal, so it pauses;
-- two checked turns in a row without a tool call pause it, and so does the
+- a goal with a check command runs it (`tools::run_goal_check`, the same gate and
+  foreground run as a `bash` call, 600s limit, timeout counts as failing). Exit 0
+  is met, and no model is asked. A check that was refused, blocked by the sandbox
+  or interrupted says nothing about the goal, so it pauses;
+- any other goal is judged by a separate request (`goal/judge.rs`, below);
+- met drops the goal. Not met pushes one `InboxItem::Goal`, and the existing
+  idle-inbox path starts the next turn;
+- two judged turns in a row without a tool call pause it, and so does the
   `--max-turns` limit. There is no default limit.
 
+**The judge** is the session's own provider, model and effort, asked beside the
+conversation: its own system prompt, no tools, and nothing recorded as a message.
+It shares the summary request's path (`compact::sample_side_request`: transient
+retry, shrink on overflow) and its cost goes on the ledger as
+`UsageOperation::GoalJudgement`. It reads the messages since the last judgement
+(`History::since`; after a compaction, the whole rewritten conversation), at most
+their newest ~30,000 estimated tokens, plus the reason that judgement gave. That
+reason is why the older messages are not needed: a judge has to name everything
+still missing, and the next one takes what was not named as done. The verdicts are
+`met`, `not_met`, `impossible` (the goal is dropped, with the reason) and
+`limit_reached`: a limit written into the goal, such as "or stop after 20 turns",
+is used up, which pauses it. The judge is told the turn count but not the time, so
+a limit in hours does not work. An answer that is no verdict is asked for once
+more; that, a failed request or an interrupt pauses the goal and never counts as
+met. `/goal resume` asks no judge first, because the conversation says no more than
+when the goal paused.
+
 The continuation repeats the whole goal (at most 4,000 characters), the turn
-number and the last 8,000 characters of the check's output, so compaction cannot
-lose the goal. It is persisted as `Injected::Goal { turn }`, not as the user's
+number and what was found: the last 8,000 characters of the check's output, or the
+judge's reason. So compaction cannot lose the goal. It is persisted as `Injected::Goal { turn }`, not as the user's
 words. Pausing, clearing or replacing a goal withdraws the one still queued.
-Words the user queued during the check are ahead of it. `/clear` drops the goal;
-rewind pauses it and forgets what was allowed. The goal itself is not persisted
+Words the user queued meanwhile are ahead of it. `/clear` drops the goal;
+rewind pauses it and forgets what was allowed and what was judged. The goal itself is not persisted
 yet: a resumed session or a fork has none, and headless does not parse `/goal`.
 
 The front-end keeps its event loop, its cancellation token, and the shape of its
