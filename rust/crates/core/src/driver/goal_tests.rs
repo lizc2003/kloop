@@ -288,7 +288,7 @@ async fn wait_for(path: &Path) {
 struct Asked {
     answers: Mutex<Vec<Decision>>,
     /// Description and grant of each.
-    questions: Mutex<Vec<(String, Option<String>)>>,
+    questions: Mutex<Vec<(String, String)>>,
 }
 
 impl Asked {
@@ -313,7 +313,7 @@ impl Approver for Asked {
             self.questions
                 .lock()
                 .unwrap()
-                .push((request.description.clone(), request.grant.clone()));
+                .push((request.description.clone(), format!("{:?}", request.grant)));
             let mut answers = self.answers.lock().unwrap();
             assert!(!answers.is_empty(), "unexpected question: {request:?}");
             answers.remove(0)
@@ -889,6 +889,28 @@ async fn one_answer_covers_the_check_for_that_goal_only_and_never_a_deny_rule() 
     session.dispatch(Input::Wake).await;
     assert_eq!((session.runs(), asked.count()), (6, 3));
     session.assert_paused("deny permission rule").await;
+}
+
+/// "Always confirm this" is the user's own rule, and a goal does not lift it.
+#[tokio::test]
+async fn an_ask_rule_asks_about_every_check() {
+    let once = Decision::Allow(ApprovalScope::Once);
+    let asked = Asked::new(vec![once, once, Decision::Deny]);
+    let mut session = Session::with(working_turns(2), |cfg, dir| {
+        std::fs::write(dir.join("check.sh"), "echo x >> runs; exit 1\n").unwrap();
+        let rules = PermissionRules {
+            ask: vec!["bash(sh *)".into()],
+            ..Default::default()
+        };
+        cfg.permissions = Arc::new(
+            Permissions::new(Mode::Manual, &rules, dir.to_path_buf(), Some(asked.clone())).unwrap(),
+        );
+    });
+    session.command("/goal --check 'sh check.sh' go").await;
+    assert_eq!((session.runs(), asked.count()), (2, 2));
+    assert_eq!(session.wake_until_idle().await, 1);
+    assert_eq!((session.runs(), asked.count()), (2, 3));
+    session.assert_paused("could not run").await;
 }
 
 #[tokio::test]

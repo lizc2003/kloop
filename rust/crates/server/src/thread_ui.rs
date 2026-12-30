@@ -312,6 +312,7 @@ mod approval_response_tests {
             remember_rules: None,
             preview: None,
             grant: None,
+            always_ask: false,
         });
         // The request went out; then the read loop ends.
         let _ = lines.recv().await;

@@ -22,11 +22,14 @@ use crate::permissions::Approver;
 use crate::permissions::ConfirmRequest;
 use crate::permissions::Decision;
 use crate::permissions::Refusal;
+use crate::permissions::SandboxGrants;
 
 /// How much of the end of the check's output a continuation message carries.
 const OUTPUT_TAIL_CHARS: usize = 8_000;
 
 const CONSENT_NOTICE: &str = "/goal check: kloop runs this command again after every turn. Allowing it once covers those runs until the goal ends.";
+
+const ASK_RULE_NOTICE: &str = "/goal check: kloop runs this command again after every turn, and asks every time because an ask rule covers it.";
 
 /// What the user already allowed for one goal's check. Each goal has its own
 /// and its command never changes, so an answer can only ever cover that exact
@@ -35,7 +38,7 @@ const CONSENT_NOTICE: &str = "/goal check: kloop runs this command again after e
 /// different evidence is not. In another directory the same text can run another
 /// script, so an answer holds only where it was given; a worktree's id would not
 /// do, as a session can move within one. The gate above the prompt — deny rules, sensitive
-/// paths — still judges every run.
+/// paths — still judges every run, and an ask rule still asks on every run.
 #[derive(Default)]
 pub(crate) struct CheckConsent {
     allowed: Mutex<Vec<Granted>>,
@@ -46,7 +49,7 @@ struct Granted {
     cwd: PathBuf,
     /// Names the kind of question and, for a hazard, which one.
     description: String,
-    grant: Option<String>,
+    grant: Option<SandboxGrants>,
 }
 
 struct ConsentApprover {
@@ -61,6 +64,16 @@ impl Approver for ConsentApprover {
         mut request: ConfirmRequest,
     ) -> Pin<Box<dyn Future<Output = Decision> + Send + '_>> {
         Box::pin(async move {
+            let mut tell = |text: &str| {
+                request.notice = Some(match request.notice.take() {
+                    Some(notice) => format!("{notice}\n{text}"),
+                    None => text.to_string(),
+                });
+            };
+            if request.always_ask {
+                tell(ASK_RULE_NOTICE);
+                return self.user.confirm(request).await;
+            }
             let granted = Granted {
                 cwd: self.cwd.clone(),
                 description: request.description.clone(),
@@ -69,10 +82,7 @@ impl Approver for ConsentApprover {
             if self.consent.allowed.lock().unwrap().contains(&granted) {
                 return Decision::Allow(ApprovalScope::Once);
             }
-            request.notice = Some(match request.notice.take() {
-                Some(notice) => format!("{notice}\n{CONSENT_NOTICE}"),
-                None => CONSENT_NOTICE.to_string(),
-            });
+            tell(CONSENT_NOTICE);
             // Once already lasts as long as the goal. A wider answer would
             // outlive it, so none is offered.
             request.approval_scopes = vec![ApprovalScope::Once];
@@ -222,8 +232,20 @@ mod tests {
     /// directory it asks for is what was answered.
     #[tokio::test]
     async fn an_answer_covers_the_same_grant_whatever_the_evidence() {
+        let write = |dirs: &[&str]| {
+            Some(SandboxGrants {
+                network: false,
+                writable: dirs.iter().map(PathBuf::from).collect(),
+            })
+        };
         let once = Decision::Allow(ApprovalScope::Once);
-        let user = Arc::new(Script(Mutex::new(vec![once, once, Decision::Deny, once])));
+        let user = Arc::new(Script(Mutex::new(vec![
+            once,
+            once,
+            once,
+            Decision::Deny,
+            once,
+        ])));
         let approver = ConsentApprover {
             cwd: "/".into(),
             consent: Arc::default(),
@@ -231,24 +253,27 @@ mod tests {
         };
         let mut left = Vec::new();
         for (description, grant, evidence) in [
-            ("sandbox", Some("write /a"), "file-write-create"),
-            ("sandbox", Some("write /a"), "file-write-data"),
-            ("sandbox", Some("write /b"), "file-write-create"),
+            ("sandbox", write(&["/a, /b"]), "file-write-create"),
+            ("sandbox", write(&["/a, /b"]), "file-write-data"),
+            ("sandbox", write(&["/a", "/b"]), "file-write-create"),
+            ("sandbox", write(&["/b"]), "file-write-create"),
             ("full access", None, "unclassified"),
             ("full access", None, "unclassified"),
             ("full access", None, "unclassified"),
         ] {
             let request = ConfirmRequest {
                 description: description.into(),
-                grant: grant.map(str::to_string),
+                grant,
                 notice: Some(evidence.into()),
                 ..Default::default()
             };
             approver.confirm(request).await;
             left.push(user.0.lock().unwrap().len());
         }
-        // Asked: /a, not /a again, /b, full access (No), again, then covered.
-        assert_eq!(left, [3, 3, 2, 1, 0, 0]);
+        // Asked: one directory with a comma in its name, not that one again, two
+        // directories that read the same, /b, full access (No), again, then
+        // covered.
+        assert_eq!(left, [4, 4, 3, 2, 1, 0, 0]);
     }
 
     /// A server client can send any decision, whatever it was offered.

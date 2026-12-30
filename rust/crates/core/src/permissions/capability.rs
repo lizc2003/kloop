@@ -344,7 +344,8 @@ impl Permissions {
             approval_scopes: scopes.clone(),
             remember_rules: (!echo.is_empty()).then_some(echo),
             preview: None,
-            grant: Some(request.what()),
+            grant: Some(grants.clone()),
+            always_ask: false,
         };
         record.offered = scopes.clone();
         record.answer = ApprovalAnswer::Denied;

@@ -212,7 +212,10 @@ pub struct ConfirmRequest {
     /// say it: the network or the directories a sandbox prompt is about. Unlike
     /// `notice` it leaves out this run's evidence, so two questions about the
     /// same grant compare equal here.
-    pub grant: Option<String>,
+    pub grant: Option<SandboxGrants>,
+    /// The user's own ask rule put this question ("always confirm this"), so no
+    /// earlier answer may stand in for the one it wants now.
+    pub always_ask: bool,
 }
 
 /// What the owning tool source says about a call (plan 303). Only MCP servers
@@ -689,6 +692,7 @@ impl Permissions {
             remember_rules: None,
             preview: Some(ConfirmPreview::Plan(plan.to_string())),
             grant: None,
+            always_ask: false,
         };
         match approver.confirm(req).await {
             Decision::Allow(ApprovalScope::Once) => PlanExitOutcome::Approved(self.exit_plan()),
@@ -1340,6 +1344,7 @@ impl Permissions {
                 .await
                 .map(ConfirmPreview::FileChange),
             grant: None,
+            always_ask: matches!(record.reason, AskReason::AskRule),
         };
         record.offered = approval_scopes.clone();
         record.answer = ApprovalAnswer::Denied;
@@ -1511,6 +1516,7 @@ impl Permissions {
             remember_rules,
             preview: None,
             grant: None,
+            always_ask: false,
         };
         record.offered = approval_scopes.clone();
         record.answer = ApprovalAnswer::Denied;

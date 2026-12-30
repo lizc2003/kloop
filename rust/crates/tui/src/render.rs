@@ -2618,6 +2618,7 @@ mod tests {
             remember_rules: Some(vec!["bash(rm *)".into()]),
             preview: None,
             grant: None,
+            always_ask: false,
         };
         let panel = confirm_panel(&req, 0, 60);
         assert_eq!(panel.header, "Bash command");
@@ -2682,6 +2683,7 @@ mod tests {
             remember_rules: None,
             preview: None,
             grant: None,
+            always_ask: false,
         };
         let rows: Vec<String> = confirm_panel(&req, 0, 30)
             .subject
@@ -2730,6 +2732,7 @@ mod tests {
             remember_rules: None,
             preview: Some(ConfirmPreview::FileChange("+1  hello\n+2  world".into())),
             grant: None,
+            always_ask: false,
         };
         let panel = confirm_panel(&req, 0, 40);
         assert_eq!(
@@ -2885,6 +2888,7 @@ mod tests {
                 remember_rules: None,
                 preview: Some(ConfirmPreview::FileChange(preview)),
                 grant: None,
+                always_ask: false,
             },
             reply,
         });
