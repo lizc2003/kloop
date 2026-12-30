@@ -213,18 +213,21 @@ impl SessionDriver {
     /// session) starts from the Config's route.
     pub fn new(
         cfg: Arc<Config>,
-        history: History,
+        mut history: History,
         launch_images: Vec<ContentBlock>,
     ) -> Result<Self, SwitchError> {
         let provider = provider_state_for(&cfg, &history)?;
         let activity = cfg.inbox.subscribe_activity();
+        let goal = history
+            .take_saved_goal()
+            .map(|(record, judged)| Goal::restored(record, judged));
         Ok(Self {
             cfg,
             history,
             provider,
             launch_images,
             activity,
-            goal: None,
+            goal,
         })
     }
 
@@ -234,6 +237,17 @@ impl SessionDriver {
 
     pub fn history(&self) -> &History {
         &self.history
+    }
+
+    /// Where the session's goal stands, for a front-end that starts on a
+    /// reopened session. Later changes arrive as [`Event::GoalUpdated`].
+    pub fn goal(&self) -> Option<GoalUpdate> {
+        self.goal.as_ref().map(Goal::update)
+    }
+
+    /// What to tell the user of a reopened session about the goal it still has.
+    pub fn restored_goal_note(&self) -> Option<String> {
+        self.goal.as_ref().and_then(Goal::restored_note)
     }
 
     /// Hand the front end a write failure the driver is still carrying. An idle
@@ -306,7 +320,7 @@ impl SessionDriver {
         if let Some((reason, by)) = crate::goal::pause_reason(&turn.outcome.reason) {
             let note = goal.pause(reason, by);
             self.cfg.inbox.withdraw_goal();
-            ui.emit(&Event::GoalUpdated(goal.update()));
+            self.goal_changed(ui.as_ref());
             ui.emit(&Event::Note(note));
             return;
         }
@@ -314,7 +328,7 @@ impl SessionDriver {
         // Its result starts the next turn on its own, and that one is judged.
         // Background shells do not count: a dev server may never exit.
         if self.cfg.background_executions.will_deliver() {
-            ui.emit(&Event::GoalUpdated(goal.update()));
+            self.goal_changed(ui.as_ref());
             return;
         }
         let used_tools = turn.outcome.used_tools;
@@ -343,22 +357,41 @@ impl SessionDriver {
         };
         let shells = self.cfg.background_shells.running_ids();
         self.cfg.inbox.withdraw_goal();
-        let judgement = goal.settle(finding, used_tools, self.history.mark(), &shells);
-        ui.emit(&Event::GoalUpdated(match &judgement {
-            Judgement::Ended { end, .. } => GoalUpdate::Ended(*end),
-            Judgement::Paused { .. } | Judgement::Continue { .. } => goal.update(),
-        }));
-        match judgement {
-            Judgement::Ended { note, .. } => {
-                self.goal = None;
+        match goal.settle(finding, used_tools, self.history.mark(), &shells) {
+            Judgement::Ended { note, end } => {
+                self.goal_ended(end, ui.as_ref());
                 note
             }
-            Judgement::Paused { note } => note,
+            Judgement::Paused { note } => {
+                self.goal_changed(ui.as_ref());
+                note
+            }
             Judgement::Continue { note, item } => {
+                self.goal_changed(ui.as_ref());
                 self.cfg.inbox.push(item);
                 note
             }
         }
+    }
+
+    fn save_goal(&mut self) {
+        let now = self.history.mark();
+        self.history
+            .record_goal(self.goal.as_ref().map(|goal| goal.record(now)));
+    }
+
+    /// Save the goal as it now stands and tell the front-end.
+    fn goal_changed(&mut self, ui: &dyn Ui) {
+        self.save_goal();
+        if let Some(goal) = &self.goal {
+            ui.emit(&Event::GoalUpdated(goal.update()));
+        }
+    }
+
+    fn goal_ended(&mut self, end: GoalEnd, ui: &dyn Ui) {
+        self.goal = None;
+        self.save_goal();
+        ui.emit(&Event::GoalUpdated(GoalUpdate::Ended(end)));
     }
 
     async fn run_goal_action(
@@ -372,10 +405,10 @@ impl SessionDriver {
                 Some(goal) => goal.describe(),
                 None => format!("no goal is set\n{}", commands::GOAL_USAGE),
             }),
-            GoalAction::Clear => GoalReply::Output(match self.goal.take() {
+            GoalAction::Clear => GoalReply::Output(match self.goal {
                 Some(_) => {
                     self.cfg.inbox.withdraw_goal();
-                    ui.emit(&Event::GoalUpdated(GoalUpdate::Ended(GoalEnd::Cleared)));
+                    self.goal_ended(GoalEnd::Cleared, ui.as_ref());
                     "goal cleared".into()
                 }
                 None => "no goal is set".into(),
@@ -397,7 +430,7 @@ impl SessionDriver {
                         let shells = self.cfg.background_shells.running_ids();
                         self.cfg.inbox.withdraw_goal();
                         self.cfg.inbox.push(goal.resumed(&shells));
-                        ui.emit(&Event::GoalUpdated(goal.update()));
+                        self.goal_changed(ui.as_ref());
                         "goal resumed".into()
                     }
                 })
@@ -475,9 +508,8 @@ impl SessionDriver {
         )));
         self.cfg.inbox.withdraw_goal();
         let objective = spec.objective.clone();
-        let goal = Goal::new(spec, consent, self.history.mark());
-        ui.emit(&Event::GoalUpdated(goal.update()));
-        self.goal = Some(goal);
+        self.goal = Some(Goal::new(spec, consent, self.history.mark()));
+        self.goal_changed(ui.as_ref());
         GoalReply::Start(objective)
     }
 
@@ -566,6 +598,7 @@ impl SessionDriver {
         self.cfg = cfg;
         self.provider = provider;
         self.activity = activity;
+        // The file left behind keeps its goal, like one that was just quit.
         if self.goal.take().is_some() {
             ui.emit(&Event::GoalUpdated(GoalUpdate::Ended(GoalEnd::Cleared)));
         }
@@ -606,9 +639,13 @@ impl SessionDriver {
         self.activity = activity;
         if let Some(goal) = &mut self.goal {
             goal.rebase(self.history.mark());
+            // Either way the branch's own file has to learn of the goal: the
+            // lines copied into it carry none.
             if goal.is_active() {
                 notes.push(goal.pause("the session was rewound", PausedBy::User));
-                ui.emit(&Event::GoalUpdated(goal.update()));
+                self.goal_changed(ui.as_ref());
+            } else {
+                self.save_goal();
             }
         }
         Ok(RewindReport::Rewound {

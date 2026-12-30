@@ -555,6 +555,13 @@ impl Rollout {
         })
     }
 
+    pub(crate) fn append_goal(&mut self, goal: Option<crate::goal::GoalRecord>) -> io::Result<()> {
+        self.append_line(RolloutLine::Goal {
+            meta: self.next_meta(),
+            goal,
+        })
+    }
+
     fn append_repaired(
         &mut self,
         snapshot: &SessionSnapshot,
@@ -914,7 +921,9 @@ mod tests {
     #[test]
     fn a_session_with_only_preamble_removes_itself() {
         let path = temp_file("preamble-only");
-        let rollout = Rollout::new(path.clone());
+        let mut rollout = Rollout::new(path.clone());
+        // A goal whose first turn was taken back leaves no conversation either.
+        rollout.append_goal(None).unwrap();
         assert!(path.exists(), "the id is reserved while the writer lives");
         #[cfg(not(windows))]
         assert!(

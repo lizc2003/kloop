@@ -14,6 +14,7 @@ use kloop_core::agent::Ui;
 use kloop_core::driver::Input;
 use kloop_core::driver::Report;
 use kloop_core::driver::SessionDriver;
+use kloop_core::event::Event;
 use kloop_core::history::History;
 use kloop_core::session_store::SessionDirs;
 use kloop_core::skills::Skill;
@@ -293,6 +294,9 @@ async fn plain_main(
          'exit' or Ctrl+C to quit",
         driver.cfg().session_id
     );
+    if let Some(note) = driver.restored_goal_note() {
+        ui.emit(&Event::Note(note));
+    }
     let mut inbox_activity = driver.cfg().inbox.subscribe_activity();
     let mut input_error = None;
     loop {

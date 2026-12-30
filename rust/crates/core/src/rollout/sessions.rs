@@ -6,6 +6,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::goal::GoalRecord;
 use crate::inbox::STEERING_PREFIX;
 use crate::request_reduction::FrozenStub;
 use crate::usage::UsageLedger;
@@ -30,6 +31,8 @@ pub struct SessionRead {
     snapshot: SessionSnapshot,
     provider_usage: UsageLedger,
     request_stubs: Vec<FrozenStub>,
+    goal: Option<GoalRecord>,
+    judged_items: usize,
     repair: PairingRepair,
     path: PathBuf,
     raw_len: usize,
@@ -77,6 +80,8 @@ impl SessionRead {
             snapshot,
             provider_usage,
             request_stubs,
+            goal,
+            judged_items,
             repair,
             path,
             raw_len,
@@ -123,6 +128,8 @@ impl SessionRead {
         Ok(ResumedSession {
             provider_usage,
             request_stubs,
+            goal,
+            judged_items,
             snapshot,
             repair: repair.stats,
             rollout,
@@ -174,6 +181,13 @@ fn read_session(path: &Path, raw: Vec<u8>) -> io::Result<SessionRead> {
         snapshot,
         provider_usage: parsed.provider_usage,
         request_stubs: parsed.request_stubs,
+        goal: parsed.goal,
+        // Repair moves indexes, so what was judged can no longer be told apart.
+        judged_items: if repair.changed {
+            0
+        } else {
+            parsed.judged_items
+        },
         repair,
         path: path.to_path_buf(),
         raw_len: raw.len(),
@@ -225,6 +239,9 @@ pub struct ResumedSession {
     pub provider_usage: UsageLedger,
     /// Stubs recorded since the last compaction (plan 200).
     pub(crate) request_stubs: Vec<FrozenStub>,
+    pub(crate) goal: Option<GoalRecord>,
+    /// How many of the messages the goal's last judgement had read.
+    pub(crate) judged_items: usize,
     pub repair: PairingRepairStats,
     pub rollout: Rollout,
 }
@@ -571,6 +588,11 @@ fn fork_lines(lines: Vec<RolloutLine>, cut: u64, src: &Path, path: &Path) -> io:
                 tool_use_id,
                 record,
             },
+            // Emptied, not skipped: later lines name each other by position.
+            RolloutLine::Goal { meta, goal: _ } => RolloutLine::Goal {
+                meta: remeta(meta),
+                goal: None,
+            },
         };
         out.push_str(&serde_json::to_string(&line).map_err(io::Error::other)?);
         out.push('\n');
@@ -606,7 +628,8 @@ fn opens_user_turn(line: &RolloutLine) -> bool {
         | RolloutLine::Repaired { .. }
         | RolloutLine::RequestStub { .. }
         | RolloutLine::ToolStarted { .. }
-        | RolloutLine::Approval { .. } => false,
+        | RolloutLine::Approval { .. }
+        | RolloutLine::Goal { .. } => false,
     }
 }
 
@@ -1393,6 +1416,68 @@ mod tests {
             resume_session(&path).unwrap().request_stubs,
             vec![stub("t2")]
         );
+        cleanup(&path);
+        let _ = std::fs::remove_dir_all(sessions);
+    }
+
+    /// Plan 334: the last `goal` line is the goal. What its judge had read is
+    /// counted in messages, so whatever rewrites the messages voids the count.
+    #[test]
+    fn a_goal_replays_with_what_was_judged_and_a_fork_has_none() {
+        let path = temp_file("goal-lines");
+        let goal = |turns, judged| GoalRecord {
+            spec: crate::goal::GoalSpec {
+                objective: "go".into(),
+                check: None,
+                max_turns: Some(9),
+            },
+            paused: None,
+            turns,
+            last: Some("more to do".into()),
+            judged,
+        };
+        let replayed = || {
+            let resumed = resume_session(&path).unwrap();
+            (resumed.goal, resumed.judged_items)
+        };
+        let mut rollout = Rollout::new(path.clone());
+        let say = |rollout: &mut Rollout, text: &str| {
+            rollout.append_message(&Message::user_text(text)).unwrap();
+        };
+        say(&mut rollout, "one");
+        rollout.append_goal(Some(goal(1, true))).unwrap();
+        say(&mut rollout, "two");
+        rollout.append_goal(Some(goal(2, false))).unwrap();
+        drop(rollout);
+        assert_eq!(replayed(), (Some(goal(2, false)), 1));
+
+        let sessions = path.with_extension("forks");
+        let fork = fork_session(&path, None, &sessions).unwrap();
+        let forked = resume_session(&fork).unwrap();
+        assert_eq!((forked.goal, forked.snapshot.messages.len()), (None, 2));
+
+        let mut rollout = resume_session(&path).unwrap().rollout;
+        rollout
+            .append_compacted(&[Message::user_text("[summary]")])
+            .unwrap();
+        drop(rollout);
+        assert_eq!(replayed(), (Some(goal(2, false)), 0));
+
+        // An unanswered call is repaired on the way in, which writes a line
+        // that replaces the messages: both readings have to agree.
+        let mut rollout = resume_session(&path).unwrap().rollout;
+        rollout
+            .append_message(&Message::assistant(vec![tool_use("t1")]))
+            .unwrap();
+        rollout.append_goal(Some(goal(3, true))).unwrap();
+        drop(rollout);
+        assert_eq!(replayed(), (Some(goal(3, true)), 0));
+        assert_eq!(replayed(), (Some(goal(3, true)), 0));
+
+        let mut rollout = resume_session(&path).unwrap().rollout;
+        rollout.append_goal(None).unwrap();
+        drop(rollout);
+        assert_eq!(replayed().0, None);
         cleanup(&path);
         let _ = std::fs::remove_dir_all(sessions);
     }

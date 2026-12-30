@@ -175,7 +175,8 @@ rest — and neither tells the user the command did not take them.
   the limits and, for a check, runs it first, so work finished by hand is noticed;
   `/goal clear` drops it, and so do `stop`, `off` and `cancel`, which as a whole
   goal would only be a mistake. A goal's turns run back to back, so in the TUI
-  interrupt first, then type `/goal clear`. The loop and the judge are described in
+  interrupt first, then type `/goal clear`. A session that is reopened has its goal
+  paused until `/goal resume`. The loop and the judge are described in
   `sessions.md`, "Session driver".
 - `/clear` — end this session and start a new one (plan 205, codex's
   semantics): a new id and a new rollout whose first line is the route in effect

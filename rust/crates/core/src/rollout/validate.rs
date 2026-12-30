@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::io;
 
+use crate::goal::GoalRecord;
 use crate::provider_route::{
     ProvenanceMismatch, ReasoningShape, validate_provenance, validate_timeline,
 };
@@ -23,6 +24,9 @@ pub(super) struct ParsedSession {
     /// Every call recorded as started, across the whole file: tool_use ids
     /// are unique, so a compaction in between does not have to void them.
     pub(super) started: HashSet<String>,
+    pub(super) goal: Option<GoalRecord>,
+    /// How many of `items` the goal's last judgement had read.
+    pub(super) judged_items: usize,
     pub(super) last_id: Option<String>,
     pub(super) max_seq: u64,
     /// Byte offset just past the last intact line; anything after is a
@@ -329,6 +333,8 @@ pub(super) fn parse_session(raw: &[u8]) -> io::Result<ParsedSession> {
         terminals: Vec::new(),
         route_timeline: Vec::new(),
         started: HashSet::new(),
+        goal: None,
+        judged_items: 0,
         last_id: None,
         max_seq: 0,
         intact_end,
@@ -357,6 +363,7 @@ pub(super) fn parse_session(raw: &[u8]) -> io::Result<ParsedSession> {
             }
             RolloutLine::Compacted { meta, replacement } => {
                 parsed.items = replacement;
+                parsed.judged_items = 0;
                 parsed.terminals.clear();
                 parsed.request_stubs.clear();
                 meta
@@ -371,6 +378,13 @@ pub(super) fn parse_session(raw: &[u8]) -> io::Result<ParsedSession> {
             }
             RolloutLine::Approval { meta, .. }
             | RolloutLine::ResponsesReasoningRemovals { meta, .. } => meta,
+            RolloutLine::Goal { meta, goal } => {
+                if goal.as_ref().is_some_and(|goal| goal.judged) {
+                    parsed.judged_items = parsed.items.len();
+                }
+                parsed.goal = goal;
+                meta
+            }
             RolloutLine::TurnTerminal { meta, terminal } => {
                 parsed.terminals.push(SnapshotTerminal {
                     after_message: parsed.items.len(),
@@ -387,6 +401,7 @@ pub(super) fn parse_session(raw: &[u8]) -> io::Result<ParsedSession> {
                 stats: _,
             } => {
                 parsed.items = replacement;
+                parsed.judged_items = 0;
                 parsed.terminals = terminals;
                 meta
             }

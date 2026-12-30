@@ -5426,6 +5426,44 @@ async fn a_goal_starts_its_next_turn_without_the_client() {
     let _ = std::fs::remove_dir_all(&dirs.root);
 }
 
+/// A reopened thread says that it still has a goal, and starts nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reopened_thread_says_its_goal_is_paused() {
+    let dirs = test_dirs("goal-reopened");
+    std::fs::create_dir_all(&dirs.root).unwrap();
+    let build = factory(vec![vec![text("not yet")]], dirs.offload.clone(), false);
+    let mut client = start_server(Arc::clone(&build), &dirs);
+    let tid = client.init_and_start().await;
+    client
+        .request(
+            "turn/start",
+            json!({"thread_id": tid, "input": "/goal --check false --max-turns 1 make it"}),
+        )
+        .await;
+    client.recv_until(|m| m["method"] == "turn/completed").await;
+    client.shutdown().await;
+
+    let mut client = start_server(build, &dirs);
+    client.initialize().await;
+    let resume = client
+        .request("thread/resume", json!({"thread_id": tid}))
+        .await;
+    let log = client.recv_until(|m| m["id"] == resume).await;
+    let notes: Vec<&str> = log
+        .iter()
+        .filter(|m| m["method"] == "note")
+        .filter_map(|m| m["params"]["text"].as_str())
+        .collect();
+    assert_eq!(notes.len(), 1, "{log:?}");
+    assert!(
+        notes[0].starts_with("this session has a goal, paused after 1 turn (it reached"),
+        "{notes:?}"
+    );
+    client.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dirs.root);
+}
+
 /// `/provider` uses the idle provider transaction, so it must not leave a turn
 /// id in the event projection that never completes. Its `turn/start` response
 /// says so directly: `turn` is null, and no bracket event ever follows.

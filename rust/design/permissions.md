@@ -582,7 +582,7 @@ covers that exact text and nothing else. It is matched on the question and on wh
 it grants (`ConfirmRequest.grant`), not on the notice, which carries evidence from
 one run: another directory is a new question, the same directory is not. Only an
 Allow is kept. Nothing reaches the session cache or the project rules, the answers
-go with the goal, and rewind drops them. Deny rules and sensitive paths sit above
+go with the goal, and rewind or reopening the session drops them. Deny rules and sensitive paths sit above
 the prompt and are judged on every run. After an allowed sandbox escalation each
 later check still tries inside the sandbox first, so a command may run twice.
 

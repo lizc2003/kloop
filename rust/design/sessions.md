@@ -121,7 +121,7 @@ is created empty, with create-new, as the one step that picks the id, so a
 concurrent process that picked the same timestamp fails that create and moves
 on to the next suffix instead of sharing the file. A writer that never gets
 past its opening preamble — the
-`session` and `provider_route_initial` lines — **removes the file again when it
+`session`, `provider_route_*` and `goal` lines — **removes the file again when it
 is dropped** (plan 115): launching kloop and quitting without a word leaves no
 session, and cannot beat the last real conversation to `--continue`. Only a file
 that writer created is ever removed, and only while it holds nothing else — a
@@ -248,6 +248,10 @@ scheduled check) have no session channel and record nothing.
 写消息时，History 先刷一次审批积压，再读取下一行序号。助手消息的来源序号与落盘行号因此一致。
 在这次刷盘取走队列之后到达的审批记录留到下次写入。
 
+A `goal` line (plan 334) carries the session's whole `/goal` after each change, or
+`null` once it has none, so the last one in the file is the goal. It is not part
+of the conversation. See **The goal loop** for what a reopened session does with it.
+
 Every line carries an envelope — `id` (`{session}#{seq}`, no rand
 dependency), `parent` (previous line's id, linked across resumed runs), `ts`
 (unix ms). Within one file the chain is purely sequential; a forked file's
@@ -255,7 +259,7 @@ first line carries a cross-file parent (see Fork below). Unknown fields are
 ignored on read (locked by test), so the format grows additively without a
 version bump. A new line *type* is not additive in that sense: a binary older
 than it refuses the whole file (`intact_lines` treats an unknown `type` as a
-corrupt complete line), as happened with `tool_started` and `approval`.
+corrupt complete line), as happened with `tool_started`, `approval` and `goal`.
 
 The case additive growth cannot cover is a change that makes an older file parse
 into the *wrong* meaning, so a file's first line also carries `format_version`
@@ -504,7 +508,10 @@ codex's `thread/fork` both copy, neither replays across files):
   dir-scanning counter already prevents clobbering);
 - usage records in the kept raw prefix become the branch's baseline, while
   records after the cut remain only on the source; the branches then accumulate
-  independently. Context anchors still reset and re-anchor after the fork.
+  independently. Context anchors still reset and re-anchor after the fork;
+- a `goal` line is copied empty, not dropped, because lines name each other by
+  position: a fork has no goal. A rewind stays in the user's session, so the
+  driver writes its goal into the branch's file.
 
 Every fork copies through one staged path: the source's format version,
 envelope chain and provider timeline are validated before rewriting envelopes;
@@ -699,9 +706,19 @@ The continuation repeats the whole goal (at most 4,000 characters), the turn
 number and what was found: the last 8,000 characters of the check's output, or the
 judge's reason. So compaction cannot lose the goal. It is persisted as `Injected::Goal { turn }`, not as the user's
 words. Pausing, clearing or replacing a goal withdraws the one still queued.
-Words the user queued meanwhile are ahead of it. `/clear` drops the goal;
-rewind pauses it and forgets what was allowed and what was judged. The goal itself is not persisted
-yet: a resumed session or a fork has none, and headless does not parse `/goal`.
+Words the user queued meanwhile are ahead of it. `/clear` starts a session without
+the goal; the one it left keeps it. Rewind pauses the goal and forgets what was
+allowed and what was judged. Headless does not parse `/goal` yet.
+
+**A reopened session has its goal paused**, whatever it was doing when the file
+ended, and runs nothing until `/goal resume`: opening an old session must not
+start commands or requests. A note says so in every interactive front-end. The
+turn count, the reason for the pause and the last result come back. What the user
+allowed for the check does not, so it is asked again. The judge goes on from the
+messages after its last judgement: a `goal` line says whether everything above it
+had been judged, and replay counts messages from there. A compaction or a pairing
+repair after it moves those counts, and the next judgement then reads the whole
+conversation, within its usual limit.
 
 The driver reports the state as `Event::GoalUpdated` whenever it changes: set,
 going on to the next turn (or waiting for background work), paused, ended. A pause

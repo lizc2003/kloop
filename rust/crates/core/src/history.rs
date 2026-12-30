@@ -2,6 +2,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use crate::compact::CompactionBreaker;
+use crate::goal::GoalRecord;
 use crate::provider_route::FrozenProviderAttempt;
 use crate::provider_route::FrozenProviderRoute;
 use crate::provider_route::ProvenanceMismatch;
@@ -110,6 +111,9 @@ pub struct History {
     reduction: ReductionState,
     background_wait_reminder: Option<String>,
     approval_backlog: ApprovalBacklog,
+    /// The goal the session file ended with and what of the conversation it had
+    /// been judged on, until the driver takes it.
+    saved_goal: Option<(GoalRecord, HistoryMark)>,
     /// The error from the one failed write to the session file since the agent
     /// loop last asked. Taken and shown at the next turn or round boundary;
     /// writing it straight to stderr would land in the middle of a TUI, and the
@@ -135,6 +139,7 @@ impl History {
             reduction: ReductionState::default(),
             background_wait_reminder: None,
             approval_backlog: ApprovalBacklog::default(),
+            saved_goal: None,
             persistence_failure: None,
         }
     }
@@ -155,6 +160,11 @@ impl History {
         let quiet_since = std::fs::metadata(resumed.rollout.path())
             .and_then(|metadata| metadata.modified())
             .ok();
+        let judged = HistoryMark {
+            rewrites: 0,
+            len: resumed.judged_items,
+        };
+        let saved_goal = resumed.goal.map(|goal| (goal, judged));
         Self {
             items: resumed.snapshot.messages,
             rewrites: 0,
@@ -171,6 +181,7 @@ impl History {
             reduction: ReductionState::resumed(quiet_since, resumed.request_stubs),
             background_wait_reminder: None,
             approval_backlog: ApprovalBacklog::default(),
+            saved_goal,
             persistence_failure: None,
         }
     }
@@ -697,6 +708,15 @@ impl History {
         record: &crate::permissions::ApprovalRecord,
     ) {
         self.persist(|rollout| rollout.append_approval(tool_use_id, record));
+    }
+
+    /// Keep the session's goal as it now stands; `None` once it has none.
+    pub(crate) fn record_goal(&mut self, goal: Option<GoalRecord>) {
+        self.persist(|rollout| rollout.append_goal(goal));
+    }
+
+    pub(crate) fn take_saved_goal(&mut self) -> Option<(GoalRecord, HistoryMark)> {
+        self.saved_goal.take()
     }
 
     /// Where a call reports a question once its round's journal is gone.

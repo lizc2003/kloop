@@ -246,6 +246,141 @@ async fn a_goal_shows_where_it_stands_and_alerts_once() -> Result<()> {
     Ok(())
 }
 
+const SESSION_ID: &str = "20260101-000000-sched";
+
+/// A session file that opens as `SESSION_ID`: the preamble, then `more` lines,
+/// whose ids go on from `#3`.
+fn seed_session(
+    home: &Path,
+    workspace: &Path,
+    provider_base: &str,
+    more: &[serde_json::Value],
+) -> Result<()> {
+    let store = kloop_core::session_store::SessionStore::global(home.join(".kloop"));
+    let dirs = store.ensure(workspace)?;
+    let fingerprint = kloop_provider::Provider::endpoint_fingerprint_for(
+        kloop_protocol::ProviderApiFamily::OpenAiChatCompletions,
+        provider_base,
+    );
+    let header = serde_json::json!({
+        "type": "session",
+        "id": format!("{SESSION_ID}#1"),
+        "format_version": 1,
+        "ts": 1_700_000_000_000u64,
+        "runtime": {"cwd": workspace.to_string_lossy()},
+    });
+    // A resumable transcript must open with its initial provider route
+    // before any history; this session has no messages, just the preamble.
+    let route = serde_json::json!({
+        "type": "provider_route_initial",
+        "id": format!("{SESSION_ID}#2"),
+        "parent": format!("{SESSION_ID}#1"),
+        "ts": 1_700_000_000_001u64,
+        "route_revision": 1,
+        "route_boundary": 2,
+        "source": "initial",
+        "provider_id": "openai-compat",
+        "api_family": "open_ai_chat_completions",
+        "endpoint_fingerprint": fingerprint,
+        "model": "tui-pty-model",
+        "continuity": "preserved",
+    });
+    let mut lines = vec![header.to_string(), route.to_string()];
+    lines.extend(more.iter().map(serde_json::Value::to_string));
+    std::fs::write(
+        dirs.sessions.join(format!("{SESSION_ID}.jsonl")),
+        lines.join("\n") + "\n",
+    )?;
+    Ok(())
+}
+
+/// Reopening a session shows its goal and starts nothing; the turn the user
+/// then asks for ends like any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reopened_goal_waits_for_the_user() -> Result<()> {
+    let _guard = PTY_TEST_LOCK.lock().await;
+    let fixture = ChatFixture::start(vec![
+        sse_text("only talking"),
+        sse_text("second half"),
+        sse_text(r#"{"verdict":"met","reason":"both halves are there"}"#),
+    ])
+    .await;
+    let base = fixture.uri();
+    let provider_config = format!(
+        "provider = \"openai-compat\"\n\n\
+         [providers.openai-compat]\n\
+         wire_api = \"chat\"\n\
+         base_url = \"{base}\"\n\
+         auth_header = {{ Authorization = \"Bearer synthetic-tui-pty-key\" }}\n\
+         model = \"tui-pty-model\"\n\n\
+         [tui]\n\
+         notification = \"osc9\"\n",
+    );
+    let goal = serde_json::json!({
+        "type": "goal",
+        "id": format!("{SESSION_ID}#3"),
+        "parent": format!("{SESSION_ID}#2"),
+        "ts": 1_700_000_000_002u64,
+        "goal": {
+            "objective": "write both halves",
+            "check": null,
+            "max_turns": null,
+            "paused": null,
+            "turns": 2,
+            "last": "second half is missing",
+            "judged": true,
+        },
+    });
+    let prepare = |home: &Path, workspace: &Path| {
+        seed_session(home, workspace, &base, std::slice::from_ref(&goal))
+    };
+    let spawn = |args: &[&str]| {
+        PtyHarness::spawn_with_options(
+            Path::new(env!("CARGO_BIN_EXE_kloop")),
+            &base,
+            30,
+            100,
+            &PtyOptions {
+                args,
+                provider_config: Some(&provider_config),
+                prepare: Some(&prepare),
+                ..PtyOptions::default()
+            },
+        )
+    };
+    let note = "this session has a goal, paused after 2 turns";
+
+    let mut plain = spawn(&["--plain", "--resume", SESSION_ID])?;
+    plain.wait_for("plain goal note", Duration::from_secs(10), |frame| {
+        frame.contains(note)
+    })?;
+    plain.write(b"exit\r")?;
+    assert!(plain.wait_for_exit(Duration::from_secs(5))?.success());
+
+    let mut tui = spawn(&["--resume", SESSION_ID])?;
+    wait_for_boot(&mut tui)?;
+    let row = "goal · paused after 2 turns · /goal resume continues · write both halves";
+    tui.wait_for_quiescent("paused goal", Duration::from_secs(10), QUIET, |frame| {
+        frame.contains(note) && frame.contains(row)
+    })?;
+    assert!(fixture.requests().is_empty());
+
+    tui.write(b"\x1b[Ohow is it going?\r")?;
+    tui.wait_for_quiescent("ordinary turn", Duration::from_secs(10), QUIET, |frame| {
+        frame.contains("only talking") && frame.contains("Worked for") && frame.contains(row)
+    })?;
+    assert_eq!(fixture.requests().len(), 1);
+    assert!(contains_bytes(&tui.raw(), b"\x1b]9;Turn completed\x07"));
+
+    tui.write(b"/goal resume\r")?;
+    tui.wait_for_quiescent("goal met", Duration::from_secs(10), QUIET, |frame| {
+        frame.contains("goal met after 1 turn") && !frame.contains("goal · ")
+    })?;
+    graceful_exit(&mut tui)?;
+    assert_eq!(fixture.requests().len(), 3);
+    Ok(())
+}
+
 /// The TUI paints before the MCP handshake and shows the pending server in its
 /// footer; input during that window must not start a turn, so the first turn
 /// still sees the full catalog.
@@ -341,7 +476,6 @@ async fn restored_scheduled_wake_waits_for_the_mcp_startup() -> Result<()> {
     let _guard = PTY_TEST_LOCK.lock().await;
     let fixture = ChatFixture::start(vec![sse_text("timer delivered")]).await;
     let mcp = McpFixture::start_gated_with_tools(&[("echo", "echo back")]).await;
-    const SESSION_ID: &str = "20260101-000000-sched";
     let provider_config = format!(
         "provider = \"openai-compat\"\n\n\
          [providers.openai-compat]\n\
@@ -359,39 +493,7 @@ async fn restored_scheduled_wake_waits_for_the_mcp_startup() -> Result<()> {
     // starts: the scheduler binds while the MCP handshakes are still running.
     let provider_base = fixture.uri();
     let prepare = move |home: &Path, workspace: &Path| -> Result<()> {
-        let store = kloop_core::session_store::SessionStore::global(home.join(".kloop"));
-        let dirs = store.ensure(workspace)?;
-        let fingerprint = kloop_provider::Provider::endpoint_fingerprint_for(
-            kloop_protocol::ProviderApiFamily::OpenAiChatCompletions,
-            &provider_base,
-        );
-        let header = serde_json::json!({
-            "type": "session",
-            "id": format!("{SESSION_ID}#1"),
-            "format_version": 1,
-            "ts": 1_700_000_000_000u64,
-            "runtime": {"cwd": workspace.to_string_lossy()},
-        });
-        // A resumable transcript must open with its initial provider route
-        // before any history; this session has no messages, just the preamble.
-        let route = serde_json::json!({
-            "type": "provider_route_initial",
-            "id": format!("{SESSION_ID}#2"),
-            "parent": format!("{SESSION_ID}#1"),
-            "ts": 1_700_000_000_001u64,
-            "route_revision": 1,
-            "route_boundary": 2,
-            "source": "initial",
-            "provider_id": "openai-compat",
-            "api_family": "open_ai_chat_completions",
-            "endpoint_fingerprint": fingerprint,
-            "model": "tui-pty-model",
-            "continuity": "preserved",
-        });
-        std::fs::write(
-            dirs.sessions.join(format!("{SESSION_ID}.jsonl")),
-            format!("{header}\n{route}\n"),
-        )?;
+        seed_session(home, workspace, &provider_base, &[])?;
         let project_key =
             kloop_core::project::WorkspaceIdentity::resolve(workspace).scheduler_key();
         let scheduler_dir = home.join(".kloop").join("scheduler").join(&project_key);

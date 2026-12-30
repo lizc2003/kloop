@@ -581,6 +581,9 @@ impl PendingThreadBuild {
                     format!("cannot restore provider route state: {error}"),
                 )
             })?;
+        if let Some(note) = driver.restored_goal_note() {
+            ui.emit(&Event::Note(note));
+        }
         let inbox = driver.cfg().inbox.clone();
         let provider_state = Arc::clone(driver.provider_state());
         let worker_state = ThreadWorkerState {

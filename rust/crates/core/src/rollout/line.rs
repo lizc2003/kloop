@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::goal::GoalRecord;
 use crate::request_reduction::FrozenStub;
 use crate::usage::ProviderUsageRecord;
 use kloop_protocol::{AssistantOutcome, IncompleteReason, Message, ProviderRouteReceipt};
@@ -388,18 +389,27 @@ pub(super) enum RolloutLine {
         #[serde(flatten)]
         record: crate::permissions::ApprovalRecord,
     },
+    /// The session's `/goal` after each change (plan 334); `None` once it has
+    /// none. Not part of the conversation. A fork copies the line empty: only
+    /// the session the user set the goal in has it.
+    Goal {
+        #[serde(flatten)]
+        meta: LineMeta,
+        goal: Option<GoalRecord>,
+    },
 }
 
 impl RolloutLine {
-    /// Whether the line is opening preamble — the runtime and the provider
-    /// route a session records before it has anything to say. A file holding
-    /// only these replays as an empty conversation.
+    /// Whether the line is opening preamble — the runtime, the provider route
+    /// and the goal a session records before it has anything to say. A file
+    /// holding only these replays as an empty conversation.
     pub(super) fn is_preamble(&self) -> bool {
         matches!(
             self,
             RolloutLine::Session { .. }
                 | RolloutLine::ProviderRouteInitial { .. }
                 | RolloutLine::ProviderRouteChanged { .. }
+                | RolloutLine::Goal { .. }
         )
     }
 
@@ -421,7 +431,8 @@ impl RolloutLine {
             | RolloutLine::TurnTerminal { .. }
             | RolloutLine::Repaired { .. }
             | RolloutLine::RequestStub { .. }
-            | RolloutLine::Approval { .. } => false,
+            | RolloutLine::Approval { .. }
+            | RolloutLine::Goal { .. } => false,
         }
     }
 
@@ -439,7 +450,8 @@ impl RolloutLine {
             | RolloutLine::Repaired { meta, .. }
             | RolloutLine::RequestStub { meta, .. }
             | RolloutLine::ToolStarted { meta, .. }
-            | RolloutLine::Approval { meta, .. } => meta,
+            | RolloutLine::Approval { meta, .. }
+            | RolloutLine::Goal { meta, .. } => meta,
         }
     }
 
@@ -457,7 +469,8 @@ impl RolloutLine {
             | RolloutLine::Repaired { meta, .. }
             | RolloutLine::RequestStub { meta, .. }
             | RolloutLine::ToolStarted { meta, .. }
-            | RolloutLine::Approval { meta, .. } => meta,
+            | RolloutLine::Approval { meta, .. }
+            | RolloutLine::Goal { meta, .. } => meta,
         }
     }
 }

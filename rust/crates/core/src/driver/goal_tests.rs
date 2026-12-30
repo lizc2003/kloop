@@ -102,6 +102,40 @@ impl Session {
         }
     }
 
+    /// One that writes a session file, for [`Self::reopen`].
+    fn saved(turns: Vec<MockTurn>, adjust: impl FnOnce(&mut Config, &Path)) -> Self {
+        const ID: &str = "20260101-000000";
+        let mut session = Self::with(turns, |cfg, dir| {
+            adjust(cfg, dir);
+            cfg.bind_session(ID.into()).unwrap();
+        });
+        let route = &session.driver.cfg.provider_route;
+        let rollout = crate::rollout::Rollout::new_with_initial_route(
+            crate::rollout::session_path(&session.dir, ID),
+            route,
+        )
+        .unwrap();
+        session.driver.history.attach_rollout(rollout);
+        session
+    }
+
+    fn file(&self) -> PathBuf {
+        self.driver.history.rollout_path().unwrap().to_path_buf()
+    }
+
+    /// What quitting and `--resume` do to the driver: the file is all that is left.
+    fn reopen(&mut self) {
+        let file = self.file();
+        let mut cfg = (*self.driver.cfg).clone();
+        cfg.inbox = Arc::default();
+        let offload = cfg.offload_dir.clone();
+        // Dropping the old history gives up its lease on the file.
+        self.driver.history = History::new(offload.clone());
+        let resumed = crate::rollout::resume_session(&file).unwrap();
+        let history = History::resume(offload, resumed);
+        self.driver = SessionDriver::new(Arc::new(cfg), history, Vec::new()).unwrap();
+    }
+
     async fn dispatch(&mut self, input: Input) -> Report {
         let cancel = CancellationToken::new();
         tokio::time::timeout(
@@ -747,25 +781,18 @@ async fn a_new_goal_replaces_the_old_one_and_clear_starts_without_any() {
 async fn rewinding_pauses_the_goal_and_forgets_what_was_allowed() {
     let once = || Decision::Allow(ApprovalScope::Once);
     let asked = Asked::new(vec![once(), Decision::Deny, once()]);
-    let mut session = Session::with(working_turns(4), |cfg, dir| {
+    let mut session = Session::saved(working_turns(5), |cfg, dir| {
         std::fs::write(dir.join("check.sh"), "exit 1\n").unwrap();
         cfg.permissions = manual(dir, &asked, &[]);
-        cfg.bind_session("20260101-000000".into()).unwrap();
     });
-    let path = crate::rollout::session_path(&session.dir, "20260101-000000");
-    session.driver.history.attach_rollout(
-        crate::rollout::Rollout::new_with_initial_route(
-            path.clone(),
-            &session.driver.cfg.provider_route,
-        )
-        .unwrap(),
-    );
+    let path = session.file();
     session.say("first").await;
     session.say("second").await;
+    session.say("third").await;
     session.command("/goal --check 'sh check.sh' go").await;
     assert_eq!(asked.count(), 1);
 
-    let cut = crate::rollout::fork_points(&path).unwrap()[0].seq;
+    let cut = crate::rollout::fork_points(&path).unwrap()[1].seq;
     let ui = Arc::clone(&session.ui);
     session.updates();
     let report = session
@@ -789,11 +816,30 @@ async fn rewinding_pauses_the_goal_and_forgets_what_was_allowed() {
     );
     assert!(session.driver.cfg().inbox.is_empty());
     assert_eq!(session.updates(), [paused("go", 1, PausedBy::User)]);
+    assert_ne!(session.file(), path);
+    session.reopen();
+    assert_eq!(session.driver.goal(), Some(paused("go", 1, PausedBy::User)));
     let status = session.command("/goal").await.output;
     assert!(
         status.contains("last check: not run since the goal was set"),
         "what the abandoned turns showed does not count here: {status}"
     );
+    // Rewinding a goal that is paused already is no news, but is saved too.
+    let cut = crate::rollout::fork_points(&session.file()).unwrap()[0].seq;
+    session.updates();
+    session
+        .driver
+        .rewind(
+            cut,
+            crate::rewind::AbandonedBranch::Drop,
+            &CancellationToken::new(),
+            &ui,
+        )
+        .await
+        .unwrap();
+    assert_eq!(session.updates(), []);
+    session.reopen();
+    assert_eq!(session.driver.goal(), Some(paused("go", 1, PausedBy::User)));
     let refused = session.command("/goal resume").await.output;
     assert!(refused.contains("could not run"), "{refused}");
     assert_eq!(asked.count(), 2, "the branch is a fresh session");
@@ -1111,4 +1157,130 @@ async fn a_long_turn_is_judged_by_its_newest_part() {
         "a result whose call was cut goes with it"
     );
     assert!(judge.contains("<goal>\ngo\n</goal>"));
+}
+
+/// Opening an old session must not start work, and must not lose what the goal
+/// had learned either.
+#[tokio::test]
+async fn a_reopened_session_has_its_goal_paused() {
+    let goal = "write a.md and b.md";
+    let mut session = Session::saved(
+        vec![
+            bash("echo first-evidence"),
+            says("half done"),
+            verdict("not_met", "b.md is missing"),
+            says("just talking"),
+            bash("echo second-evidence"),
+            says("all done"),
+            verdict("met", "both files are there"),
+        ],
+        |_, _| {},
+    );
+    session.command(&format!("/goal {goal}")).await;
+    assert_eq!(session.driver.goal(), Some(active(goal, 2)));
+
+    session.reopen();
+    assert_eq!(session.driver.goal(), Some(paused(goal, 1, PausedBy::User)));
+    assert_eq!(
+        session.driver.restored_goal_note().unwrap(),
+        "this session has a goal, paused after 1 turn (the session was closed while it was \
+         running): write a.md and b.md — /goal resume continues, /goal clear drops it"
+    );
+    assert!(session.driver.cfg().inbox.is_empty());
+    session.say("how is it going?").await;
+    assert_eq!(session.requests(), 4, "a paused goal is not judged");
+
+    assert_eq!(session.command("/goal resume").await.output, "goal resumed");
+    assert_eq!(session.wake_until_idle().await, 1);
+    assert_eq!(
+        session.last_note(),
+        "goal met after 1 turn: both files are there"
+    );
+    {
+        let seen = session.seen.lock().unwrap();
+        assert!(request_text(&seen[4]).contains("<judgement>\nb.md is missing\n</judgement>"));
+        let judged = request_text(&seen[6]);
+        for part in [
+            "how is it going?",
+            "second-evidence",
+            "<previous>\nb.md is missing\n</previous>",
+        ] {
+            assert!(judged.contains(part), "missing {part:?} in {judged}");
+        }
+        assert!(
+            !judged.contains("first-evidence"),
+            "judged before the session was closed: {judged}"
+        );
+    }
+
+    session.reopen();
+    assert_eq!(session.driver.goal(), None, "a goal that was met is over");
+    assert_eq!(session.driver.restored_goal_note(), None);
+}
+
+/// The turn that failed was never judged, so what it did is still news to the
+/// judge after a restart.
+#[tokio::test]
+async fn work_that_was_not_judged_is_judged_after_reopening() {
+    let mut session = Session::saved(
+        vec![
+            bash("echo unjudged-evidence"),
+            MockTurn::Failure(ProviderFailure::protocol("bad frame")),
+            says("all done"),
+            verdict("met", "it is there"),
+        ],
+        |_, _| {},
+    );
+    session.command("/goal go").await;
+    session.assert_paused("the turn failed").await;
+    session.reopen();
+    session.command("/goal resume").await;
+    assert_eq!(session.wake_until_idle().await, 1);
+    assert_eq!(session.driver.goal(), None);
+    let seen = session.seen.lock().unwrap();
+    let judged = request_text(seen.last().unwrap());
+    assert!(judged.contains("unjudged-evidence"), "{judged}");
+}
+
+#[tokio::test]
+async fn a_reopened_check_runs_only_on_resume_and_asks_again() {
+    let once = || Decision::Allow(ApprovalScope::Once);
+    let asked = Asked::new(vec![once(), once()]);
+    let mut session = Session::saved(working_turns(1), |cfg, dir| {
+        std::fs::write(dir.join("check.sh"), "echo x >> runs; exit 3\n").unwrap();
+        cfg.permissions = manual(dir, &asked, &[]);
+    });
+    session
+        .command("/goal --check 'sh check.sh' --max-turns 1 go")
+        .await;
+    assert_eq!((session.runs(), asked.count()), (2, 1));
+    let before = session.command("/goal").await.output;
+    assert!(before.contains("--max-turns limit"), "{before}");
+
+    session.reopen();
+    assert_eq!(session.command("/goal").await.output, before);
+    assert_eq!((session.runs(), asked.count()), (2, 1));
+
+    let resumed = session.command("/goal resume").await.output;
+    assert!(resumed.starts_with("goal not met"), "{resumed}");
+    assert_eq!((session.runs(), asked.count()), (3, 2));
+
+    session.command("/goal clear").await;
+    session.reopen();
+    assert_eq!(session.driver.goal(), None);
+}
+
+#[tokio::test]
+async fn clear_leaves_the_goal_with_the_session_it_was_set_in() {
+    let mut session = Session::saved(
+        vec![bash("ls"), says("half"), verdict("not_met", "more to do")],
+        |_, _| {},
+    );
+    session.command("/goal go").await;
+    let left = session.file();
+    let ui = Arc::clone(&session.ui);
+    session.driver.start_fresh_session(&ui).await.unwrap();
+    assert_eq!(session.driver.goal(), None);
+    let kept = crate::rollout::resume_session(&left).unwrap().goal.unwrap();
+    assert_eq!((kept.spec.objective.as_str(), kept.turns), ("go", 1));
 }

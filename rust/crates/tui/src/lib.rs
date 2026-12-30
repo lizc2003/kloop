@@ -303,6 +303,12 @@ pub async fn run(
     let panic_hook = PanicHookGuard::install(event_tx.clone());
     let driver = SessionDriver::new(cfg, history, pending_images)
         .expect("TUI history route timeline was validated before worker start");
+    // Set directly: as an event it would look like something the first
+    // operation did.
+    app.goal = driver.goal();
+    if let Some(note) = driver.restored_goal_note() {
+        channel_ui.emit(&CoreEvent::Note(note));
+    }
     let worker = tokio::spawn(agent_worker(
         Worker {
             current: Arc::clone(&current),

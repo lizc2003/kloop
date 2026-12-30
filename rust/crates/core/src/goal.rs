@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 use kloop_protocol::clip_chars;
 use kloop_protocol::plural;
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::agent::EndReason;
 use crate::event::GoalEnd;
@@ -40,7 +42,7 @@ const IDLE_TURN_LIMIT: u32 = 2;
 const NOTE_CHARS: usize = 120;
 
 /// What the user asked for, as typed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalSpec {
     pub objective: String,
     /// The command that decides whether the goal is met; a model does without it.
@@ -75,6 +77,21 @@ pub(crate) struct Goal {
     last: Option<String>,
     /// Where the last judgement stopped reading the conversation.
     judged: HistoryMark,
+}
+
+/// The goal as a session file keeps it, whole on every change: the last one in
+/// the file is the goal. What the user allowed for its check is left out on
+/// purpose, so a reopened session asks again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GoalRecord {
+    #[serde(flatten)]
+    pub(crate) spec: GoalSpec,
+    /// Why it was paused; `None` while it was active.
+    pub(crate) paused: Option<String>,
+    pub(crate) turns: u32,
+    pub(crate) last: Option<String>,
+    /// Whether everything above this line had been judged.
+    pub(crate) judged: bool,
 }
 
 /// What one check or one judgement found.
@@ -183,6 +200,53 @@ impl Goal {
             last: None,
             judged: now,
         }
+    }
+
+    /// The goal of a session that was reopened. Always paused: opening an old
+    /// session must not start running things.
+    pub(crate) fn restored(record: GoalRecord, judged: HistoryMark) -> Self {
+        let reason = record
+            .paused
+            .unwrap_or_else(|| "the session was closed while it was running".into());
+        Self {
+            spec: record.spec,
+            consent: Arc::default(),
+            state: GoalState::Paused {
+                reason,
+                by: PausedBy::User,
+            },
+            turns: record.turns,
+            idle_turns: 0,
+            last: record.last,
+            judged,
+        }
+    }
+
+    /// `now` is where the conversation stands.
+    pub(crate) fn record(&self, now: HistoryMark) -> GoalRecord {
+        GoalRecord {
+            spec: self.spec.clone(),
+            paused: match &self.state {
+                GoalState::Active => None,
+                GoalState::Paused { reason, by: _ } => Some(reason.clone()),
+            },
+            turns: self.turns,
+            last: self.last.clone(),
+            judged: self.judged == now,
+        }
+    }
+
+    /// Tells the user of a reopened session what it still has.
+    pub(crate) fn restored_note(&self) -> Option<String> {
+        let GoalState::Paused { reason, by: _ } = &self.state else {
+            return None;
+        };
+        Some(format!(
+            "this session has a goal, paused after {} ({reason}): {} — /goal resume continues, \
+             /goal clear drops it",
+            plural(self.turns as usize, "turn"),
+            note_text(&self.spec.objective)
+        ))
     }
 
     pub(crate) fn is_active(&self) -> bool {

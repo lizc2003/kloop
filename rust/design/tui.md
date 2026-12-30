@@ -620,7 +620,9 @@ below the status line when there is one: `goal · turn 3 of at most 10 · <goal>
 `goal · paused after 2 turns · /goal resume continues · <goal>`. Where it stands
 comes first because the goal's text is what a narrow terminal cuts. The row is
 live chrome with its height reserved like the todo rows; it yields to a panel, a
-picker or a popup, and to the transcript on a very short terminal.
+picker or a popup, and to the transcript on a very short terminal. A resumed
+session shows it from the first frame; that is set directly, not sent as an event,
+which the first turn's end would take for something that turn did.
 
 `--resume` replays the saved session into the tail (user/assistant text plus
 tool status rows re-derived from the recorded tool_use/tool_result pairs); a
