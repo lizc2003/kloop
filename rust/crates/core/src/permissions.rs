@@ -213,8 +213,9 @@ pub struct ConfirmRequest {
     /// `notice` it leaves out this run's evidence, so two questions about the
     /// same grant compare equal here.
     pub grant: Option<SandboxGrants>,
-    /// The user's own ask rule put this question ("always confirm this"), so no
-    /// earlier answer may stand in for the one it wants now.
+    /// The user's own ask rule covers this call ("always confirm this"), even
+    /// when the question is about a hazard, so no earlier answer may stand in
+    /// for the one it wants now.
     pub always_ask: bool,
 }
 
@@ -1030,6 +1031,7 @@ impl Permissions {
             return self
                 .ask_user(
                     name,
+                    &call,
                     approval_input,
                     preview_context,
                     depth,
@@ -1047,6 +1049,7 @@ impl Permissions {
             return self
                 .ask_user(
                     name,
+                    &call,
                     approval_input,
                     preview_context,
                     depth,
@@ -1142,6 +1145,7 @@ impl Permissions {
         // 13. Ask.
         self.ask_user(
             name,
+            &call,
             approval_input,
             preview_context,
             depth,
@@ -1262,6 +1266,7 @@ impl Permissions {
     async fn ask_user(
         &self,
         name: &str,
+        call: &CallFacts,
         input: &Value,
         preview_context: Option<&crate::diff::MutationPreviewContext>,
         depth: u8,
@@ -1288,6 +1293,7 @@ impl Permissions {
         let result = self
             .ask_user_answer(
                 name,
+                call,
                 input,
                 preview_context,
                 depth,
@@ -1303,6 +1309,7 @@ impl Permissions {
     async fn ask_user_answer(
         &self,
         name: &str,
+        call: &CallFacts,
         input: &Value,
         preview_context: Option<&crate::diff::MutationPreviewContext>,
         depth: u8,
@@ -1344,7 +1351,7 @@ impl Permissions {
                 .await
                 .map(ConfirmPreview::FileChange),
             grant: None,
-            always_ask: matches!(record.reason, AskReason::AskRule),
+            always_ask: self.matches_ask(name, call),
         };
         record.offered = approval_scopes.clone();
         record.answer = ApprovalAnswer::Denied;

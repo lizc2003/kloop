@@ -74,10 +74,16 @@ impl Approver for ConsentApprover {
                 tell(ASK_RULE_NOTICE);
                 return self.user.confirm(request).await;
             }
+            // Directories are listed in the order the kernel reported them, which
+            // differs between runs of one command.
+            let mut grant = request.grant.clone();
+            if let Some(grant) = &mut grant {
+                grant.writable.sort();
+            }
             let granted = Granted {
                 cwd: self.cwd.clone(),
                 description: request.description.clone(),
-                grant: request.grant.clone(),
+                grant,
             };
             if self.consent.allowed.lock().unwrap().contains(&granted) {
                 return Decision::Allow(ApprovalScope::Once);
@@ -256,6 +262,7 @@ mod tests {
             ("sandbox", write(&["/a, /b"]), "file-write-create"),
             ("sandbox", write(&["/a, /b"]), "file-write-data"),
             ("sandbox", write(&["/a", "/b"]), "file-write-create"),
+            ("sandbox", write(&["/b", "/a"]), "file-write-create"),
             ("sandbox", write(&["/b"]), "file-write-create"),
             ("full access", None, "unclassified"),
             ("full access", None, "unclassified"),
@@ -271,9 +278,9 @@ mod tests {
             left.push(user.0.lock().unwrap().len());
         }
         // Asked: one directory with a comma in its name, not that one again, two
-        // directories that read the same, /b, full access (No), again, then
-        // covered.
-        assert_eq!(left, [4, 4, 3, 2, 1, 0, 0]);
+        // directories that read the same, not those in another order, /b, full
+        // access (No), again, then covered.
+        assert_eq!(left, [4, 4, 3, 3, 2, 1, 0, 0]);
     }
 
     /// A server client can send any decision, whatever it was offered.

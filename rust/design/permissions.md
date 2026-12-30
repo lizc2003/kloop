@@ -580,13 +580,14 @@ that run only, and the wrapper answers a question the user already allowed for
 this goal; the prompt says so. A goal's command never changes, so the answer
 covers that exact text and nothing else. It is matched on the question and on what
 it grants (`ConfirmRequest.grant`), not on the notice, which carries evidence from
-one run: another directory is a new question, the same directory is not. It holds
+one run: another directory is a new question, the same directories in any order are not. It holds
 in the directory it was given in, so a goal that moves to another worktree, or
 from a subdirectory to its root, asks again. The prompt offers no wider scope than
 once, a wider answer is refused, and only an Allow is kept. Nothing reaches the session cache or the project rules, the answers
 go with the goal, and rewind or reopening the session drops them. Deny rules and sensitive paths sit above
 the prompt and are judged on every run. An explicit ask rule is never answered from
-memory here either (`ConfirmRequest.always_ask`), so such a check asks after every turn. After an allowed sandbox escalation each
+memory here either, also when the card is about a hazard in the same command (`ConfirmRequest.always_ask`),
+so such a check asks after every turn. After an allowed sandbox escalation each
 later check still tries inside the sandbox first, so a command may run twice.
 
 **Change previews**: when a `write_file`/`edit_file`/`notebook_edit` reaches

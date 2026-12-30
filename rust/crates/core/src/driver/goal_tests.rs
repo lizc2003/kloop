@@ -894,19 +894,32 @@ async fn one_answer_covers_the_check_for_that_goal_only_and_never_a_deny_rule() 
 /// "Always confirm this" is the user's own rule, and a goal does not lift it.
 #[tokio::test]
 async fn an_ask_rule_asks_about_every_check() {
+    assert_every_check_asks("bash(sh *)", "sh check.sh").await;
+}
+
+/// A command that is also a hazard is asked about as one, and the rule still
+/// holds.
+#[tokio::test]
+async fn an_ask_rule_on_a_dangerous_check_asks_about_every_one() {
+    assert_every_check_asks("bash(rm *)", "rm -rf scratch; sh check.sh").await;
+}
+
+async fn assert_every_check_asks(rule: &str, check: &str) {
     let once = Decision::Allow(ApprovalScope::Once);
     let asked = Asked::new(vec![once, once, Decision::Deny]);
     let mut session = Session::with(working_turns(2), |cfg, dir| {
         std::fs::write(dir.join("check.sh"), "echo x >> runs; exit 1\n").unwrap();
         let rules = PermissionRules {
-            ask: vec!["bash(sh *)".into()],
+            ask: vec![rule.into()],
             ..Default::default()
         };
         cfg.permissions = Arc::new(
             Permissions::new(Mode::Manual, &rules, dir.to_path_buf(), Some(asked.clone())).unwrap(),
         );
     });
-    session.command("/goal --check 'sh check.sh' go").await;
+    session
+        .command(&format!("/goal --check '{check}' go"))
+        .await;
     assert_eq!((session.runs(), asked.count()), (2, 2));
     assert_eq!(session.wake_until_idle().await, 1);
     assert_eq!((session.runs(), asked.count()), (2, 3));
