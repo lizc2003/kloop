@@ -81,6 +81,9 @@ pub enum Notification {
     TurnCompleted,
     TurnFailed,
     MaxRounds,
+    GoalMet,
+    GoalPaused,
+    GoalDropped,
 }
 
 impl Notification {
@@ -94,6 +97,9 @@ impl Notification {
             Self::TurnCompleted => "Turn completed".to_string(),
             Self::TurnFailed => "Turn failed".to_string(),
             Self::MaxRounds => "Stopped: max rounds reached".to_string(),
+            Self::GoalMet => "Goal met".to_string(),
+            Self::GoalPaused => "Goal paused".to_string(),
+            Self::GoalDropped => "Goal dropped: it cannot be met".to_string(),
         }
     }
 }

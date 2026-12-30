@@ -32,6 +32,9 @@ use crate::agent::run_turn_with_input;
 use crate::commands;
 use crate::config::Config;
 use crate::event::Event;
+use crate::event::GoalEnd;
+use crate::event::GoalUpdate;
+use crate::event::PausedBy;
 use crate::goal::Finding;
 use crate::goal::Goal;
 use crate::goal::GoalAction;
@@ -300,9 +303,10 @@ impl SessionDriver {
         if !goal.is_active() {
             return;
         }
-        if let Some(reason) = crate::goal::pause_reason(&turn.outcome.reason) {
-            let note = goal.pause(reason);
+        if let Some((reason, by)) = crate::goal::pause_reason(&turn.outcome.reason) {
+            let note = goal.pause(reason, by);
             self.cfg.inbox.withdraw_goal();
+            ui.emit(&Event::GoalUpdated(goal.update()));
             ui.emit(&Event::Note(note));
             return;
         }
@@ -310,6 +314,7 @@ impl SessionDriver {
         // Its result starts the next turn on its own, and that one is judged.
         // Background shells do not count: a dev server may never exit.
         if self.cfg.background_executions.will_deliver() {
+            ui.emit(&Event::GoalUpdated(goal.update()));
             return;
         }
         let used_tools = turn.outcome.used_tools;
@@ -338,8 +343,13 @@ impl SessionDriver {
         };
         let shells = self.cfg.background_shells.running_ids();
         self.cfg.inbox.withdraw_goal();
-        match goal.settle(finding, used_tools, self.history.mark(), &shells) {
-            Judgement::Ended { note } => {
+        let judgement = goal.settle(finding, used_tools, self.history.mark(), &shells);
+        ui.emit(&Event::GoalUpdated(match &judgement {
+            Judgement::Ended { end, .. } => GoalUpdate::Ended(*end),
+            Judgement::Paused { .. } | Judgement::Continue { .. } => goal.update(),
+        }));
+        match judgement {
+            Judgement::Ended { note, .. } => {
                 self.goal = None;
                 note
             }
@@ -365,6 +375,7 @@ impl SessionDriver {
             GoalAction::Clear => GoalReply::Output(match self.goal.take() {
                 Some(_) => {
                     self.cfg.inbox.withdraw_goal();
+                    ui.emit(&Event::GoalUpdated(GoalUpdate::Ended(GoalEnd::Cleared)));
                     "goal cleared".into()
                 }
                 None => "no goal is set".into(),
@@ -386,6 +397,7 @@ impl SessionDriver {
                         let shells = self.cfg.background_shells.running_ids();
                         self.cfg.inbox.withdraw_goal();
                         self.cfg.inbox.push(goal.resumed(&shells));
+                        ui.emit(&Event::GoalUpdated(goal.update()));
                         "goal resumed".into()
                     }
                 })
@@ -463,7 +475,9 @@ impl SessionDriver {
         )));
         self.cfg.inbox.withdraw_goal();
         let objective = spec.objective.clone();
-        self.goal = Some(Goal::new(spec, consent, self.history.mark()));
+        let goal = Goal::new(spec, consent, self.history.mark());
+        ui.emit(&Event::GoalUpdated(goal.update()));
+        self.goal = Some(goal);
         GoalReply::Start(objective)
     }
 
@@ -552,7 +566,9 @@ impl SessionDriver {
         self.cfg = cfg;
         self.provider = provider;
         self.activity = activity;
-        self.goal = None;
+        if self.goal.take().is_some() {
+            ui.emit(&Event::GoalUpdated(GoalUpdate::Ended(GoalEnd::Cleared)));
+        }
         Ok(FreshSessionReport {
             session_id: self.cfg.session_id.clone(),
             report: fresh.report,
@@ -591,7 +607,8 @@ impl SessionDriver {
         if let Some(goal) = &mut self.goal {
             goal.rebase(self.history.mark());
             if goal.is_active() {
-                notes.push(goal.pause("the session was rewound"));
+                notes.push(goal.pause("the session was rewound", PausedBy::User));
+                ui.emit(&Event::GoalUpdated(goal.update()));
             }
         }
         Ok(RewindReport::Rewound {

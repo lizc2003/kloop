@@ -16,12 +16,14 @@ use ratatui::widgets::Paragraph;
 use kloop_core::event::AgentMessageStatus;
 use kloop_core::event::BackgroundTaskKind;
 use kloop_core::event::BackgroundTaskStatus;
+use kloop_core::event::GoalUpdate;
 use kloop_core::permissions::ConfirmPreview;
 use kloop_core::permissions::ConfirmRequest;
 use kloop_core::tools::TodoItem;
 use kloop_core::tools::TodoSnapshot;
 use kloop_core::tools::TodoStatus;
 use kloop_protocol::RoutePickerStage;
+use kloop_protocol::plural;
 
 use std::time::Duration;
 
@@ -82,6 +84,9 @@ pub struct LiveChromeLayout {
     /// A known slash command is parked in the composer while the turn runs; its
     /// hint renders as one more row under the activity line.
     pub held_command_visible: bool,
+    /// The session's `/goal`, running or paused, with the blank row that sets it
+    /// off when no activity line stands above it.
+    pub goal_lines: Vec<Line<'static>>,
     pub todo_lines: Vec<Line<'static>>,
     /// Steering submitted while the turn runs. It stays chrome until core says
     /// the matching steer was delivered; then it becomes a transcript Cell.
@@ -98,6 +103,7 @@ impl LiveChromeLayout {
         usize::from(self.activity_visible)
             + usize::from(self.activity_spacer)
             + usize::from(self.held_command_visible)
+            + self.goal_lines.len()
             + self.todo_lines.len()
             + self.queued_lines.len()
             // The panel carries one blank row above it, separating it from the
@@ -121,6 +127,35 @@ fn no_overlay(app: &App) -> bool {
 
 fn todo_panel_allowed(app: &App) -> bool {
     app.show_todos && no_overlay(app) && app.live_todos().is_some()
+}
+
+/// The goal's one row: where it stands first, then its text, which may be cut.
+fn goal_line(app: &App, width: usize) -> Option<Line<'static>> {
+    if !no_overlay(app) {
+        return None;
+    }
+    let (state, goal) = match app.goal.as_ref()? {
+        GoalUpdate::Active {
+            goal,
+            turn,
+            max_turns: Some(limit),
+        } => (format!("turn {turn} of at most {limit}"), goal),
+        GoalUpdate::Active {
+            goal,
+            turn,
+            max_turns: None,
+        } => (format!("turn {turn}"), goal),
+        GoalUpdate::Paused { goal, turns, by: _ } => (
+            format!(
+                "paused after {} · /goal resume continues",
+                plural(*turns as usize, "turn")
+            ),
+            goal,
+        ),
+        GoalUpdate::Ended(_) => return None,
+    };
+    let text = format!("goal · {state} · {goal}");
+    Some(Line::from(Span::styled(truncate(&text, width), DIM)))
 }
 
 /// The queued area yields to exactly the overlays the todo panel does. It is
@@ -209,11 +244,21 @@ fn live_chrome_layout_with(app: &App, viewport: Rect, composer_rows: usize) -> L
     let activity_visible = has_activity_line(app);
     let activity_spacer = activity_visible && !app.cells.is_empty();
     let held_command_visible = has_held_command_line(app);
-    let activity_rows = usize::from(activity_visible)
-        + usize::from(activity_spacer)
-        + usize::from(held_command_visible);
     let fixed_bottom = 2 + composer_rows + 1;
     let transcript_capacity = terminal_height.saturating_sub(fixed_bottom).max(1);
+    let above_goal = usize::from(activity_visible)
+        + usize::from(activity_spacer)
+        + usize::from(held_command_visible);
+    let goal_lines = goal_line(app, width)
+        .filter(|_| above_goal + 2 < transcript_capacity)
+        .map(|line| {
+            let spacer = above_goal == 0 && !app.cells.is_empty();
+            let mut lines = vec![Line::default(); usize::from(spacer)];
+            lines.push(line);
+            lines
+        })
+        .unwrap_or_default();
+    let activity_rows = above_goal + goal_lines.len();
     // The panel is the user's whole job while it is up, so it is served before
     // the todo list — but never all the way to the top: two rows are held back
     // so the separator and at least one line of transcript survive.
@@ -255,6 +300,7 @@ fn live_chrome_layout_with(app: &App, viewport: Rect, composer_rows: usize) -> L
         activity_visible,
         activity_spacer,
         held_command_visible,
+        goal_lines,
         todo_lines,
         queued_lines,
         panel,
@@ -1377,6 +1423,7 @@ pub fn draw(f: &mut Frame, app: &mut App, hud: &Hud, plan: &FramePlan) {
     if let Some(held) = held_command_line(app, plan.width) {
         lines.push(held);
     }
+    lines.extend(chrome.goal_lines.iter().cloned());
     lines.extend(chrome.todo_lines.iter().cloned());
     // Waiting steering sits directly above the composer, after the read-only
     // todo list, until core reports it delivered.
@@ -2095,6 +2142,65 @@ mod tests {
             "the retired panel gives its rows back to the transcript"
         );
         assert!(!line_text(&footer_line(&app, 140)).contains("ctrl+t"));
+    }
+
+    #[test]
+    fn a_goal_keeps_one_row_that_says_where_it_stands() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let viewport = Rect::new(0, 0, 60, 24);
+        let mut app = App::new("s".into());
+        app.cells.push(Cell::Assistant("transcript".into()));
+        assert!(live_chrome_layout(&app, viewport).goal_lines.is_empty());
+
+        let goal = "把 docs/api 下每个端点都补上示例，并且逐个运行示例确认能用".to_string();
+        let texts = |app: &App, viewport| -> Vec<String> {
+            live_chrome_layout(app, viewport)
+                .goal_lines
+                .iter()
+                .map(line_text)
+                .collect()
+        };
+        app.goal = Some(GoalUpdate::Active {
+            goal: goal.clone(),
+            turn: 3,
+            max_turns: Some(10),
+        });
+        let idle = texts(&app, viewport);
+        assert_eq!(idle.len(), 2, "a blank row sets it off: {idle:?}");
+        assert!(
+            idle[1].starts_with("goal · turn 3 of at most 10 · 把 docs/api"),
+            "{idle:?}"
+        );
+        assert!(display_width(&idle[1]) <= 60, "{idle:?}");
+        assert_eq!(live_chrome_layout(&app, viewport).reserved_rows(), 2);
+
+        // Under the activity line it needs no blank row of its own.
+        app.running = true;
+        assert_eq!(texts(&app, viewport).len(), 1);
+        let mut term = Terminal::new(TestBackend::new(60, 24)).unwrap();
+        term.draw(|frame| draw_planned(frame, &mut app, &Hud::default()))
+            .unwrap();
+        let buffer = term.backend().buffer();
+        let rows: Vec<String> = (0..24)
+            .map(|y| (0..60).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        let at = |needle: &str| rows.iter().position(|row| row.contains(needle)).unwrap();
+        assert_eq!(at("goal · turn 3"), at("Working") + 1, "{rows:#?}");
+        app.running = false;
+
+        app.goal = Some(GoalUpdate::Paused {
+            goal,
+            turns: 1,
+            by: kloop_core::event::PausedBy::User,
+        });
+        assert!(
+            texts(&app, viewport)[1]
+                .starts_with("goal · paused after 1 turn · /goal resume continues · 把"),
+        );
+        // A short terminal keeps its transcript instead.
+        assert!(texts(&app, Rect::new(0, 0, 60, 6)).is_empty());
     }
 
     /// A known command parked in the composer mid-turn gets its own row under

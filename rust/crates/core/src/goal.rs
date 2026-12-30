@@ -15,6 +15,9 @@ use kloop_protocol::clip_chars;
 use kloop_protocol::plural;
 
 use crate::agent::EndReason;
+use crate::event::GoalEnd;
+use crate::event::GoalUpdate;
+use crate::event::PausedBy;
 use crate::history::HistoryMark;
 use crate::inbox::InboxItem;
 use crate::tools::CheckConsent;
@@ -57,7 +60,7 @@ pub enum GoalAction {
 
 enum GoalState {
     Active,
-    Paused(String),
+    Paused { reason: String, by: PausedBy },
 }
 
 pub(crate) struct Goal {
@@ -81,6 +84,8 @@ pub(crate) enum Finding {
     Impossible(String),
     /// Nothing was learned, or going on is not wanted: the user decides.
     Pause(String),
+    /// The user stopped the check or the judgement.
+    Interrupted(&'static str),
     NotMet {
         /// One line for the user.
         summary: String,
@@ -110,7 +115,7 @@ impl Finding {
             GoalCheck::Unavailable(reason) => {
                 Self::Pause(format!("`{short}` could not run: {reason}"))
             }
-            GoalCheck::Interrupted => Self::Pause("the check was interrupted".into()),
+            GoalCheck::Interrupted => Self::Interrupted("the check was interrupted"),
         }
     }
 
@@ -121,7 +126,7 @@ impl Finding {
                 return Self::Pause(format!("the goal could not be judged: {reason}"));
             }
             ModelJudgement::Interrupted => {
-                return Self::Pause("the judgement was interrupted".into());
+                return Self::Interrupted("the judgement was interrupted");
             }
         };
         let reason = opinion.reason;
@@ -156,6 +161,7 @@ pub(crate) enum Judgement {
     /// Met, or never going to be: the goal is over.
     Ended {
         note: String,
+        end: GoalEnd,
     },
     Paused {
         note: String,
@@ -220,13 +226,13 @@ impl Goal {
     }
 
     /// Stop starting turns until the user says otherwise. Returns the note.
-    pub(crate) fn pause(&mut self, reason: impl Into<String>) -> String {
+    pub(crate) fn pause(&mut self, reason: impl Into<String>, by: PausedBy) -> String {
         let reason = reason.into();
         let note = format!(
             "goal paused after {}: {reason} — /goal resume continues, /goal clear drops it",
             plural(self.turns as usize, "turn")
         );
-        self.state = GoalState::Paused(reason);
+        self.state = GoalState::Paused { reason, by };
         note
     }
 
@@ -244,14 +250,21 @@ impl Goal {
             Finding::Met(how) => {
                 return Judgement::Ended {
                     note: format!("goal met after {turns}: {how}"),
+                    end: GoalEnd::Met,
                 };
             }
             Finding::Impossible(why) => {
                 return Judgement::Ended {
                     note: format!("goal dropped after {turns}, it cannot be met: {why}"),
+                    end: GoalEnd::Dropped,
                 };
             }
             Finding::Pause(reason) => return self.paused(reason),
+            Finding::Interrupted(reason) => {
+                return Judgement::Paused {
+                    note: self.pause(reason, PausedBy::User),
+                };
+            }
             Finding::NotMet {
                 summary,
                 last,
@@ -281,7 +294,7 @@ impl Goal {
 
     fn paused(&mut self, reason: String) -> Judgement {
         Judgement::Paused {
-            note: self.pause(reason),
+            note: self.pause(reason, PausedBy::Kloop),
         }
     }
 
@@ -336,11 +349,27 @@ impl Goal {
             .unwrap_or_default()
     }
 
+    pub(crate) fn update(&self) -> GoalUpdate {
+        let goal = note_text(&self.spec.objective);
+        match &self.state {
+            GoalState::Active => GoalUpdate::Active {
+                goal,
+                turn: self.turns.saturating_add(1),
+                max_turns: self.spec.max_turns,
+            },
+            GoalState::Paused { reason: _, by } => GoalUpdate::Paused {
+                goal,
+                turns: self.turns,
+                by: *by,
+            },
+        }
+    }
+
     /// `/goal` with no arguments.
     pub(crate) fn describe(&self) -> String {
         let state = match &self.state {
             GoalState::Active => "active".to_string(),
-            GoalState::Paused(reason) => format!("paused — {reason}"),
+            GoalState::Paused { reason, by: _ } => format!("paused — {reason}"),
         };
         let limit = self.limit_text();
         let last = self.last.as_deref();
@@ -359,13 +388,13 @@ impl Goal {
 }
 
 /// Why a turn that did not complete pauses the goal, or `None` when it did.
-pub(crate) fn pause_reason(reason: &EndReason) -> Option<String> {
+pub(crate) fn pause_reason(reason: &EndReason) -> Option<(String, PausedBy)> {
     match reason {
         EndReason::Completed => None,
-        EndReason::Aborted => Some("the turn was interrupted".into()),
-        EndReason::Stopped => Some("you answered No to an approval".into()),
-        EndReason::MaxRounds => Some("the turn hit its round limit".into()),
-        EndReason::Error(error) => Some(format!("the turn failed: {error}")),
+        EndReason::Aborted => Some(("the turn was interrupted".into(), PausedBy::User)),
+        EndReason::Stopped => Some(("you answered No to an approval".into(), PausedBy::User)),
+        EndReason::MaxRounds => Some(("the turn hit its round limit".into(), PausedBy::Kloop)),
+        EndReason::Error(error) => Some((format!("the turn failed: {error}"), PausedBy::Kloop)),
     }
 }
 

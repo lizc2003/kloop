@@ -16,8 +16,11 @@ use kloop_core::event::BackgroundTask;
 use kloop_core::event::BackgroundTaskStatus;
 use kloop_core::event::Delta;
 use kloop_core::event::Event;
+use kloop_core::event::GoalEnd;
+use kloop_core::event::GoalUpdate;
 use kloop_core::event::Item;
 use kloop_core::event::ItemStatus;
+use kloop_core::event::PausedBy;
 use kloop_core::interaction::QuestionAnswer;
 use kloop_core::interaction::QuestionOutcome;
 use kloop_core::interaction::QuestionRequest;
@@ -623,6 +626,12 @@ pub struct App {
     /// then does it become a transcript Cell, at the position the model saw it.
     pub pending_steers: VecDeque<String>,
     turn_notifications: VecDeque<Notification>,
+    /// The session's `/goal`, never [`GoalUpdate::Ended`]. A session switch
+    /// leaves it alone: whether a goal survives one is core's to say.
+    pub goal: Option<GoalUpdate>,
+    /// What the operation in flight last did to the goal, which decides what its
+    /// end is worth telling the user.
+    goal_change: Option<GoalUpdate>,
     /// One waiting alert for as long as the interaction queue stays nonempty.
     waiting_notified: bool,
     /// What the tab shows between turns: Done or Error after the last one, Idle
@@ -769,6 +778,23 @@ impl TrackedRows {
     }
 }
 
+/// The alert a goal's own change deserves, if any.
+fn goal_notification(change: &GoalUpdate) -> Option<Notification> {
+    match change {
+        GoalUpdate::Ended(GoalEnd::Met) => Some(Notification::GoalMet),
+        GoalUpdate::Ended(GoalEnd::Dropped) => Some(Notification::GoalDropped),
+        GoalUpdate::Paused {
+            by: PausedBy::Kloop,
+            ..
+        } => Some(Notification::GoalPaused),
+        GoalUpdate::Active { .. }
+        | GoalUpdate::Paused {
+            by: PausedBy::User, ..
+        }
+        | GoalUpdate::Ended(GoalEnd::Cleared) => None,
+    }
+}
+
 /// 「记住的模型，否则用默认模型」：provider 选择器与 `/provider` 预览共用。
 fn remembered_or_default_model(
     remembered_models: &HashMap<String, String>,
@@ -798,6 +824,8 @@ impl App {
             interactions: VecDeque::new(),
             pending_steers: VecDeque::new(),
             turn_notifications: VecDeque::new(),
+            goal: None,
+            goal_change: None,
             waiting_notified: false,
             turn_outcome: ProgramStatus::Idle,
             panel_scroll: 0,
@@ -956,6 +984,7 @@ impl App {
         // Tab and desktop state belonged to the old session too.
         self.turn_outcome = ProgramStatus::Idle;
         self.turn_notifications.clear();
+        self.goal_change = None;
         unsent
     }
 
@@ -1166,6 +1195,13 @@ impl App {
             }
             Event::Usage(used) => {
                 self.context_used = used;
+            }
+            Event::GoalUpdated(update) => {
+                self.goal = match &update {
+                    GoalUpdate::Active { .. } | GoalUpdate::Paused { .. } => Some(update.clone()),
+                    GoalUpdate::Ended(_) => None,
+                };
+                self.goal_change = Some(update);
             }
             Event::TurnEnded(reason) => self.apply_turn_ended(Some(reason)),
         }
@@ -1453,15 +1489,32 @@ impl App {
                 _ => {}
             }
         }
+        let goal_change = self.goal_change.take();
         let Some(reason) = reason else {
+            // `/goal resume` can run a long check and settle the goal without
+            // a turn.
+            self.turn_notifications
+                .extend(goal_change.as_ref().and_then(goal_notification));
             return;
         };
         match reason {
-            EndReason::Completed => {
-                self.turn_outcome = ProgramStatus::Done;
-                self.turn_notifications
-                    .push_back(Notification::TurnCompleted);
-            }
+            EndReason::Completed => match goal_change {
+                // The next turn starts by itself: nothing to come back for.
+                Some(GoalUpdate::Active { .. }) => self.turn_outcome = ProgramStatus::Done,
+                // The turn had ended when the user interrupted the judgement.
+                Some(GoalUpdate::Paused {
+                    by: PausedBy::User, ..
+                }) => self.turn_outcome = ProgramStatus::Idle,
+                change => {
+                    self.turn_outcome = ProgramStatus::Done;
+                    self.turn_notifications.push_back(
+                        change
+                            .as_ref()
+                            .and_then(goal_notification)
+                            .unwrap_or(Notification::TurnCompleted),
+                    );
+                }
+            },
             EndReason::MaxRounds => {
                 self.cells.push(Cell::Note("stopped: max rounds".into()));
                 self.turn_outcome = ProgramStatus::Error;
@@ -1522,7 +1575,9 @@ impl App {
                 ProgramStatus::Waiting(WaitingKind::Approval)
             }
             Some(PendingInteraction::Question(_)) => ProgramStatus::Waiting(WaitingKind::Question),
-            None if self.running => ProgramStatus::Working,
+            None if self.running || matches!(self.goal, Some(GoalUpdate::Active { .. })) => {
+                ProgramStatus::Working
+            }
             None => self.turn_outcome,
         }
     }
@@ -6483,6 +6538,95 @@ pub(crate) mod tests {
         assert_eq!(app.take_notification(None), Some(Notification::TurnFailed));
         app.apply(turn_ended(EndReason::MaxRounds));
         assert_eq!(app.take_notification(None), Some(Notification::MaxRounds));
+    }
+
+    fn goal_updated(update: GoalUpdate) -> AgentEvent {
+        AgentEvent::Core(Event::GoalUpdated(update))
+    }
+
+    fn active_goal(turn: u32) -> GoalUpdate {
+        GoalUpdate::Active {
+            goal: "fix it".into(),
+            turn,
+            max_turns: None,
+        }
+    }
+
+    fn paused_goal(by: PausedBy) -> GoalUpdate {
+        GoalUpdate::Paused {
+            goal: "fix it".into(),
+            turns: 2,
+            by,
+        }
+    }
+
+    /// A goal's turns follow each other: only what ends the run of them is worth
+    /// an alert, and not when the user did it.
+    #[test]
+    fn a_goal_alerts_when_it_stops_not_after_every_turn() {
+        for (last, alert, status) in [
+            (
+                GoalUpdate::Ended(GoalEnd::Met),
+                Some(Notification::GoalMet),
+                ProgramStatus::Done,
+            ),
+            (
+                GoalUpdate::Ended(GoalEnd::Dropped),
+                Some(Notification::GoalDropped),
+                ProgramStatus::Done,
+            ),
+            (
+                paused_goal(PausedBy::Kloop),
+                Some(Notification::GoalPaused),
+                ProgramStatus::Done,
+            ),
+            (paused_goal(PausedBy::User), None, ProgramStatus::Idle),
+        ] {
+            let mut app = App::new("s".into());
+            app.apply(goal_updated(active_goal(1)));
+            app.apply(goal_updated(active_goal(2)));
+            app.apply(turn_ended(EndReason::Completed));
+            assert_eq!(app.take_notification(None), None);
+            assert_eq!(app.program_status(), ProgramStatus::Working);
+
+            app.apply(goal_updated(last.clone()));
+            app.apply(turn_ended(EndReason::Completed));
+            assert_eq!(app.take_notification(None), alert, "{last:?}");
+            assert_eq!(app.take_notification(None), None, "{last:?}");
+            assert_eq!(app.program_status(), status, "{last:?}");
+
+            // Whatever became of the goal, an ordinary turn after it is one.
+            app.apply(turn_ended(EndReason::Completed));
+            assert_eq!(
+                app.take_notification(None),
+                Some(Notification::TurnCompleted),
+                "{last:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_goal_settled_outside_a_turn_or_by_a_failed_one_alerts_once() {
+        // `/goal resume` ran the check and it passed.
+        let mut app = App::new("s".into());
+        app.apply(goal_updated(GoalUpdate::Ended(GoalEnd::Met)));
+        app.apply(AgentEvent::OperationFinished);
+        assert_eq!(app.take_notification(None), Some(Notification::GoalMet));
+
+        // `/goal clear` is the user's own doing.
+        app.apply(goal_updated(active_goal(1)));
+        app.apply(AgentEvent::OperationFinished);
+        app.apply(goal_updated(GoalUpdate::Ended(GoalEnd::Cleared)));
+        app.apply(AgentEvent::OperationFinished);
+        assert_eq!(app.take_notification(None), None);
+        assert_eq!(app.goal, None);
+        assert_eq!(app.program_status(), ProgramStatus::Idle);
+
+        // The failure says more than the pause it caused.
+        app.apply(goal_updated(paused_goal(PausedBy::Kloop)));
+        app.apply(turn_ended(EndReason::Error("boom".into())));
+        assert_eq!(app.take_notification(None), Some(Notification::TurnFailed));
+        assert_eq!(app.take_notification(None), None);
     }
 
     #[test]

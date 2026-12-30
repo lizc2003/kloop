@@ -188,6 +188,64 @@ async fn completion_alert_respects_focus_and_includes_slash_skills() -> Result<(
     Ok(())
 }
 
+/// A goal runs its turns back to back: the row above the composer counts them,
+/// and only the end of the goal reaches the desktop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_goal_shows_where_it_stands_and_alerts_once() -> Result<()> {
+    let _guard = PTY_TEST_LOCK.lock().await;
+    let fixture = ChatFixture::start(vec![
+        sse_text("first half"),
+        sse_text(r#"{"verdict":"not_met","reason":"second half is missing"}"#),
+        sse_text("second half"),
+        sse_text(r#"{"verdict":"limit_reached","reason":"two turns were allowed"}"#),
+        sse_text("resumed work"),
+        sse_text(r#"{"verdict":"met","reason":"both halves are there"}"#),
+    ])
+    .await;
+    let provider_config = format!(
+        "provider = \"openai-compat\"\n\n\
+         [providers.openai-compat]\n\
+         wire_api = \"chat\"\n\
+         base_url = \"{}\"\n\
+         auth_header = {{ Authorization = \"Bearer synthetic-tui-pty-key\" }}\n\
+         model = \"tui-pty-model\"\n\n\
+         [tui]\n\
+         notification = \"osc9\"\n",
+        fixture.uri(),
+    );
+    let mut harness = PtyHarness::spawn_with_options(
+        Path::new(env!("CARGO_BIN_EXE_kloop")),
+        &fixture.uri(),
+        30,
+        100,
+        &PtyOptions {
+            provider_config: Some(&provider_config),
+            ..PtyOptions::default()
+        },
+    )?;
+    wait_for_boot(&mut harness)?;
+
+    harness.write(b"\x1b[O/goal write both halves, or stop after 2 turns\r")?;
+    harness.wait_for_quiescent("goal paused", Duration::from_secs(10), QUIET, |frame| {
+        frame.contains("goal · paused after 2 turns · /goal resume continues · write both halves")
+    })?;
+    let raw = harness.raw();
+    assert!(contains_bytes(&raw, b"\x1b]9;Goal paused\x07"));
+    assert!(!contains_bytes(&raw, b"\x1b]9;Turn completed\x07"));
+    let mark = harness.raw_mark();
+
+    harness.write(b"/goal resume\r")?;
+    harness.wait_for_quiescent("goal met", Duration::from_secs(10), QUIET, |frame| {
+        frame.contains("goal met after 1 turn") && !frame.contains("goal · ")
+    })?;
+    graceful_exit(&mut harness)?;
+    let raw = harness.raw_since(mark);
+    assert!(contains_bytes(&raw, b"\x1b]9;Goal met\x07"));
+    assert!(!contains_bytes(&raw, b"\x1b]9;Turn completed\x07"));
+    assert_eq!(fixture.requests().len(), 6);
+    Ok(())
+}
+
 /// The TUI paints before the MCP handshake and shows the pending server in its
 /// footer; input during that window must not start a turn, so the first turn
 /// still sees the full catalog.

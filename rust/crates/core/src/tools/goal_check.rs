@@ -179,3 +179,52 @@ pub(crate) async fn run_goal_check(
         },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::permissions::ApprovalScope;
+
+    struct Script(Mutex<Vec<Decision>>);
+
+    impl Approver for Script {
+        fn confirm(
+            &self,
+            _request: ConfirmRequest,
+        ) -> Pin<Box<dyn Future<Output = Decision> + Send + '_>> {
+            Box::pin(async move { self.0.lock().unwrap().remove(0) })
+        }
+    }
+
+    /// The evidence in a sandbox prompt differs between runs of one command; the
+    /// directory it asks for is what was answered.
+    #[tokio::test]
+    async fn an_answer_covers_the_same_grant_whatever_the_evidence() {
+        let once = Decision::Allow(ApprovalScope::Once);
+        let user = Arc::new(Script(Mutex::new(vec![once, once, Decision::Deny, once])));
+        let approver = ConsentApprover {
+            consent: Arc::default(),
+            user: user.clone(),
+        };
+        let mut left = Vec::new();
+        for (description, grant, evidence) in [
+            ("sandbox", Some("write /a"), "file-write-create"),
+            ("sandbox", Some("write /a"), "file-write-data"),
+            ("sandbox", Some("write /b"), "file-write-create"),
+            ("full access", None, "unclassified"),
+            ("full access", None, "unclassified"),
+            ("full access", None, "unclassified"),
+        ] {
+            let request = ConfirmRequest {
+                description: description.into(),
+                grant: grant.map(str::to_string),
+                notice: Some(evidence.into()),
+                ..Default::default()
+            };
+            approver.confirm(request).await;
+            left.push(user.0.lock().unwrap().len());
+        }
+        // Asked: /a, not /a again, /b, full access (No), again, then covered.
+        assert_eq!(left, [3, 3, 2, 1, 0, 0]);
+    }
+}

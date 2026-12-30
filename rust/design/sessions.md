@@ -658,7 +658,7 @@ failed `/clear` leaves the old session intact. Rewind builds the branch History
 and provider state before retiring the old session. After the old background
 work stops, any queued approval records flush to the old session's rollout.
 
-**The goal loop** (plan 334, first two slices) lives here too, so no front-end has a
+**The goal loop** (plan 334) lives here too, so no front-end has a
 loop of its own. The driver holds at most one `Goal`; `/goal` only parses, and
 the driver carries the action out. After a turn, still inside `dispatch`, so the
 front-end is busy and the same key interrupts it:
@@ -702,6 +702,12 @@ words. Pausing, clearing or replacing a goal withdraws the one still queued.
 Words the user queued meanwhile are ahead of it. `/clear` drops the goal;
 rewind pauses it and forgets what was allowed and what was judged. The goal itself is not persisted
 yet: a resumed session or a fork has none, and headless does not parse `/goal`.
+
+The driver reports the state as `Event::GoalUpdated` whenever it changes: set,
+going on to the next turn (or waiting for background work), paused, ended. A pause
+says who caused it, the user or kloop, because only the second is news to them. The TUI
+draws its goal row and picks its alerts from this (`tui.md`); the words still
+arrive as notes, which is all plain and the server show.
 
 The front-end keeps its event loop, its cancellation token, and the shape of its
 turn bracket: the TUI's `TurnEnded`, the server's `turn/started` and

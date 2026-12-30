@@ -201,8 +201,46 @@ pub enum Event {
     },
     /// The permission mode changed (e.g. `exit_plan_mode`).
     ModeChanged(Mode),
+    /// The session's `/goal` was set, went on to another turn, paused or ended.
+    /// This is the state; the words for it arrive as an [`Event::Note`] or as the
+    /// command's output.
+    GoalUpdated(GoalUpdate),
     /// A system line that is not model output (compaction, retries, …).
     Note(String),
+}
+
+/// `goal` is the user's own text on one line, cut to a note's length.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GoalUpdate {
+    /// `turn` is the one running or about to start.
+    Active {
+        goal: String,
+        turn: u32,
+        max_turns: Option<u32>,
+    },
+    Paused {
+        goal: String,
+        turns: u32,
+        by: PausedBy,
+    },
+    Ended(GoalEnd),
+}
+
+/// Whether the person at the keyboard just caused the pause. Nobody needs to be
+/// told about something they did themselves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PausedBy {
+    User,
+    Kloop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoalEnd {
+    Met,
+    /// Judged impossible.
+    Dropped,
+    /// By `/goal clear`, or with the session `/clear` left.
+    Cleared,
 }
 
 /// The content of an item. Reasoning carries only its display text — the
@@ -373,6 +411,7 @@ impl Event {
             | Event::ItemDelta { .. }
             | Event::TodoUpdated(_)
             | Event::SteerDelivered { .. }
+            | Event::GoalUpdated(_)
             | Event::Usage(_) => None,
         }
     }

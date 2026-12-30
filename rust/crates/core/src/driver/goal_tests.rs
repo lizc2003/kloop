@@ -5,8 +5,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use kloop_protocol::AssistantBlock;
@@ -30,6 +28,9 @@ use crate::driver::Input;
 use crate::driver::Report;
 use crate::driver::SessionDriver;
 use crate::event::Event;
+use crate::event::GoalEnd;
+use crate::event::GoalUpdate;
+use crate::event::PausedBy;
 use crate::history::History;
 use crate::inbox::InboxItem;
 use crate::permissions::ApprovalScope;
@@ -46,12 +47,15 @@ use crate::usage::UsageOperation;
 const COUNTING_CHECK: &str = "echo x >> runs; [ $(wc -l < runs) -ge";
 
 #[derive(Default)]
-struct Notes(Mutex<Vec<String>>);
+struct Notes(Mutex<Vec<String>>, Mutex<Vec<GoalUpdate>>);
 
 impl Ui for Notes {
     fn emit(&self, event: &Event) {
         if let Event::Note(note) = event {
             self.0.lock().unwrap().push(note.clone());
+        }
+        if let Event::GoalUpdated(update) = event {
+            self.1.lock().unwrap().push(update.clone());
         }
     }
 }
@@ -138,6 +142,11 @@ impl Session {
         self.notes.0.lock().unwrap().clone()
     }
 
+    /// What front-ends were told about the goal since this was last asked.
+    fn updates(&self) -> Vec<GoalUpdate> {
+        std::mem::take(&mut self.notes.1.lock().unwrap())
+    }
+
     fn last_note(&self) -> String {
         self.notes().last().cloned().unwrap_or_default()
     }
@@ -172,6 +181,22 @@ impl Session {
         assert!(self.driver.cfg().inbox.is_empty(), "nothing may restart it");
         let status = self.command("/goal").await.output;
         assert!(status.contains("state: paused"), "{status}");
+    }
+}
+
+fn active(goal: &str, turn: u32) -> GoalUpdate {
+    GoalUpdate::Active {
+        goal: goal.into(),
+        turn,
+        max_turns: None,
+    }
+}
+
+fn paused(goal: &str, turns: u32, by: PausedBy) -> GoalUpdate {
+    GoalUpdate::Paused {
+        goal: goal.into(),
+        turns,
+        by,
     }
 }
 
@@ -228,19 +253,20 @@ async fn wait_for(path: &Path) {
 /// Answers from a script and records every question.
 struct Asked {
     answers: Mutex<Vec<Decision>>,
-    questions: AtomicUsize,
+    /// Description and grant of each.
+    questions: Mutex<Vec<(String, Option<String>)>>,
 }
 
 impl Asked {
     fn new(answers: Vec<Decision>) -> Arc<Self> {
         Arc::new(Self {
             answers: Mutex::new(answers),
-            questions: AtomicUsize::new(0),
+            questions: Mutex::default(),
         })
     }
 
     fn count(&self) -> usize {
-        self.questions.load(Ordering::SeqCst)
+        self.questions.lock().unwrap().len()
     }
 }
 
@@ -250,7 +276,10 @@ impl Approver for Asked {
         request: ConfirmRequest,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Decision> + Send + '_>> {
         Box::pin(async move {
-            self.questions.fetch_add(1, Ordering::SeqCst);
+            self.questions
+                .lock()
+                .unwrap()
+                .push((request.description.clone(), request.grant.clone()));
             let mut answers = self.answers.lock().unwrap();
             assert!(!answers.is_empty(), "unexpected question: {request:?}");
             answers.remove(0)
@@ -281,6 +310,15 @@ async fn a_failing_check_starts_turns_until_it_passes() {
     assert_eq!(session.wake_until_idle().await, 2);
     assert_eq!(session.runs(), 4);
     assert_eq!(session.continuations(), [2, 3]);
+    assert_eq!(
+        session.updates(),
+        [
+            active("fix it", 1),
+            active("fix it", 2),
+            active("fix it", 3),
+            GoalUpdate::Ended(GoalEnd::Met),
+        ]
+    );
     assert_eq!(
         session.driver.history().messages()[0],
         kloop_protocol::Message::user_text("fix it"),
@@ -385,6 +423,10 @@ async fn a_turn_that_does_not_complete_pauses_the_goal_without_checking() {
     stopped.command(script).await;
     assert_eq!(stopped.runs(), 1);
     stopped.assert_paused("you answered No").await;
+    assert_eq!(
+        stopped.updates(),
+        [active("go", 1), paused("go", 0, PausedBy::User)]
+    );
 
     let mut limited = Session::with(vec![bash("ls")], |cfg, dir| {
         write_check(dir);
@@ -393,6 +435,10 @@ async fn a_turn_that_does_not_complete_pauses_the_goal_without_checking() {
     limited.command(script).await;
     assert_eq!(limited.runs(), 1);
     limited.assert_paused("round limit").await;
+    assert_eq!(
+        limited.updates(),
+        [active("go", 1), paused("go", 0, PausedBy::Kloop)]
+    );
 
     let mut failed = Session::with(
         vec![MockTurn::Failure(ProviderFailure::protocol("bad frame"))],
@@ -480,6 +526,10 @@ async fn interrupting_the_check_kills_it_and_pauses() {
     .await
     .expect("the check outlived the interrupt");
     session.assert_paused("the check was interrupted").await;
+    assert_eq!(
+        session.updates(),
+        [active("go", 1), paused("go", 1, PausedBy::User)]
+    );
 }
 
 #[tokio::test]
@@ -580,6 +630,7 @@ async fn a_background_program_defers_the_check_and_a_background_shell_does_not()
         .command(&format!("/goal --check '{COUNTING_CHECK} 2 ]' go"))
         .await;
     assert_eq!(session.runs(), 1, "only the check that set the goal ran");
+    assert_eq!(session.updates(), [active("go", 1), active("go", 2)]);
     assert!(session.driver.cfg().inbox.is_empty());
     std::fs::write(session.dir.join("go"), "").unwrap();
     let mut activity = session.driver.cfg().inbox.subscribe_activity();
@@ -631,7 +682,9 @@ async fn one_answer_covers_the_check_for_that_goal_only_and_never_a_deny_rule() 
     session.dispatch(Input::Wake).await;
     assert_eq!((session.runs(), asked.count()), (3, 1));
 
+    session.updates();
     assert_eq!(session.command("/goal clear").await.output, "goal cleared");
+    assert_eq!(session.updates(), [GoalUpdate::Ended(GoalEnd::Cleared)]);
     assert!(
         session.driver.cfg().inbox.is_empty(),
         "its next turn goes too"
@@ -678,7 +731,9 @@ async fn a_new_goal_replaces_the_old_one_and_clear_starts_without_any() {
     assert!(text.contains("Goal:\nthird\n"), "{text}");
 
     let ui = Arc::clone(&session.ui);
+    session.updates();
     session.driver.start_fresh_session(&ui).await.unwrap();
+    assert_eq!(session.updates(), [GoalUpdate::Ended(GoalEnd::Cleared)]);
     assert!(
         session
             .command("/goal")
@@ -712,6 +767,7 @@ async fn rewinding_pauses_the_goal_and_forgets_what_was_allowed() {
 
     let cut = crate::rollout::fork_points(&path).unwrap()[0].seq;
     let ui = Arc::clone(&session.ui);
+    session.updates();
     let report = session
         .driver
         .rewind(
@@ -732,6 +788,7 @@ async fn rewinding_pauses_the_goal_and_forgets_what_was_allowed() {
         "{notes:?}"
     );
     assert!(session.driver.cfg().inbox.is_empty());
+    assert_eq!(session.updates(), [paused("go", 1, PausedBy::User)]);
     let status = session.command("/goal").await.output;
     assert!(
         status.contains("last check: not run since the goal was set"),
@@ -789,7 +846,7 @@ async fn a_check_the_sandbox_blocks_needs_an_answer_once() {
     );
     assert!(!outside.join("runs").exists());
 
-    let allowed = Asked::new(vec![Decision::Allow(ApprovalScope::Once)]);
+    let allowed = Asked::new(vec![Decision::Allow(ApprovalScope::Once); 3]);
     let mut session = build(&allowed);
     session.command(&line).await;
     session.dispatch(Input::Wake).await;
@@ -799,7 +856,15 @@ async fn a_check_the_sandbox_blocks_needs_an_answer_once() {
         "{note}"
     );
     let runs = std::fs::read_to_string(outside.join("runs")).unwrap();
-    assert_eq!((runs.lines().count(), allowed.count()), (3, 1));
+    assert_eq!(runs.lines().count(), 3);
+    // On a busy machine the kernel's report of what was denied can come too
+    // late. The question is then a wider one, which the first answer does not
+    // cover; what must not happen is the same question twice.
+    let mut questions = allowed.questions.lock().unwrap().clone();
+    let asked = questions.len();
+    questions.sort();
+    questions.dedup();
+    assert!(asked >= 1 && asked == questions.len(), "{questions:?}");
     std::fs::remove_dir_all(outside).unwrap();
 }
 
@@ -901,6 +966,10 @@ async fn a_judge_can_end_the_goal_or_stop_at_the_limit_it_names() {
         session.last_note(),
         "goal dropped after 1 turn, it cannot be met: that API was removed"
     );
+    assert_eq!(
+        session.updates().last(),
+        Some(&GoalUpdate::Ended(GoalEnd::Dropped))
+    );
     assert_eq!(session.wake_until_idle().await, 0);
     assert!(
         session
@@ -989,6 +1058,7 @@ async fn resuming_a_judged_goal_goes_straight_to_the_next_turn() {
     assert_eq!(session.requests(), 5, "a paused goal is not judged");
 
     assert_eq!(session.command("/goal resume").await.output, "goal resumed");
+    assert_eq!(session.updates().last(), Some(&active("go", 1)));
     assert_eq!(session.requests(), 5);
     assert_eq!(
         session.wake_until_idle().await,

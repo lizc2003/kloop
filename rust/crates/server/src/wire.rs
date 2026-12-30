@@ -351,6 +351,8 @@ pub fn project_event(ev: &Event, turn_id: u64) -> Option<(&'static str, Value)> 
         // The todo snapshot is an internal TUI projection. todo_write keeps
         // their ordinary tool_call lifecycle, with no public list notification.
         Event::TodoUpdated(_) => None,
+        // A goal has no wire of its own yet: its notes say what happened to it.
+        Event::GoalUpdated(_) => None,
         // A mode change has no dedicated wire in slice 1 (config/model is a
         // slice-4 read surface); it and plain notes surface as a `note`.
         Event::Note(_) | Event::ModeChanged(_) => {

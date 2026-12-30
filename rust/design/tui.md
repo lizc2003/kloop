@@ -104,7 +104,8 @@ dropped (the body of an HTTP error is only bounded at 64 KiB upstream).
 **Terminal attention signals (plan 304)** travel outside the frame writer,
 between draws, and never carry the subject of a prompt: only a category
 (`Waiting for approval: Bash command`, `Turn completed`, `Turn failed`,
-`Stopped: max rounds reached`). The TUI enables focus reporting (CSI 1004) and
+`Stopped: max rounds reached`, `Goal met`, `Goal paused`,
+`Goal dropped: it cannot be met`). The TUI enables focus reporting (CSI 1004) and
 treats a terminal that never reports it as unfocused. The input thread publishes
 the latest focus independently of key events. The UI reads it just before
 delivering alerts, after processing the agent event batch. A turn ending
@@ -114,7 +115,18 @@ Ctrl+C, or a No stays silent. If the user leaves while a batch still needs its
 first alert, the notification describes the panel currently waiting for input.
 The worker reports a turn outcome for model turns, including an autowake or a
 slash skill that ran the model. Ordinary slash commands, rewinds, and empty
-autowakes clear the busy state with `OperationFinished`. `[tui] notification` picks the transport —
+autowakes clear the busy state with `OperationFinished`.
+
+While a `/goal` is active (plan 334) its turns run back to back, so a completed
+one that leads to another stays silent, and the alert comes when the goal stops:
+met, dropped as impossible, or paused by kloop. It takes the place of
+`Turn completed`. A failed turn or one that hit the round limit also pauses the
+goal and keeps its own, more specific alert. What the user just did themselves is
+silent: `/goal clear`, or a pause from an interrupt, a No or a rewind.
+`/goal resume` can settle a goal without a turn, so its `OperationFinished`
+alerts too.
+
+`[tui] notification` picks the transport —
 `auto` (default), `bell`, `osc9`, `osc99`, `osc777`, or `off`. `auto` uses
 OSC 9 for iTerm2/WezTerm/Warp, kitty's OSC 99 (title chunk, body chunk, focus
 close, grouped by the process id so sessions do not replace each other), OSC
@@ -129,7 +141,7 @@ fails. Explicit OSC settings use DCS passthrough inside tmux.
 The tab carries the same lifecycle separately from the desktop signal:
 `Working` (orange), `Waiting` for an approval or question (blue), `Done`
 (green), and `Error` (red), cleared when the process exits or the user ends a
-turn. Direct iTerm2 3.7+ sessions get OSC 21337 (`status`, `indicator`,
+turn. An active goal keeps it at `Working` between turns. Direct iTerm2 3.7+ sessions get OSC 21337 (`status`, `indicator`,
 `detail`); every terminal gets OSC 7501 (`state=working|blocked|done|error|
 clear:app=kloop`, with `kind=permission|question` while blocked), which unknown
 terminals ignore. `[tui] tab_status = false` turns both off.
@@ -602,6 +614,13 @@ When the turn stops, that same clock stamps a **closing rule** into the transcri
 (plan 114): a dim full-width `── Worked for 12m05s ───…`. A turn that simply stops
 producing output leaves the screen looking like it is still working; this is where
 the eye stops, and once both turns are in scrollback it is the seam between them.
+
+While the session has a `/goal` (plan 334), one dim row stays above the composer,
+below the status line when there is one: `goal · turn 3 of at most 10 · <goal>`, or
+`goal · paused after 2 turns · /goal resume continues · <goal>`. Where it stands
+comes first because the goal's text is what a narrow terminal cuts. The row is
+live chrome with its height reserved like the todo rows; it yields to a panel, a
+picker or a popup, and to the transcript on a very short terminal.
 
 `--resume` replays the saved session into the tail (user/assistant text plus
 tool status rows re-derived from the recorded tool_use/tool_result pairs); a
