@@ -200,15 +200,19 @@ fn random_token() -> Result<String> {
 // Discovery (RFC 9728 protected-resource → RFC 8414 authorization-server)
 // ---------------------------------------------------------------------------
 
-/// Step 1: where the protected-resource metadata (PRM) may be. The
-/// `WWW-Authenticate: … resource_metadata="…"` on an unauthenticated 401
-/// decides (RFC 9728); absent that, the well-known URLs, the one for this
-/// endpoint before the origin's.
-async fn prm_candidates(http: &reqwest::Client, server: &Url) -> Result<Vec<String>> {
+/// Step 1: find a usable protected-resource metadata document (PRM) and return
+/// its first authorization server and advertised scopes. The addresses named by
+/// `WWW-Authenticate: … resource_metadata="…"` come first (RFC 9728), then the
+/// well-known URLs, the one for this endpoint before the origin's. An address
+/// that yields nothing usable never ends the search. The error lists them all.
+async fn stated_issuer(
+    http: &reqwest::Client,
+    server: &Url,
+) -> Result<(String, Option<Vec<String>>)> {
     // A real MCP request comes first: many servers answer GET with a bare 405.
-    // This one opens no session, and authentication precedes the question
-    // whether the server knows the method.
-    let method = "server/discover";
+    // It needs no session, and listing tools is likelier to be protected than
+    // `server/discover`, which a server may leave public.
+    let method = "tools/list";
     let params = crate::modern::with_meta(json!({}));
     let post = http
         .post(server.clone())
@@ -216,17 +220,42 @@ async fn prm_candidates(http: &reqwest::Client, server: &Url) -> Result<Vec<Stri
         .headers(crate::http::modern_headers(method, &params, &[])?)
         .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}));
     let get = http.get(server.clone()).header(ACCEPT, "application/json");
-    for request in [post, get] {
-        if let Ok(resp) = request.send().await
-            && let Some(header) = resp
-                .headers()
-                .get("www-authenticate")
-                .and_then(|v| v.to_str().ok())
-            && let Some(url) = parse_resource_metadata(header)
-        {
-            return Ok(vec![url]);
+
+    let mut tried = Vec::new();
+    let mut unusable = Vec::new();
+    for request in [Some(post), Some(get), None] {
+        let candidates = match request {
+            Some(request) => match request.send().await {
+                Ok(resp) => challenged_metadata_urls(resp.headers()),
+                Err(_) => Vec::new(),
+            },
+            None => well_known_metadata_urls(server),
+        };
+        for candidate in candidates {
+            if tried.contains(&candidate) {
+                continue;
+            }
+            match fetch_prm(http, &candidate, server).await {
+                Ok(stated) => return Ok(stated),
+                Err(error) => unusable.push(format!("{}: {error}", shown_url(&candidate))),
+            }
+            tried.push(candidate);
         }
     }
+    bail!("{}", unusable.join("; "))
+}
+
+/// Every address the challenges name. Each scheme may have a field of its own
+/// (RFC 9110 §11.6.1), so `Basic` can precede the `Bearer` that has it.
+fn challenged_metadata_urls(headers: &reqwest::header::HeaderMap) -> Vec<String> {
+    headers
+        .get_all("www-authenticate")
+        .iter()
+        .filter_map(|value| parse_resource_metadata(value.to_str().ok()?))
+        .collect()
+}
+
+fn well_known_metadata_urls(server: &Url) -> Vec<String> {
     let root = format!(
         "{}/.well-known/oauth-protected-resource",
         server.origin().ascii_serialization()
@@ -237,11 +266,22 @@ async fn prm_candidates(http: &reqwest::Client, server: &Url) -> Result<Vec<Stri
     if let Some(query) = server.query() {
         own = format!("{own}?{query}");
     }
-    Ok(if own == root {
-        vec![root]
-    } else {
-        vec![own, root]
-    })
+    vec![own, root]
+}
+
+/// A URL from a server, for an error message: a query may be a signature and
+/// user info a password, so neither is shown.
+fn shown_url(url: &str) -> String {
+    let Ok(url) = Url::parse(url) else {
+        return "an invalid URL".to_string();
+    };
+    let query = if url.query().is_some() { "?…" } else { "" };
+    let shown = format!(
+        "{}{}{query}",
+        url.origin().ascii_serialization(),
+        url.path()
+    );
+    kloop_protocol::clip_chars(&shown, 300, "…").into_owned()
 }
 
 /// Whether a metadata document speaks for this endpoint: it must name the
@@ -286,18 +326,20 @@ async fn fetch_prm(
         .get(prm_url)
         .header(ACCEPT, "application/json")
         .send()
-        .await?
-        .error_for_status()?
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        // The caller names the address, without its query.
+        .map_err(reqwest::Error::without_url)?
         .json()
         .await
         .context("protected-resource metadata is not JSON")?;
-    if !doc["resource"]
+    let resource = doc["resource"]
         .as_str()
-        .is_some_and(|resource| covers_endpoint(resource, server))
-    {
+        .context("protected-resource metadata has no resource")?;
+    if !covers_endpoint(resource, server) {
         bail!(
-            "{prm_url}: metadata is for resource {}, not for this server",
-            doc["resource"]
+            "metadata is for {}, not for this server",
+            shown_url(resource)
         );
     }
     let issuer = doc["authorization_servers"][0]
@@ -357,7 +399,7 @@ async fn fetch_as_metadata(http: &reqwest::Client, issuers: &[&str]) -> Result<A
                 Err(e) => last_err = Some(anyhow!("{candidate}: invalid JSON: {e}")),
             },
             Ok(resp) => last_err = Some(anyhow!("{candidate}: {}", resp.status())),
-            Err(e) => last_err = Some(anyhow!("{candidate}: {e}")),
+            Err(e) => last_err = Some(anyhow!("{candidate}: {}", e.without_url())),
         }
     }
     // The likelier cause than a later variant's 404.
@@ -411,7 +453,7 @@ fn validate_endpoint(field: &str, value: &str) -> Result<()> {
 /// nested form (`https://h/tenant/.well-known/…`); for a bare origin just the
 /// two root variants.
 fn as_metadata_candidates(issuer: &str) -> Result<Vec<String>> {
-    let url = Url::parse(issuer).with_context(|| format!("invalid issuer url '{issuer}'"))?;
+    let url = Url::parse(issuer).with_context(|| format!("invalid issuer url {issuer:?}"))?;
     let origin = url.origin().ascii_serialization();
     let path = url.path().trim_end_matches('/');
     let well_known = ["oauth-authorization-server", "openid-configuration"];
@@ -831,24 +873,16 @@ async fn discover(
     server_url: &str,
 ) -> Result<(AuthServerMetadata, Option<Vec<String>>)> {
     let server = Url::parse(server_url).with_context(|| format!("invalid url '{server_url}'"))?;
-    let mut unusable = Vec::new();
-    for candidate in prm_candidates(http, &server).await? {
-        match fetch_prm(http, &candidate, &server).await {
-            Err(error) => unusable.push(error.to_string()),
-            Ok((issuer, scopes)) => {
-                return Ok((fetch_as_metadata(http, &[&issuer]).await?, scopes));
-            }
-        }
-    }
+    let unusable = match stated_issuer(http, &server).await {
+        Ok((issuer, scopes)) => return Ok((fetch_as_metadata(http, &[&issuer]).await?, scopes)),
+        Err(error) => error,
+    };
     // Nobody stated this issuer; it is our guess from the URL, and a root
     // issuer is commonly spelled either way. Both have the same metadata URL.
     let origin = server.origin().ascii_serialization();
     let meta = fetch_as_metadata(http, &[&origin, &format!("{origin}/")])
         .await
-        .map_err(|error| {
-            let unusable = unusable.join("; ");
-            anyhow!("{error} (no usable protected-resource metadata: {unusable})")
-        })?;
+        .map_err(|error| anyhow!("{error} (no usable protected-resource metadata: {unusable})"))?;
     Ok((meta, None))
 }
 
@@ -2009,23 +2043,88 @@ mod tests {
         Ok(meta.issuer.replace(&server.uri(), ""))
     }
 
-    /// GET is a bare 405, and the document is at an address only the challenge
-    /// to a real MCP request gives away.
+    /// A 401 to `verb` on `/mcp` that offers `Basic` in a field of its own
+    /// before the `Bearer` one naming `metadata`.
+    fn challenge(verb: &str, metadata: &str) -> Mock {
+        let bearer = format!("Bearer resource_metadata=\"{metadata}\"");
+        Mock::given(method(verb)).and(path("/mcp")).respond_with(
+            ResponseTemplate::new(401)
+                .append_header("www-authenticate", "Basic realm=\"r\"")
+                .append_header("www-authenticate", bearer.as_str()),
+        )
+    }
+
+    /// `server/discover` is public, GET is not served, and the document is at
+    /// an address only the challenge to a protected request gives away.
     #[tokio::test]
-    async fn a_challenge_sent_only_to_post_is_enough() {
+    async fn a_challenge_sent_only_to_a_protected_post_is_enough() {
         let server = MockServer::start().await;
         let base = server.uri();
-        let challenge = format!("Bearer resource_metadata=\"{base}/elsewhere\"");
         Mock::given(method("POST"))
-            .and(path("/mcp"))
             .and(wiremock::matchers::header("mcp-method", "server/discover"))
-            .respond_with(
-                ResponseTemplate::new(401).insert_header("www-authenticate", challenge.as_str()),
-            )
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        challenge("POST", &format!("{base}/elsewhere"))
             .mount(&server)
             .await;
         serve_resource(&server, "/elsewhere", format!("{base}/mcp"), "as").await;
         assert_eq!(discovered_issuer(&server, "/mcp").await.unwrap(), "/as");
+    }
+
+    /// The address in the first challenge is gone or has another resource's
+    /// document. The one in the answer to GET and the well-known one still count.
+    #[tokio::test]
+    async fn an_unusable_challenged_address_does_not_end_the_search() {
+        let well_known = "/.well-known/oauth-protected-resource/mcp";
+        for stale in ["/gone", "/foreign"] {
+            for good in ["/good", well_known] {
+                let server = MockServer::start().await;
+                let base = server.uri();
+                serve_resource(&server, "/foreign", format!("{base}/other"), "wrong").await;
+                serve_resource(&server, good, format!("{base}/mcp"), "right").await;
+                challenge("POST", &format!("{base}{stale}"))
+                    .mount(&server)
+                    .await;
+                if good == "/good" {
+                    challenge("GET", &format!("{base}{good}"))
+                        .mount(&server)
+                        .await;
+                }
+                let issuer = discovered_issuer(&server, "/mcp").await.unwrap();
+                assert_eq!(issuer, "/right", "{stale} {good}");
+            }
+        }
+    }
+
+    /// Each unusable address is named once, without what its query may hold.
+    #[tokio::test]
+    async fn failed_discovery_names_addresses_without_their_queries() {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        // The well-known address is challenged with, too, and then not repeated.
+        let own = "/.well-known/oauth-protected-resource/mcp?key=SECRET";
+        serve_resource(&server, own, format!("{base}/other"), "wrong").await;
+        for (verb, at) in [("POST", own), ("GET", "/foreign?sig=SECRET")] {
+            challenge(verb, &format!("{base}{at}")).mount(&server).await;
+        }
+        let other = format!("{}/other?sig=SECRET", base.replace("//", "//u:SECRET@"));
+        serve_resource(&server, "/foreign?sig=SECRET", other, "wrong").await;
+        let error = discovered_issuer(&server, "/mcp?key=SECRET")
+            .await
+            .unwrap_err();
+        let error = format!("{error:#}").replace(&base, "");
+        let not_found = "HTTP status client error (404 Not Found)";
+        let prm = "/.well-known/oauth-protected-resource";
+        assert_eq!(
+            error,
+            format!(
+                "/.well-known/openid-configuration: 404 Not Found (no usable \
+                 protected-resource metadata: {prm}/mcp?…: metadata is for \
+                 /other, not for this server; /foreign?…: metadata is for \
+                 /other?…, not for this server; {prm}: {not_found})"
+            )
+        );
     }
 
     /// The query tells tenants apart, in the address asked and in the name

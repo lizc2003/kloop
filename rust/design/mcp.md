@@ -143,11 +143,7 @@ Linear, Notion) authenticate a user. Log in once:
 kloop mcp login github
 ```
 
-This runs two-step discovery (RFC 9728 → RFC 8414: the server's `401
-WWW-Authenticate` header names the first document, asked for with an
-unauthenticated `server/discover` POST and then a GET, since many servers answer
-GET with a bare 405; without one, the well-known URL for the endpoint's own path
-and query is tried before the origin's), registers a client if none is preconfigured
+This runs two-step discovery (RFC 9728 → RFC 8414), registers a client if none is preconfigured
 (RFC 7591 dynamic client registration), opens your browser to authorize with
 PKCE (S256) + a CSRF `state`, catches the redirect on a loopback listener, and
 saves the token to `~/.kloop/mcp-oauth.json` (mode `0600`, keyed by
@@ -165,6 +161,11 @@ metadata cannot steer the hand-off into a local handler or share mount. The CLI
 builds the opener command through the same check and hands the OS the parsed
 URL, not the raw string, so parsing quirks cannot make it open a different
 address than the one that was validated.
+
+受保护资源元数据的地址按顺序逐个试，前一个拿不到可用的文档就换下一个：不带凭据的 `tools/list` POST 得到的质询，GET 得到的质询，
+端点自己路径和查询参数的 well-known 地址，源站的 well-known 地址。POST 在前，因为很多服务器对 GET 只回 405；用 `tools/list`，因为
+服务器可能公开 `server/discover`。只保护具体操作、又只在那时才给出地址的服务器仍找不到，探测不能去调用工具。一个 401 可以有多个
+`WWW-Authenticate` 字段，每个都看。全都不行时，报错列出每个地址和原因，不显示 URL 里的查询参数和用户信息。
 
 受保护资源元数据的 `resource` 必须是这个端点或它的源站（只容忍末尾 `/` 的差别），缺失或指向别处就不用这份文档，换下一个地址：
 否则别的资源的文档会替我们选授权服务器。规范还要求 `resource` 与查询的地址一一对应，这里没有照做，因为公开服务器常在源站地址
