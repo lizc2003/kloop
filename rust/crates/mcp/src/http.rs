@@ -107,7 +107,7 @@ impl<'a> Outgoing<'a> {
 
 /// The headers that repeat a handshake-free request's body. They are read from
 /// that body, so the two cannot disagree.
-fn modern_headers(
+pub(crate) fn modern_headers(
     method: &str,
     params: &Value,
     param_headers: &[(String, String)],
@@ -881,10 +881,16 @@ impl Transport for HttpTransport {
                 // reply (even an error) and an unreplayable attempt are done.
                 cancel.time_out();
             }
-            // "No such method" also settles what the catalog is: empty.
+            // "No such method" also settles what the catalog is, unless this
+            // session declared tools: empty.
             let listed = match &outcome {
                 Ok(result) => result.is_some(),
-                Err(PostError::Other(error)) => crate::is_method_not_found(error),
+                Err(PostError::Other(error)) => {
+                    crate::is_method_not_found(error)
+                        && !self
+                            .recovered_capabilities()
+                            .is_some_and(|capabilities| capabilities.tools)
+                }
                 Err(_) => false,
             };
             if method == "tools/list" && listed {
@@ -944,6 +950,10 @@ impl Transport for HttpTransport {
                 _ => Err(error),
             }
         })
+    }
+
+    fn recovered_capabilities(&self) -> Option<crate::McpServerCapabilities> {
+        self.reinit_capabilities.lock().unwrap().clone()
     }
 
     fn has_headers(&self) -> bool {
@@ -1629,9 +1639,16 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
     }
 
     /// A server without tools answers the listing that ends a session recovery
-    /// with "no such method". That must unblock its resources all the same.
+    /// with "no such method". That must unblock its resources all the same, and
+    /// what counts is what the new session declares, not the first one.
     #[tokio::test]
-    async fn session_recovery_completes_without_tools() {
+    async fn session_recovery_goes_by_the_new_capabilities() {
+        for (tools_before, tools_after) in [(false, false), (true, false), (false, true)] {
+            recover_session(tools_before, tools_after).await;
+        }
+    }
+
+    async fn recover_session(tools_before: bool, tools_after: bool) {
         let server = MockServer::start().await;
         let sessions = AtomicU64::new(0);
         Mock::given(method("POST"))
@@ -1645,10 +1662,15 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
                 match body["method"].as_str().unwrap() {
                     "initialize" => {
                         let session = sessions.fetch_add(1, Ordering::SeqCst);
+                        let has_tools = [tools_before, tools_after][session as usize];
+                        let capabilities = if has_tools {
+                            json!({"resources": {}, "tools": {}})
+                        } else {
+                            json!({"resources": {}})
+                        };
                         reply(
                             "result",
-                            json!({"protocolVersion": "2025-06-18",
-                                   "capabilities": {"resources": {}}}),
+                            json!({"protocolVersion": "2025-06-18", "capabilities": capabilities}),
                         )
                         .insert_header("mcp-session-id", format!("s{session}").as_str())
                     }
@@ -1667,11 +1689,12 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             .await;
         let client = client(server.uri(), BTreeMap::new());
         client.initialize().await.unwrap();
-        assert!(client.list_tools().await.unwrap().is_empty());
+        assert_eq!(client.list_tools().await.is_err(), tools_before);
         let expired = client.read_resource("x:/a").await.unwrap_err();
         assert!(expired.downcast_ref::<McpSessionReinitialized>().is_some());
-        assert!(client.list_tools().await.unwrap().is_empty());
-        client.read_resource("x:/a").await.unwrap();
+        assert_eq!(client.list_tools().await.is_err(), tools_after);
+        // A listing that failed leaves the recovery unfinished.
+        assert_eq!(client.read_resource("x:/a").await.is_err(), tools_after);
     }
 
     /// Some servers reject a stale session with a 400. Only a session-bearing

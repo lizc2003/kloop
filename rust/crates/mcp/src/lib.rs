@@ -530,6 +530,11 @@ pub(crate) trait Transport: Send + Sync {
         self.request(method, params, timeout)
     }
 
+    /// The capabilities of the current session, once it is not the first one.
+    fn recovered_capabilities(&self) -> Option<McpServerCapabilities> {
+        None
+    }
+
     /// Whether tool parameters can be repeated as headers. Without headers the
     /// annotations asking for it are ignored, as the spec allows.
     fn has_headers(&self) -> bool {
@@ -730,8 +735,12 @@ impl McpClient {
         }))
     }
 
+    /// What the server declared last: a recovered session replaces the answer
+    /// of the first handshake.
     pub fn capabilities(&self) -> McpServerCapabilities {
-        self.capabilities.lock().unwrap().clone()
+        self.transport
+            .recovered_capabilities()
+            .unwrap_or_else(|| self.capabilities.lock().unwrap().clone())
     }
 
     pub fn subscribe_notifications(

@@ -202,34 +202,61 @@ fn random_token() -> Result<String> {
 
 /// Step 1: where the protected-resource metadata (PRM) may be. The
 /// `WWW-Authenticate: … resource_metadata="…"` on an unauthenticated 401
-/// decides (RFC 9728); absent that, the well-known URLs, the one for the
-/// endpoint's own path before the origin's. Servers may answer GET with a bare
-/// 405, which leaves only the latter.
-async fn prm_candidates(http: &reqwest::Client, server_url: &str) -> Result<Vec<String>> {
-    let resp = http
-        .get(server_url)
-        .header(ACCEPT, "application/json")
-        .send()
-        .await;
-    if let Ok(resp) = resp
-        && let Some(header) = resp
-            .headers()
-            .get("www-authenticate")
-            .and_then(|v| v.to_str().ok())
-        && let Some(url) = parse_resource_metadata(header)
-    {
-        return Ok(vec![url]);
+/// decides (RFC 9728); absent that, the well-known URLs, the one for this
+/// endpoint before the origin's.
+async fn prm_candidates(http: &reqwest::Client, server: &Url) -> Result<Vec<String>> {
+    // A real MCP request comes first: many servers answer GET with a bare 405.
+    // This one opens no session, and authentication precedes the question
+    // whether the server knows the method.
+    let method = "server/discover";
+    let params = crate::modern::with_meta(json!({}));
+    let post = http
+        .post(server.clone())
+        .header(ACCEPT, "application/json, text/event-stream")
+        .headers(crate::http::modern_headers(method, &params, &[])?)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}));
+    let get = http.get(server.clone()).header(ACCEPT, "application/json");
+    for request in [post, get] {
+        if let Ok(resp) = request.send().await
+            && let Some(header) = resp
+                .headers()
+                .get("www-authenticate")
+                .and_then(|v| v.to_str().ok())
+            && let Some(url) = parse_resource_metadata(header)
+        {
+            return Ok(vec![url]);
+        }
     }
     let root = format!(
         "{}/.well-known/oauth-protected-resource",
-        origin_of(server_url)?
+        server.origin().ascii_serialization()
     );
-    let url = Url::parse(server_url)?;
-    let path = url.path().trim_end_matches('/');
-    Ok(if path.is_empty() {
+    // RFC 9728 §3.1: inserted before the path and query, which may be what
+    // tells tenants apart.
+    let mut own = format!("{root}{}", server.path().trim_end_matches('/'));
+    if let Some(query) = server.query() {
+        own = format!("{own}?{query}");
+    }
+    Ok(if own == root {
         vec![root]
     } else {
-        vec![format!("{root}{path}"), root]
+        vec![own, root]
+    })
+}
+
+/// Whether a metadata document speaks for this endpoint: it must name the
+/// endpoint or the endpoint's whole origin. RFC 9728 §3.3 allows only the one
+/// that matches where the document was found, but public servers serve the
+/// endpoint's document at the origin's URL, and the official SDK takes the
+/// origin's name anywhere. Any other name means the document would pick the
+/// authorization server of somebody else's resource.
+fn covers_endpoint(resource: &str, server: &Url) -> bool {
+    fn parts(url: &Url) -> (url::Origin, &str, Option<&str>) {
+        (url.origin(), url.path().trim_end_matches('/'), url.query())
+    }
+    Url::parse(resource).is_ok_and(|resource| {
+        let named = parts(&resource);
+        named == parts(server) || named == (server.origin(), "", None)
     })
 }
 
@@ -250,7 +277,11 @@ fn parse_resource_metadata(header: &str) -> Option<String> {
 
 /// Step 2: GET the PRM document and take its first authorization server, plus
 /// any `scopes_supported` it advertises.
-async fn fetch_prm(http: &reqwest::Client, prm_url: &str) -> Result<(String, Option<Vec<String>>)> {
+async fn fetch_prm(
+    http: &reqwest::Client,
+    prm_url: &str,
+    server: &Url,
+) -> Result<(String, Option<Vec<String>>)> {
     let doc: Value = http
         .get(prm_url)
         .header(ACCEPT, "application/json")
@@ -260,6 +291,15 @@ async fn fetch_prm(http: &reqwest::Client, prm_url: &str) -> Result<(String, Opt
         .json()
         .await
         .context("protected-resource metadata is not JSON")?;
+    if !doc["resource"]
+        .as_str()
+        .is_some_and(|resource| covers_endpoint(resource, server))
+    {
+        bail!(
+            "{prm_url}: metadata is for resource {}, not for this server",
+            doc["resource"]
+        );
+    }
     let issuer = doc["authorization_servers"][0]
         .as_str()
         .context("protected-resource metadata has no authorization_servers")?
@@ -790,15 +830,25 @@ async fn discover(
     http: &reqwest::Client,
     server_url: &str,
 ) -> Result<(AuthServerMetadata, Option<Vec<String>>)> {
-    for candidate in prm_candidates(http, server_url).await? {
-        if let Ok((issuer, scopes)) = fetch_prm(http, &candidate).await {
-            return Ok((fetch_as_metadata(http, &[&issuer]).await?, scopes));
+    let server = Url::parse(server_url).with_context(|| format!("invalid url '{server_url}'"))?;
+    let mut unusable = Vec::new();
+    for candidate in prm_candidates(http, &server).await? {
+        match fetch_prm(http, &candidate, &server).await {
+            Err(error) => unusable.push(error.to_string()),
+            Ok((issuer, scopes)) => {
+                return Ok((fetch_as_metadata(http, &[&issuer]).await?, scopes));
+            }
         }
     }
     // Nobody stated this issuer; it is our guess from the URL, and a root
     // issuer is commonly spelled either way. Both have the same metadata URL.
-    let origin = origin_of(server_url)?;
-    let meta = fetch_as_metadata(http, &[&origin, &format!("{origin}/")]).await?;
+    let origin = server.origin().ascii_serialization();
+    let meta = fetch_as_metadata(http, &[&origin, &format!("{origin}/")])
+        .await
+        .map_err(|error| {
+            let unusable = unusable.join("; ");
+            anyhow!("{error} (no usable protected-resource metadata: {unusable})")
+        })?;
     Ok((meta, None))
 }
 
@@ -822,13 +872,6 @@ fn choose_scope(
         }
     }
     None
-}
-
-fn origin_of(url: &str) -> Result<String> {
-    Ok(Url::parse(url)
-        .with_context(|| format!("invalid url '{url}'"))?
-        .origin()
-        .ascii_serialization())
 }
 
 fn string_array(value: &Value) -> Option<Vec<String>> {
@@ -1784,6 +1827,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/.well-known/oauth-protected-resource"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "resource": format!("{base}/mcp"),
                 "authorization_servers": [format!("{base}/tenant")],
                 "scopes_supported": ["mcp.read"],
             })))
@@ -1923,6 +1967,7 @@ mod tests {
             Mock::given(method("GET"))
                 .and(path(at))
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "resource": format!("{base}/v1/mcp"),
                     "authorization_servers": [format!("{base}/tenant")],
                 })))
                 .mount(&server)
@@ -1937,6 +1982,108 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(meta.issuer, format!("{base}/{found}"), "{at}");
+        }
+    }
+
+    /// Serves resource metadata for `resource` at exactly `at` (path and
+    /// query), pointing at the authorization server `{base}/{tenant}`.
+    async fn serve_resource(server: &MockServer, at: &str, resource: String, tenant: &str) {
+        let base = server.uri();
+        let at = at.to_string();
+        let issuer = format!("{base}/{tenant}");
+        let well_known = format!("/.well-known/oauth-authorization-server/{tenant}");
+        serve_metadata(server, &well_known, json!(issuer)).await;
+        Mock::given(method("GET"))
+            .and(move |request: &wiremock::Request| request.url[url::Position::BeforePath..] == *at)
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "resource": resource,
+                "authorization_servers": [issuer],
+            })))
+            .mount(server)
+            .await;
+    }
+
+    async fn discovered_issuer(server: &MockServer, endpoint: &str) -> Result<String> {
+        let url = format!("{}{endpoint}", server.uri());
+        let (meta, _) = discover(&reqwest::Client::new(), &url).await?;
+        Ok(meta.issuer.replace(&server.uri(), ""))
+    }
+
+    /// GET is a bare 405, and the document is at an address only the challenge
+    /// to a real MCP request gives away.
+    #[tokio::test]
+    async fn a_challenge_sent_only_to_post_is_enough() {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        let challenge = format!("Bearer resource_metadata=\"{base}/elsewhere\"");
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .and(wiremock::matchers::header("mcp-method", "server/discover"))
+            .respond_with(
+                ResponseTemplate::new(401).insert_header("www-authenticate", challenge.as_str()),
+            )
+            .mount(&server)
+            .await;
+        serve_resource(&server, "/elsewhere", format!("{base}/mcp"), "as").await;
+        assert_eq!(discovered_issuer(&server, "/mcp").await.unwrap(), "/as");
+    }
+
+    /// The query tells tenants apart, in the address asked and in the name
+    /// the document must carry.
+    #[tokio::test]
+    async fn resource_metadata_lookup_keeps_the_query() {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        let well_known = "/.well-known/oauth-protected-resource";
+        for tenant in ["a", "b"] {
+            let at = format!("{well_known}/mcp?tenant={tenant}");
+            let resource = format!("{base}/mcp?tenant={tenant}");
+            serve_resource(&server, &at, resource, tenant).await;
+        }
+        serve_resource(
+            &server,
+            &format!("{well_known}/mcp"),
+            format!("{base}/mcp"),
+            "none",
+        )
+        .await;
+        for (endpoint, issuer) in [("/mcp?tenant=b", "/b"), ("/mcp", "/none")] {
+            assert_eq!(discovered_issuer(&server, endpoint).await.unwrap(), issuer);
+        }
+    }
+
+    /// A document about something else does not get to choose the
+    /// authorization server; the next candidate does.
+    #[tokio::test]
+    async fn metadata_of_another_resource_is_not_used() {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        let well_known = "/.well-known/oauth-protected-resource";
+        let own = format!("{well_known}/mcp");
+        serve_resource(&server, &own, format!("{base}/other"), "wrong").await;
+        let error = discovered_issuer(&server, "/mcp").await.unwrap_err();
+        assert!(error.to_string().contains("/other"), "{error}");
+        serve_resource(&server, well_known, base.clone(), "right").await;
+        assert_eq!(discovered_issuer(&server, "/mcp").await.unwrap(), "/right");
+    }
+
+    #[test]
+    fn a_resource_covers_its_endpoint_or_its_whole_origin() {
+        let server = Url::parse("https://h.example/v1/mcp?t=1").unwrap();
+        for (resource, covers) in [
+            ("https://h.example/v1/mcp?t=1", true),
+            ("https://H.example:443/v1/mcp/?t=1", true),
+            ("https://h.example", true),
+            ("https://h.example/", true),
+            ("https://h.example/v1/mcp", false),
+            ("https://h.example/v1/mcp?t=2", false),
+            ("https://h.example/v1", false),
+            ("https://h.example?t=1", false),
+            ("http://h.example", false),
+            ("https://other.example/v1/mcp?t=1", false),
+            ("h.example", false),
+        ] {
+            assert_eq!(covers_endpoint(resource, &server), covers, "{resource}");
         }
     }
 
@@ -2915,6 +3062,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/.well-known/oauth-protected-resource"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "resource": base.clone(),
                 "authorization_servers": [base.clone()],
             })))
             .mount(&server)

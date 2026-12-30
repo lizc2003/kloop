@@ -97,6 +97,7 @@ stalls cannot pin the transport.
 - 不订阅变更，目录在启动时固定，stdio 也一样。
 
 没有声明 `tools` 的服务器（新旧两版）对 `tools/list` 回 `-32601` 时，按没有工具处理，它的资源照常可用；声明了却不支持仍算失败。
+HTTP 会话恢复后，以新会话声明的能力为准。
 
 MCP HTTP 请求和 OAuth token 交换、刷新共用错误体处理。最多读取 64 KiB，展示详情最多
 4096 个字符加截断标记。完整 JSON 和完整的普通文本在展示前都会脱敏并过滤控制字符。
@@ -143,8 +144,10 @@ kloop mcp login github
 ```
 
 This runs two-step discovery (RFC 9728 → RFC 8414: the server's `401
-WWW-Authenticate` header names the first document; without one, the well-known
-URL for the endpoint's own path is tried before the origin's), registers a client if none is preconfigured
+WWW-Authenticate` header names the first document, asked for with an
+unauthenticated `server/discover` POST and then a GET, since many servers answer
+GET with a bare 405; without one, the well-known URL for the endpoint's own path
+and query is tried before the origin's), registers a client if none is preconfigured
 (RFC 7591 dynamic client registration), opens your browser to authorize with
 PKCE (S256) + a CSRF `state`, catches the redirect on a loopback listener, and
 saves the token to `~/.kloop/mcp-oauth.json` (mode `0600`, keyed by
@@ -162,6 +165,10 @@ metadata cannot steer the hand-off into a local handler or share mount. The CLI
 builds the opener command through the same check and hands the OS the parsed
 URL, not the raw string, so parsing quirks cannot make it open a different
 address than the one that was validated.
+
+受保护资源元数据的 `resource` 必须是这个端点或它的源站（只容忍末尾 `/` 的差别），缺失或指向别处就不用这份文档，换下一个地址：
+否则别的资源的文档会替我们选授权服务器。规范还要求 `resource` 与查询的地址一一对应，这里没有照做，因为公开服务器常在源站地址
+发布端点的文档，官方 SDK 也在任何地址都接受源站。
 
 登录始终认准同一个授权服务器（plan 335）。元数据里的 `issuer` 必须与查询时用的值逐字相同，缺失也不行；不同就不用这份元数据，
 换下一个查询地址，都不行才报错。找不到受保护资源的元数据而退回服务器源站时，按源站校验；这个 issuer 是从地址猜的，所以末尾带不带
