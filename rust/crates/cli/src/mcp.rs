@@ -1012,6 +1012,55 @@ mod tests {
         connections.lifecycle.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn a_resource_only_server_connects_and_can_be_read() {
+        use wiremock::Mock;
+        use wiremock::MockServer;
+        use wiremock::Request;
+        use wiremock::ResponseTemplate;
+        use wiremock::matchers::any;
+
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(|request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let entry = serde_json::json!({"uri": "x:/a", "name": "a", "text": "body"});
+                let result = match body["method"].as_str().unwrap() {
+                    "server/discover" => serde_json::json!({
+                        "supportedVersions": ["2026-07-28"], "capabilities": {"resources": {}},
+                    }),
+                    "resources/list" => serde_json::json!({"resources": [entry]}),
+                    "resources/read" => serde_json::json!({"contents": [entry]}),
+                    _ => {
+                        return ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                            "jsonrpc": "2.0", "id": body["id"],
+                            "error": {"code": -32601, "message": "no such method"},
+                        }));
+                    }
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0", "id": body["id"], "result": result,
+                }))
+            })
+            .mount(&server)
+            .await;
+        let connections = connect_servers(
+            vec![static_bearer_server("docs", server.uri())],
+            &|_| {},
+            NoteSink::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(connections.statuses[0].state, McpServerState::Connected);
+        let input = serde_json::json!({"server": "docs", "uri": "x:/a"});
+        let read = connections.sources[1]
+            .call("read_mcp_resource", &input)
+            .await
+            .unwrap();
+        assert!(read.text.contains("body"), "{}", read.text);
+        connections.lifecycle.shutdown().await;
+    }
+
     /// A server without a handshake whose definition changes under us. The first
     /// call is rejected for its headers: the old definition must stop being
     /// usable at once, and the new one become usable without a restart.

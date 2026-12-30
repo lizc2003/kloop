@@ -143,6 +143,7 @@ pub struct McpToolDefinition {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct McpServerCapabilities {
+    pub tools: bool,
     pub tools_list_changed: bool,
     pub resources: bool,
     pub resources_list_changed: bool,
@@ -157,6 +158,7 @@ impl McpServerCapabilities {
     fn from_result(result: &Value) -> Self {
         let capabilities = &result["capabilities"];
         McpServerCapabilities {
+            tools: !capabilities["tools"].is_null(),
             tools_list_changed: capabilities["tools"]["listChanged"]
                 .as_bool()
                 .unwrap_or(false),
@@ -353,6 +355,12 @@ impl std::fmt::Display for McpRpcError {
 
 impl std::error::Error for McpRpcError {}
 
+pub(crate) fn is_method_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<McpRpcError>()
+        .is_some_and(|error| error.code == -32601)
+}
+
 /// A non-success HTTP status, with the bounded and redacted reply as text.
 #[derive(Debug)]
 pub(crate) struct McpHttpStatusError {
@@ -369,20 +377,33 @@ impl std::fmt::Display for McpHttpStatusError {
 impl std::error::Error for McpHttpStatusError {}
 
 /// The server rejected a call because the headers built from our copy of the
-/// tool definition do not match its own. The call did not run and is not
-/// replayed: the transport asks for a new catalog instead.
+/// tool definition do not match its own. The request is not replayed: the
+/// transport asks for a new catalog instead.
 #[derive(Debug)]
 pub struct McpCatalogOutdated {
     pub message: String,
+    /// The rejected request continued a call the server had already begun, so
+    /// only this round is known not to have run.
+    pub continued: bool,
 }
 
 impl std::fmt::Display for McpCatalogOutdated {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (outcome, advice) = if self.continued {
+            (
+                "the call had already begun and may have taken effect",
+                "check what it did, and look the tool up again before calling it",
+            )
+        } else {
+            (
+                "the call did not run",
+                "look the tool up again before retrying",
+            )
+        };
         write!(
             formatter,
-            "the MCP server rejected the headers built from this tool's definition ({}); the \
-             call did not run. The tool catalog is being listed again: look the tool up again \
-             before retrying",
+            "the MCP server rejected the headers built from this tool's definition ({}); \
+             {outcome}. The tool catalog is being listed again: {advice}",
             self.message
         )
     }
@@ -683,11 +704,18 @@ impl McpClient {
         timeout: Duration,
     ) -> Result<WireMessage> {
         let mut params = modern::with_meta(params);
-        for _ in 0..=modern::MAX_STATE_RETRIES {
+        for round in 0..=modern::MAX_STATE_RETRIES {
             let result = self
                 .transport
                 .request_modern(method, params.clone(), param_headers, timeout)
-                .await?;
+                .await
+                .map_err(|error| match error.downcast::<McpCatalogOutdated>() {
+                    Ok(outdated) => anyhow::Error::new(McpCatalogOutdated {
+                        continued: round > 0,
+                        ..outdated
+                    }),
+                    Err(error) => error,
+                })?;
             match modern::result_kind(method, &result)? {
                 ResultKind::Complete => return Ok(result),
                 ResultKind::Continue(state) => params["requestState"] = Value::String(state),
@@ -695,7 +723,8 @@ impl McpClient {
         }
         Err(anyhow::Error::new(McpToolCallError {
             message: format!(
-                "the MCP server kept asking to continue this request; gave up after {} retries",
+                "the MCP server kept asking to continue this request; gave up after {} retries. \
+                 It may already have taken effect",
                 modern::MAX_STATE_RETRIES
             ),
         }))
@@ -745,7 +774,9 @@ impl McpClient {
     /// Full tool list (follows `nextCursor` pagination). Names are the raw
     /// server-side names — namespacing is the caller's concern. The
     /// inputSchema passes through verbatim as the ToolDef schema; annotations
-    /// ride alongside it and never enter the definition.
+    /// ride alongside it and never enter the definition. A server that declares
+    /// no tools may refuse the method; it simply has none (its resources still
+    /// count).
     pub async fn list_tools(&self) -> Result<Vec<McpToolDefinition>> {
         let mut tools = Vec::new();
         let mut cursor: Option<String> = None;
@@ -758,7 +789,12 @@ impl McpClient {
                 Some(c) => json!({"cursor": c}),
                 None => json!({}),
             };
-            let result = self.request("tools/list", params, LIST_TIMEOUT).await?;
+            let result = match self.request("tools/list", params, LIST_TIMEOUT).await {
+                Err(error) if !self.capabilities().tools && is_method_not_found(&error) => {
+                    return Ok(Vec::new());
+                }
+                result => result?,
+            };
             let listed = result["tools"]
                 .as_array()
                 .context("tools/list result has no tools array")?;

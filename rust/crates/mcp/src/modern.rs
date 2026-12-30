@@ -25,6 +25,9 @@ pub(crate) const HEADER_MISMATCH: i64 = -32020;
 pub(crate) const MAX_STATE_RETRIES: usize = 3;
 
 const PARAM_HEADER_KEY: &str = "x-mcp-header";
+/// Servers commonly refuse requests with about this many headers, and
+/// `HeaderMap` panics far beyond it.
+const MAX_PARAM_HEADERS: usize = 100;
 /// JSON Schema integers must survive a JavaScript peer (±(2^53 − 1)).
 const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 
@@ -162,6 +165,11 @@ fn visit(
             .any(|header| header.name.eq_ignore_ascii_case(&name))
         {
             return Err(format!("{PARAM_HEADER_KEY} {suffix:?} is used twice"));
+        }
+        if found.len() == MAX_PARAM_HEADERS {
+            return Err(format!(
+                "more than {MAX_PARAM_HEADERS} parameters are marked {PARAM_HEADER_KEY}"
+            ));
         }
         found.push(ParamHeader {
             name,
@@ -345,6 +353,21 @@ mod tests {
         ] {
             assert!(param_headers(&schema).is_err(), "{schema}");
         }
+    }
+
+    #[test]
+    fn a_definition_may_not_mark_an_unbounded_number_of_parameters() {
+        let marked = |count: usize| {
+            let properties: serde_json::Map<String, Value> = (0..count)
+                .map(|n| {
+                    let schema = json!({"type": "string", "x-mcp-header": format!("H{n}")});
+                    (format!("p{n}"), schema)
+                })
+                .collect();
+            param_headers(&json!({"properties": properties}))
+        };
+        assert_eq!(marked(MAX_PARAM_HEADERS).unwrap().len(), MAX_PARAM_HEADERS);
+        assert!(marked(MAX_PARAM_HEADERS + 1).is_err());
     }
 
     #[test]

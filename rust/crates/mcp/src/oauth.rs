@@ -200,10 +200,12 @@ fn random_token() -> Result<String> {
 // Discovery (RFC 9728 protected-resource → RFC 8414 authorization-server)
 // ---------------------------------------------------------------------------
 
-/// Step 1: find the protected-resource metadata (PRM) URL. Preferred source is
-/// the `WWW-Authenticate: … resource_metadata="…"` on an unauthenticated 401
-/// (RFC 9728); absent that, the well-known default at the server's origin.
-async fn discover_prm_url(http: &reqwest::Client, server_url: &str) -> Result<String> {
+/// Step 1: where the protected-resource metadata (PRM) may be. The
+/// `WWW-Authenticate: … resource_metadata="…"` on an unauthenticated 401
+/// decides (RFC 9728); absent that, the well-known URLs, the one for the
+/// endpoint's own path before the origin's. Servers may answer GET with a bare
+/// 405, which leaves only the latter.
+async fn prm_candidates(http: &reqwest::Client, server_url: &str) -> Result<Vec<String>> {
     let resp = http
         .get(server_url)
         .header(ACCEPT, "application/json")
@@ -216,10 +218,19 @@ async fn discover_prm_url(http: &reqwest::Client, server_url: &str) -> Result<St
             .and_then(|v| v.to_str().ok())
         && let Some(url) = parse_resource_metadata(header)
     {
-        return Ok(url);
+        return Ok(vec![url]);
     }
-    let origin = origin_of(server_url)?;
-    Ok(format!("{origin}/.well-known/oauth-protected-resource"))
+    let root = format!(
+        "{}/.well-known/oauth-protected-resource",
+        origin_of(server_url)?
+    );
+    let url = Url::parse(server_url)?;
+    let path = url.path().trim_end_matches('/');
+    Ok(if path.is_empty() {
+        vec![root]
+    } else {
+        vec![format!("{root}{path}"), root]
+    })
 }
 
 /// Pull `resource_metadata="<url>"` out of a `WWW-Authenticate` header value.
@@ -262,7 +273,11 @@ async fn fetch_prm(http: &reqwest::Client, prm_url: &str) -> Result<(String, Opt
 /// names another issuer is never used (RFC 8414 §3.3): it would let whoever
 /// serves it borrow that issuer's identity. A variant that ignores the path
 /// answers for the root issuer, so the remaining variants are still tried.
-async fn fetch_as_metadata(http: &reqwest::Client, issuer: &str) -> Result<AuthServerMetadata> {
+///
+/// `issuers` are the accepted spellings of one issuer; the first is looked up,
+/// and the one the document uses becomes the issuer of this login.
+async fn fetch_as_metadata(http: &reqwest::Client, issuers: &[&str]) -> Result<AuthServerMetadata> {
+    let issuer = issuers[0];
     let mut last_err = None;
     let mut wrong_issuer = None;
     for candidate in as_metadata_candidates(issuer)? {
@@ -274,7 +289,8 @@ async fn fetch_as_metadata(http: &reqwest::Client, issuer: &str) -> Result<AuthS
         match response {
             Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
                 Ok(doc) => {
-                    if doc["issuer"] != *issuer {
+                    let Some(issuer) = issuers.iter().find(|issuer| doc["issuer"] == **issuer)
+                    else {
                         // Debug-quoted: the value is the server's and ends up
                         // on the terminal.
                         let named = match doc["issuer"].as_str() {
@@ -285,7 +301,7 @@ async fn fetch_as_metadata(http: &reqwest::Client, issuer: &str) -> Result<AuthS
                             anyhow!("{candidate}: metadata names {named}, expected {issuer:?}")
                         });
                         continue;
-                    }
+                    };
                     let Some(meta) = parse_as_metadata(&doc, issuer) else {
                         last_err = Some(anyhow!("{candidate}: metadata missing endpoints"));
                         continue;
@@ -540,13 +556,17 @@ where
         Err(_) => return Ok(None),
     };
     let target = line.split_whitespace().nth(1).unwrap_or("");
-    let params = parse_query(target);
+    let (params, repeated) = parse_query(target);
     let state_matches = params
         .get("state")
         .is_some_and(|state| state == expected.state);
     // Before anything in the response is used or shown: a code from another
     // server must not reach the token endpoint, nor its error the user.
     let answers = params.contains_key("code") || params.contains_key("error");
+    if state_matches && answers && repeated {
+        write_response(stream, "Authorization failed", "You can close this window.").await;
+        bail!("the redirect repeats a parameter; nothing was sent to the token endpoint");
+    }
     if state_matches && answers && !expected.issuer_matches(params.get("iss")) {
         write_response(stream, "Authorization failed", "You can close this window.").await;
         bail!(
@@ -606,11 +626,17 @@ where
 }
 
 /// Parse a request target's query string into a map, percent-decoding values.
-fn parse_query(target: &str) -> HashMap<String, String> {
-    match Url::parse(&format!("http://127.0.0.1{target}")) {
-        Ok(url) => url.query_pairs().into_owned().collect(),
-        Err(_) => HashMap::new(),
+/// Also reports whether a name occurs twice, which RFC 6749 §3.1 forbids: with
+/// two values for `iss`, which one was checked would be an accident.
+fn parse_query(target: &str) -> (HashMap<String, String>, bool) {
+    let mut params = HashMap::new();
+    let mut repeated = false;
+    if let Ok(url) = Url::parse(&format!("http://127.0.0.1{target}")) {
+        for (name, value) in url.query_pairs().into_owned() {
+            repeated |= params.insert(name, value).is_some();
+        }
     }
+    (params, repeated)
 }
 
 async fn write_response<S>(stream: &mut S, title: &str, message: &str)
@@ -764,15 +790,16 @@ async fn discover(
     http: &reqwest::Client,
     server_url: &str,
 ) -> Result<(AuthServerMetadata, Option<Vec<String>>)> {
-    let (issuer, prm_scopes) = match discover_prm_url(http, server_url).await {
-        Ok(prm_url) => match fetch_prm(http, &prm_url).await {
-            Ok(pair) => pair,
-            Err(_) => (origin_of(server_url)?, None),
-        },
-        Err(_) => (origin_of(server_url)?, None),
-    };
-    let meta = fetch_as_metadata(http, &issuer).await?;
-    Ok((meta, prm_scopes))
+    for candidate in prm_candidates(http, server_url).await? {
+        if let Ok((issuer, scopes)) = fetch_prm(http, &candidate).await {
+            return Ok((fetch_as_metadata(http, &[&issuer]).await?, scopes));
+        }
+    }
+    // Nobody stated this issuer; it is our guess from the URL, and a root
+    // issuer is commonly spelled either way. Both have the same metadata URL.
+    let origin = origin_of(server_url)?;
+    let meta = fetch_as_metadata(http, &[&origin, &format!("{origin}/")]).await?;
+    Ok((meta, None))
 }
 
 /// Configured scopes win; else the protected-resource's advertised scopes; else
@@ -1873,12 +1900,43 @@ mod tests {
                 None => named,
             };
             serve_metadata(&server, "/.well-known/oauth-authorization-server", named).await;
-            let err = fetch_as_metadata(&reqwest::Client::new(), &base)
+            let err = fetch_as_metadata(&reqwest::Client::new(), &[&base])
                 .await
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("expected"), "not the later 404: {err}");
             assert!(!err.contains('\u{1b}'), "{err:?}");
+        }
+    }
+
+    /// No `WWW-Authenticate` on the GET (here a 404, commonly a 405): the
+    /// metadata at the endpoint's own path wins over the origin's.
+    #[tokio::test]
+    async fn resource_metadata_is_found_under_the_endpoint_path() {
+        for (at, found) in [
+            ("/.well-known/oauth-protected-resource/v1/mcp", "tenant"),
+            ("/.well-known/oauth-protected-resource", "tenant"),
+            ("/nowhere", ""),
+        ] {
+            let server = MockServer::start().await;
+            let base = server.uri();
+            Mock::given(method("GET"))
+                .and(path(at))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "authorization_servers": [format!("{base}/tenant")],
+                })))
+                .mount(&server)
+                .await;
+            let well_known = "/.well-known/oauth-authorization-server";
+            let tenant = format!("{well_known}/tenant");
+            serve_metadata(&server, &tenant, json!(format!("{base}/tenant"))).await;
+            // The guessed origin may be spelled with a slash, and that spelling
+            // is then what the redirect has to repeat.
+            serve_metadata(&server, well_known, json!(format!("{base}/"))).await;
+            let (meta, _) = discover(&reqwest::Client::new(), &format!("{base}/v1/mcp/"))
+                .await
+                .unwrap();
+            assert_eq!(meta.issuer, format!("{base}/{found}"), "{at}");
         }
     }
 
@@ -1892,7 +1950,7 @@ mod tests {
         let root = "/.well-known/oauth-authorization-server/tenant";
         serve_metadata(&server, root, json!(base)).await;
         serve_metadata(&server, nested, json!(format!("{base}/tenant"))).await;
-        let meta = fetch_as_metadata(&reqwest::Client::new(), &format!("{base}/tenant"))
+        let meta = fetch_as_metadata(&reqwest::Client::new(), &[&format!("{base}/tenant")])
             .await
             .unwrap();
         assert_eq!(
@@ -2948,6 +3006,7 @@ mod tests {
             (false, "code=auth-code&iss=https://other.example"),
             (false, "code=auth-code&iss={base}/"),
             (false, "code=auth-code&iss="),
+            (true, "code=auth-code&iss=https://other.example&iss={base}"),
             (true, "error=access_denied&error_description=call-us"),
             (
                 false,
@@ -2956,7 +3015,12 @@ mod tests {
         ] {
             let (outcome, exchanges) = mock_login(iss_supported, answer).await;
             let error = format!("{:#}", outcome.unwrap_err());
-            assert!(error.contains("does not name"), "{answer}: {error}");
+            let expected = if answer.matches("iss=").count() > 1 {
+                "repeats a parameter"
+            } else {
+                "does not name"
+            };
+            assert!(error.contains(expected), "{answer}: {error}");
             assert!(
                 !error.contains("denied") && !error.contains("call-us"),
                 "{error}"

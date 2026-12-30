@@ -303,6 +303,29 @@ async fn results_that_are_not_an_answer_fail_the_call() {
     }
 }
 
+/// Not every server has tools. One that declares none may refuse to list them;
+/// one that declares them may not.
+#[tokio::test]
+async fn a_server_without_tools_lists_none() {
+    for (capabilities, connects) in [
+        (json!({"resources": {}}), true),
+        (json!({"tools": {}, "resources": {}}), false),
+    ] {
+        let (client, server) = stdio_server(move |request| {
+            Some(match request["method"].as_str() {
+                Some("server/discover") => answer(json!({
+                    "supportedVersions": ["2026-07-28"], "capabilities": capabilities,
+                })),
+                _ => rejected(-32601),
+            })
+        });
+        client.initialize().await.unwrap();
+        let listed = client.list_tools().await;
+        assert_eq!(listed.ok().map(|tools| tools.len()), connects.then_some(0));
+        finish(client, server).await;
+    }
+}
+
 #[tokio::test]
 async fn abandoned_stdio_call_still_sends_a_cancellation() {
     let (client, server) = stdio_modern(|_| None).await;
@@ -612,10 +635,46 @@ async fn a_header_mismatch_asks_for_a_new_catalog_without_replaying() {
         .unwrap_err();
     assert!(error.downcast_ref::<McpCatalogOutdated>().is_some());
     assert!(error.to_string().contains("Mcp-Param-Zone is missing"));
+    assert!(error.to_string().contains("did not run"));
     assert_eq!(health.borrow().catalog_revision, 1);
     assert_eq!(
         http_methods(&server).await[2..],
         ["tools/list", "resources/read", "tools/call"]
+    );
+}
+
+/// The first round was accepted and may have done its work; only the rejected
+/// round is known not to have run.
+#[tokio::test]
+async fn a_header_mismatch_while_continuing_does_not_claim_nothing_ran() {
+    let server = http_server(ModernHttp(|_: &Request, body: &Value| {
+        (body["method"] == "tools/call").then(|| {
+            let (status, mut message) = match body["params"].get("requestState") {
+                None => (
+                    200,
+                    answer(json!({"resultType": "input_required", "requestState": "s"})),
+                ),
+                Some(_) => (400, rejected(-32020)),
+            };
+            message["id"] = body["id"].clone();
+            ResponseTemplate::new(status).set_body_json(message)
+        })
+    }))
+    .await;
+    let client = http_client(&server);
+    client.initialize().await.unwrap();
+    let error = client.call_tool("t", &json!({})).await.unwrap_err();
+    assert!(
+        error
+            .downcast_ref::<McpCatalogOutdated>()
+            .unwrap()
+            .continued
+    );
+    let error = error.to_string();
+    assert!(error.contains("may have taken effect"), "{error}");
+    assert!(
+        !error.contains("did not run") && !error.contains("retrying"),
+        "{error}"
     );
 }
 

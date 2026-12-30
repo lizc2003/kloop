@@ -96,6 +96,7 @@ async fn handshake_sends_initialize_then_initialized_notification() {
     assert_eq!(
         capabilities,
         kloop_mcp::McpServerCapabilities {
+            tools: true,
             tools_list_changed: true,
             resources: true,
             resources_list_changed: true,

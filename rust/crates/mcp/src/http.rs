@@ -881,6 +881,17 @@ impl Transport for HttpTransport {
                 // reply (even an error) and an unreplayable attempt are done.
                 cancel.time_out();
             }
+            // "No such method" also settles what the catalog is: empty.
+            let listed = match &outcome {
+                Ok(result) => result.is_some(),
+                Err(PostError::Other(error)) => crate::is_method_not_found(error),
+                Err(_) => false,
+            };
+            if method == "tools/list" && listed {
+                self.revalidation_required.store(false, Ordering::Release);
+                self.catalog_revalidation_allowed
+                    .store(false, Ordering::Release);
+            }
             let result = match outcome {
                 Ok(v) => v,
                 Err(PostError::SessionExpired) => {
@@ -890,11 +901,6 @@ impl Transport for HttpTransport {
                 }
                 Err(other) => return Err(other.into_anyhow()),
             };
-            if method == "tools/list" && result.is_some() {
-                self.revalidation_required.store(false, Ordering::Release);
-                self.catalog_revalidation_allowed
-                    .store(false, Ordering::Release);
-            }
             result.context("mcp http: request produced no response")
         })
     }
@@ -930,6 +936,7 @@ impl Transport for HttpTransport {
                 {
                     let outdated = McpCatalogOutdated {
                         message: rpc.message.clone(),
+                        continued: false,
                     };
                     self.publish_catalog_outdated();
                     Err(anyhow::Error::new(outdated))
@@ -1619,6 +1626,52 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
         assert!(client.list_tools().await.unwrap().is_empty());
         let out = client.call_tool("echo", &json!({})).await.unwrap();
         assert_eq!(out, "recovered");
+    }
+
+    /// A server without tools answers the listing that ends a session recovery
+    /// with "no such method". That must unblock its resources all the same.
+    #[tokio::test]
+    async fn session_recovery_completes_without_tools() {
+        let server = MockServer::start().await;
+        let sessions = AtomicU64::new(0);
+        Mock::given(method("POST"))
+            .respond_with(move |request: &Request| {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let reply = |field: &str, value: Value| {
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"jsonrpc": "2.0", "id": body["id"], field: value}))
+                };
+                let session = request.headers.get("mcp-session-id");
+                match body["method"].as_str().unwrap() {
+                    "initialize" => {
+                        let session = sessions.fetch_add(1, Ordering::SeqCst);
+                        reply(
+                            "result",
+                            json!({"protocolVersion": "2025-06-18",
+                                   "capabilities": {"resources": {}}}),
+                        )
+                        .insert_header("mcp-session-id", format!("s{session}").as_str())
+                    }
+                    "tools/list" => reply("error", json!({"code": -32601, "message": "no"})),
+                    "resources/read" if session.is_some_and(|session| session == "s0") => {
+                        ResponseTemplate::new(404)
+                    }
+                    "resources/read" => reply(
+                        "result",
+                        json!({"contents": [{"uri": "x:/a", "text": "ok"}]}),
+                    ),
+                    _ => ResponseTemplate::new(202),
+                }
+            })
+            .mount(&server)
+            .await;
+        let client = client(server.uri(), BTreeMap::new());
+        client.initialize().await.unwrap();
+        assert!(client.list_tools().await.unwrap().is_empty());
+        let expired = client.read_resource("x:/a").await.unwrap_err();
+        assert!(expired.downcast_ref::<McpSessionReinitialized>().is_some());
+        assert!(client.list_tools().await.unwrap().is_empty());
+        client.read_resource("x:/a").await.unwrap();
     }
 
     /// Some servers reject a stale session with a 400. Only a session-bearing
