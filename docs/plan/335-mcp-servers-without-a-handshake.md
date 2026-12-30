@@ -1,6 +1,6 @@
 # Plan 335 — MCP：能连上取消了握手的新版服务器
 
-> 2026-12-29 立；**第 1、2 片 ✅（2026-12-30）**，公开的旧版服务器已验，真实 OAuth 登录待用户给账号；完成记录在文末。来源：2026-12-29 对照外部进展。
+> 2026-12-29 立；✅ 2026-12-30 完成，完成记录在文末。来源：2026-12-29 对照外部进展。
 > 协议内容出自公开规范 `modelcontextprotocol.io/specification/2026-07-28`；kloop 一侧来自读代码，没有运行。
 
 ## 差在哪
@@ -111,12 +111,13 @@
 - `iss` 不符时直接结束登录，不像 `state` 不符那样继续等：`state` 对得上，说明它就是这次登录的回调。授权服务器返回的错误也先过这一关，
   不符就不显示。
 
-验证：`cargo test -p kloop-mcp` 全部，clippy `-D warnings`，fmt，`git diff --check`；三种改坏方式都被抓到。没做：真实的 OAuth 登录，
-workspace 全量、parity、Windows。
+验证：`cargo test -p kloop-mcp` 全部，clippy `-D warnings`，fmt，`git diff --check`；三种改坏方式都被抓到。真实登录见下面
+「公开服务器验收」。没做：workspace 全量、parity、Windows。
 
 ### 公开服务器验收（2026-12-30）
 
 - 旧版：经用户同意，用 kloop 的 MCP 客户端连了 DeepWiki 的公开服务器（不用账号），列出 3 个工具，完成一次 `read_wiki_structure`。
   另发一次 `initialize` 确认它应答握手（协商到 2025-06-18），所以走的是旧版流程。
 - 只支持新版：没有找过公开的，按计划以本机的官方 SDK 服务器代替，见第 1 片。
-- 真实 OAuth 登录：未做。
+- 真实 OAuth 登录：用户用自己的账号对 Linear 跑了 `kloop mcp login`，动态注册、授权、兑换令牌一次通过。它的元数据声明会带 `iss`，
+  所以回调校验也走到了。随后用 `app-server` 的 `mcp_server_status/list` 确认令牌可用：已连接，列出 136 个工具；没有调用其中任何一个。
