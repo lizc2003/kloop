@@ -17,6 +17,7 @@ use kloop_core::tools::SourceOutput;
 use kloop_core::tools::SourceVersion;
 use kloop_core::tools::ToolSource;
 use kloop_mcp::McpAuthenticationError;
+use kloop_mcp::McpCatalogOutdated;
 use kloop_mcp::McpClient;
 use kloop_mcp::McpRpcError;
 use kloop_mcp::McpServerCapabilities;
@@ -424,6 +425,12 @@ impl McpToolSource {
             });
             return anyhow::anyhow!(session.to_string());
         }
+        if let Some(outdated) = error.downcast_ref::<McpCatalogOutdated>() {
+            // The transport has already asked the health monitor for a refresh;
+            // it waits for this call to release the gate.
+            self.transition(Self::mark_catalog_stale);
+            return anyhow::anyhow!(outdated.to_string());
+        }
         let state = self.state.read().unwrap();
         let auth_failed = error.downcast_ref::<McpAuthenticationError>().is_some()
             || state
@@ -713,8 +720,8 @@ impl ToolSource for McpToolSource {
     }
 }
 
-/// Namespace a server's advertised tools, dropping any oversized or sanitized
-/// collision. The same builder is used at startup and for every refresh.
+/// Namespace a server's advertised tools, dropping any invalid, oversized or
+/// colliding one. The same builder is used at startup and for every refresh.
 fn build_catalog(
     server: &McpServerConfig,
     generation: u64,
@@ -729,6 +736,13 @@ fn build_catalog(
     for tool in advertised {
         let mut def = tool.def;
         let qualified = qualified_name(&server.name, &def.name);
+        if let Some(reason) = tool.invalid {
+            warn(&format!(
+                "mcp server '{}': tool '{qualified}' has an invalid definition: {reason}; skipped",
+                server.name
+            ));
+            continue;
+        }
         if qualified.len() > MAX_TOOL_NAME_LEN {
             warn(&format!(
                 "mcp server '{}': tool name '{qualified}' exceeds {MAX_TOOL_NAME_LEN} chars; skipped",
@@ -799,6 +813,7 @@ fn advertised(def: ToolDef) -> McpToolDefinition {
     McpToolDefinition {
         def,
         annotations: Default::default(),
+        invalid: None,
     }
 }
 
@@ -1029,6 +1044,7 @@ mod tests {
                 schema: json!({"type": "object"}),
             },
             annotations,
+            invalid: None,
         }
     }
 

@@ -7,6 +7,8 @@ use futures::StreamExt;
 use kloop_protocol::clip_chars;
 use serde_json::Value;
 
+use crate::McpRpcError;
+
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_ERROR_DETAIL_CHARS: usize = 4096;
 const REDACTED: &str = "[redacted]";
@@ -44,6 +46,21 @@ impl ErrorBody {
             Self::Json(value) => in_value(value),
             Self::Text { text, .. } => in_text(text),
         }
+    }
+
+    /// 正文若是 JSON-RPC 错误，取出错误码和脱敏、限长后的说明。
+    pub(crate) fn rpc_error(&self, secrets: &[&str]) -> Option<McpRpcError> {
+        let Self::Json(value) = self else {
+            return None;
+        };
+        let error = &value["error"];
+        let code = error["code"].as_i64()?;
+        let message = error["message"].as_str().unwrap_or("unknown").to_string();
+        let message = sanitize_display(&redact_text(message, &redaction_needles(secrets)));
+        Some(McpRpcError {
+            code,
+            message: clip_chars(&message, MAX_ERROR_DETAIL_CHARS, "…").into_owned(),
+        })
     }
 
     /// 返回可附在 HTTP 状态后的错误详情。

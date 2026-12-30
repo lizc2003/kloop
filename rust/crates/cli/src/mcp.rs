@@ -44,7 +44,7 @@ use tools::spawn_tool_refresh;
 use crate::mcp_auth::CredentialStore;
 use crate::mcp_auth::NoteSink;
 
-const DYNAMIC_CATALOG_UNSUPPORTED: &str = "server advertises tools/list_changed, but this transport has no notification stream; the startup tool catalog will remain fixed";
+const DYNAMIC_CATALOG_UNSUPPORTED: &str = "server advertises tools/list_changed, but this connection has no notification stream; the startup tool catalog will remain fixed";
 
 fn dynamic_catalog_message(
     capabilities: &McpServerCapabilities,
@@ -1008,6 +1008,126 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["slow", "fast"],
             "statuses fold in config order, not completion order"
+        );
+        connections.lifecycle.shutdown().await;
+    }
+
+    /// A server without a handshake whose definition changes under us. The first
+    /// call is rejected for its headers: the old definition must stop being
+    /// usable at once, and the new one become usable without a restart.
+    #[tokio::test]
+    async fn header_mismatch_relists_a_handshake_free_catalog() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        use wiremock::Mock;
+        use wiremock::MockServer;
+        use wiremock::Request;
+        use wiremock::ResponseTemplate;
+        use wiremock::matchers::any;
+
+        let server = MockServer::start().await;
+        let lists = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&lists);
+        Mock::given(any())
+            .respond_with(move |request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let tool = |name: &str, header: &str, kind: &str| {
+                    serde_json::json!({"name": name, "inputSchema": {"properties": {
+                        "zone": {"type": kind, "x-mcp-header": header},
+                    }}})
+                };
+                let (status, field, value) = match body["method"].as_str().unwrap() {
+                    "server/discover" => (
+                        200,
+                        "result",
+                        serde_json::json!({"supportedVersions": ["2026-07-28"],
+                                           "capabilities": {"tools": {"listChanged": true}}}),
+                    ),
+                    "tools/list" => {
+                        let header = match counted.fetch_add(1, Ordering::SeqCst) {
+                            0 => "Old",
+                            _ => "New",
+                        };
+                        (
+                            200,
+                            "result",
+                            serde_json::json!({"tools": [
+                                tool("move", header, "string"),
+                                tool("broken", "Zone", "number"),
+                            ]}),
+                        )
+                    }
+                    "tools/call" if request.headers.contains_key("mcp-param-new") => (
+                        200,
+                        "result",
+                        serde_json::json!({"content": [{"type": "text", "text": "moved"}]}),
+                    ),
+                    "tools/call" => (
+                        400,
+                        "error",
+                        serde_json::json!({"code": -32020, "message": "Mcp-Param-New missing"}),
+                    ),
+                    _ => (
+                        400,
+                        "error",
+                        serde_json::json!({"code": -32601, "message": "no such method"}),
+                    ),
+                };
+                ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0", "id": body["id"], field: value,
+                }))
+            })
+            .mount(&server)
+            .await;
+
+        let warnings = std::sync::Mutex::new(Vec::new());
+        let connections = connect_servers(
+            vec![static_bearer_server("new", server.uri())],
+            &|warning: &str| warnings.lock().unwrap().push(warning.to_string()),
+            NoteSink::default(),
+        )
+        .await
+        .unwrap();
+        let warnings = warnings.into_inner().unwrap();
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings[0].contains("'new__broken' has an invalid definition"));
+        assert!(warnings[1].contains("will remain fixed"));
+        assert!(warnings[2].contains("connected, 1 tool(s)"));
+
+        let source = &connections.sources[0];
+        let old = source.catalog_version();
+        let input = serde_json::json!({"zone": "eu"});
+        let error = source
+            .call_at_version("new__move", &input, Some(old))
+            .await
+            .err()
+            .expect("the old definition must not run")
+            .to_string();
+        assert!(error.contains("Mcp-Param-New missing"), "{error}");
+        let error = source
+            .call_at_version("new__move", &input, Some(old))
+            .await
+            .err()
+            .expect("the old definition must not run")
+            .to_string();
+        assert!(!error.contains("Mcp-Param-New missing"), "{error}");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(
+                source.definition_state("new__move"),
+                SourceDefinitionState::Available { .. }
+            ) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the catalog must become usable again by itself");
+        assert_eq!(lists.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            source.call("new__move", &input).await.unwrap().text,
+            "moved"
         );
         connections.lifecycle.shutdown().await;
     }

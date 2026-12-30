@@ -8,6 +8,10 @@
 //! Some servers answer `400` instead; that counts only when the body mentions
 //! the session, since a 400 is otherwise an ordinary rejection.
 //!
+//! Servers of the 2026-07-28 revision have none of that: no session, a set of
+//! headers derived from each body ([`modern_headers`]), and dropping the
+//! response is the cancellation.
+//!
 //! Transport details (POST/Accept, session header, SSE framing) follow the
 //! official spec; the two reference implementations are only cross-checks
 //! (plan 10's lesson: a reference's framing can be wrong).
@@ -36,6 +40,8 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::McpAuthenticationError;
+use crate::McpCatalogOutdated;
+use crate::McpHttpStatusError;
 use crate::McpRpcError;
 use crate::McpSessionReinitialized;
 use crate::Transport;
@@ -70,6 +76,66 @@ const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 enum Replay {
     Idempotent,
     OnlyUnprocessed,
+}
+
+impl Replay {
+    /// `tools/call` may create issues or send messages: a gateway 5xx or a
+    /// broken reply must go to the model instead of being replayed.
+    fn of(method: &str) -> Self {
+        if method == "tools/call" {
+            Replay::OnlyUnprocessed
+        } else {
+            Replay::Idempotent
+        }
+    }
+}
+
+/// One message to POST and which protocol frames it.
+#[derive(Clone, Copy)]
+struct Outgoing<'a> {
+    body: &'a Value,
+    /// The complete protocol headers of a handshake-free request. `None` means
+    /// the connection's session and negotiated version apply.
+    modern: Option<&'a HeaderMap>,
+}
+
+impl<'a> Outgoing<'a> {
+    fn session(body: &'a Value) -> Self {
+        Self { body, modern: None }
+    }
+}
+
+/// The headers that repeat a handshake-free request's body. They are read from
+/// that body, so the two cannot disagree.
+fn modern_headers(
+    method: &str,
+    params: &Value,
+    param_headers: &[(String, String)],
+) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    let mut insert = |name: &str, value: &str| -> Result<()> {
+        headers.insert(
+            HeaderName::from_bytes(name.as_bytes())
+                .with_context(|| format!("invalid mcp header name {name:?}"))?,
+            HeaderValue::from_str(value)
+                .with_context(|| format!("invalid value for mcp header {name:?}"))?,
+        );
+        Ok(())
+    };
+    insert("MCP-Protocol-Version", crate::modern::PROTOCOL_VERSION)?;
+    insert("Mcp-Method", method)?;
+    let name = match method {
+        "tools/call" => params["name"].as_str(),
+        "resources/read" => params["uri"].as_str(),
+        _ => None,
+    };
+    if let Some(name) = name {
+        insert("Mcp-Name", &crate::modern::encode_header_value(name))?;
+    }
+    for (name, value) in param_headers {
+        insert(name, value)?;
+    }
+    Ok(headers)
 }
 
 pub(crate) struct HttpTransport {
@@ -169,19 +235,19 @@ impl HttpTransport {
             + 1
     }
 
-    fn publish_session_reinitialized(&self) {
+    fn publish_catalog_outdated(&self) {
         let _publication = self.health_publish_lock.lock().unwrap();
-        let session_revision = Self::advance_revision(&self.session_revision, "session");
+        let catalog_revision = Self::advance_revision(&self.session_revision, "session");
         let current = *self.health.borrow();
         self.health.send_replace(crate::McpTransportHealth {
-            session_revision,
+            catalog_revision,
             ..current
         });
     }
 
     fn mark_session_revalidation_required(&self) {
         self.revalidation_required.store(true, Ordering::Release);
-        self.publish_session_reinitialized();
+        self.publish_catalog_outdated();
     }
 
     fn clear_recovered_session(&self) {
@@ -225,7 +291,7 @@ impl HttpTransport {
     /// off per the schedule under `replay`'s rules; the rest are terminal.
     async fn post_with_retry(
         &self,
-        body: &Value,
+        message: Outgoing<'_>,
         expect_id: Option<u64>,
         timeout: Duration,
         replay: Replay,
@@ -233,7 +299,7 @@ impl HttpTransport {
     ) -> std::result::Result<Option<WireMessage>, PostError> {
         let mut attempt = 0;
         loop {
-            let error = match self.post_once(body, expect_id, timeout, cancel).await {
+            let error = match self.post_once(message, expect_id, timeout, cancel).await {
                 Ok(v) => return Ok(v),
                 Err(Attempt::SessionExpired) => return Err(PostError::SessionExpired),
                 Err(Attempt::Unauthorized(bearer)) => {
@@ -259,12 +325,12 @@ impl HttpTransport {
 
     async fn post_once(
         &self,
-        body: &Value,
+        message: Outgoing<'_>,
         expect_id: Option<u64>,
         timeout: Duration,
         cancel: Option<&CancelState>,
     ) -> std::result::Result<Option<WireMessage>, Attempt> {
-        match tokio::time::timeout(timeout, self.post_inner(body, expect_id, cancel)).await {
+        match tokio::time::timeout(timeout, self.post_inner(message, expect_id, cancel)).await {
             Ok(result) => {
                 // Any outcome other than the deadline below ended this attempt:
                 // nothing stays in flight while we retry or refresh a token.
@@ -281,7 +347,7 @@ impl HttpTransport {
 
     async fn post_inner(
         &self,
-        body: &Value,
+        message: Outgoing<'_>,
         expect_id: Option<u64>,
         cancel: Option<&CancelState>,
     ) -> std::result::Result<Option<WireMessage>, Attempt> {
@@ -291,7 +357,7 @@ impl HttpTransport {
             .headers(self.base_headers.clone())
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "application/json, text/event-stream")
-            .json(body);
+            .json(message.body);
         // OAuth bearer, refreshed proactively if near expiry. Remembered with
         // the login identity so a 401 can refresh exactly the token that failed
         // (the herd-dedup key), and a cancellation can stay within that login.
@@ -304,17 +370,20 @@ impl HttpTransport {
             }
             None => None,
         };
-        let had_session = {
-            let session = self.session_id.lock().unwrap();
-            if let Some(sid) = session.as_deref() {
-                req = req.header("Mcp-Session-Id", sid);
-                true
-            } else {
-                false
+        let mut had_session = false;
+        match message.modern {
+            // Replaces a configured header of the same name: the server
+            // compares these with the body.
+            Some(headers) => req = req.headers(headers.clone()),
+            None => {
+                if let Some(sid) = self.session_id.lock().unwrap().as_deref() {
+                    req = req.header("Mcp-Session-Id", sid);
+                    had_session = true;
+                }
+                if let Some(ver) = self.protocol_version.lock().unwrap().clone() {
+                    req = req.header("MCP-Protocol-Version", ver);
+                }
             }
-        };
-        if let Some(ver) = self.protocol_version.lock().unwrap().clone() {
-            req = req.header("MCP-Protocol-Version", ver);
         }
 
         // From here to the reply there may be work on the server, so an
@@ -389,8 +458,19 @@ impl HttpTransport {
             if code == 400 && had_session && body.mentions_session() {
                 return Err(Attempt::SessionExpired);
             }
+            // A handshake-free server puts a method's own JSON-RPC error under
+            // these two statuses; it is an answer, not a broken connection.
+            if message.modern.is_some()
+                && matches!(code, 400 | 404)
+                && let Some(error) = body.rpc_error(&secrets)
+            {
+                return Err(Attempt::Fatal(anyhow::Error::new(error)));
+            }
             let detail = body.detail_suffix(&secrets);
-            let msg = anyhow!("mcp http {status}{detail}");
+            let msg = anyhow::Error::new(McpHttpStatusError {
+                status: code,
+                message: format!("mcp http {status}{detail}"),
+            });
             // 429/503 are explicit backpressure ("not processed"). Other
             // server errors may have run the operation, so only idempotent
             // methods replay them; 4xx is terminal.
@@ -455,14 +535,14 @@ impl HttpTransport {
     /// to the caller because it owns the session gate and the re-handshake.
     async fn perform_operation(
         &self,
-        body: &Value,
+        message: Outgoing<'_>,
         id: u64,
         timeout: Duration,
         replay: Replay,
         cancel: Option<&CancelState>,
     ) -> std::result::Result<Option<WireMessage>, PostError> {
         let mut used_bearer = match self
-            .post_with_retry(body, Some(id), timeout, replay, cancel)
+            .post_with_retry(message, Some(id), timeout, replay, cancel)
             .await
         {
             Ok(value) => return Ok(value),
@@ -481,7 +561,7 @@ impl HttpTransport {
                 .await
                 .map_err(PostError::Other)?;
             match self
-                .post_with_retry(body, Some(id), timeout, replay, cancel)
+                .post_with_retry(message, Some(id), timeout, replay, cancel)
                 .await
             {
                 Ok(value) => {
@@ -539,7 +619,7 @@ impl HttpTransport {
         let init = json!({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": params});
         let result = self
             .post_with_retry(
-                &init,
+                Outgoing::session(&init),
                 Some(id),
                 crate::HANDSHAKE_TIMEOUT,
                 Replay::Idempotent,
@@ -549,10 +629,16 @@ impl HttpTransport {
             .map_err(PostError::into_anyhow)
             .context("mcp re-initialize failed")?
             .context("mcp re-initialize produced no response")?;
-        let capabilities = crate::McpServerCapabilities::from_initialize(&result);
+        let capabilities = crate::McpServerCapabilities::from_result(&result);
         let notif = crate::rpc_notification("notifications/initialized", None);
         if let Err(error) = self
-            .post_with_retry(&notif, None, NOTIFY_TIMEOUT, Replay::Idempotent, None)
+            .post_with_retry(
+                Outgoing::session(&notif),
+                None,
+                NOTIFY_TIMEOUT,
+                Replay::Idempotent,
+                None,
+            )
             .await
         {
             self.clear_recovered_session();
@@ -776,20 +862,19 @@ impl Transport for HttpTransport {
                 return Err(anyhow::Error::new(McpSessionReinitialized { capabilities }));
             }
             let session_before = self.session_id.lock().unwrap().clone();
-            // `tools/call` may create issues or send messages: a gateway 5xx
-            // or a broken reply must go to the model instead of being replayed.
-            let replay = if method == "tools/call" {
-                Replay::OnlyUnprocessed
-            } else {
-                Replay::Idempotent
-            };
             let cancel_state = Arc::new(CancelState::default());
             let mut cancel = CancelGuard::new(self, id, cancel_state.clone());
             // initialize is never cancelled; every other method arms the
             // cancellation only while an attempt is actually on the wire.
             let cancel_arming = (method != "initialize").then_some(cancel_state.as_ref());
             let outcome = self
-                .perform_operation(&body, id, timeout, replay, cancel_arming)
+                .perform_operation(
+                    Outgoing::session(&body),
+                    id,
+                    timeout,
+                    Replay::of(method),
+                    cancel_arming,
+                )
                 .await;
             if matches!(&outcome, Err(PostError::Timeout(_))) {
                 // Only a deadline leaves the server possibly still working; a
@@ -814,6 +899,50 @@ impl Transport for HttpTransport {
         })
     }
 
+    /// No session to gate on or recover, and nothing to post when the caller
+    /// gives up: dropping this future closes the response, which is how the
+    /// server learns of it.
+    fn request_modern<'a>(
+        &'a self,
+        method: &'a str,
+        params: Value,
+        param_headers: &'a [(String, String)],
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<WireMessage>> + Send + 'a>> {
+        Box::pin(async move {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let headers = modern_headers(method, &params, param_headers)?;
+            let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+            let message = Outgoing {
+                body: &body,
+                modern: Some(&headers),
+            };
+            let error = match self
+                .perform_operation(message, id, timeout, Replay::of(method), None)
+                .await
+            {
+                Ok(result) => return result.context("mcp http: request produced no response"),
+                Err(error) => error.into_anyhow(),
+            };
+            match error.downcast_ref::<McpRpcError>() {
+                Some(rpc)
+                    if method == "tools/call" && rpc.code == crate::modern::HEADER_MISMATCH =>
+                {
+                    let outdated = McpCatalogOutdated {
+                        message: rpc.message.clone(),
+                    };
+                    self.publish_catalog_outdated();
+                    Err(anyhow::Error::new(outdated))
+                }
+                _ => Err(error),
+            }
+        })
+    }
+
+    fn has_headers(&self) -> bool {
+        true
+    }
+
     fn subscribe_health(&self) -> Option<tokio::sync::watch::Receiver<crate::McpTransportHealth>> {
         Some(self.health.subscribe())
     }
@@ -825,9 +954,15 @@ impl Transport for HttpTransport {
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
             let body = crate::rpc_notification(method, params);
-            self.post_with_retry(&body, None, NOTIFY_TIMEOUT, Replay::Idempotent, None)
-                .await
-                .map_err(PostError::into_anyhow)?;
+            self.post_with_retry(
+                Outgoing::session(&body),
+                None,
+                NOTIFY_TIMEOUT,
+                Replay::Idempotent,
+                None,
+            )
+            .await
+            .map_err(PostError::into_anyhow)?;
             Ok(())
         })
     }
@@ -1385,7 +1520,7 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
             tasks.push(std::thread::spawn(move || {
                 barrier.wait();
                 if index % 2 == 0 {
-                    transport.publish_session_reinitialized();
+                    transport.publish_catalog_outdated();
                 } else {
                     transport.publish_authentication_refreshed();
                 }
@@ -1397,7 +1532,7 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
         }
         health.changed().await.unwrap();
         let current = *health.borrow_and_update();
-        assert_eq!(current.session_revision, 16);
+        assert_eq!(current.catalog_revision, 16);
         assert_eq!(current.authentication_revision, 16);
         assert_eq!(current.state, crate::McpTransportState::Healthy);
     }
@@ -1475,7 +1610,7 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
         assert!(recovered.capabilities.directory_read);
         health.changed().await.unwrap();
         let current = *health.borrow_and_update();
-        assert_eq!(current.session_revision, 1);
+        assert_eq!(current.catalog_revision, 1);
         assert_eq!(current.authentication_revision, 0);
         assert_eq!(current.state, crate::McpTransportState::Healthy);
 
@@ -1655,7 +1790,7 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",
         assert_eq!(out, "authed");
         health.changed().await.unwrap();
         let current = *health.borrow_and_update();
-        assert_eq!(current.session_revision, 0);
+        assert_eq!(current.catalog_revision, 0);
         assert_eq!(current.authentication_revision, 1);
         assert_eq!(current.state, crate::McpTransportState::Healthy);
     }

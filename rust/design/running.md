@@ -680,6 +680,9 @@ control / treatment：两臂版本与唯一被测差异。
   `Mcp-Session-Id`/`MCP-Protocol-Version` headers, tools/call over an SSE
   response with an image block, bearer-header injection, 5xx retry then
   success, 401 terminal (no retry), and 404 session-expiry re-handshaking once.
+  Servers without a handshake (plan 335) are covered by `tests/modern.rs` over
+  both transports, including that a handshake server sees the same requests as
+  before.
   OAuth (plan 34b) is tested in `oauth.rs`: `WWW-Authenticate` parsing,
   path-aware discovery candidates, two-step discovery + DCR + token exchange
   over wiremock (verifier/resource sent, absolute `expires_at`), a real loopback
@@ -952,6 +955,8 @@ crates/mcp/         kloop-mcp — MCP wire client, stdio + streamable HTTP + OAu
   src/http.rs       streamable HTTP transport: one POST per request,
                     Mcp-Session-Id sessions, re-handshake on 404, replay only
                     when the server cannot have run the operation
+  src/modern.rs     the handshake-free revision (2026-07-28): per-request
+                    metadata, parameter headers, results that are not final
   src/sse.rs        incremental text/event-stream frame parser, resuming its
                     separator scan instead of restarting it every chunk
   src/oauth.rs      OAuth 2.1 — PKCE, discovery, registration, token refresh;

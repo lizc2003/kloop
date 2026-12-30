@@ -2,7 +2,8 @@
 //! a child process's stdio (newline-delimited JSON, one object per line — NOT
 //! LSP-style Content-Length framing) or streamable HTTP (one POST per request,
 //! replies as `application/json` or a short-lived `text/event-stream`, with
-//! `Mcp-Session-Id` sessions; plan 34).
+//! `Mcp-Session-Id` sessions; plan 34). Servers that dropped the `initialize`
+//! handshake (spec 2026-07-28) are spoken to without one; see `modern.rs`.
 //!
 //! This crate speaks the wire protocol only. Tool naming (`{server}__{tool}`),
 //! config, secret resolution, and the `ToolSource` adapter live in the CLI;
@@ -10,17 +11,21 @@
 
 mod error_body;
 mod http;
+mod modern;
 pub mod oauth;
 mod render;
 mod sse;
 mod stdio;
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -32,6 +37,8 @@ use serde_json::json;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 
+use crate::modern::ParamHeader;
+use crate::modern::ResultKind;
 use crate::oauth::OAuthSession;
 use crate::stdio::StdioTransport;
 
@@ -39,8 +46,9 @@ pub use crate::render::content_blocks;
 pub use crate::render::content_blocks_validated;
 pub use crate::render::render_result;
 
-/// Sent in `initialize`. Servers negotiate back the version they support;
-/// this client accepts whatever comes back (minimal-client stance).
+/// Sent in `initialize`, which is always tried first. Servers negotiate back
+/// the version they support; this client accepts whatever comes back
+/// (minimal-client stance).
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// `npx -y ...` servers re-resolve against the registry on every start —
@@ -128,6 +136,9 @@ impl ToolAnnotations {
 pub struct McpToolDefinition {
     pub def: kloop_protocol::ToolDef,
     pub annotations: ToolAnnotations,
+    /// Why this definition may not be offered at all. The catalog owner drops
+    /// the tool and reports the reason.
+    pub invalid: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -136,14 +147,14 @@ pub struct McpServerCapabilities {
     pub resources: bool,
     pub resources_list_changed: bool,
     pub directory_read: bool,
-    /// The server's own usage instructions from `initialize`, sanitized and
-    /// bounded. Untrusted: callers render it with the tools, never in the
+    /// The server's own usage instructions, sanitized and bounded. Untrusted: callers render it with the tools, never in the
     /// system prompt. A non-string `instructions` value is ignored.
     pub instructions: Option<String>,
 }
 
 impl McpServerCapabilities {
-    fn from_initialize(result: &Value) -> Self {
+    /// `initialize` and `server/discover` results share these two fields.
+    fn from_result(result: &Value) -> Self {
         let capabilities = &result["capabilities"];
         McpServerCapabilities {
             tools_list_changed: capabilities["tools"]["listChanged"]
@@ -194,12 +205,14 @@ pub enum McpNotification {
 }
 
 /// A bounded, secret-free transport health snapshot. Persistent failures use the
-/// `state` axis; HTTP session/auth recovery increment independent revisions so
-/// coalesced watch updates cannot lose either edge.
+/// `state` axis; catalog revalidation and auth recovery increment independent
+/// revisions so coalesced watch updates cannot lose either edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct McpTransportHealth {
     pub state: McpTransportState,
-    pub session_revision: u64,
+    /// The tool catalog must be listed again: a re-established HTTP session, or
+    /// a server that rejected the headers built from the current definitions.
+    pub catalog_revision: u64,
     pub authentication_revision: u64,
 }
 
@@ -207,7 +220,7 @@ impl McpTransportHealth {
     fn healthy() -> Self {
         Self {
             state: McpTransportState::Healthy,
-            session_revision: 0,
+            catalog_revision: 0,
             authentication_revision: 0,
         }
     }
@@ -340,6 +353,47 @@ impl std::fmt::Display for McpRpcError {
 
 impl std::error::Error for McpRpcError {}
 
+/// A non-success HTTP status, with the bounded and redacted reply as text.
+#[derive(Debug)]
+pub(crate) struct McpHttpStatusError {
+    pub(crate) status: u16,
+    pub(crate) message: String,
+}
+
+impl std::fmt::Display for McpHttpStatusError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for McpHttpStatusError {}
+
+/// The server rejected a call because the headers built from our copy of the
+/// tool definition do not match its own. The call did not run and is not
+/// replayed: the transport asks for a new catalog instead.
+#[derive(Debug)]
+pub struct McpCatalogOutdated {
+    pub message: String,
+}
+
+impl std::fmt::Display for McpCatalogOutdated {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the MCP server rejected the headers built from this tool's definition ({}); the \
+             call did not run. The tool catalog is being listed again: look the tool up again \
+             before retrying",
+            self.message
+        )
+    }
+}
+
+impl std::error::Error for McpCatalogOutdated {}
+
+pub(crate) fn client_info() -> Value {
+    json!({"name": "kloop", "version": env!("CARGO_PKG_VERSION")})
+}
+
 /// Build a JSON-RPC notification body. Shared by both transports' `notify`.
 pub(crate) fn rpc_notification(method: &str, params: Option<Value>) -> Value {
     match params {
@@ -348,8 +402,9 @@ pub(crate) fn rpc_notification(method: &str, params: Option<Value>) -> Value {
     }
 }
 
-/// A successful `tools/call` response whose MCP `isError` flag is true. This is
-/// a tool-level failure, not evidence that the server transport is unhealthy.
+/// One tool call or resource read failed by itself: the MCP `isError` flag, a
+/// server that wants input kloop cannot give, or an argument that cannot be
+/// sent. Not evidence that the server or its transport is unhealthy.
 #[derive(Debug)]
 pub struct McpToolCallError {
     pub message: String,
@@ -442,6 +497,24 @@ pub(crate) trait Transport: Send + Sync {
         timeout: Duration,
     ) -> Pin<Box<dyn Future<Output = Result<WireMessage>> + Send + 'a>>;
 
+    /// A request of the handshake-free protocol; `params` already carries its
+    /// `_meta`. Only HTTP frames it differently.
+    fn request_modern<'a>(
+        &'a self,
+        method: &'a str,
+        params: Value,
+        _param_headers: &'a [(String, String)],
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<WireMessage>> + Send + 'a>> {
+        self.request(method, params, timeout)
+    }
+
+    /// Whether tool parameters can be repeated as headers. Without headers the
+    /// annotations asking for it are ignored, as the spec allows.
+    fn has_headers(&self) -> bool {
+        false
+    }
+
     fn subscribe(&self) -> Option<tokio::sync::broadcast::Receiver<McpNotification>> {
         None
     }
@@ -477,6 +550,12 @@ pub(crate) trait Transport: Send + Sync {
 pub struct McpClient {
     transport: Box<dyn Transport>,
     capabilities: Mutex<McpServerCapabilities>,
+    /// Set once the server turned out to have no handshake; holds for the
+    /// lifetime of this connection.
+    modern: AtomicBool,
+    /// Parameters to repeat as headers, per raw tool name, from the last
+    /// complete `tools/list`. Empty for handshake servers and over stdio.
+    param_headers: Mutex<HashMap<String, Vec<ParamHeader>>>,
 }
 
 impl McpClient {
@@ -484,10 +563,9 @@ impl McpClient {
     /// environment) and speak MCP over its stdio. stderr goes to null: the
     /// TUI owns the terminal, and a chatty server would corrupt it.
     pub fn spawn(command: &[String], env: &BTreeMap<String, String>) -> Result<Self> {
-        Ok(Self {
-            transport: Box::new(StdioTransport::spawn(command, env)?),
-            capabilities: Mutex::new(McpServerCapabilities::default()),
-        })
+        Ok(Self::from_transport(Box::new(StdioTransport::spawn(
+            command, env,
+        )?)))
     }
 
     /// Wire the client over any byte streams — the testing seam (duplex
@@ -497,10 +575,7 @@ impl McpClient {
         writer: impl AsyncWrite + Send + Unpin + 'static,
         child: Option<kloop_process_spawn::ProcessTreeChild>,
     ) -> Self {
-        Self {
-            transport: Box::new(StdioTransport::over(reader, writer, child)),
-            capabilities: Mutex::new(McpServerCapabilities::default()),
-        }
+        Self::from_transport(Box::new(StdioTransport::over(reader, writer, child)))
     }
 
     /// Speak MCP to a remote server over streamable HTTP. `headers` are extra
@@ -514,45 +589,116 @@ impl McpClient {
         headers: BTreeMap<String, String>,
         oauth: Option<Arc<OAuthSession>>,
     ) -> Result<Self> {
-        Ok(Self {
-            transport: Box::new(http::HttpTransport::new(url, headers, oauth)?),
-            capabilities: Mutex::new(McpServerCapabilities::default()),
-        })
+        Ok(Self::from_transport(Box::new(http::HttpTransport::new(
+            url, headers, oauth,
+        )?)))
     }
 
-    /// Wrap a pre-built transport — the seam the HTTP module's tests use to
+    /// Wrap a pre-built transport. The HTTP module's tests also use it to
     /// inject a fast retry schedule.
-    #[cfg(test)]
     pub(crate) fn from_transport(transport: Box<dyn Transport>) -> Self {
         Self {
             transport,
             capabilities: Mutex::new(McpServerCapabilities::default()),
+            modern: AtomicBool::new(false),
+            param_headers: Mutex::new(HashMap::new()),
         }
     }
 
-    /// The MCP handshake: `initialize`, then the REQUIRED
-    /// `notifications/initialized` (strict servers refuse further requests
-    /// without it).
+    /// Connect: `initialize`, then the REQUIRED `notifications/initialized`
+    /// (strict servers refuse further requests without it). A server that
+    /// rejects `initialize` itself may have dropped the handshake, so it is
+    /// asked once more the new way; if that fails too, the handshake error is
+    /// the one reported.
+    ///
+    /// The spec suggests probing stdio servers the other way round. Some
+    /// handshake servers never answer an unknown request, and that silence
+    /// cannot be told from a slow `npx` start, so existing servers keep the
+    /// exact sequence they always got.
     pub async fn initialize(&self) -> Result<McpServerCapabilities> {
-        let result = self
+        let handshake = self
             .transport
             .request(
                 "initialize",
                 json!({
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {},
-                    "clientInfo": {"name": "kloop", "version": env!("CARGO_PKG_VERSION")},
+                    "clientInfo": client_info(),
                 }),
                 HANDSHAKE_TIMEOUT,
             )
-            .await
-            .context("mcp initialize failed")?;
-        let capabilities = McpServerCapabilities::from_initialize(&result);
+            .await;
+        let (result, modern) = match handshake {
+            Ok(result) => (result, false),
+            Err(error) if modern::may_lack_handshake(&error) => match self.discover().await {
+                Ok(result) => (result, true),
+                Err(_) => return Err(error.context("mcp initialize failed")),
+            },
+            Err(error) => return Err(error.context("mcp initialize failed")),
+        };
+        let capabilities = McpServerCapabilities::from_result(&result);
         *self.capabilities.lock().unwrap() = capabilities.clone();
-        self.transport
-            .notify("notifications/initialized", None)
-            .await?;
+        self.modern.store(modern, Ordering::Release);
+        if !modern {
+            self.transport
+                .notify("notifications/initialized", None)
+                .await?;
+        }
         Ok(capabilities)
+    }
+
+    async fn discover(&self) -> Result<WireMessage> {
+        let result = self
+            .request_modern("server/discover", json!({}), &[], HANDSHAKE_TIMEOUT)
+            .await?;
+        if !modern::supports_version(&result) {
+            bail!(
+                "the server does not support MCP {}",
+                modern::PROTOCOL_VERSION
+            );
+        }
+        Ok(result)
+    }
+
+    fn is_modern(&self) -> bool {
+        self.modern.load(Ordering::Acquire)
+    }
+
+    /// One request in whichever protocol this connection settled on.
+    async fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<WireMessage> {
+        if self.is_modern() {
+            self.request_modern(method, params, &[], timeout).await
+        } else {
+            self.transport.request(method, params, timeout).await
+        }
+    }
+
+    /// One handshake-free request, followed through until the server gives a
+    /// final result. Each round is a new request with its own id and deadline.
+    async fn request_modern(
+        &self,
+        method: &str,
+        params: Value,
+        param_headers: &[(String, String)],
+        timeout: Duration,
+    ) -> Result<WireMessage> {
+        let mut params = modern::with_meta(params);
+        for _ in 0..=modern::MAX_STATE_RETRIES {
+            let result = self
+                .transport
+                .request_modern(method, params.clone(), param_headers, timeout)
+                .await?;
+            match modern::result_kind(method, &result)? {
+                ResultKind::Complete => return Ok(result),
+                ResultKind::Continue(state) => params["requestState"] = Value::String(state),
+            }
+        }
+        Err(anyhow::Error::new(McpToolCallError {
+            message: format!(
+                "the MCP server kept asking to continue this request; gave up after {} retries",
+                modern::MAX_STATE_RETRIES
+            ),
+        }))
     }
 
     pub fn capabilities(&self) -> McpServerCapabilities {
@@ -570,7 +716,13 @@ impl McpClient {
         self.transport.tool_catalog_revision()
     }
 
+    /// `None` when no catalog change can arrive: over HTTP, and from a
+    /// handshake-free server, which only announces changes to clients that
+    /// subscribe (kloop does not).
     pub fn subscribe_tool_catalog(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        if self.is_modern() {
+            return None;
+        }
         self.transport.subscribe_tool_catalog()
     }
 
@@ -599,15 +751,14 @@ impl McpClient {
         let mut cursor: Option<String> = None;
         let mut seen_cursors = HashSet::new();
         let mut total_bytes = 0;
+        let wants_headers = self.is_modern() && self.transport.has_headers();
+        let mut param_headers = HashMap::new();
         for _ in 0..MAX_LIST_PAGES {
             let params = match &cursor {
                 Some(c) => json!({"cursor": c}),
                 None => json!({}),
             };
-            let result = self
-                .transport
-                .request("tools/list", params, LIST_TIMEOUT)
-                .await?;
+            let result = self.request("tools/list", params, LIST_TIMEOUT).await?;
             let listed = result["tools"]
                 .as_array()
                 .context("tools/list result has no tools array")?;
@@ -629,6 +780,16 @@ impl McpClient {
                     Value::Null => json!({"type": "object"}),
                     other => other.clone(),
                 };
+                let mut invalid = None;
+                if wants_headers {
+                    match modern::param_headers(&schema) {
+                        // The catalog keeps the first of two equal names.
+                        Ok(headers) => {
+                            param_headers.entry(name.to_string()).or_insert(headers);
+                        }
+                        Err(reason) => invalid = Some(reason),
+                    }
+                }
                 tools.push(McpToolDefinition {
                     def: kloop_protocol::ToolDef {
                         name: name.to_string(),
@@ -636,9 +797,11 @@ impl McpClient {
                         schema,
                     },
                     annotations: ToolAnnotations::parse(&tool["annotations"]),
+                    invalid,
                 });
             }
             let Some(next) = result["nextCursor"].as_str() else {
+                *self.param_headers.lock().unwrap() = param_headers;
                 return Ok(tools);
             };
             if !seen_cursors.insert(next.to_string()) {
@@ -666,7 +829,7 @@ impl McpClient {
             if let Some(cursor) = &cursor {
                 params_object.insert("cursor".into(), Value::String(cursor.clone()));
             }
-            let result = self.transport.request(method, params, LIST_TIMEOUT).await?;
+            let result = self.request(method, params, LIST_TIMEOUT).await?;
             let listed = result["resources"]
                 .as_array()
                 .with_context(|| format!("{method} result has no resources array"))?;
@@ -695,7 +858,6 @@ impl McpClient {
 
     pub async fn read_resource(&self, uri: &str) -> Result<McpReadResourceResult> {
         let result = self
-            .transport
             .request("resources/read", json!({"uri": uri}), LIST_TIMEOUT)
             .await?;
         let listed = result["contents"]
@@ -724,14 +886,19 @@ impl McpClient {
     /// `isError: true` (a successful JSON-RPC response marking a failed tool
     /// run) surfaces as Err with the rendered content, like a failing built-in.
     pub async fn call_tool_structured(&self, name: &str, arguments: &Value) -> Result<Value> {
-        let result = self
-            .transport
-            .request(
-                "tools/call",
-                json!({"name": name, "arguments": arguments}),
-                CALL_TIMEOUT,
-            )
-            .await?;
+        let params = json!({"name": name, "arguments": arguments});
+        let result = if self.is_modern() {
+            let headers = match self.param_headers.lock().unwrap().get(name) {
+                Some(headers) => modern::mirrored_params(headers, arguments)?,
+                None => Vec::new(),
+            };
+            self.request_modern("tools/call", params, &headers, CALL_TIMEOUT)
+                .await?
+        } else {
+            self.transport
+                .request("tools/call", params, CALL_TIMEOUT)
+                .await?
+        };
         validate_call_tool_result(&result, result.wire_bytes)?;
         if result["isError"].as_bool().unwrap_or(false) {
             return Err(anyhow::Error::new(McpToolCallError {
@@ -824,7 +991,7 @@ mod tests {
     use serde_json::json;
 
     fn instructions(value: Value) -> Option<String> {
-        McpServerCapabilities::from_initialize(&json!({"instructions": value})).instructions
+        McpServerCapabilities::from_result(&json!({"instructions": value})).instructions
     }
 
     #[test]

@@ -358,12 +358,12 @@ pub(super) fn spawn_health_monitor(
     lifecycle.spawn(async move {
         let mut seen = McpTransportHealth {
             state: McpTransportState::Healthy,
-            session_revision: 0,
+            catalog_revision: 0,
             authentication_revision: 0,
         };
         loop {
             let current = *health.borrow_and_update();
-            if current.session_revision > seen.session_revision {
+            if current.catalog_revision > seen.catalog_revision {
                 source.refresh_with_retry().await;
             }
             if current.authentication_revision > seen.authentication_revision {
@@ -497,7 +497,7 @@ mod tests {
         lifecycle.register_source(source.clone());
         let (_health_tx, health_rx) = tokio::sync::watch::channel(McpTransportHealth {
             state: McpTransportState::Closed(McpTransportFailure::ConnectionEof),
-            session_revision: 0,
+            catalog_revision: 0,
             authentication_revision: 0,
         });
         spawn_health_monitor(

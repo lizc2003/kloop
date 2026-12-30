@@ -1,6 +1,6 @@
 # Plan 335 — MCP：能连上取消了握手的新版服务器
 
-> 2026-12-29 立；待实现。来源：2026-12-29 对照外部进展。
+> 2026-12-29 立；**第 1 片 ✅（2026-12-30）**，第 2 片待实现；完成记录在文末。来源：2026-12-29 对照外部进展。
 > 协议内容出自公开规范 `modelcontextprotocol.io/specification/2026-07-28`；kloop 一侧来自读代码，没有运行。
 
 ## 差在哪
@@ -79,3 +79,25 @@
 账号怎么来，开工时问用户；找不到只支持新版的公开服务器，就用官方 SDK 起一台，并在完成记录里写明。
 
 落地时同步 DESIGN `mcp.md`。
+
+## 完成记录
+
+### 第 1 片：连接、请求、结果类型（2026-12-30）
+
+第 1–3 节按计划做完。新版协议的纯逻辑在 `crates/mcp/src/modern.rs`；`McpClient` 记住这条连接用哪一版，HTTP 只在组请求头和
+读 400、404 正文时区分。`McpTransportHealth::session_revision` 改名 `catalog_revision`：`-32020` 也用它通知重新列目录。
+
+计划没写到、开工时定的：
+
+- 参数值没有头的形式（对象、非整数、超出安全整数）时不发请求，直接报给模型。官方 SDK 是不带这个头照发，由服务器拒绝；那样会
+  误判成目录过期。
+- 空字符串也用 Base64 形式，和官方 SDK 一致：中间代理会丢掉空的头。
+- 等模型重新查找的提示与 `requestState` 重试之间都不加延时，重试次数按计划是三次。
+
+验证：
+
+- `cargo test -p kloop-mcp` 153 项，CLI `mcp` 过滤 58 项，两个 crate `clippy --all-targets -D warnings`，fmt，`git diff --check`。
+- 12 种改坏方式抓到 11 种；没抓到的一种是多余的判断（新版连接本来就不读会话 id），已删。
+- 真实服务器：用官方 TypeScript SDK（`@modelcontextprotocol/server` 2.6.0）在本机起了四台，HTTP 与 stdio、只支持新版与两版都
+  支持各一，都完成列目录和调用；含中文参数头、`requestState` 连续两轮和 `-32021`。
+- 没做：公开服务器上的新版、旧版各一次；workspace 全量、parity、Windows。

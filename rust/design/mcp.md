@@ -74,6 +74,27 @@ follow a completed side effect. Every HTTP request carries its own deadline and
 connection setup has a separate connect budget, so a host that accepts and then
 stalls cannot pin the transport.
 
+**没有握手的服务器（plan 335）。** MCP 2026-07-28 版取消了 `initialize` 和会话，每个请求在 `_meta` 里自带版本、
+客户端信息和能力。连接时照旧先发 `initialize`；只有对方返回 JSON-RPC 错误，或 HTTP 400、404，才再发一次
+`server/discover`，应答里列有 2026-07-28 就在这条连接内按新版通信。两次都失败时报告握手的错误。401、403、5xx 和超时说明
+不了版本，不触发第二次。规范建议 stdio 先发 `server/discover`，这里不照做：有的旧服务器对不认识的请求不回应，和 `npx`
+启动慢分不开。两版都支持的服务器因此继续走旧版，旧版服务器收到的请求序列不变。
+
+新版连接与上一段的不同：
+
+- 不发 `notifications/initialized`，不带会话 id。HTTP 400、404 的正文若是 JSON-RPC 错误，就按这次请求的错误返回，
+  不影响服务器状态；404 不会触发重新握手。
+- HTTP 请求另带 `MCP-Protocol-Version`、`Mcp-Method`，`tools/call` 和 `resources/read` 带 `Mcp-Name`。它们从同一份请求
+  正文取值，并覆盖配置里的同名头。非 ASCII、首尾空白、控制字符、空串和形似编码标记的值用规范的 Base64 形式。
+- 工具 schema 的 `x-mcp-header` 把参数重复到 `Mcp-Param-*` 头；缺失或 `null` 的参数不带。标注只能在一路 `properties` 能到达的
+  string/integer/boolean 参数上，不合法时整个工具不进目录并告警。值没有头的形式（对象、非整数、超出 ±(2^53−1)）时不发请求，
+  直接告诉模型。stdio 没有头，忽略这些标注。
+- `tools/call` 收到 `-32020` 表示服务器的工具定义已经变了：不重放，立即把目录标为过期并重新列一次，模型查到新定义后再调用。
+- 放弃 HTTP 请求就是断开响应流，不另发 `notifications/cancelled`；stdio 仍发。
+- 结果的 `resultType` 是 `complete` 或缺失才算答案。`input_required` 只带 `requestState` 时原样带回重试，最多三次；要求客户端
+  提供输入，或类型不认识，都作为这次调用的失败返回，不影响服务器状态。kloop 不声明任何能力，规范上服务器不该提问。
+- 不订阅变更，目录在启动时固定，stdio 也一样。
+
 MCP HTTP 请求和 OAuth token 交换、刷新共用错误体处理。最多读取 64 KiB，展示详情最多
 4096 个字符加截断标记。完整 JSON 和完整的普通文本在展示前都会脱敏并过滤控制字符。
 请求带有待脱敏值时，超限截断的错误体，以及跳过开头空白和 BOM 后以 `{`、`[` 或 `"`
@@ -276,8 +297,8 @@ Name sanitization folds everything outside `[A-Za-z0-9_]` to `_` (so persisted
 allow rules round-trip through the permission-rule grammar); collisions warn at
 startup and the colliding later definitions are skipped.
 
-`initialize` may also carry a server-authored `instructions` string, and kloop
-hands it to the model as untrusted text. Only a string is accepted (any other
+`initialize` (or `server/discover`) may also carry a server-authored
+`instructions` string, and kloop hands it to the model as untrusted text. Only a string is accepted (any other
 JSON type is ignored and the handshake still succeeds); control and
 bidirectional-override characters are stripped (newlines and tabs survive), the
 result is trimmed, and it is capped at 4 KiB on a character boundary with a

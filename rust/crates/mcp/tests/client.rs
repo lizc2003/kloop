@@ -230,6 +230,7 @@ async fn list_tools_paginates_and_passes_schema_through() {
                     schema: json!({"type": "object"}),
                 },
                 annotations: ToolAnnotations::default(),
+                invalid: None,
             },
             McpToolDefinition {
                 def: ToolDef {
@@ -238,6 +239,7 @@ async fn list_tools_paginates_and_passes_schema_through() {
                     schema: echo_schema,
                 },
                 annotations: ToolAnnotations::default(),
+                invalid: None,
             },
         ]
     );
@@ -749,7 +751,7 @@ async fn server_closing_fails_pending_requests_and_publishes_health() {
         current.state,
         kloop_mcp::McpTransportState::Closed(McpTransportFailure::ConnectionEof)
     );
-    assert_eq!(current.session_revision, 0);
+    assert_eq!(current.catalog_revision, 0);
     assert_eq!(current.authentication_revision, 0);
 }
 
