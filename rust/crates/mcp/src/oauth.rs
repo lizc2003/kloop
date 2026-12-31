@@ -489,13 +489,19 @@ async fn fetch_as_metadata(http: &reqwest::Client, issuers: &[&str]) -> Result<A
                 Ok(doc) => {
                     let Some(issuer) = issuers.iter().find(|issuer| doc["issuer"] == **issuer)
                     else {
-                        let named = match doc["issuer"].as_str() {
-                            Some(named) => format!("issuer {}", shown_url(named)),
+                        let expected = shown_url(issuer);
+                        let named = match doc["issuer"].as_str().map(shown_url) {
+                            // What tells them apart was normalized or hidden.
+                            Some(named) if named == expected => {
+                                format!("issuer {named} in another spelling")
+                            }
+                            Some(named) => format!("issuer {named}"),
                             None => "no issuer".to_string(),
                         };
                         rejected.get_or_insert_with(|| {
-                            let expected = shown_url(issuer);
-                            anyhow!("{candidate}: metadata names {named}, expected {expected}")
+                            anyhow!(
+                                "{candidate}: metadata names {named}, expected exactly {expected}"
+                            )
                         });
                         continue;
                     };
@@ -584,7 +590,7 @@ fn validate_endpoint(field: &str, value: &str) -> Result<()> {
 /// nested form of the OAuth name, is in no specification; it is a leftover that
 /// can only add an answer.
 fn as_metadata_candidates(issuer: &str) -> Result<Vec<String>> {
-    let url = Url::parse(issuer).context("invalid issuer URL")?;
+    let url = Url::parse(issuer).map_err(|e| anyhow!("invalid issuer URL: {e}"))?;
     let origin = url.origin().ascii_serialization();
     let path = url.path().trim_end_matches('/');
     let well_known = ["oauth-authorization-server", "openid-configuration"];
@@ -1133,7 +1139,7 @@ async fn discover(http: &reqwest::Client, server_url: &str) -> Result<Discovery>
                             resource: found.resource,
                         });
                     }
-                    Err(error) => unusable.push(error.to_string()),
+                    Err(error) => unusable.push(format!("{shown}: {error}")),
                 }
                 tried_issuers.push(issuer.clone());
             }
@@ -2256,11 +2262,19 @@ mod tests {
 
     #[tokio::test]
     async fn metadata_of_another_issuer_is_refused() {
-        for named in [
-            json!("https://honest.example\u{1b}[2J"),
-            json!(null),
-            // Simple string comparison: no trailing-slash forgiveness.
-            json!("{base}/"),
+        for (named, reason) in [
+            (
+                json!("https://honest.example\u{1b}[2J"),
+                "issuer an invalid URL",
+            ),
+            (
+                json!("https://honest.example"),
+                "issuer https://honest.example/",
+            ),
+            (json!(null), "no issuer"),
+            // Simple string comparison: no trailing-slash forgiveness. Both
+            // look the same once shown, so the error has to say so.
+            (json!("{base}/"), "in another spelling"),
         ] {
             let server = MockServer::start().await;
             let base = server.uri();
@@ -2273,7 +2287,8 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("expected"), "not the later 404: {err}");
+            let reason = format!("{reason}, expected exactly {base}/");
+            assert!(err.contains(&reason), "{reason}: {err}");
             assert!(!err.contains('\u{1b}'), "{err:?}");
         }
     }
@@ -2299,7 +2314,8 @@ mod tests {
             .to_string();
         assert!(
             error.contains(&format!(
-                "metadata names issuer https://other.example/tenant?…, expected {base}/tenant?…"
+                "metadata names issuer https://other.example/tenant?…, \
+                 expected exactly {base}/tenant?…"
             )),
             "{error}"
         );
@@ -2311,7 +2327,27 @@ mod tests {
         let error = as_metadata_candidates("https://[invalid?malformed-query")
             .unwrap_err()
             .to_string();
-        assert_eq!(error, "invalid issuer URL");
+        assert_eq!(error, "invalid issuer URL: invalid IPv6 address");
+
+        let (mut browser, mut callback) = tokio::io::duplex(4096);
+        browser
+            .write_all(b"GET /callback?code=c&state=st&iss=other HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        let expected = ExpectedRedirect {
+            state: "st",
+            issuer: &expected,
+            iss_required: true,
+        };
+        let error = handle_callback_connection(&mut callback, expected)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("started with ({base}/tenant?…)")),
+            "{error}"
+        );
+        assert!(!error.contains("expected-"), "{error}");
     }
 
     /// No `WWW-Authenticate` on the GET (here a 404, commonly a 405): the
@@ -2700,7 +2736,8 @@ mod tests {
         let origin = "/.well-known/oauth-authorization-server";
         serve_metadata(&server, origin, json!(base)).await;
         let error = discovered_issuer(&server, "/mcp").await.unwrap_err();
-        assert!(error.to_string().contains("/dead"), "{error}");
+        let error = error.to_string().replace(&base, "");
+        assert!(error.contains("/stale: /dead/.well-known/"), "{error}");
         serve_resource(&server, well_known, base, "right").await;
         assert_eq!(discovered_issuer(&server, "/mcp").await.unwrap(), "/right");
     }

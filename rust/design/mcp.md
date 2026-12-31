@@ -163,7 +163,8 @@ URL, not the raw string, so parsing quirks cannot make it open a different
 address than the one that was validated.
 
 登录按 MCP 2026-07-28 的授权规范和它引用的 RFC 逐条对过（plan 335）。每一步拿到不可用的答复都换下一个来源，全都不行才报错，
-报错列出每个地址和原因。资源元数据与 issuer 的诊断共用 URL 脱敏，只展示源站、路径和查询省略标记。
+报错列出每个地址和原因。资源元数据与 issuer 的诊断共用 URL 脱敏，只展示源站、路径和查询省略标记；
+issuer 只差写法时两边显示会相同，报错另行说明。
 
 | 步骤 | 规则 |
 |---|---|
@@ -189,6 +190,8 @@ address than the one that was validated.
 - 客户端 ID 元数据文档（规范建议）：需要长期托管一个公开的 HTTPS 文件。
 - 预先注册的客户端密钥：没有配置项，所以不支持动态注册又要求密钥的服务器登录不了，只能用 `bearer_token`。
 - 运行中收到 403 `insufficient_scope` 时追加权限（规范建议）：只作为这次调用的失败返回，需要用户改 `oauth_scopes` 再登录。
+- 选授权服务器时不看它能不能动态注册：排在前面的有可用元数据就用它，即使它没有注册端点、后面的才有。这时要配置 `oauth_client_id`。
+- 质询的 `scope` 不分授权服务器：文档里排在前面的授权服务器失效、换用后面的时，仍用同一个 `scope`。
 - 不会自动加 `offline_access`（规范允许）：需要时写进 `oauth_scopes`。
 
 The browser hand-off never goes

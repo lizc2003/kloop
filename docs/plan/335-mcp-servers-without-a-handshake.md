@@ -214,3 +214,6 @@ Basic 认证头恢复敏感标记，回归用例同时检查请求头的值和�
 动态注册能力参与 issuer 筛选、跨 issuer 回退时的 scope 选择两项等有实际案例再调整。
 
 验证：`cargo test --locked -p kloop-mcp oauth::tests::` 的 64 项通过，另查 fmt 和提交差异。未重做真实登录或运行 workspace 全量、parity、Windows 检查。
+
+随后审查这次修订又改了四处：issuer 只差写法（如末尾 `/`）时，脱敏后两边显示相同，报错改为说明只差写法；issuer 解析失败时带上原因和
+来自哪份文档；回调报错的脱敏补了测试；上面暂缓的两项写进 `mcp.md` 的清单。验证：kloop-mcp 全部测试、clippy、fmt。
