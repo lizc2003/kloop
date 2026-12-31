@@ -30,6 +30,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use reqwest::header::ACCEPT;
 use reqwest::header::AUTHORIZATION;
+use reqwest::header::HeaderValue;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -159,6 +160,8 @@ fn token_request(
     let request = http.post(token_endpoint).header(ACCEPT, "application/json");
     // Never in the header and the body both.
     if let Some(header) = client_auth.basic_header(client_id) {
+        let mut header = HeaderValue::from_str(&header).expect("Basic credentials are ASCII");
+        header.set_sensitive(true);
         return request.header(AUTHORIZATION, header).form(&form);
     }
     form.push(("client_id", client_id));
@@ -486,14 +489,13 @@ async fn fetch_as_metadata(http: &reqwest::Client, issuers: &[&str]) -> Result<A
                 Ok(doc) => {
                     let Some(issuer) = issuers.iter().find(|issuer| doc["issuer"] == **issuer)
                     else {
-                        // Debug-quoted: the value is the server's and ends up
-                        // on the terminal.
                         let named = match doc["issuer"].as_str() {
-                            Some(named) => format!("issuer {named:?}"),
+                            Some(named) => format!("issuer {}", shown_url(named)),
                             None => "no issuer".to_string(),
                         };
                         rejected.get_or_insert_with(|| {
-                            anyhow!("{candidate}: metadata names {named}, expected {issuer:?}")
+                            let expected = shown_url(issuer);
+                            anyhow!("{candidate}: metadata names {named}, expected {expected}")
                         });
                         continue;
                     };
@@ -521,7 +523,7 @@ async fn fetch_as_metadata(http: &reqwest::Client, issuers: &[&str]) -> Result<A
     // The likelier cause than a later variant's 404.
     Err(rejected
         .or(last_err)
-        .unwrap_or_else(|| anyhow!("no authorization-server metadata for {issuer}")))
+        .unwrap_or_else(|| anyhow!("no authorization-server metadata for {}", shown_url(issuer))))
 }
 
 fn parse_as_metadata(doc: &Value, issuer: &str) -> Result<AuthServerMetadata> {
@@ -582,7 +584,7 @@ fn validate_endpoint(field: &str, value: &str) -> Result<()> {
 /// nested form of the OAuth name, is in no specification; it is a leftover that
 /// can only add an answer.
 fn as_metadata_candidates(issuer: &str) -> Result<Vec<String>> {
-    let url = Url::parse(issuer).with_context(|| format!("invalid issuer url {issuer:?}"))?;
+    let url = Url::parse(issuer).context("invalid issuer URL")?;
     let origin = url.origin().ascii_serialization();
     let path = url.path().trim_end_matches('/');
     let well_known = ["oauth-authorization-server", "openid-configuration"];
@@ -813,9 +815,9 @@ where
     if state_matches && answers && !expected.issuer_matches(params.get("iss")) {
         write_response(stream, "Authorization failed", "You can close this window.").await;
         bail!(
-            "the redirect does not name the authorization server this login started with ({:?}); \
+            "the redirect does not name the authorization server this login started with ({}); \
              nothing was sent to the token endpoint",
-            expected.issuer
+            shown_url(expected.issuer)
         );
     }
     if let Some(error) = params.get("error") {
@@ -2276,6 +2278,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn issuer_diagnostics_hide_url_credentials() {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        let expected = base.replacen("://", "://expected-user:expected-password@", 1);
+        let expected = format!("{expected}/tenant?expected-query#expected-fragment");
+        let named =
+            "https://named-user:named-password@other.example/tenant?named-query#named-fragment";
+        serve_metadata(
+            &server,
+            "/.well-known/oauth-authorization-server/tenant",
+            json!(named),
+        )
+        .await;
+
+        let error = fetch_as_metadata(&reqwest::Client::new(), &[&expected])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!(
+                "metadata names issuer https://other.example/tenant?…, expected {base}/tenant?…"
+            )),
+            "{error}"
+        );
+        for hidden in ["user", "password", "query", "fragment"] {
+            assert!(!error.contains(&format!("expected-{hidden}")), "{error}");
+            assert!(!error.contains(&format!("named-{hidden}")), "{error}");
+        }
+
+        let error = as_metadata_candidates("https://[invalid?malformed-query")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "invalid issuer URL");
+    }
+
     /// No `WWW-Authenticate` on the GET (here a 404, commonly a 405): the
     /// metadata at the endpoint's own path wins over the origin's.
     #[tokio::test]
@@ -2903,6 +2941,22 @@ mod tests {
                 client_auth: &auth,
                 resource: "x",
             };
+            let request = token_request(
+                &reqwest::Client::new(),
+                params.token_endpoint,
+                params.client_id,
+                params.client_auth,
+                &[],
+            )
+            .build()
+            .unwrap();
+            assert_eq!(
+                request
+                    .headers()
+                    .get(AUTHORIZATION)
+                    .map(HeaderValue::is_sensitive),
+                header.map(|_| true)
+            );
             exchange_code(&params, "c", "v", 0).await.unwrap();
             let mut credential = credential(server.uri(), "a:b", expired("old", "rt"));
             credential.client_auth = auth;

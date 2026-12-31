@@ -207,3 +207,10 @@
 
 验证：kloop-mcp 全部测试、CLI MCP 用例、两个 crate 的 clippy、fmt；七种改坏都被测试抓到；新流程只读跑那 22 台，结果不变。
 没有重做真实登录。
+
+### 第五轮复审修订（2026-12-31）
+
+Basic 认证头恢复敏感标记，回归用例同时检查请求头的值和敏感标记。issuer 不匹配、解析失败和回调校验失败的诊断都遮住 URL 中的凭据和查询参数。
+动态注册能力参与 issuer 筛选、跨 issuer 回退时的 scope 选择两项等有实际案例再调整。
+
+验证：`cargo test --locked -p kloop-mcp oauth::tests::` 的 64 项通过，另查 fmt 和提交差异。未重做真实登录或运行 workspace 全量、parity、Windows 检查。

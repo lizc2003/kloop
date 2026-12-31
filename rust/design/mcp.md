@@ -163,7 +163,7 @@ URL, not the raw string, so parsing quirks cannot make it open a different
 address than the one that was validated.
 
 登录按 MCP 2026-07-28 的授权规范和它引用的 RFC 逐条对过（plan 335）。每一步拿到不可用的答复都换下一个来源，全都不行才报错，
-报错列出每个地址和原因，不显示 URL 里的查询参数和用户信息。
+报错列出每个地址和原因。资源元数据与 issuer 的诊断共用 URL 脱敏，只展示源站、路径和查询省略标记。
 
 | 步骤 | 规则 |
 |---|---|
@@ -174,7 +174,7 @@ address than the one that was validated.
 | 找授权服务器元数据 | OAuth 名称插入路径、OIDC 名称插入路径、OIDC 名称接在路径后，最后是规范里没有的旧写法：OAuth 名称接在路径后 |
 | 核对授权服务器 | `issuer` 与查询时用的值逐字相同（猜的源站末尾带不带 `/` 都行）；必须声明支持 PKCE `S256`，没声明就拒绝登录 |
 | 注册 | `application_type` 是 `native`，因为回调在本机。服务器接受公开客户端就不要密钥；不接受才申请密钥，和凭据一起保存，换取和刷新 token 都带上。元数据没列认证方式时按 RFC 8414 的默认值 `client_secret_basic` 申请。失败时显示服务器给的原因 |
-| token 请求 | 换取和刷新都不跟随重定向，表单里的授权码、刷新令牌和密钥只发给选定的 token 端点。报错里的服务端正文先去掉这些值，原文、表单编码和 Basic 头里的写法都去掉 |
+| token 请求 | 换取和刷新都不跟随重定向，表单里的授权码、刷新令牌和密钥只发给选定的 token 端点。Basic 认证头保留敏感标记，调试格式会遮住头值。报错里的服务端正文先去掉这些值，原文、表单编码和 Basic 头里的写法都去掉 |
 | scope | `oauth_scopes` 配置，其次质询里的 `scope`，再次资源元数据的 `scopes_supported`，都没有就不带。质询的 `scope` 只和它自己给出的文档一起用；文档来自 well-known 地址时，用第一条带 `scope` 的 Bearer 质询。不用授权服务器的列表，它包括别的资源的权限 |
 | `resource` 参数 | 用资源元数据里的 `resource`，没有元数据才用配置的地址。授权、换取、刷新都带。凭据仍按配置的地址查找 |
 | 回调 | `state` 对上之后、使用任何内容之前先看 `iss`：带了就必须与 `issuer` 逐字相同，声明会带却没带也算不符；参数重复同样拒绝。不符就结束登录，不请求 token 端点，也不显示回调里的错误文字 |
