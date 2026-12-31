@@ -26,8 +26,10 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use reqwest::header::ACCEPT;
+use reqwest::header::AUTHORIZATION;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -103,12 +105,45 @@ impl ClientAuth {
         matches!(self, Self::Public)
     }
 
-    fn secret(&self) -> &str {
+    fn secret(&self) -> Option<&str> {
         match self {
-            Self::Public => "",
-            Self::Post(secret) | Self::Basic(secret) => secret,
+            Self::Public => None,
+            Self::Post(secret) | Self::Basic(secret) => Some(secret),
         }
     }
+
+    /// The `Authorization` value (RFC 6749 §2.3.1: form-encoded, then base64).
+    fn basic_header(&self, client_id: &str) -> Option<String> {
+        let Self::Basic(secret) = self else {
+            return None;
+        };
+        let pair = format!("{}:{}", form_encoded(client_id), form_encoded(secret));
+        Some(format!("Basic {}", STANDARD.encode(pair)))
+    }
+}
+
+fn form_encoded(text: &str) -> String {
+    url::form_urlencoded::byte_serialize(text.as_bytes()).collect()
+}
+
+/// The reply to a failed token request, for an error message. A server may
+/// echo the request, so everything secret in it is removed as stored and as
+/// sent.
+fn token_error_detail(
+    body: ErrorBody,
+    client_id: &str,
+    client_auth: &ClientAuth,
+    secrets: &[&str],
+) -> String {
+    let secrets = secrets.iter().copied().chain(client_auth.secret());
+    let mut hidden: Vec<String> = secrets
+        .flat_map(|secret| [secret.to_string(), form_encoded(secret)])
+        .collect();
+    if let Some(header) = client_auth.basic_header(client_id) {
+        hidden.extend(header.strip_prefix("Basic ").map(str::to_string));
+    }
+    let hidden: Vec<&str> = hidden.iter().map(String::as_str).collect();
+    body.detail_suffix(&hidden)
 }
 
 /// A token-endpoint POST carrying `form` and the client's identity.
@@ -122,23 +157,14 @@ fn token_request(
     let mut form = form.to_vec();
     // Some servers answer form-encoded unless asked.
     let request = http.post(token_endpoint).header(ACCEPT, "application/json");
-    let request = match client_auth {
-        ClientAuth::Public => {
-            form.push(("client_id", client_id));
-            request
-        }
-        ClientAuth::Post(secret) => {
-            form.extend([("client_id", client_id), ("client_secret", secret)]);
-            request
-        }
-        // RFC 6749 §2.3.1: form-encoded first, and never in the body as well.
-        ClientAuth::Basic(secret) => {
-            let encode = |text: &str| -> String {
-                url::form_urlencoded::byte_serialize(text.as_bytes()).collect()
-            };
-            request.basic_auth(encode(client_id), Some(encode(secret)))
-        }
-    };
+    // Never in the header and the body both.
+    if let Some(header) = client_auth.basic_header(client_id) {
+        return request.header(AUTHORIZATION, header).form(&form);
+    }
+    form.push(("client_id", client_id));
+    if let Some(secret) = client_auth.secret() {
+        form.push(("client_secret", secret));
+    }
     request.form(&form)
 }
 
@@ -207,10 +233,22 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-/// The one client shape both login and request-time refresh use: a connect
-/// budget and a whole-request budget, so no OAuth step can hang a caller.
+/// For requests that carry nothing secret.
 fn oauth_http_client() -> reqwest::Client {
+    build_oauth_client(reqwest::redirect::Policy::default())
+}
+
+/// For the token endpoint. A 307 or 308 would repeat the form, with its code,
+/// refresh token and client secret, to wherever the reply points.
+fn token_http_client() -> reqwest::Client {
+    build_oauth_client(reqwest::redirect::Policy::none())
+}
+
+/// A connect budget and a whole-request budget, so no OAuth step can hang a
+/// caller.
+fn build_oauth_client(redirects: reqwest::redirect::Policy) -> reqwest::Client {
     reqwest::Client::builder()
+        .redirect(redirects)
         .connect_timeout(OAUTH_CONNECT_TIMEOUT)
         .timeout(OAUTH_HTTP_TIMEOUT)
         .build()
@@ -261,85 +299,35 @@ fn random_token() -> Result<String> {
 // Discovery (RFC 9728 protected-resource → RFC 8414 authorization-server)
 // ---------------------------------------------------------------------------
 
-/// Step 1: find a usable protected-resource metadata document (PRM). The
-/// addresses named by `WWW-Authenticate: … resource_metadata="…"` come first
-/// (RFC 9728), then the well-known URLs, the one for this endpoint before the
-/// origin's. An address that yields nothing usable never ends the search. The
-/// error lists them all. Also returns the scope a challenge asked for, which
-/// counts wherever the document is found.
-async fn find_resource_metadata(
-    http: &reqwest::Client,
-    server: &Url,
-) -> Result<(Option<String>, Result<ResourceMetadata>)> {
-    // A real MCP request comes first: many servers answer GET with a bare 405.
-    // It needs no session, and listing tools is likelier to be protected than
-    // `server/discover`, which a server may leave public.
-    let method = "tools/list";
-    let params = crate::modern::with_meta(json!({}));
-    let post = http
-        .post(server.clone())
-        .header(ACCEPT, "application/json, text/event-stream")
-        .headers(crate::http::modern_headers(method, &params, &[])?)
-        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}));
-    let get = http.get(server.clone()).header(ACCEPT, "application/json");
-
-    let mut scope = None;
-    let mut tried = Vec::new();
-    let mut unusable = Vec::new();
-    for request in [Some(post), Some(get), None] {
-        let candidates = match request {
-            Some(request) => match request.send().await {
-                Ok(resp) => {
-                    let params = challenge_params(resp.headers());
-                    let named = |wanted: &'static str| {
-                        params
-                            .iter()
-                            .filter(move |(name, value)| name == wanted && !value.is_empty())
-                            .map(|(_, value)| value.clone())
-                    };
-                    scope = scope.or_else(|| named("scope").next());
-                    named("resource_metadata").collect()
-                }
-                Err(_) => Vec::new(),
-            },
-            None => well_known_metadata_urls(server),
-        };
-        for candidate in candidates {
-            if tried.contains(&candidate) {
-                continue;
-            }
-            match fetch_prm(http, &candidate, server).await {
-                Ok(found) => return Ok((scope, Ok(found))),
-                Err(error) => unusable.push(format!("{}: {error}", shown_url(&candidate))),
-            }
-            tried.push(candidate);
-        }
-    }
-    Ok((scope, Err(anyhow!("{}", unusable.join("; ")))))
+/// One challenge of a `WWW-Authenticate` field: what a login needs of it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Challenge {
+    /// In lower case.
+    scheme: String,
+    metadata_url: Option<String>,
+    scope: Option<String>,
 }
 
-/// The parameters of every challenge, names in lower case. Each scheme may have
-/// a field of its own (RFC 9110 §11.6.1), so `Basic` can precede the `Bearer`
-/// that matters.
-fn challenge_params(headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
+/// Every challenge of a reply. Each may have a field of its own or share one
+/// (RFC 9110 §11.6.1), so `Basic` can precede the `Bearer` that matters.
+fn challenges(headers: &reqwest::header::HeaderMap) -> Vec<Challenge> {
     headers
         .get_all("www-authenticate")
         .iter()
         .filter_map(|value| value.to_str().ok())
-        .flat_map(auth_params)
+        .flat_map(parse_challenges)
         .collect()
 }
 
-/// Split one `WWW-Authenticate` value into its `name=value` pairs. Scheme names
-/// have no `=` and fall out.
-fn auth_params(header: &str) -> Vec<(String, String)> {
+/// Split one field into its challenges. A word without `=` starts the next one.
+fn parse_challenges(header: &str) -> Vec<Challenge> {
     let separates = |c: char| c.is_ascii_whitespace() || c == ',';
-    let mut params = Vec::new();
+    let mut challenges = Vec::new();
     let mut rest = header;
     loop {
         rest = rest.trim_start_matches(separates);
         if rest.is_empty() {
-            return params;
+            return challenges;
         }
         let end = rest
             .find(|c| separates(c) || c == '=')
@@ -347,6 +335,10 @@ fn auth_params(header: &str) -> Vec<(String, String)> {
         let name = rest[..end].to_ascii_lowercase();
         let after = rest[end..].trim_start();
         let Some(value) = after.strip_prefix('=') else {
+            challenges.push(Challenge {
+                scheme: name,
+                ..Challenge::default()
+            });
             rest = after;
             continue;
         };
@@ -367,7 +359,15 @@ fn auth_params(header: &str) -> Vec<(String, String)> {
             text.push_str(&value[..end]);
             &value[end..]
         };
-        params.push((name, text));
+        if let Some(challenge) = challenges.last_mut()
+            && !text.is_empty()
+        {
+            match name.as_str() {
+                "resource_metadata" => challenge.metadata_url = Some(text),
+                "scope" => challenge.scope = Some(text),
+                _ => {}
+            }
+        }
     }
 }
 
@@ -404,7 +404,7 @@ fn shown_url(url: &str) -> String {
 #[derive(Debug)]
 struct ResourceMetadata {
     resource: String,
-    /// At least one.
+    /// At least one, in the document's order.
     issuers: Vec<String>,
     scopes: Vec<String>,
 }
@@ -616,10 +616,14 @@ async fn register_client(
     redirect_uri: &str,
     auth_methods: Option<&[String]>,
 ) -> Result<(String, ClientAuth)> {
-    let auth_method = ["none", "client_secret_post", "client_secret_basic"]
-        .into_iter()
-        .find(|method| auth_methods.is_some_and(|supported| supported.iter().any(|m| m == method)))
-        .unwrap_or("none");
+    let auth_method = match auth_methods {
+        // RFC 8414 §2: what leaving the list out means.
+        None => "client_secret_basic",
+        Some(supported) => ["none", "client_secret_post", "client_secret_basic"]
+            .into_iter()
+            .find(|method| supported.iter().any(|m| m == method))
+            .unwrap_or("none"),
+    };
     let body = json!({
         "client_name": "kloop",
         "application_type": "native",
@@ -641,10 +645,13 @@ async fn register_client(
     let client_id = doc["client_id"]
         .as_str()
         .context("client registration response has no client_id")?;
-    // The server may have settled on another method than the one asked for.
-    let auth_method = doc["token_endpoint_auth_method"]
-        .as_str()
-        .unwrap_or(auth_method);
+    // The server may have settled on another method than the one asked for. If
+    // it says nothing and gives no secret, there is none to send.
+    let auth_method = match (&doc["token_endpoint_auth_method"], &doc["client_secret"]) {
+        (Value::String(settled), _) => settled,
+        (_, Value::String(_)) => auth_method,
+        _ => "none",
+    };
     let secret = || {
         doc["client_secret"]
             .as_str()
@@ -911,7 +918,6 @@ struct ExchangeParams<'a> {
 /// Exchange the authorization `code` for tokens (PKCE `code_verifier`, RFC 8707
 /// `resource`).
 async fn exchange_code(
-    http: &reqwest::Client,
     params: &ExchangeParams<'_>,
     code: &str,
     verifier: &str,
@@ -925,7 +931,7 @@ async fn exchange_code(
         ("resource", params.resource),
     ];
     let resp = token_request(
-        http,
+        &token_http_client(),
         params.token_endpoint,
         params.client_id,
         params.client_auth,
@@ -936,7 +942,12 @@ async fn exchange_code(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = read_error_body(resp).await?;
-        let detail = body.detail_suffix(&[code, verifier, params.client_auth.secret()]);
+        let detail = token_error_detail(
+            body,
+            params.client_id,
+            params.client_auth,
+            &[code, verifier],
+        );
         bail!("token exchange failed: {status}{detail}");
     }
     let parsed: TokenResponse = resp.json().await.context("token response is not JSON")?;
@@ -1011,7 +1022,6 @@ pub async fn login(
     .await?;
 
     let token = exchange_code(
-        http,
         &ExchangeParams {
             token_endpoint: &meta.token_endpoint,
             redirect_uri: &redirect_uri,
@@ -1045,35 +1055,93 @@ struct Discovery {
     resource: String,
 }
 
-/// Two-step discovery, falling back to the server's own origin as the issuer
-/// when the protected-resource step fails (some servers are their own AS). The
-/// scope is the one the server's challenge asks for, else the ones its metadata
-/// lists. The authorization server's list is not used: it covers everything
-/// that server protects.
+/// Two-step discovery: a protected-resource metadata document (PRM), then the
+/// metadata of an authorization server it names. The addresses challenges name
+/// come first (RFC 9728), then the well-known ones, this endpoint's before the
+/// origin's. Only a document whose authorization server is usable too ends the
+/// search. The scope is the one asked for by the challenge that led to the
+/// document, else the document's; the authorization server's list is not used,
+/// as it covers everything that server protects.
+///
+/// If no document names an authorization server, the server's own origin is
+/// tried as the issuer (some servers are their own).
 async fn discover(http: &reqwest::Client, server_url: &str) -> Result<Discovery> {
     let server = Url::parse(server_url).with_context(|| format!("invalid url '{server_url}'"))?;
-    let (challenged_scope, found) = find_resource_metadata(http, &server).await?;
-    let unusable = match found {
-        Ok(found) => {
-            let mut first_error = None;
+    // A real MCP request comes first: many servers answer GET with a bare 405.
+    // It needs no session, and listing tools is likelier to be protected than
+    // `server/discover`, which a server may leave public.
+    let method = "tools/list";
+    let params = crate::modern::with_meta(json!({}));
+    let post = http
+        .post(server.clone())
+        .header(ACCEPT, "application/json, text/event-stream")
+        .headers(crate::http::modern_headers(method, &params, &[])?)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}));
+    let get = http.get(server.clone()).header(ACCEPT, "application/json");
+
+    // For a document no challenge led to.
+    let mut general_scope = None;
+    let mut tried = Vec::new();
+    let mut tried_issuers = Vec::new();
+    let mut unusable = Vec::new();
+    for request in [Some(post), Some(get), None] {
+        let candidates: Vec<(String, Option<String>)> = match request {
+            Some(request) => {
+                let challenges = match request.send().await {
+                    Ok(resp) => challenges(resp.headers()),
+                    Err(_) => Vec::new(),
+                };
+                general_scope = general_scope.or_else(|| {
+                    let mut bearer = challenges.iter().filter(|c| c.scheme == "bearer");
+                    bearer.find_map(|c| c.scope.clone())
+                });
+                challenges
+                    .into_iter()
+                    .filter_map(|c| Some((c.metadata_url?, c.scope)))
+                    .collect()
+            }
+            None => well_known_metadata_urls(&server)
+                .into_iter()
+                .map(|url| (url, general_scope.clone()))
+                .collect(),
+        };
+        for (candidate, scope) in candidates {
+            if tried.contains(&candidate) {
+                continue;
+            }
+            let found = fetch_prm(http, &candidate, &server).await;
+            let shown = shown_url(&candidate);
+            tried.push(candidate);
+            let found = match found {
+                Ok(found) => found,
+                Err(error) => {
+                    unusable.push(format!("{shown}: {error}"));
+                    continue;
+                }
+            };
             for issuer in &found.issuers {
+                if tried_issuers.contains(issuer) {
+                    continue;
+                }
                 match fetch_as_metadata(http, &[issuer]).await {
                     Ok(meta) => {
                         return Ok(Discovery {
                             meta,
-                            scope: challenged_scope.or_else(|| joined_scopes(&found.scopes)),
+                            scope: scope.or_else(|| joined_scopes(&found.scopes)),
                             resource: found.resource,
                         });
                     }
-                    Err(error) => {
-                        first_error.get_or_insert(error);
-                    }
+                    Err(error) => unusable.push(error.to_string()),
                 }
+                tried_issuers.push(issuer.clone());
             }
-            return Err(first_error.unwrap_or_else(|| anyhow!("no authorization server is named")));
         }
-        Err(error) => error,
-    };
+    }
+    let unusable = unusable.join("; ");
+    if !tried_issuers.is_empty() {
+        // The server said who authorizes it; a guess must not overrule that.
+        bail!("no usable authorization server: {unusable}");
+    }
     // Nobody stated this issuer; it is our guess from the URL, and a root
     // issuer is commonly spelled either way. Both have the same metadata URL.
     let origin = server.origin().ascii_serialization();
@@ -1082,7 +1150,7 @@ async fn discover(http: &reqwest::Client, server_url: &str) -> Result<Discovery>
         .map_err(|error| anyhow!("{error} (no usable protected-resource metadata: {unusable})"))?;
     Ok(Discovery {
         meta,
-        scope: challenged_scope,
+        scope: general_scope,
         resource: server_url.to_string(),
     })
 }
@@ -1220,7 +1288,7 @@ impl OAuthSession {
         store: Option<Arc<dyn TokenStore>>,
         warn: Box<dyn Fn(&str) + Send + Sync>,
     ) -> Self {
-        Self::with_client(oauth_http_client(), credential, store, warn)
+        Self::with_client(token_http_client(), credential, store, warn)
     }
 
     fn with_client(
@@ -1461,11 +1529,12 @@ impl OAuthSession {
             let status = resp.status();
             let body = read_error_body(resp).await?;
             let definitive = refresh_failure_is_definitive(status.as_u16(), &body);
-            let detail = body.detail_suffix(&[
-                refresh_token.as_str(),
-                current.token.access_token.as_str(),
-                current.client_auth.secret(),
-            ]);
+            let detail = token_error_detail(
+                body,
+                &current.client_id,
+                &current.client_auth,
+                &[&refresh_token, &current.token.access_token],
+            );
             // Only a definitive rejection means the stored credential is dead:
             // a 5xx/429 from the token endpoint is transient and must not make
             // every later request look like an auth failure.
@@ -1824,51 +1893,48 @@ mod tests {
     }
 
     #[test]
-    fn challenge_parameters_are_split_by_the_grammar() {
-        let cases: [(&str, &[(&str, &str)]); 7] = [
+    fn challenges_are_split_by_the_grammar() {
+        /// Scheme, metadata address, scope; empty for absent.
+        type Expected = &'static [(&'static str, &'static str, &'static str)];
+        let cases: [(&str, Expected); 8] = [
             (
                 r#"Bearer resource_metadata="https://h/prm", scope="a b""#,
-                &[("resource_metadata", "https://h/prm"), ("scope", "a b")],
+                &[("bearer", "https://h/prm", "a b")],
             ),
             // Bare tokens, spaces around `=`, names in any case.
             (
-                "Bearer Realm=x, RESOURCE_METADATA = https://h/prm error=y",
-                &[
-                    ("realm", "x"),
-                    ("resource_metadata", "https://h/prm"),
-                    ("error", "y"),
-                ],
+                "BEARER Realm=x, RESOURCE_METADATA = https://h/prm error=y",
+                &[("bearer", "https://h/prm", "")],
             ),
             // A name inside another value is text, commas and quotes included.
             (
                 r#"Bearer error_description="no \"scope=x\", see resource_metadata=y", scope=z"#,
-                &[
-                    (
-                        "error_description",
-                        r#"no "scope=x", see resource_metadata=y"#,
-                    ),
-                    ("scope", "z"),
-                ],
+                &[("bearer", "", "z")],
             ),
-            // Several schemes in one field.
+            // Several challenges in one field keep their own parameters.
             (
-                r#"Basic realm="r", Bearer scope="a""#,
-                &[("realm", "r"), ("scope", "a")],
+                r#"Bearer scope="a", DPoP scope="b", resource_metadata="u", Bearer realm="r""#,
+                &[("bearer", "", "a"), ("dpop", "u", "b"), ("bearer", "", "")],
             ),
             (
                 r#"Bearer scope="never closed"#,
-                &[("scope", "never closed")],
+                &[("bearer", "", "never closed")],
             ),
-            ("Bearer scope=", &[("scope", "")]),
-            (" , Negotiate", &[]),
+            ("Bearer scope=", &[("bearer", "", "")]),
+            (" , Negotiate", &[("negotiate", "", "")]),
+            ("scope=x", &[]),
         ];
         for (header, expected) in cases {
-            let params = auth_params(header);
-            let params: Vec<_> = params
+            let some = |text: &str| (!text.is_empty()).then(|| text.to_string());
+            let expected: Vec<_> = expected
                 .iter()
-                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .map(|(scheme, metadata_url, scope)| Challenge {
+                    scheme: scheme.to_string(),
+                    metadata_url: some(metadata_url),
+                    scope: some(scope),
+                })
                 .collect();
-            assert_eq!(params, expected, "{header}");
+            assert_eq!(parse_challenges(header), expected, "{header}");
         }
     }
 
@@ -2550,6 +2616,57 @@ mod tests {
         }
     }
 
+    /// A challenge's scope goes with its own document only: not with one another
+    /// challenge led to.
+    #[tokio::test]
+    async fn a_scope_stays_with_the_challenge_that_asked_for_it() {
+        for (gone, expected) in [("", Some("two")), ("/two", None)] {
+            let server = MockServer::start().await;
+            let base = server.uri();
+            let bearer = format!(
+                "Bearer scope=\"one\", Bearer scope=\"two\", resource_metadata=\"{base}/two\", \
+                 Bearer resource_metadata=\"{base}/three\""
+            );
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(401).insert_header("www-authenticate", bearer.as_str()),
+                )
+                .mount(&server)
+                .await;
+            for at in ["/two", "/three"] {
+                if at != gone {
+                    serve_resource(&server, at, format!("{base}/mcp"), "as").await;
+                }
+            }
+            let found = discover(&reqwest::Client::new(), &format!("{base}/mcp")).await;
+            assert_eq!(found.unwrap().scope.as_deref(), expected);
+        }
+    }
+
+    /// A document whose authorization servers are all unusable is no better
+    /// than none, except that it rules out guessing.
+    #[tokio::test]
+    async fn dead_authorization_servers_lead_to_the_next_document() {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        let stale = json!({
+            "resource": format!("{base}/mcp"),
+            "authorization_servers": [format!("{base}/dead")],
+        });
+        let well_known = "/.well-known/oauth-protected-resource";
+        challenge("POST", &format!("{base}/stale"))
+            .mount(&server)
+            .await;
+        serve_body(&server, "/stale", 200, stale.to_string()).await;
+        // Usable, but nobody named it.
+        let origin = "/.well-known/oauth-authorization-server";
+        serve_metadata(&server, origin, json!(base)).await;
+        let error = discovered_issuer(&server, "/mcp").await.unwrap_err();
+        assert!(error.to_string().contains("/dead"), "{error}");
+        serve_resource(&server, well_known, base, "right").await;
+        assert_eq!(discovered_issuer(&server, "/mcp").await.unwrap(), "/right");
+    }
+
     /// The scope: the challenge's, then the resource document's, then none. The
     /// authorization server's own list never counts.
     #[tokio::test]
@@ -2625,7 +2742,14 @@ mod tests {
         let secret = || "s3".to_string();
         let both: &[&str] = &["client_secret_basic", "client_secret_post"];
         for (supported, asked, response, expected) in [
-            (None, "none", json!({}), ClientAuth::Public),
+            // No list means the default method (RFC 8414 §2).
+            (
+                None,
+                "client_secret_basic",
+                json!({"client_secret": "s3"}),
+                ClientAuth::Basic(secret()),
+            ),
+            (None, "client_secret_basic", json!({}), ClientAuth::Public),
             // A secret nobody needs is not used.
             (
                 Some(&["client_secret_basic", "none"][..]),
@@ -2690,6 +2814,65 @@ mod tests {
         }
     }
 
+    /// Neither token request follows a redirect, and neither error shows what
+    /// was sent, in any of the forms it was sent in.
+    #[tokio::test]
+    async fn token_requests_keep_their_secrets() {
+        let (code, verifier, refresh) = ("ZQ/1", "ZQ/2", "ZQ/3");
+        for auth in [
+            ClientAuth::Post("ZQ/4".into()),
+            ClientAuth::Basic("ZQ/4".into()),
+        ] {
+            for redirects in [true, false] {
+                let elsewhere = MockServer::start().await;
+                let server = MockServer::start().await;
+                let target = elsewhere.uri();
+                Mock::given(method("POST"))
+                    .respond_with(move |request: &wiremock::Request| {
+                        if redirects {
+                            return ResponseTemplate::new(307)
+                                .insert_header("location", target.as_str());
+                        }
+                        // A gateway that echoes the request, raw and decoded.
+                        let body = String::from_utf8(request.body.clone()).unwrap();
+                        let decoded: Vec<_> = url::form_urlencoded::parse(body.as_bytes())
+                            .map(|(name, value)| format!("{name}={value}"))
+                            .collect();
+                        let header = request.headers.get("authorization");
+                        ResponseTemplate::new(400).set_body_string(format!(
+                            "echo {header:?} {body} {}",
+                            decoded.join(" ")
+                        ))
+                    })
+                    .mount(&server)
+                    .await;
+                let params = ExchangeParams {
+                    token_endpoint: &server.uri(),
+                    redirect_uri: "r",
+                    client_id: "client",
+                    client_auth: &auth,
+                    resource: "x",
+                };
+                let exchange = exchange_code(&params, code, verifier, 0).await.unwrap_err();
+                let mut credential = credential(server.uri(), "client", expired("old", refresh));
+                credential.client_auth = auth.clone();
+                let session = OAuthSession::new(credential, None, Box::new(|_| {}));
+                let renewal = Arc::new(session).bearer().await.unwrap_err();
+                assert!(elsewhere.received_requests().await.unwrap().is_empty());
+                for error in [exchange, renewal] {
+                    let error = format!("{error:#}");
+                    assert!(
+                        error.contains(if redirects { "307" } else { "echo" }),
+                        "{error}"
+                    );
+                    let encoded = STANDARD.encode("client:ZQ%2F4");
+                    assert!(!error.contains("ZQ"), "{error}");
+                    assert!(!error.contains(&encoded), "{error}");
+                }
+            }
+        }
+    }
+
     /// Both token requests identify the client the way it was registered.
     #[tokio::test]
     async fn token_requests_carry_the_client_identity() {
@@ -2720,9 +2903,7 @@ mod tests {
                 client_auth: &auth,
                 resource: "x",
             };
-            exchange_code(&reqwest::Client::new(), &params, "c", "v", 0)
-                .await
-                .unwrap();
+            exchange_code(&params, "c", "v", 0).await.unwrap();
             let mut credential = credential(server.uri(), "a:b", expired("old", "rt"));
             credential.client_auth = auth;
             credential.resource = "x".into();
@@ -2897,9 +3078,7 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let http = reqwest::Client::new();
         let token = exchange_code(
-            &http,
             &ExchangeParams {
                 token_endpoint: &format!("{}/token", server.uri()),
                 redirect_uri: "http://127.0.0.1:9/callback",
